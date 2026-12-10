@@ -13,7 +13,7 @@ Thank you for helping. SiliconCraft is at the very start: the architecture is in
 
 ## Finding work
 
-SiliconCraft is an architectural skeleton: every crate exists, and 224 functions return
+SiliconCraft is an architectural skeleton: every crate exists, and 203 functions return
 `Refusal::NotImplemented` until someone writes them. [ARCHITECTURE.md](ARCHITECTURE.md) maps the
 crates, their milestones and their stub counts.
 
@@ -24,8 +24,8 @@ git grep -n "Refusal::not_implemented"
 git grep -n "TODO(M0"
 ```
 
-Good first stubs are small and self-contained: the `geometry` crate's `Rect` and `Transform`
-methods, `is_on_grid`, `snap_to_grid` and `checked_add`, or `netlist::parse_spice_number`. Start with
+Good first stubs are small and self-contained: `geometry::Region::bounding_box`,
+`geometry::decompose_rectangles`, or `netlist::parse_spice_number`. Start with
 M0 and M1 work. Later milestones depend on it.
 
 To implement a stub:

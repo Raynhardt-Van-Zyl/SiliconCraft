@@ -4,12 +4,28 @@
 //! - Milestone: M0-M1
 //! - Reuse: Nothing ported: PCBCraft's `pcbcraft-geometry` is floating-point B-rep through solidcore, and IC layout needs exact integer booleans. Differential-test against KLayout as a black box (AGENTS.md).
 //!
-//! **Status: architectural skeleton.** The types below are the proposed design. Every function
-//! returns [`Refusal::NotImplemented`] until someone implements it: pick one, read its spec
-//! section, and send a PR with tests (CONTRIBUTING.md, "Finding work").
+//! **Status: partly implemented.** Working, with tests: grid checks and snapping, checked point
+//! arithmetic, [`Rect`], [`Transform`], the [`Polygon`] predicates and measurements,
+//! [`segments_intersect`], [`min_distance_squared`] (Manhattan) and [`Path::length`] (Manhattan).
+//! Every other function returns [`Refusal::NotImplemented`] until someone implements it: pick one,
+//! read its spec section, and send a PR with tests (CONTRIBUTING.md, "Finding work").
+//!
+//! All arithmetic is exact: coordinates widen to `i128`, and a result that does not fit is a
+//! [`Refusal::Overflow`], never a wrap.
 #![allow(unused_variables)] // Stub parameters. Remove once this crate's functions are implemented.
 
 pub use siliconcraft_refusal::{Refusal, Result};
+
+mod arith;
+mod grid;
+mod path;
+mod polygon;
+mod rect;
+mod segment;
+mod transform;
+
+pub use grid::{checked_add, is_on_grid, snap_to_grid};
+pub use segment::{min_distance_squared, segments_intersect};
 
 /// A coordinate in database units: whole nanometres (`siliconcraft-units`).
 pub type Coord = i64;
@@ -91,97 +107,10 @@ pub enum CornerStyle {
     Round,
 }
 
-impl Rect {
-    /// TODO(M0-M1): The rectangle's area in square nanometres, exact.
-    pub fn area(&self) -> Result<i128> {
-        Err(Refusal::not_implemented("geometry::Rect::area", "§7"))
-    }
-
-    /// TODO(M0-M1): Whether the two rectangles overlap or touch.
-    pub fn intersects(&self, other: &Rect) -> Result<bool> {
-        Err(Refusal::not_implemented("geometry::Rect::intersects", "§7"))
-    }
-
-    /// TODO(M0-M1): The smallest rectangle containing both.
-    pub fn union(&self, other: &Rect) -> Result<Rect> {
-        Err(Refusal::not_implemented("geometry::Rect::union", "§7"))
-    }
-
-    /// TODO(M0-M1): Whether the point is inside or on the boundary.
-    pub fn contains(&self, point: Point) -> Result<bool> {
-        Err(Refusal::not_implemented("geometry::Rect::contains", "§7"))
-    }
-
-    /// TODO(M0-M1): The rectangle as a four-point polygon, counter-clockwise.
-    pub fn to_polygon(&self) -> Result<Polygon> {
-        Err(Refusal::not_implemented("geometry::Rect::to_polygon", "§7"))
-    }
-}
-
-impl Polygon {
-    /// TODO(M0-M1): Twice the signed area, exact in i128 (positive when counter-clockwise).
-    pub fn signed_area2(&self) -> Result<i128> {
-        Err(Refusal::not_implemented("geometry::Polygon::signed_area2", "§7"))
-    }
-
-    /// TODO(M0-M1): The bounding box.
-    pub fn bounding_box(&self) -> Result<Rect> {
-        Err(Refusal::not_implemented("geometry::Polygon::bounding_box", "§7"))
-    }
-
-    /// TODO(M0-M1): Manhattan, 45-degree or any-angle.
-    pub fn angle_class(&self) -> Result<AngleClass> {
-        Err(Refusal::not_implemented("geometry::Polygon::angle_class", "§7"))
-    }
-
-    /// TODO(M0-M1): Whether the polygon is simple (no self-intersections, at least three distinct points).
-    pub fn is_simple(&self) -> Result<bool> {
-        Err(Refusal::not_implemented("geometry::Polygon::is_simple", "§7"))
-    }
-
-    /// TODO(M0-M1): Point-in-polygon, boundary counted as inside. Exact integer arithmetic.
-    pub fn contains(&self, point: Point) -> Result<bool> {
-        Err(Refusal::not_implemented("geometry::Polygon::contains", "§7"))
-    }
-
-    /// TODO(M0-M1): Canonical form: counter-clockwise, no collinear or repeated points, lowest point first.
-    /// Two equal shapes must normalise to identical vertex lists (deterministic output, §3).
-    pub fn normalized(&self) -> Result<Polygon> {
-        Err(Refusal::not_implemented("geometry::Polygon::normalized", "§7"))
-    }
-
-    /// TODO(M0-M1): The polygon under a placement transform.
-    pub fn transformed(&self, transform: &Transform) -> Result<Polygon> {
-        Err(Refusal::not_implemented("geometry::Polygon::transformed", "§7"))
-    }
-}
-
 impl Path {
     /// TODO(M0-M1): The outline of the wire, honouring its end style. Refuse widths that give off-grid vertices.
     pub fn to_polygon(&self) -> Result<Polygon> {
         Err(Refusal::not_implemented("geometry::Path::to_polygon", "§7"))
-    }
-
-    /// TODO(M0-M1): The centreline length in nanometres. Refuse non-Manhattan segments until lengths are defined for them.
-    pub fn length(&self) -> Result<i64> {
-        Err(Refusal::not_implemented("geometry::Path::length", "§7"))
-    }
-}
-
-impl Transform {
-    /// TODO(M0-M1): Apply the transform to a point.
-    pub fn apply(&self, point: Point) -> Result<Point> {
-        Err(Refusal::not_implemented("geometry::Transform::apply", "§7"))
-    }
-
-    /// TODO(M0-M1): This transform followed by `then`, as one transform (hierarchy flattening).
-    pub fn compose(&self, then: &Transform) -> Result<Transform> {
-        Err(Refusal::not_implemented("geometry::Transform::compose", "§7"))
-    }
-
-    /// TODO(M0-M1): The inverse transform.
-    pub fn inverse(&self) -> Result<Transform> {
-        Err(Refusal::not_implemented("geometry::Transform::inverse", "§7"))
     }
 }
 
@@ -232,17 +161,6 @@ pub fn size(region: &Region, delta: Coord, corners: CornerStyle) -> Result<Regio
     Err(Refusal::not_implemented("geometry::size", "§7.2"))
 }
 
-/// TODO(M0-M1): The squared minimum distance between two polygons, exact (distances between integer points
-/// are often irrational, so compare squares).
-pub fn min_distance_squared(a: &Polygon, b: &Polygon) -> Result<i128> {
-    Err(Refusal::not_implemented("geometry::min_distance_squared", "§7.2"))
-}
-
-/// TODO(M0-M1): Whether two segments intersect, using exact orientation tests.
-pub fn segments_intersect(a: (Point, Point), b: (Point, Point)) -> Result<bool> {
-    Err(Refusal::not_implemented("geometry::segments_intersect", "§7.2"))
-}
-
 /// TODO(M0-M1): Decompose a Manhattan polygon into non-overlapping rectangles.
 pub fn decompose_rectangles(polygon: &Polygon) -> Result<Vec<Rect>> {
     Err(Refusal::not_implemented("geometry::decompose_rectangles", "§7.2"))
@@ -251,19 +169,4 @@ pub fn decompose_rectangles(polygon: &Polygon) -> Result<Vec<Rect>> {
 /// TODO(M0-M1): Decompose any polygon into trapezoids (for rendering and some rule checks).
 pub fn decompose_trapezoids(polygon: &Polygon) -> Result<Vec<Polygon>> {
     Err(Refusal::not_implemented("geometry::decompose_trapezoids", "§7.2"))
-}
-
-/// TODO(M0-M1): Whether a point lies on the manufacturing grid.
-pub fn is_on_grid(point: Point, grid: Coord) -> Result<bool> {
-    Err(Refusal::not_implemented("geometry::is_on_grid", "§7.1"))
-}
-
-/// TODO(M0-M1): Snap a point to the nearest grid point; ties go away from zero.
-pub fn snap_to_grid(point: Point, grid: Coord) -> Result<Point> {
-    Err(Refusal::not_implemented("geometry::snap_to_grid", "§7.1"))
-}
-
-/// TODO(M0-M1): Checked addition of coordinates: overflow is a refusal, never a wrap.
-pub fn checked_add(a: Point, b: Point) -> Result<Point> {
-    Err(Refusal::not_implemented("geometry::checked_add", "§7.1"))
 }

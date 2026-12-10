@@ -7,7 +7,8 @@ what, what it depends on, and how much of it is still a stub.
 
 Every crate in DESIGN_SPEC.md §5.2 exists. Its types are the proposed design, and every function
 returns `Refusal::NotImplemented` (crate `siliconcraft-refusal`) naming itself and its spec section,
-so nothing panics and nothing pretends to work. Only `units` and `refusal` contain working code.
+so nothing panics and nothing pretends to work. Working code so far: `units`, `refusal`, and the
+`geometry` primitives (points, rectangles, transforms, polygon measurements and predicates).
 A stub is not a capability ([CAPABILITIES.md](CAPABILITIES.md)).
 
 The types are a starting point, not a contract. Change them in the PR that implements them, and say
@@ -41,7 +42,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | --- | --- | --- | --- | --- | --- |
 | `refusal` | §3 | M0 | done | | The error every stub and every unsupported case returns |
 | `units` | §7.1 | M0 | done | | Integer-nanometre lengths and SI quantities (ported from PCBCraft) |
-| `geometry` | §7 | M0-M1 | 33 | | Exact integer polygons, paths, transforms and booleans |
+| `geometry` | §7 | M0-M1 | 12 | | Exact integer polygons, paths, transforms and booleans |
 | `spatial` | §7.3 | M1 | 7 | geometry | R-tree and hierarchical spatial queries |
 | `pdk` | §8 | M2 | 12 | geometry, units | Layers, GDS mapping, rules, devices, corners, locks |
 | `database` | §6 | M0 | 17 | geometry, pdk | Libraries, cells, views, instances, shapes, nets, revisions |
@@ -73,7 +74,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `apps/desktop` | §13 | M1 | 1 | engine, rendering | `siliconcraft` |
 | `apps/web` | §13.3 | M1 | 1 | engine, rendering | Browser build |
 
-224 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
+203 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
 dependency graph above is declared before code uses it; set it back to `warn` once the crates are
 implemented.
 

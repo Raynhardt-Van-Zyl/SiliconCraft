@@ -32,6 +32,18 @@ pub enum Refusal {
         /// What is unsupported about this input.
         reason: String,
     },
+    /// The input breaks the operation's contract, such as an inverted rectangle or a zero grid.
+    Invalid {
+        /// The operation that refused.
+        what: &'static str,
+        /// Which rule the input breaks.
+        reason: String,
+    },
+    /// The exact integer result would not fit: SiliconCraft refuses rather than wrap or round.
+    Overflow {
+        /// The operation that refused.
+        what: &'static str,
+    },
 }
 
 impl Refusal {
@@ -44,6 +56,16 @@ impl Refusal {
     pub fn unsupported(what: &'static str, reason: impl Into<String>) -> Self {
         Self::Unsupported { what, reason: reason.into() }
     }
+
+    /// An operation refusing input that breaks its contract.
+    pub fn invalid(what: &'static str, reason: impl Into<String>) -> Self {
+        Self::Invalid { what, reason: reason.into() }
+    }
+
+    /// An operation whose exact integer result would overflow.
+    pub const fn overflow(what: &'static str) -> Self {
+        Self::Overflow { what }
+    }
 }
 
 impl fmt::Display for Refusal {
@@ -53,6 +75,8 @@ impl fmt::Display for Refusal {
                 write!(f, "{what} is not implemented yet (DESIGN_SPEC.md {spec}); contributions welcome")
             }
             Self::Unsupported { what, reason } => write!(f, "{what} does not support this: {reason}"),
+            Self::Invalid { what, reason } => write!(f, "{what} refused invalid input: {reason}"),
+            Self::Overflow { what } => write!(f, "{what} would overflow exact integer arithmetic"),
         }
     }
 }
@@ -63,12 +87,15 @@ impl std::error::Error for Refusal {}
 mod tests {
     use super::*;
 
-    /// Both refusals name the operation, so a CLI or MCP client can show them as they are.
+    /// Every refusal names the operation, so a CLI or MCP client can show them as they are.
     #[test]
     fn refusals_say_what_refused_and_why() {
         let stub = Refusal::not_implemented("geometry::union", "§7.2");
         assert_eq!(stub.to_string(), "geometry::union is not implemented yet (DESIGN_SPEC.md §7.2); contributions welcome");
         let unsupported = Refusal::unsupported("geometry::union", "any-angle polygons");
         assert_eq!(unsupported.to_string(), "geometry::union does not support this: any-angle polygons");
+        let invalid = Refusal::invalid("geometry::snap_to_grid", "the grid must be positive");
+        assert_eq!(invalid.to_string(), "geometry::snap_to_grid refused invalid input: the grid must be positive");
+        assert_eq!(Refusal::overflow("geometry::Rect::area").to_string(), "geometry::Rect::area would overflow exact integer arithmetic");
     }
 }
