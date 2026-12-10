@@ -1,0 +1,268 @@
+use siliconcraft_geometry::{Path, PathEnd, Point, Polygon, Rect, Rotation, Transform};
+use siliconcraft_pdk::LayerId;
+
+use crate::*;
+
+const METAL1: LayerId = LayerId(1);
+
+fn rect(x0: i64, y0: i64, x1: i64, y1: i64) -> Geometry {
+    Geometry::Rect(Rect { min: Point { x: x0, y: y0 }, max: Point { x: x1, y: y1 } })
+}
+
+fn bounds(x0: i64, y0: i64, x1: i64, y1: i64) -> Rect {
+    Rect { min: Point { x: x0, y: y0 }, max: Point { x: x1, y: y1 } }
+}
+
+fn at(x: i64, y: i64) -> Transform {
+    Transform { offset: Point { x, y }, ..Transform::default() }
+}
+
+/// A library with one cell, and that cell's layout view.
+fn layout_cell(db: &mut Database, library: LibraryId, name: &str) -> Result<(CellId, ViewId)> {
+    let cell = db.create_cell(library, name)?;
+    let view = db.add_view(cell, ViewKind::Layout)?;
+    Ok((cell, view))
+}
+
+#[test]
+fn a_new_database_is_empty_and_consistent() -> Result<()> {
+    let db = Database::new()?;
+    assert_eq!(db.revision()?, Revision(0));
+    assert_eq!(db.libraries().count(), 0);
+    assert!(db.dangling_references()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn names_are_checked_and_unique_in_their_scope() -> Result<()> {
+    let mut db = Database::new()?;
+    let lib = db.create_library("analog")?;
+    assert!(matches!(db.create_library("analog"), Err(Refusal::Invalid { .. })));
+    assert!(matches!(db.create_library(""), Err(Refusal::Invalid { .. })));
+    assert!(matches!(db.create_library(" padded"), Err(Refusal::Invalid { .. })));
+    let other = db.create_library("digital")?;
+    let (cell, view) = layout_cell(&mut db, lib, "inv")?;
+    // The same cell name in another library is a different cell.
+    assert!(db.create_cell(other, "inv").is_ok());
+    assert!(matches!(db.create_cell(lib, "inv"), Err(Refusal::Invalid { .. })));
+    assert!(matches!(db.add_view(cell, ViewKind::Layout), Err(Refusal::Invalid { .. })));
+    db.create_net(view, "vdd")?;
+    assert!(matches!(db.create_net(view, "vdd"), Err(Refusal::Invalid { .. })));
+    assert_eq!(db.find_cell(lib, "inv")?, cell);
+    assert_eq!(db.find_view(cell, ViewKind::Layout)?, Some(view));
+    assert_eq!(db.find_view(cell, ViewKind::Schematic)?, None);
+    assert!(matches!(db.find_cell(lib, "nand2"), Err(Refusal::Invalid { .. })));
+    Ok(())
+}
+
+#[test]
+fn identifiers_are_never_reused_and_revisions_track_changes() -> Result<()> {
+    let mut db = Database::new()?;
+    let lib = db.create_library("lib")?;
+    let (_, view) = layout_cell(&mut db, lib, "top")?;
+    let first = db.insert_shape(view, METAL1, rect(0, 0, 1, 1))?;
+    db.remove_shape(view, first)?;
+    let second = db.insert_shape(view, METAL1, rect(0, 0, 1, 1))?;
+    assert!(second > first, "a removed shape's id is not handed out again");
+    let before = db.revision()?;
+    assert!(db.create_library("lib").is_err());
+    assert_eq!(db.revision()?, before, "a refused change does not advance the revision");
+    db.insert_shape(view, METAL1, rect(0, 0, 2, 2))?;
+    assert_eq!(db.revision()?, Revision(before.0 + 1));
+    Ok(())
+}
+
+#[test]
+fn shapes_are_validated_and_removed() -> Result<()> {
+    let mut db = Database::new()?;
+    let lib = db.create_library("lib")?;
+    let (_, view) = layout_cell(&mut db, lib, "top")?;
+    assert!(matches!(db.insert_shape(view, METAL1, rect(5, 0, 0, 5)), Err(Refusal::Invalid { .. })));
+    let two_points = Geometry::Polygon(Polygon { points: vec![Point::default(), Point { x: 1, y: 0 }] });
+    assert!(matches!(db.insert_shape(view, METAL1, two_points), Err(Refusal::Invalid { .. })));
+    let shape = db.insert_shape(view, METAL1, rect(0, 0, 10, 10))?;
+    assert_eq!(db.view(view)?.shapes.len(), 1);
+    assert_eq!(db.remove_shape(view, shape)?.geometry, rect(0, 0, 10, 10));
+    assert!(matches!(db.remove_shape(view, shape), Err(Refusal::Invalid { .. })));
+    assert!(matches!(db.insert_shape(ViewId(999), METAL1, rect(0, 0, 1, 1)), Err(Refusal::Invalid { .. })));
+    Ok(())
+}
+
+#[test]
+fn read_only_libraries_refuse_edits() -> Result<()> {
+    let mut db = Database::new()?;
+    let pdk = db.create_library("pdk")?;
+    let (_, view) = layout_cell(&mut db, pdk, "nfet")?;
+    db.set_read_only(pdk, true)?;
+    assert!(matches!(db.create_cell(pdk, "pfet"), Err(Refusal::Invalid { .. })));
+    assert!(matches!(db.insert_shape(view, METAL1, rect(0, 0, 1, 1)), Err(Refusal::Invalid { .. })));
+    // A read-only cell can still be placed elsewhere.
+    let lib = db.create_library("design")?;
+    let (_, top) = layout_cell(&mut db, lib, "top")?;
+    let nfet = db.find_cell(pdk, "nfet")?;
+    assert!(db.place_instance(top, nfet, "M1", Transform::default()).is_ok());
+    Ok(())
+}
+
+#[test]
+fn cyclic_placements_are_refused() -> Result<()> {
+    let mut db = Database::new()?;
+    let lib = db.create_library("lib")?;
+    let (a, a_layout) = layout_cell(&mut db, lib, "a")?;
+    let (b, b_layout) = layout_cell(&mut db, lib, "b")?;
+    let b_schematic = db.add_view(b, ViewKind::Schematic)?;
+    assert!(matches!(db.place_instance(a_layout, a, "self", Transform::default()), Err(Refusal::Invalid { .. })));
+    db.place_instance(a_layout, b, "b0", Transform::default())?;
+    assert!(matches!(db.place_instance(b_layout, a, "a0", Transform::default()), Err(Refusal::Invalid { .. })));
+    // A cycle through a different kind of view is still a cycle.
+    assert!(matches!(db.place_instance(b_schematic, a, "a0", Transform::default()), Err(Refusal::Invalid { .. })));
+    assert!(matches!(db.place_instance(a_layout, b, "b0", Transform::default()), Err(Refusal::Invalid { .. })), "duplicate name");
+    assert!(matches!(db.place_instance(a_layout, CellId(999), "x", Transform::default()), Err(Refusal::Invalid { .. })));
+    Ok(())
+}
+
+/// `top` places `mid` and `leaf`; `mid` places `leaf` twice, once mirrored; `leaf` is a 10 x 20 rectangle.
+fn three_levels(db: &mut Database) -> Result<(ViewId, CellId, CellId, CellId)> {
+    let lib = db.create_library("lib")?;
+    let (leaf, leaf_view) = layout_cell(db, lib, "leaf")?;
+    db.insert_shape(leaf_view, METAL1, rect(0, 0, 10, 20))?;
+    let (mid, mid_view) = layout_cell(db, lib, "mid")?;
+    db.place_instance(mid_view, leaf, "l0", Transform::default())?;
+    db.place_instance(mid_view, leaf, "l1", Transform { mirror_x: true, rotation: Rotation::R0, offset: Point { x: 50, y: 0 } })?;
+    let (top, top_view) = layout_cell(db, lib, "top")?;
+    db.insert_shape(top_view, METAL1, rect(-5, -5, 0, 0))?;
+    db.place_instance(top_view, mid, "m0", at(1000, 0))?;
+    db.place_instance(top_view, leaf, "l0", Transform { mirror_x: false, rotation: Rotation::R90, offset: Point { x: 100, y: 0 } })?;
+    Ok((top_view, top, mid, leaf))
+}
+
+#[test]
+fn hierarchy_lists_each_cell_at_its_deepest_level() -> Result<()> {
+    let mut db = Database::new()?;
+    let (top_view, top, mid, leaf) = three_levels(&mut db)?;
+    assert_eq!(db.hierarchy(top_view)?, vec![(top, 0), (mid, 1), (leaf, 2)]);
+    Ok(())
+}
+
+#[test]
+fn flattening_moves_every_shape_into_the_top_coordinates() -> Result<()> {
+    let mut db = Database::new()?;
+    let (top_view, ..) = three_levels(&mut db)?;
+    let flat = db.flatten(top_view)?;
+    let mut geometries: Vec<_> = flat.iter().map(|f| (f.path.len(), f.shape.geometry.clone())).collect();
+    geometries.sort_by_key(|(depth, g)| (*depth, format!("{g:?}")));
+    assert_eq!(
+        geometries,
+        vec![
+            (0, rect(-5, -5, 0, 0)),
+            (1, rect(80, 0, 100, 10)),     // R90 about the origin, then +100 in x
+            (2, rect(1000, 0, 1010, 20)),  // through mid at +1000
+            (2, rect(1050, -20, 1060, 0)), // mirrored in mid, then +1000
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn the_bounding_box_matches_the_flattened_shapes() -> Result<()> {
+    let mut db = Database::new()?;
+    let (top_view, ..) = three_levels(&mut db)?;
+    let flat = db.flatten(top_view)?;
+    let mut expected: Option<Rect> = None;
+    for f in &flat {
+        if let Geometry::Rect(r) = f.shape.geometry {
+            expected = Some(match expected {
+                Some(e) => e.union(&r)?,
+                None => r,
+            });
+        }
+    }
+    assert_eq!(Some(db.bounding_box(top_view)?), expected);
+    assert_eq!(db.bounding_box(top_view)?, bounds(-5, -20, 1060, 20));
+    Ok(())
+}
+
+#[test]
+fn arrays_expand_by_pitch_in_parent_coordinates() -> Result<()> {
+    let mut db = Database::new()?;
+    let lib = db.create_library("lib")?;
+    let (leaf, leaf_view) = layout_cell(&mut db, lib, "leaf")?;
+    db.insert_shape(leaf_view, METAL1, rect(0, 0, 10, 20))?;
+    let (_, top_view) = layout_cell(&mut db, lib, "top")?;
+    let instance = db.place_instance(top_view, leaf, "arr", Transform { mirror_x: false, rotation: Rotation::R90, offset: Point::default() })?;
+    // Arrays come from GDSII import, which does not exist yet: set one up directly.
+    if let Some(i) = db.views.get_mut(&top_view).and_then(|v| v.instances.get_mut(&instance)) {
+        i.array = Some(ArraySpec { columns: 3, rows: 2, column_pitch: Point { x: 50, y: 0 }, row_pitch: Point { x: 0, y: 40 } });
+    }
+    let flat = db.flatten(top_view)?;
+    assert_eq!(flat.len(), 6);
+    let last = flat.iter().find(|f| f.path.first().is_some_and(|s| s.column == 2 && s.row == 1));
+    assert_eq!(last.map(|f| f.shape.geometry.clone()), Some(rect(80, 40, 100, 50)));
+    assert_eq!(db.bounding_box(top_view)?, bounds(-20, 0, 100, 50));
+    Ok(())
+}
+
+#[test]
+fn what_cannot_be_measured_is_refused() -> Result<()> {
+    let mut db = Database::new()?;
+    let lib = db.create_library("lib")?;
+    let (_, empty) = layout_cell(&mut db, lib, "empty")?;
+    assert!(matches!(db.bounding_box(empty), Err(Refusal::Invalid { .. })));
+    // A placed cell with no layout view cannot be flattened into a layout.
+    let symbol_only = db.create_cell(lib, "symbol_only")?;
+    db.add_view(symbol_only, ViewKind::Symbol)?;
+    let (_, top) = layout_cell(&mut db, lib, "top")?;
+    db.place_instance(top, symbol_only, "s0", Transform::default())?;
+    assert!(matches!(db.flatten(top), Err(Refusal::Invalid { .. })));
+    // A path's outline is not implemented yet, and the refusal says so instead of guessing.
+    let (_, wired) = layout_cell(&mut db, lib, "wired")?;
+    let wire = Path { points: vec![Point::default(), Point { x: 100, y: 0 }], width: 10, end: PathEnd::Flush };
+    db.insert_shape(wired, METAL1, Geometry::Path(wire))?;
+    assert!(matches!(db.bounding_box(wired), Err(Refusal::NotImplemented { .. })));
+    Ok(())
+}
+
+#[test]
+fn dangling_references_are_reported() -> Result<()> {
+    let mut db = Database::new()?;
+    let (top_view, _, mid, _) = three_levels(&mut db)?;
+    assert!(db.dangling_references()?.is_empty());
+    db.cells.remove(&mid);
+    let found = db.dangling_references()?;
+    assert!(found.iter().any(|f| f.contains("places missing cell")), "{found:?}");
+    assert!(found.iter().any(|f| f.contains("lists cell")), "{found:?}");
+    let net = NetId(12345);
+    if let Some(shape) = db.views.get_mut(&top_view).and_then(|v| v.shapes.values_mut().next()) {
+        shape.net = Some(net);
+    }
+    assert!(db.dangling_references()?.iter().any(|f| f.contains("missing net")));
+    Ok(())
+}
+
+#[test]
+fn the_same_edits_build_the_same_database() -> Result<()> {
+    let mut a = Database::new()?;
+    let mut b = Database::new()?;
+    three_levels(&mut a)?;
+    three_levels(&mut b)?;
+    assert_eq!(a, b);
+    Ok(())
+}
+
+#[test]
+fn nested_transforms_apply_the_inner_placement_first() -> Result<()> {
+    let mut db = Database::new()?;
+    let lib = db.create_library("lib")?;
+    let (leaf, leaf_view) = layout_cell(&mut db, lib, "leaf")?;
+    db.insert_shape(leaf_view, METAL1, rect(0, 0, 10, 20))?;
+    let (mid, mid_view) = layout_cell(&mut db, lib, "mid")?;
+    db.place_instance(mid_view, leaf, "l0", Transform { mirror_x: false, rotation: Rotation::R90, offset: Point { x: 100, y: 0 } })?;
+    let (_, top_view) = layout_cell(&mut db, lib, "top")?;
+    db.place_instance(top_view, mid, "m0", Transform { mirror_x: true, rotation: Rotation::R0, offset: Point { x: 0, y: 1000 } })?;
+    // (0,0) -> R90 + (100,0) = (100,0) -> mirror + (0,1000) = (100,1000);
+    // (10,20) -> (80,10) -> (80,990).
+    let flat = db.flatten(top_view)?;
+    assert_eq!(flat.iter().map(|f| f.shape.geometry.clone()).collect::<Vec<_>>(), vec![rect(80, 990, 100, 1000)]);
+    assert_eq!(db.bounding_box(top_view)?, bounds(80, 990, 100, 1000));
+    Ok(())
+}

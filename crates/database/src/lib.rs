@@ -4,19 +4,32 @@
 //! - Milestone: M0
 //! - Reuse: Study PCBCraft's identity and net registry design (tangency-labs/pcbcraft docs/design/net-identity.md, object-queries.md); port with attribution.
 //!
-//! **Status: architectural skeleton.** The types below are the proposed design. Every function
-//! returns [`Refusal::NotImplemented`] until someone implements it: pick one, read its spec
-//! section, and send a PR with tests (CONTRIBUTING.md, "Finding work").
-#![allow(unused_variables)] // Stub parameters. Remove once this crate's functions are implemented.
+//! **Status: implemented for M0.** Libraries, cells, views, shapes, instances and nets can be
+//! created, queried and removed; hierarchy, flattening and bounding boxes work without flattening
+//! the stored design. The representation is recorded in
+//! `docs/adr/0001-design-database-representation.md`. Serialisation lives in `siliconcraft-storage`;
+//! transactions, undo and redo in `siliconcraft-commands`.
+
+use std::collections::BTreeMap;
 
 use siliconcraft_geometry::{Path, Point, Polygon, Rect, Transform};
 use siliconcraft_pdk::{LayerId, PdkLock};
 pub use siliconcraft_refusal::{Refusal, Result};
 
+mod hierarchy;
+mod store;
+#[cfg(test)]
+mod tests;
+
+pub use hierarchy::{FlatShape, PathStep};
+
 macro_rules! ids {
     ($($(#[$doc:meta])* $name:ident),* $(,)?) => {
         $(
             $(#[$doc])*
+            ///
+            /// Identifiers come from one counter per database, are never reused, and survive save and
+            /// load (DB-002).
             #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
             pub struct $name(pub u64);
         )*
@@ -124,23 +137,25 @@ pub struct Port {
     pub direction: PortDirection,
 }
 
-/// One view of a cell.
+/// One view of a cell. Its contents are keyed by identifier, so they iterate in creation order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CellView {
     pub id: ViewId,
+    pub cell: CellId,
     pub kind: ViewKind,
-    pub shapes: Vec<Shape>,
-    pub instances: Vec<Instance>,
-    pub nets: Vec<Net>,
-    pub ports: Vec<Port>,
+    pub shapes: BTreeMap<ShapeId, Shape>,
+    pub instances: BTreeMap<InstanceId, Instance>,
+    pub nets: BTreeMap<NetId, Net>,
+    pub ports: BTreeMap<PortId, Port>,
 }
 
-/// A cell and its views.
+/// A cell: a name in a library, and at most one view of each kind.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cell {
     pub id: CellId,
+    pub library: LibraryId,
     pub name: String,
-    pub views: Vec<CellView>,
+    pub views: Vec<ViewId>,
 }
 
 /// A library of cells. PDK and IP libraries are read-only.
@@ -148,7 +163,7 @@ pub struct Cell {
 pub struct Library {
     pub id: LibraryId,
     pub name: String,
-    pub cells: Vec<Cell>,
+    pub cells: Vec<CellId>,
     pub read_only: bool,
 }
 
@@ -162,95 +177,20 @@ pub struct Provenance {
 }
 
 /// The authoritative design. Owned by the engine and changed only through `siliconcraft-commands`.
-/// Representation is open (arena with typed ids is the likely choice); record it in an ADR.
-#[derive(Debug, Clone, Default)]
+///
+/// Flat tables keyed by typed identifiers, all `BTreeMap`s so that iteration, and therefore
+/// serialisation, is deterministic (DB-009). Every successful change advances the revision (DB-010).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Database {
-    _todo: (),
+    libraries: BTreeMap<LibraryId, Library>,
+    cells: BTreeMap<CellId, Cell>,
+    views: BTreeMap<ViewId, CellView>,
+    next_id: u64,
+    revision: Revision,
 }
 
-impl Database {
-    /// TODO(M0): An empty database at revision 0.
-    pub fn new() -> Result<Self> {
-        Err(Refusal::not_implemented("database::Database::new", "§6"))
-    }
-
-    /// TODO(M0): Create a library.
-    pub fn create_library(&mut self, name: &str) -> Result<LibraryId> {
-        Err(Refusal::not_implemented("database::Database::create_library", "§6"))
-    }
-
-    /// TODO(M0): Create a cell in a library. Names are unique per library.
-    pub fn create_cell(&mut self, library: LibraryId, name: &str) -> Result<CellId> {
-        Err(Refusal::not_implemented("database::Database::create_cell", "§6"))
-    }
-
-    /// TODO(M0): Add a view to a cell; one view per kind.
-    pub fn add_view(&mut self, cell: CellId, kind: ViewKind) -> Result<ViewId> {
-        Err(Refusal::not_implemented("database::Database::add_view", "§6"))
-    }
-
-    /// TODO(M0): Add a shape to a view.
-    pub fn insert_shape(&mut self, view: ViewId, layer: LayerId, geometry: Geometry) -> Result<ShapeId> {
-        Err(Refusal::not_implemented("database::Database::insert_shape", "§6"))
-    }
-
-    /// TODO(M0): Remove a shape.
-    pub fn remove_shape(&mut self, view: ViewId, shape: ShapeId) -> Result<Shape> {
-        Err(Refusal::not_implemented("database::Database::remove_shape", "§6"))
-    }
-
-    /// TODO(M0): Place an instance of a cell. Refuse a placement that makes the hierarchy cyclic.
-    pub fn place_instance(&mut self, view: ViewId, master: CellId, name: &str, transform: Transform) -> Result<InstanceId> {
-        Err(Refusal::not_implemented("database::Database::place_instance", "§6"))
-    }
-
-    /// TODO(M0): Remove an instance.
-    pub fn remove_instance(&mut self, view: ViewId, instance: InstanceId) -> Result<Instance> {
-        Err(Refusal::not_implemented("database::Database::remove_instance", "§6"))
-    }
-
-    /// TODO(M0): Create a net in a view.
-    pub fn create_net(&mut self, view: ViewId, name: &str) -> Result<NetId> {
-        Err(Refusal::not_implemented("database::Database::create_net", "§6"))
-    }
-
-    /// TODO(M0): A cell by id.
-    pub fn cell(&self, id: CellId) -> Result<&Cell> {
-        Err(Refusal::not_implemented("database::Database::cell", "§6"))
-    }
-
-    /// TODO(M0): A cell by library and name.
-    pub fn find_cell(&self, library: LibraryId, name: &str) -> Result<CellId> {
-        Err(Refusal::not_implemented("database::Database::find_cell", "§6"))
-    }
-
-    /// TODO(M0): A view by id.
-    pub fn view(&self, id: ViewId) -> Result<&CellView> {
-        Err(Refusal::not_implemented("database::Database::view", "§6"))
-    }
-
-    /// TODO(M0): The current revision.
-    pub fn revision(&self) -> Result<Revision> {
-        Err(Refusal::not_implemented("database::Database::revision", "§6"))
-    }
-
-    /// TODO(M0): Every reference that points at nothing; empty when the database is consistent (DB-005).
-    pub fn dangling_references(&self) -> Result<Vec<String>> {
-        Err(Refusal::not_implemented("database::Database::dangling_references", "§6"))
-    }
-
-    /// TODO(M0): Cells used under `top`, each with its depth, without flattening (DB-001).
-    pub fn hierarchy(&self, top: CellId) -> Result<Vec<(CellId, usize)>> {
-        Err(Refusal::not_implemented("database::Database::hierarchy", "§6"))
-    }
-
-    /// TODO(M0): All shapes of a view with instances expanded. Explicit and costly: prefer hierarchical queries.
-    pub fn flatten(&self, view: ViewId) -> Result<Vec<Shape>> {
-        Err(Refusal::not_implemented("database::Database::flatten", "§6"))
-    }
-
-    /// TODO(M0): Bounding box of a view including its instances.
-    pub fn bounding_box(&self, view: ViewId) -> Result<Rect> {
-        Err(Refusal::not_implemented("database::Database::bounding_box", "§6"))
+impl Default for Database {
+    fn default() -> Self {
+        Database { libraries: BTreeMap::new(), cells: BTreeMap::new(), views: BTreeMap::new(), next_id: 1, revision: Revision(0) }
     }
 }

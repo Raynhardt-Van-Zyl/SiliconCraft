@@ -1,0 +1,307 @@
+//! Creating, finding and removing design objects (DESIGN_SPEC.md §6).
+
+use std::collections::BTreeMap;
+
+use siliconcraft_geometry::Transform;
+use siliconcraft_pdk::LayerId;
+
+use crate::{
+    Cell, CellId, CellView, Database, Geometry, Instance, InstanceId, Library, LibraryId, Net, NetId, Refusal, Result, Revision, Shape, ShapeId,
+    ViewId, ViewKind,
+};
+
+/// Names must be non-empty and free of surrounding whitespace, so they round-trip through every format.
+fn check_name(what: &'static str, name: &str) -> Result<()> {
+    if name.is_empty() || name.trim() != name {
+        return Err(Refusal::invalid(what, format!("{name:?} is not a valid name: it must be non-empty with no leading or trailing spaces")));
+    }
+    Ok(())
+}
+
+fn check_geometry(what: &'static str, geometry: &Geometry) -> Result<()> {
+    let problem = match geometry {
+        Geometry::Rect(r) if r.min.x > r.max.x || r.min.y > r.max.y => Some("an inverted rectangle".to_string()),
+        Geometry::Polygon(p) if p.points.len() < 3 => Some(format!("a polygon with {} points", p.points.len())),
+        Geometry::Path(p) if p.points.is_empty() => Some("a path with no points".to_string()),
+        Geometry::Path(p) if p.width < 0 => Some(format!("a path of negative width {}", p.width)),
+        Geometry::Label { text, .. } if text.is_empty() => Some("an empty label".to_string()),
+        _ => None,
+    };
+    match problem {
+        Some(problem) => Err(Refusal::invalid(what, problem)),
+        None => Ok(()),
+    }
+}
+
+impl Database {
+    /// An empty database at revision 0.
+    pub fn new() -> Result<Self> {
+        Ok(Self::default())
+    }
+
+    /// The next identifier: one counter for every kind of object, never reused.
+    fn allocate(&mut self, what: &'static str) -> Result<u64> {
+        let id = self.next_id;
+        self.next_id = id.checked_add(1).ok_or(Refusal::overflow(what))?;
+        Ok(id)
+    }
+
+    /// Every successful change ends here.
+    fn changed(&mut self) {
+        self.revision = Revision(self.revision.0.saturating_add(1));
+    }
+
+    /// The current revision.
+    pub fn revision(&self) -> Result<Revision> {
+        Ok(self.revision)
+    }
+
+    /// Every library, in creation order.
+    pub fn libraries(&self) -> impl Iterator<Item = &Library> {
+        self.libraries.values()
+    }
+
+    /// A library by id.
+    pub fn library(&self, id: LibraryId) -> Result<&Library> {
+        self.libraries.get(&id).ok_or_else(|| Refusal::invalid("database::Database::library", format!("no library {id:?}")))
+    }
+
+    /// A cell by id.
+    pub fn cell(&self, id: CellId) -> Result<&Cell> {
+        self.cells.get(&id).ok_or_else(|| Refusal::invalid("database::Database::cell", format!("no cell {id:?}")))
+    }
+
+    /// A view by id.
+    pub fn view(&self, id: ViewId) -> Result<&CellView> {
+        self.views.get(&id).ok_or_else(|| Refusal::invalid("database::Database::view", format!("no view {id:?}")))
+    }
+
+    /// A cell's view of one kind, if it has one.
+    pub fn find_view(&self, cell: CellId, kind: ViewKind) -> Result<Option<ViewId>> {
+        Ok(self.cell(cell)?.views.iter().copied().find(|v| self.views.get(v).is_some_and(|view| view.kind == kind)))
+    }
+
+    /// A cell by library and name.
+    pub fn find_cell(&self, library: LibraryId, name: &str) -> Result<CellId> {
+        self.library(library)?
+            .cells
+            .iter()
+            .copied()
+            .find(|c| self.cells.get(c).is_some_and(|cell| cell.name == name))
+            .ok_or_else(|| Refusal::invalid("database::Database::find_cell", format!("no cell named {name:?} in {library:?}")))
+    }
+
+    /// Create a library. Library names are unique.
+    pub fn create_library(&mut self, name: &str) -> Result<LibraryId> {
+        const WHAT: &str = "database::Database::create_library";
+        check_name(WHAT, name)?;
+        if self.libraries.values().any(|l| l.name == name) {
+            return Err(Refusal::invalid(WHAT, format!("a library named {name:?} already exists")));
+        }
+        let id = LibraryId(self.allocate(WHAT)?);
+        self.libraries.insert(id, Library { id, name: name.to_string(), cells: Vec::new(), read_only: false });
+        self.changed();
+        Ok(id)
+    }
+
+    /// Mark a library read-only (PDK and IP libraries) or editable again.
+    pub fn set_read_only(&mut self, library: LibraryId, read_only: bool) -> Result<()> {
+        let entry = self
+            .libraries
+            .get_mut(&library)
+            .ok_or_else(|| Refusal::invalid("database::Database::set_read_only", format!("no library {library:?}")))?;
+        entry.read_only = read_only;
+        self.changed();
+        Ok(())
+    }
+
+    /// Refuses changes inside a read-only library.
+    fn editable_library(&self, what: &'static str, library: LibraryId) -> Result<()> {
+        let entry = self.libraries.get(&library).ok_or_else(|| Refusal::invalid(what, format!("no library {library:?}")))?;
+        if entry.read_only {
+            return Err(Refusal::invalid(what, format!("library {:?} is read-only", entry.name)));
+        }
+        Ok(())
+    }
+
+    /// The view, checked to exist and to belong to an editable library.
+    fn editable_view(&mut self, what: &'static str, view: ViewId) -> Result<&mut CellView> {
+        let cell = self.views.get(&view).ok_or_else(|| Refusal::invalid(what, format!("no view {view:?}")))?.cell;
+        let library = self.cells.get(&cell).ok_or_else(|| Refusal::invalid(what, format!("view {view:?} has no cell")))?.library;
+        self.editable_library(what, library)?;
+        self.views.get_mut(&view).ok_or_else(|| Refusal::invalid(what, format!("no view {view:?}")))
+    }
+
+    /// Create a cell in a library. Names are unique per library.
+    pub fn create_cell(&mut self, library: LibraryId, name: &str) -> Result<CellId> {
+        const WHAT: &str = "database::Database::create_cell";
+        check_name(WHAT, name)?;
+        self.editable_library(WHAT, library)?;
+        if self.find_cell(library, name).is_ok() {
+            return Err(Refusal::invalid(WHAT, format!("a cell named {name:?} already exists in this library")));
+        }
+        let id = CellId(self.allocate(WHAT)?);
+        self.cells.insert(id, Cell { id, library, name: name.to_string(), views: Vec::new() });
+        if let Some(entry) = self.libraries.get_mut(&library) {
+            entry.cells.push(id);
+        }
+        self.changed();
+        Ok(id)
+    }
+
+    /// Add a view to a cell; one view per kind.
+    pub fn add_view(&mut self, cell: CellId, kind: ViewKind) -> Result<ViewId> {
+        const WHAT: &str = "database::Database::add_view";
+        let library = self.cell(cell)?.library;
+        self.editable_library(WHAT, library)?;
+        if self.find_view(cell, kind)?.is_some() {
+            return Err(Refusal::invalid(WHAT, format!("the cell already has a {kind:?} view")));
+        }
+        let id = ViewId(self.allocate(WHAT)?);
+        self.views.insert(
+            id,
+            CellView { id, cell, kind, shapes: BTreeMap::new(), instances: BTreeMap::new(), nets: BTreeMap::new(), ports: BTreeMap::new() },
+        );
+        if let Some(entry) = self.cells.get_mut(&cell) {
+            entry.views.push(id);
+        }
+        self.changed();
+        Ok(id)
+    }
+
+    /// Add a shape to a view. The geometry is checked for basic validity (an inverted rectangle,
+    /// a polygon of fewer than three points, an empty path or label is refused).
+    pub fn insert_shape(&mut self, view: ViewId, layer: LayerId, geometry: Geometry) -> Result<ShapeId> {
+        const WHAT: &str = "database::Database::insert_shape";
+        check_geometry(WHAT, &geometry)?;
+        self.editable_view(WHAT, view)?;
+        let id = ShapeId(self.allocate(WHAT)?);
+        self.editable_view(WHAT, view)?.shapes.insert(id, Shape { id, layer, geometry, net: None });
+        self.changed();
+        Ok(id)
+    }
+
+    /// Remove a shape, returning it.
+    pub fn remove_shape(&mut self, view: ViewId, shape: ShapeId) -> Result<Shape> {
+        const WHAT: &str = "database::Database::remove_shape";
+        let removed =
+            self.editable_view(WHAT, view)?.shapes.remove(&shape).ok_or_else(|| Refusal::invalid(WHAT, format!("no shape {shape:?} in {view:?}")))?;
+        self.changed();
+        Ok(removed)
+    }
+
+    /// Place an instance of a cell. Instance names are unique per view. A placement that would make
+    /// the hierarchy cyclic (a cell containing itself, directly or not) is refused.
+    pub fn place_instance(&mut self, view: ViewId, master: CellId, name: &str, transform: Transform) -> Result<InstanceId> {
+        const WHAT: &str = "database::Database::place_instance";
+        check_name(WHAT, name)?;
+        self.cell(master)?;
+        let parent = self.view(view)?.cell;
+        if self.reaches(master, parent) {
+            return Err(Refusal::invalid(WHAT, format!("placing {master:?} in {parent:?} would make the hierarchy cyclic")));
+        }
+        if self.editable_view(WHAT, view)?.instances.values().any(|i| i.name == name) {
+            return Err(Refusal::invalid(WHAT, format!("an instance named {name:?} already exists in this view")));
+        }
+        let id = InstanceId(self.allocate(WHAT)?);
+        let instance = Instance { id, name: name.to_string(), master, transform, array: None, parameters: Vec::new() };
+        self.editable_view(WHAT, view)?.instances.insert(id, instance);
+        self.changed();
+        Ok(id)
+    }
+
+    /// Whether `to` is `from` or is placed anywhere under it, through instances in any view.
+    fn reaches(&self, from: CellId, to: CellId) -> bool {
+        let mut stack = vec![from];
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some(cell) = stack.pop() {
+            if cell == to {
+                return true;
+            }
+            if !seen.insert(cell) {
+                continue;
+            }
+            for view in self.cells.get(&cell).map(|c| c.views.as_slice()).unwrap_or_default() {
+                if let Some(view) = self.views.get(view) {
+                    stack.extend(view.instances.values().map(|i| i.master));
+                }
+            }
+        }
+        false
+    }
+
+    /// Remove an instance, returning it.
+    pub fn remove_instance(&mut self, view: ViewId, instance: InstanceId) -> Result<Instance> {
+        const WHAT: &str = "database::Database::remove_instance";
+        let removed = self
+            .editable_view(WHAT, view)?
+            .instances
+            .remove(&instance)
+            .ok_or_else(|| Refusal::invalid(WHAT, format!("no instance {instance:?} in {view:?}")))?;
+        self.changed();
+        Ok(removed)
+    }
+
+    /// Create a net in a view. Net names are unique per view.
+    pub fn create_net(&mut self, view: ViewId, name: &str) -> Result<NetId> {
+        const WHAT: &str = "database::Database::create_net";
+        check_name(WHAT, name)?;
+        if self.editable_view(WHAT, view)?.nets.values().any(|n| n.name == name) {
+            return Err(Refusal::invalid(WHAT, format!("a net named {name:?} already exists in this view")));
+        }
+        let id = NetId(self.allocate(WHAT)?);
+        self.editable_view(WHAT, view)?.nets.insert(id, Net { id, name: name.to_string(), global: false });
+        self.changed();
+        Ok(id)
+    }
+
+    /// Every reference that points at nothing; empty when the database is consistent (DB-005).
+    /// The editing methods cannot create one, so this guards data read from disk or another tool.
+    pub fn dangling_references(&self) -> Result<Vec<String>> {
+        let mut found = Vec::new();
+        for library in self.libraries.values() {
+            for cell in &library.cells {
+                if self.cells.get(cell).is_none_or(|c| c.library != library.id) {
+                    found.push(format!("library {:?} lists cell {cell:?}, which is not in it", library.name));
+                }
+            }
+        }
+        for cell in self.cells.values() {
+            if self.libraries.get(&cell.library).is_none_or(|l| !l.cells.contains(&cell.id)) {
+                found.push(format!("cell {:?} names library {:?}, which does not list it", cell.name, cell.library));
+            }
+            for view in &cell.views {
+                if self.views.get(view).is_none_or(|v| v.cell != cell.id) {
+                    found.push(format!("cell {:?} lists view {view:?}, which is not its own", cell.name));
+                }
+            }
+        }
+        for view in self.views.values() {
+            if self.cells.get(&view.cell).is_none_or(|c| !c.views.contains(&view.id)) {
+                found.push(format!("view {:?} names cell {:?}, which does not list it", view.id, view.cell));
+            }
+            for instance in view.instances.values() {
+                if !self.cells.contains_key(&instance.master) {
+                    found.push(format!("instance {:?} in view {:?} places missing cell {:?}", instance.name, view.id, instance.master));
+                }
+            }
+            for shape in view.shapes.values() {
+                if let Some(net) = shape.net.filter(|n| !view.nets.contains_key(n)) {
+                    found.push(format!("shape {:?} in view {:?} is on missing net {net:?}", shape.id, view.id));
+                }
+            }
+            for port in view.ports.values().filter(|p| !view.nets.contains_key(&p.net)) {
+                found.push(format!("port {:?} in view {:?} is on missing net {:?}", port.name, view.id, port.net));
+            }
+        }
+        let in_views = self.views.values().flat_map(|v| {
+            v.shapes.keys().map(|i| i.0).chain(v.instances.keys().map(|i| i.0)).chain(v.nets.keys().map(|i| i.0)).chain(v.ports.keys().map(|i| i.0))
+        });
+        let highest =
+            self.libraries.keys().map(|i| i.0).chain(self.cells.keys().map(|i| i.0)).chain(self.views.keys().map(|i| i.0)).chain(in_views).max();
+        if highest.is_some_and(|h| h >= self.next_id) {
+            found.push(format!("the identifier counter {} is not above every identifier in use", self.next_id));
+        }
+        Ok(found)
+    }
+}
