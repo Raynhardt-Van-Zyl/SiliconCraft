@@ -1,0 +1,38 @@
+[package]
+name = "siliconcraft-engine"
+description = "The headless engine every interface drives: sessions, commands, queries, events and saves"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+siliconcraft-refusal = { workspace = true }
+siliconcraft-database = { workspace = true }
+siliconcraft-commands = { workspace = true }
+siliconcraft-pdk = { workspace = true }
+siliconcraft-storage = { workspace = true }
+siliconcraft-plugins = { workspace = true }
+siliconcraft-schematic = { workspace = true }
+siliconcraft-layout = { workspace = true }
+siliconcraft-connectivity = { workspace = true }
+siliconcraft-pcell = { workspace = true }
+siliconcraft-formats = { workspace = true }
+siliconcraft-netlist = { workspace = true }
+siliconcraft-drc = { workspace = true }
+siliconcraft-lvs = { workspace = true }
+siliconcraft-pex = { workspace = true }
+siliconcraft-spice = { workspace = true }
+siliconcraft-waveform = { workspace = true }
+siliconcraft-adapters = { workspace = true }
+siliconcraft-synthesis = { workspace = true }
+siliconcraft-floorplan = { workspace = true }
+siliconcraft-placement = { workspace = true }
+siliconcraft-routing = { workspace = true }
+siliconcraft-timing = { workspace = true }
+siliconcraft-optimisation = { workspace = true }

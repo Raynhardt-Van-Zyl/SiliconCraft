@@ -1,0 +1,19 @@
+[package]
+name = "siliconcraft-pex"
+description = "Parasitic extraction: wire resistance and capacitance, SPEF output and back-annotation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+siliconcraft-refusal = { workspace = true }
+siliconcraft-database = { workspace = true }
+siliconcraft-netlist = { workspace = true }
+siliconcraft-pdk = { workspace = true }
+siliconcraft-connectivity = { workspace = true }

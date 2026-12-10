@@ -1,0 +1,19 @@
+[package]
+name = "siliconcraft-lvs"
+description = "Layout versus schematic: device extraction, netlist reduction and graph comparison"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+siliconcraft-refusal = { workspace = true }
+siliconcraft-database = { workspace = true }
+siliconcraft-netlist = { workspace = true }
+siliconcraft-pdk = { workspace = true }
+siliconcraft-connectivity = { workspace = true }

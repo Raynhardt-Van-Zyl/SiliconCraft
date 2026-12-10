@@ -1,0 +1,25 @@
+[package]
+name = "siliconcraft-cli"
+description = "The command line: every workflow headless and scriptable (MVP step 11)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "siliconcraft-cli"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+siliconcraft-refusal = { workspace = true }
+siliconcraft-engine = { workspace = true }
+siliconcraft-storage = { workspace = true }
+siliconcraft-formats = { workspace = true }
+siliconcraft-drc = { workspace = true }
+siliconcraft-lvs = { workspace = true }
+siliconcraft-adapters = { workspace = true }

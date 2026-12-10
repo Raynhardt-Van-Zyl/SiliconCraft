@@ -1,0 +1,21 @@
+[package]
+name = "siliconcraft-mcp"
+description = "The MCP server: the engine's commands as tools for AI agents, over stdio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "siliconcraft-mcp"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+siliconcraft-refusal = { workspace = true }
+siliconcraft-engine = { workspace = true }
+siliconcraft-commands = { workspace = true }

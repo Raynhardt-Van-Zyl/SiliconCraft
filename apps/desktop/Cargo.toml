@@ -1,0 +1,21 @@
+[package]
+name = "siliconcraft-desktop"
+description = "The desktop app: schematic, layout, simulation and verification workspaces"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "siliconcraft"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+siliconcraft-refusal = { workspace = true }
+siliconcraft-engine = { workspace = true }
+siliconcraft-rendering = { workspace = true }

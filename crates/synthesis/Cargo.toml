@@ -1,0 +1,15 @@
+[package]
+name = "siliconcraft-synthesis"
+description = "Digital front end: Verilog reading, elaboration, logic synthesis, Liberty and technology mapping"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+siliconcraft-refusal = { workspace = true }

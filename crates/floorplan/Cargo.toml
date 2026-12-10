@@ -1,0 +1,19 @@
+[package]
+name = "siliconcraft-floorplan"
+description = "Floorplanning: die and core areas, rows, IO placement, macros and power distribution"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+siliconcraft-refusal = { workspace = true }
+siliconcraft-geometry = { workspace = true }
+siliconcraft-pdk = { workspace = true }
+siliconcraft-synthesis = { workspace = true }
+siliconcraft-database = { workspace = true }

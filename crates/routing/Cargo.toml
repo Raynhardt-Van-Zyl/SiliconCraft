@@ -1,0 +1,21 @@
+[package]
+name = "siliconcraft-routing"
+description = "Routing: interactive analog routes, global and detailed digital routing, congestion"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+siliconcraft-refusal = { workspace = true }
+siliconcraft-geometry = { workspace = true }
+siliconcraft-pdk = { workspace = true }
+siliconcraft-database = { workspace = true }
+siliconcraft-synthesis = { workspace = true }
+siliconcraft-placement = { workspace = true }
+siliconcraft-floorplan = { workspace = true }

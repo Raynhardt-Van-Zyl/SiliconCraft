@@ -1,0 +1,17 @@
+[package]
+name = "siliconcraft-pdk"
+description = "Process design kits: layers, GDS mapping, design rules, devices, corners and version locks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+siliconcraft-refusal = { workspace = true }
+siliconcraft-geometry = { workspace = true }
+siliconcraft-units = { workspace = true }

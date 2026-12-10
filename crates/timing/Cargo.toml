@@ -1,0 +1,17 @@
+[package]
+name = "siliconcraft-timing"
+description = "Static timing analysis: SDC constraints, timing graphs, path reports and parasitic-aware delays"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+siliconcraft-refusal = { workspace = true }
+siliconcraft-synthesis = { workspace = true }
+siliconcraft-pex = { workspace = true }

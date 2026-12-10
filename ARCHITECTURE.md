@@ -1,0 +1,90 @@
+# Architecture
+
+The design is in [DESIGN_SPEC.md](DESIGN_SPEC.md). This page maps it onto the code: which crate owns
+what, what it depends on, and how much of it is still a stub.
+
+## Status: architectural skeleton
+
+Every crate in DESIGN_SPEC.md §5.2 exists. Its types are the proposed design, and every function
+returns `Refusal::NotImplemented` (crate `siliconcraft-refusal`) naming itself and its spec section,
+so nothing panics and nothing pretends to work. Only `units` and `refusal` contain working code.
+A stub is not a capability ([CAPABILITIES.md](CAPABILITIES.md)).
+
+The types are a starting point, not a contract. Change them in the PR that implements them, and say
+why in the PR.
+
+## Layers
+
+```
+apps:        desktop   web   cli   mcp
+                 \      |     |    /
+application:          engine ── commands ── plugins
+                        │
+engines:   schematic  layout  connectivity  pcell  drc  lvs  pex  spice  waveform
+           synthesis  floorplan  placement  routing  timing  optimisation  rendering
+                        │
+data:          database ── storage ── formats ── netlist ── adapters
+                        │
+process:               pdk
+                        │
+foundation:   geometry ── spatial ── units ── refusal
+```
+
+Dependencies point down only. The engine is the one place that orchestrates the engineering crates;
+the apps talk to the engine.
+
+## Crate map
+
+Stubs: functions that still return `Refusal::NotImplemented`.
+
+| Crate | Spec | Milestone | Stubs | Depends on | Purpose |
+| --- | --- | --- | --- | --- | --- |
+| `refusal` | §3 | M0 | done | | The error every stub and every unsupported case returns |
+| `units` | §7.1 | M0 | done | | Integer-nanometre lengths and SI quantities (ported from PCBCraft) |
+| `geometry` | §7 | M0-M1 | 33 | | Exact integer polygons, paths, transforms and booleans |
+| `spatial` | §7.3 | M1 | 7 | geometry | R-tree and hierarchical spatial queries |
+| `pdk` | §8 | M2 | 12 | geometry, units | Layers, GDS mapping, rules, devices, corners, locks |
+| `database` | §6 | M0 | 17 | geometry, pdk | Libraries, cells, views, instances, shapes, nets, revisions |
+| `commands` | §14.2 | M0 | 9 | database, geometry, pdk | Commands, transactions, undo, redo, audit |
+| `storage` | §12.3 | M0 | 9 | database, pdk | Project folders, deterministic saves, recovery, archives |
+| `engine` | §5 | M0 | 10 | everything below the apps | Sessions every interface drives |
+| `formats` | §12.1 | M1 | 8 | database, geometry, pdk | GDSII, OASIS, LEF, DEF |
+| `layout` | §4.2 | M1 | 10 | database, geometry, pdk | Layer queries, booleans, alignment, grids, vias, matching |
+| `rendering` | §13 | M1 | 7 | database, geometry, pdk | Layer styles, level of detail, tessellation, picking |
+| `netlist` | §12.2 | M2 | 5 | | SPICE and CDL netlists, SPICE numbers |
+| `schematic` | §4.1 | M2 | 7 | database, geometry, netlist | Symbols, wires, nets, ERC, netlisting |
+| `connectivity` | §6.2 | M2 | 5 | database, geometry, pdk, spatial | Extracted connectivity, shorts, opens |
+| `pcell` | §9 | M2 | 8 | database, geometry, pdk | Device generators, native and scripted |
+| `waveform` | §4.3 | M3 | 7 | | Simulator output, measurements, comparison |
+| `adapters` | §15 | M3 | 9 | netlist, waveform | ngspice, KLayout, Netgen, Magic, Yosys, OpenROAD, OpenSTA |
+| `drc` | §4.4 | M3 | 9 | database, geometry, pdk | Design rule checks and coverage |
+| `lvs` | §4.4 | M3 | 3 | database, netlist, pdk, connectivity | Layout versus schematic |
+| `pex` | §4.4 | M3-M5 | 4 | database, netlist, pdk, connectivity | Parasitic extraction, SPEF |
+| `spice` | §10 | M3-M5 | 7 | netlist, waveform | Analyses and the native simulator |
+| `optimisation` | §4.3 | M5 | 4 | | Sweeps, Monte Carlo, optimisation |
+| `synthesis` | §4.5 | M6 | 7 | | Verilog, synthesis, Liberty, mapping |
+| `floorplan` | §11.1 | M6 | 3 | geometry, pdk, synthesis, database | Die, rows, IO, power grid |
+| `placement` | §11.1 | M6 | 5 | geometry, floorplan, synthesis | Global, legal and detailed placement, clock trees |
+| `routing` | §11.1 | M2-M6 | 4 | geometry, pdk, database, synthesis, placement, floorplan | Analog routes, global and detailed routing |
+| `timing` | §11.1 | M6 | 3 | synthesis, pex | Static timing analysis |
+| `plugins` | §14.2 | M7 | 3 | | Plugin manifests and permissions |
+| `apps/cli` | §19 | M0 | 3 | engine, storage, formats, drc, lvs, adapters | `siliconcraft-cli` |
+| `apps/mcp` | §14 | M2 | 4 | engine, commands | `siliconcraft-mcp` |
+| `apps/desktop` | §13 | M1 | 1 | engine, rendering | `siliconcraft` |
+| `apps/web` | §13.3 | M1 | 1 | engine, rendering | Browser build |
+
+224 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
+dependency graph above is declared before code uses it; set it back to `warn` once the crates are
+implemented.
+
+## Where the Tangency Labs projects come in
+
+Each crate's header names what it reuses. In short (DESIGN_SPEC.md §5.4):
+
+- **Ported from PCBCraft, with attribution:** `units` (done); planned for `storage`, `commands`,
+  `engine`, `schematic` and the canvas camera in `rendering`.
+- **Git dependencies on SolidCraft's shared crates:** UI kit, theme, text and viewport crates for
+  `apps/desktop` and `apps/web`; `solidcraft-mcp-server` and `solidcraft-control` for `apps/mcp`;
+  `craft-script` for scripted PCells; `craft-plugin` for `plugins`.
+- **Not used:** `solidcraft-look` (brand-licensed icon artwork), and solidcore for 2D layout geometry,
+  which needs exact integer booleans rather than a B-rep kernel.

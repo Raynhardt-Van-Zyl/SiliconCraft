@@ -1,0 +1,17 @@
+[package]
+name = "siliconcraft-adapters"
+description = "External tools run as separate, version-pinned processes: ngspice, KLayout, Netgen, Magic, Yosys, OpenROAD, OpenSTA"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+siliconcraft-refusal = { workspace = true }
+siliconcraft-netlist = { workspace = true }
+siliconcraft-waveform = { workspace = true }

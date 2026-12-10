@@ -1,0 +1,74 @@
+//! The typed refusal every SiliconCraft crate returns when it cannot do what was asked.
+//!
+//! - Design: DESIGN_SPEC.md §3, principle 11 ("Transparent limitations"): unsupported
+//!   functionality never silently produces an apparently valid result.
+//! - Milestone: M0
+//!
+//! While SiliconCraft is an architectural skeleton, every stub returns
+//! [`Refusal::NotImplemented`] naming itself and its spec section. A stub never panics, so the
+//! CLI, the MCP server and the app can report it like any other refusal. `todo!()` and
+//! `unimplemented!()` are denied by the workspace lints for that reason.
+
+use std::fmt;
+
+/// Every SiliconCraft crate's result type until it grows a richer error of its own.
+pub type Result<T> = std::result::Result<T, Refusal>;
+
+/// Why an operation did not produce a result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Refusal {
+    /// Designed but not written yet: a place for a contributor to start.
+    NotImplemented {
+        /// The function, as `crate::Type::function`.
+        what: &'static str,
+        /// The DESIGN_SPEC.md section that describes it.
+        spec: &'static str,
+    },
+    /// Implemented, but this input is outside what it supports, and it says why.
+    Unsupported {
+        /// The operation that refused.
+        what: &'static str,
+        /// What is unsupported about this input.
+        reason: String,
+    },
+}
+
+impl Refusal {
+    /// A designed operation that nobody has implemented yet.
+    pub const fn not_implemented(what: &'static str, spec: &'static str) -> Self {
+        Self::NotImplemented { what, spec }
+    }
+
+    /// An implemented operation refusing an input it does not support.
+    pub fn unsupported(what: &'static str, reason: impl Into<String>) -> Self {
+        Self::Unsupported { what, reason: reason.into() }
+    }
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotImplemented { what, spec } => {
+                write!(f, "{what} is not implemented yet (DESIGN_SPEC.md {spec}); contributions welcome")
+            }
+            Self::Unsupported { what, reason } => write!(f, "{what} does not support this: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Both refusals name the operation, so a CLI or MCP client can show them as they are.
+    #[test]
+    fn refusals_say_what_refused_and_why() {
+        let stub = Refusal::not_implemented("geometry::union", "§7.2");
+        assert_eq!(stub.to_string(), "geometry::union is not implemented yet (DESIGN_SPEC.md §7.2); contributions welcome");
+        let unsupported = Refusal::unsupported("geometry::union", "any-angle polygons");
+        assert_eq!(unsupported.to_string(), "geometry::union does not support this: any-angle polygons");
+    }
+}

@@ -1,0 +1,15 @@
+[package]
+name = "siliconcraft-netlist"
+description = "Circuit netlists: SPICE and CDL parsing and writing, hierarchy and SPICE number syntax"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+siliconcraft-refusal = { workspace = true }

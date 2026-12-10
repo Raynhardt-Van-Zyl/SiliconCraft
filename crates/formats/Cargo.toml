@@ -1,0 +1,18 @@
+[package]
+name = "siliconcraft-formats"
+description = "Physical design file formats: GDSII, OASIS, LEF and DEF, with lossless-or-reported import"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+siliconcraft-refusal = { workspace = true }
+siliconcraft-database = { workspace = true }
+siliconcraft-geometry = { workspace = true }
+siliconcraft-pdk = { workspace = true }
