@@ -9,7 +9,8 @@ Every crate in DESIGN_SPEC.md §5.2 exists. Its types are the proposed design, a
 returns `Refusal::NotImplemented` (crate `siliconcraft-refusal`) naming itself and its spec section,
 so nothing panics and nothing pretends to work. Working code so far: `units`, `refusal`, the
 `geometry` primitives (points, rectangles, transforms, polygon measurements and predicates) and
-the `database` (representation in [ADR 0001](docs/adr/0001-design-database-representation.md)).
+the `database` (representation in [ADR 0001](docs/adr/0001-design-database-representation.md)) and
+`commands` (transactions, undo, redo and the audit log).
 A stub is not a capability ([CAPABILITIES.md](CAPABILITIES.md)).
 
 The types are a starting point, not a contract. Change them in the PR that implements them, and say
@@ -47,7 +48,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `spatial` | §7.3 | M1 | 7 | geometry | R-tree and hierarchical spatial queries |
 | `pdk` | §8 | M2 | 12 | geometry, units | Layers, GDS mapping, rules, devices, corners, locks |
 | `database` | §6 | M0 | done | geometry, pdk | Libraries, cells, views, instances, shapes, nets, revisions |
-| `commands` | §14.2 | M0 | 9 | database, geometry, pdk | Commands, transactions, undo, redo, audit |
+| `commands` | §14.2 | M0 | done | database, geometry, pdk | Commands, transactions, undo, redo, audit |
 | `storage` | §12.3 | M0 | 9 | database, pdk | Project folders, deterministic saves, recovery, archives |
 | `engine` | §5 | M0 | 10 | everything below the apps | Sessions every interface drives |
 | `formats` | §12.1 | M1 | 8 | database, geometry, pdk | GDSII, OASIS, LEF, DEF |
@@ -75,7 +76,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `apps/desktop` | §13 | M1 | 1 | engine, rendering | `siliconcraft` |
 | `apps/web` | §13.3 | M1 | 1 | engine, rendering | Browser build |
 
-186 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
+177 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
 dependency graph above is declared before code uses it; set it back to `warn` once the crates are
 implemented.
 

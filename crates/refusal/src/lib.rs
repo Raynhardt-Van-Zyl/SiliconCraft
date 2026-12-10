@@ -39,6 +39,14 @@ pub enum Refusal {
         /// Which rule the input breaks.
         reason: String,
     },
+    /// The design changed since the request was written: read it again and retry (concurrent
+    /// modification detection, DESIGN_SPEC.md §14.2).
+    Conflict {
+        /// The operation that refused.
+        what: &'static str,
+        /// What changed.
+        reason: String,
+    },
     /// The exact integer result would not fit: SiliconCraft refuses rather than wrap or round.
     Overflow {
         /// The operation that refused.
@@ -62,6 +70,11 @@ impl Refusal {
         Self::Invalid { what, reason: reason.into() }
     }
 
+    /// An operation refusing a request written against an older state of the design.
+    pub fn conflict(what: &'static str, reason: impl Into<String>) -> Self {
+        Self::Conflict { what, reason: reason.into() }
+    }
+
     /// An operation whose exact integer result would overflow.
     pub const fn overflow(what: &'static str) -> Self {
         Self::Overflow { what }
@@ -76,6 +89,7 @@ impl fmt::Display for Refusal {
             }
             Self::Unsupported { what, reason } => write!(f, "{what} does not support this: {reason}"),
             Self::Invalid { what, reason } => write!(f, "{what} refused invalid input: {reason}"),
+            Self::Conflict { what, reason } => write!(f, "{what} refused a stale request: {reason}"),
             Self::Overflow { what } => write!(f, "{what} would overflow exact integer arithmetic"),
         }
     }
@@ -96,6 +110,8 @@ mod tests {
         assert_eq!(unsupported.to_string(), "geometry::union does not support this: any-angle polygons");
         let invalid = Refusal::invalid("geometry::snap_to_grid", "the grid must be positive");
         assert_eq!(invalid.to_string(), "geometry::snap_to_grid refused invalid input: the grid must be positive");
+        let conflict = Refusal::conflict("commands::History::commit", "the design is at revision 4, not 3");
+        assert_eq!(conflict.to_string(), "commands::History::commit refused a stale request: the design is at revision 4, not 3");
         assert_eq!(Refusal::overflow("geometry::Rect::area").to_string(), "geometry::Rect::area would overflow exact integer arithmetic");
     }
 }

@@ -41,6 +41,14 @@ contributors.
   the `micron` and `µm` spellings, makes the micrometre the default, replaces the two-unit
   `toggled` with `Unit::ALL`, and rewrites the tests for IC-scale values.
 
+## Designs followed, without code
+
+- `crates/commands` follows the session and undo design of PCBCraft's `pcbcraft-engine` (`Session` in
+  `crates/engine/src/authoring.rs`, revision `94de587cd2fd09d391d1f5565225e5022cc6e6a4`):
+  whole-state snapshots for undo and redo, an expected revision on every change, previews that
+  change nothing, and identifier counters and revisions that undo never rewinds. The code is
+  SiliconCraft's own.
+
 ## Workspace conventions
 
 Adapted from PCBCraft at revision `94de587cd2fd09d391d1f5565225e5022cc6e6a4`, MIT OR Apache-2.0:
