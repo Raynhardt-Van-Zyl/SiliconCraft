@@ -10,6 +10,7 @@ functions work.
 | Integer-nanometre length input (nm, um, mm, mil, in) | Implemented | `crates/units` | Ported from PCBCraft. No manufacturing-grid check yet. |
 | Exact integer geometry primitives | Implemented | `crates/geometry` | Grid check and snap, checked point arithmetic, rectangles, the eight Manhattan placement transforms (apply, compose, invert), polygon area, bounding box, angle class, simplicity, point containment, canonical form, segment intersection. Overflow is refused, never wrapped. |
 | Minimum distance between polygons, path length | Implemented | `crates/geometry` | Manhattan only; any-angle input is refused. |
+| Design database: libraries, cells, views, shapes, instances, nets | Implemented | `crates/database` | In memory only until `storage` lands. Stable ids, revisions, read-only libraries, cycle-free hierarchy, hierarchy listing, flattening and hierarchical bounding boxes (paths refused until `Path::to_polygon` exists). [ADR 0001](docs/adr/0001-design-database-representation.md). |
 | Physical quantities with SI prefixes (Ω, F, H, V, A, W, Hz, s, m, K) | Implemented | `crates/units` | Ported from PCBCraft. SI prefixes, case-sensitive: `M` is mega. SPICE's case-insensitive suffixes (`M` = milli, `meg` = mega) need their own parser. |
 
 States: **Implemented** (tested), **Experimental** (works, not yet trusted for real designs),
