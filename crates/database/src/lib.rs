@@ -12,16 +12,19 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
 use siliconcraft_geometry::{Path, Point, Polygon, Rect, Transform};
 use siliconcraft_pdk::{LayerId, PdkLock};
 pub use siliconcraft_refusal::{Refusal, Result};
 
 mod hierarchy;
+mod parts;
 mod store;
 #[cfg(test)]
 mod tests;
 
 pub use hierarchy::{FlatShape, PathStep};
+pub use parts::DatabaseParts;
 
 macro_rules! ids {
     ($($(#[$doc:meta])* $name:ident),* $(,)?) => {
@@ -30,7 +33,8 @@ macro_rules! ids {
             ///
             /// Identifiers come from one counter per database, are never reused, and survive save and
             /// load (DB-002).
-            #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+            #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+            #[serde(transparent)]
             pub struct $name(pub u64);
         )*
     };
@@ -58,11 +62,13 @@ pub const SCHEMA_VERSION: u32 = 1;
 
 /// A committed revision. Every transaction makes a new one, and derived results name the revision
 /// they were made from (DB-010).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct Revision(pub u64);
 
 /// The kinds of view a cell can have (DESIGN_SPEC.md §6.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ViewKind {
     Schematic,
     Symbol,
@@ -73,7 +79,8 @@ pub enum ViewKind {
 }
 
 /// The geometry of one shape.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Geometry {
     Rect(Rect),
     Polygon(Polygon),
@@ -82,7 +89,8 @@ pub enum Geometry {
 }
 
 /// A shape on a layer, optionally tied to an intended net.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Shape {
     pub id: ShapeId,
     pub layer: LayerId,
@@ -91,7 +99,8 @@ pub struct Shape {
 }
 
 /// A regular array of instances (GDSII AREF).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArraySpec {
     pub columns: u32,
     pub rows: u32,
@@ -100,7 +109,8 @@ pub struct ArraySpec {
 }
 
 /// A placed cell or device, with its parameters.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Instance {
     pub id: InstanceId,
     pub name: String,
@@ -111,7 +121,8 @@ pub struct Instance {
 }
 
 /// Port directions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PortDirection {
     Input,
     Output,
@@ -121,7 +132,8 @@ pub enum PortDirection {
 }
 
 /// A net: intended connectivity, kept apart from extracted connectivity until verified (§6.2).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Net {
     pub id: NetId,
     pub name: String,
@@ -129,7 +141,8 @@ pub struct Net {
 }
 
 /// A cell's port.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Port {
     pub id: PortId,
     pub name: String,
@@ -150,7 +163,8 @@ pub struct CellView {
 }
 
 /// A cell: a name in a library, and at most one view of each kind.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Cell {
     pub id: CellId,
     pub library: LibraryId,
@@ -159,7 +173,8 @@ pub struct Cell {
 }
 
 /// A library of cells. PDK and IP libraries are read-only.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Library {
     pub id: LibraryId,
     pub name: String,

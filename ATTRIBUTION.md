@@ -48,6 +48,11 @@ contributors.
   whole-state snapshots for undo and redo, an expected revision on every change, previews that
   change nothing, and identifier counters and revisions that undo never rewinds. The code is
   SiliconCraft's own.
+- `crates/storage/src/folder.rs` follows the crash-safe save of PCBCraft's `pcbcraft-storage`
+  (`crates/storage/src/folder.rs`, same revision): stage changed documents with their previous
+  bytes, publish a journal by renaming the staging folder, replay it, and stop recovery when a
+  file changed outside the save. SiliconCraft's version compares payloads byte for byte instead of
+  by SHA-256 and has no folder lock or handle-bound traversal yet. The code is SiliconCraft's own.
 
 ## Workspace conventions
 

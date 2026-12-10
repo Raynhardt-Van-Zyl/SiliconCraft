@@ -44,6 +44,8 @@ siliconcraft-units = { path = "crates/units" }
 siliconcraft-waveform = { path = "crates/waveform" }
 # External crates.
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
 
 # The skeleton declares the architecture's dependency graph (DESIGN_SPEC.md §5.1) before code uses
 # it. Turn this back to "warn" once the stub crates are implemented.

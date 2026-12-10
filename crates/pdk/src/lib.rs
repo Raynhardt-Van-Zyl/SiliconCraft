@@ -9,12 +9,14 @@
 //! section, and send a PR with tests (CONTRIBUTING.md, "Finding work").
 #![allow(unused_variables)] // Stub parameters. Remove once this crate's functions are implemented.
 
+use serde::{Deserialize, Serialize};
 use siliconcraft_geometry::Coord;
 pub use siliconcraft_refusal::{Refusal, Result};
 use std::path::Path as FsPath;
 
 /// A layer of the active technology.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct LayerId(pub u32);
 
 /// GDSII layer and datatype numbers.
@@ -116,7 +118,8 @@ pub enum Qualification {
 }
 
 /// The exact PDK a project uses, recorded in `technology.lock`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PdkLock {
     pub name: String,
     pub version: String,

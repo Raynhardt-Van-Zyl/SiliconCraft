@@ -211,7 +211,7 @@ impl Database {
     }
 
     /// Whether `to` is `from` or is placed anywhere under it, through instances in any view.
-    fn reaches(&self, from: CellId, to: CellId) -> bool {
+    pub(crate) fn reaches(&self, from: CellId, to: CellId) -> bool {
         let mut stack = vec![from];
         let mut seen = std::collections::BTreeSet::new();
         while let Some(cell) = stack.pop() {

@@ -13,3 +13,4 @@ workspace = true
 
 [dependencies]
 siliconcraft-refusal = { workspace = true }
+serde = { workspace = true }

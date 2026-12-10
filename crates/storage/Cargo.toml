@@ -15,3 +15,9 @@ workspace = true
 siliconcraft-refusal = { workspace = true }
 siliconcraft-database = { workspace = true }
 siliconcraft-pdk = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+
+[dev-dependencies]
+siliconcraft-geometry = { workspace = true }
