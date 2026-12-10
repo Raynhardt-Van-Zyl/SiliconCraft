@@ -1,0 +1,75 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "apps/*"]
+
+# Layout, lints and profiles follow PCBCraft's workspace (ATTRIBUTION.md, "Workspace conventions").
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Raynhardt-Van-Zyl/SiliconCraft"
+publish = false
+
+[workspace.dependencies]
+# Internal crates.
+siliconcraft-adapters = { path = "crates/adapters" }
+siliconcraft-commands = { path = "crates/commands" }
+siliconcraft-connectivity = { path = "crates/connectivity" }
+siliconcraft-database = { path = "crates/database" }
+siliconcraft-drc = { path = "crates/drc" }
+siliconcraft-engine = { path = "crates/engine" }
+siliconcraft-floorplan = { path = "crates/floorplan" }
+siliconcraft-formats = { path = "crates/formats" }
+siliconcraft-geometry = { path = "crates/geometry" }
+siliconcraft-layout = { path = "crates/layout" }
+siliconcraft-lvs = { path = "crates/lvs" }
+siliconcraft-netlist = { path = "crates/netlist" }
+siliconcraft-optimisation = { path = "crates/optimisation" }
+siliconcraft-pcell = { path = "crates/pcell" }
+siliconcraft-pdk = { path = "crates/pdk" }
+siliconcraft-pex = { path = "crates/pex" }
+siliconcraft-placement = { path = "crates/placement" }
+siliconcraft-plugins = { path = "crates/plugins" }
+siliconcraft-refusal = { path = "crates/refusal" }
+siliconcraft-rendering = { path = "crates/rendering" }
+siliconcraft-routing = { path = "crates/routing" }
+siliconcraft-schematic = { path = "crates/schematic" }
+siliconcraft-spatial = { path = "crates/spatial" }
+siliconcraft-spice = { path = "crates/spice" }
+siliconcraft-storage = { path = "crates/storage" }
+siliconcraft-synthesis = { path = "crates/synthesis" }
+siliconcraft-timing = { path = "crates/timing" }
+siliconcraft-units = { path = "crates/units" }
+siliconcraft-waveform = { path = "crates/waveform" }
+# External crates.
+serde = { version = "1", features = ["derive"] }
+
+# The skeleton declares the architecture's dependency graph (DESIGN_SPEC.md §5.1) before code uses
+# it. Turn this back to "warn" once the stub crates are implemented.
+[workspace.lints.cargo]
+unused_dependencies = "allow"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+
+# Routine verification keeps assertion and overflow checks, without full debugger metadata or LTO.
+[profile.ci]
+inherits = "dev"
+opt-level = 1
+debug = "line-tables-only"
+debug-assertions = true
+overflow-checks = true
+incremental = false
+
+[profile.ci.package."*"]
+opt-level = 2
+debug = false
