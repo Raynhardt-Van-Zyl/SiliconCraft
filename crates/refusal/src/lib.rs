@@ -39,6 +39,13 @@ pub enum Refusal {
         /// Which rule the input breaks.
         reason: String,
     },
+    /// Reading or writing a file failed: the operation did nothing it could not undo.
+    Io {
+        /// The operation that refused.
+        what: &'static str,
+        /// The file and the operating system's error.
+        reason: String,
+    },
     /// The exact integer result would not fit: SiliconCraft refuses rather than wrap or round.
     Overflow {
         /// The operation that refused.
@@ -62,6 +69,11 @@ impl Refusal {
         Self::Invalid { what, reason: reason.into() }
     }
 
+    /// An operation that could not read or write a file.
+    pub fn io(what: &'static str, reason: impl Into<String>) -> Self {
+        Self::Io { what, reason: reason.into() }
+    }
+
     /// An operation whose exact integer result would overflow.
     pub const fn overflow(what: &'static str) -> Self {
         Self::Overflow { what }
@@ -76,6 +88,7 @@ impl fmt::Display for Refusal {
             }
             Self::Unsupported { what, reason } => write!(f, "{what} does not support this: {reason}"),
             Self::Invalid { what, reason } => write!(f, "{what} refused invalid input: {reason}"),
+            Self::Io { what, reason } => write!(f, "{what} could not read or write a file: {reason}"),
             Self::Overflow { what } => write!(f, "{what} would overflow exact integer arithmetic"),
         }
     }
@@ -96,6 +109,10 @@ mod tests {
         assert_eq!(unsupported.to_string(), "geometry::union does not support this: any-angle polygons");
         let invalid = Refusal::invalid("geometry::snap_to_grid", "the grid must be positive");
         assert_eq!(invalid.to_string(), "geometry::snap_to_grid refused invalid input: the grid must be positive");
+        assert_eq!(
+            Refusal::io("storage::load", "project.toml: not found").to_string(),
+            "storage::load could not read or write a file: project.toml: not found"
+        );
         assert_eq!(Refusal::overflow("geometry::Rect::area").to_string(), "geometry::Rect::area would overflow exact integer arithmetic");
     }
 }

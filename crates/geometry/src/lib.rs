@@ -14,6 +14,7 @@
 //! [`Refusal::Overflow`], never a wrap.
 #![allow(unused_variables)] // Stub parameters. Remove once this crate's functions are implemented.
 
+use serde::{Deserialize, Serialize};
 pub use siliconcraft_refusal::{Refusal, Result};
 
 mod arith;
@@ -31,27 +32,31 @@ pub use segment::{min_distance_squared, segments_intersect};
 pub type Coord = i64;
 
 /// A point in database units.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Point {
     pub x: Coord,
     pub y: Coord,
 }
 
 /// An axis-aligned rectangle from `min` (lower left) to `max` (upper right).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Rect {
     pub min: Point,
     pub max: Point,
 }
 
 /// A simple polygon: implicitly closed, no self-intersections, outer boundary counter-clockwise.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Polygon {
     pub points: Vec<Point>,
 }
 
 /// How a path's ends are drawn (GDSII PATHTYPE).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PathEnd {
     Flush,
     HalfWidth,
@@ -60,7 +65,8 @@ pub enum PathEnd {
 }
 
 /// A wire: a centreline with a width, as a GDSII PATH.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Path {
     pub points: Vec<Point>,
     pub width: Coord,
@@ -74,7 +80,8 @@ pub struct Region {
 }
 
 /// Manhattan rotations, which is what IC layout hierarchy uses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Rotation {
     #[default]
     R0,
@@ -84,7 +91,8 @@ pub enum Rotation {
 }
 
 /// How a child cell is placed: mirror about the x axis, then rotate, then translate (GDSII order).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Transform {
     pub mirror_x: bool,
     pub rotation: Rotation,

@@ -1,0 +1,240 @@
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use siliconcraft_database::{DatabaseParts, Geometry, ViewKind};
+use siliconcraft_geometry::{Point, Rect, Rotation, Transform};
+use siliconcraft_pdk::LayerId;
+
+use super::*;
+use crate::folder::JOURNAL_DIR;
+
+/// A fresh, empty scratch folder, removed when dropped.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Scratch {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("siliconcraft-storage-test-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        Scratch(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn manifest() -> ProjectManifest {
+    ProjectManifest { name: "amplifier".into(), schema_version: SCHEMA_VERSION, created_with: "siliconcraft test".into() }
+}
+
+fn rect(x1: i64, y1: i64) -> Geometry {
+    Geometry::Rect(Rect { min: Point { x: 0, y: 0 }, max: Point { x: x1, y: y1 } })
+}
+
+/// A small hierarchical design with every kind of content the files must carry.
+fn design() -> Result<Database> {
+    let mut db = Database::new()?;
+    let lib = db.create_library("analog")?;
+    let leaf = db.create_cell(lib, "nfet")?;
+    let leaf_layout = db.add_view(leaf, ViewKind::Layout)?;
+    db.insert_shape(leaf_layout, LayerId(3), rect(100, 200))?;
+    db.add_view(leaf, ViewKind::Symbol)?;
+    let top = db.create_cell(lib, "amp")?;
+    let top_layout = db.add_view(top, ViewKind::Layout)?;
+    db.add_view(top, ViewKind::Schematic)?;
+    db.place_instance(top_layout, leaf, "M1", Transform { mirror_x: true, rotation: Rotation::R90, offset: Point { x: -50, y: 7 } })?;
+    let out = db.create_net(top_layout, "out")?;
+    let label = db.insert_shape(top_layout, LayerId(10), Geometry::Label { at: Point { x: 1, y: 2 }, text: "out".into() })?;
+    db.create_library("digital")?;
+    // Tie the label to its net through the parts, so the files carry a shape's net too.
+    let mut parts = db.to_parts();
+    if let Some(shape) = parts.views.iter_mut().find(|v| v.id == top_layout).and_then(|v| v.shapes.get_mut(&label)) {
+        shape.net = Some(out);
+    }
+    Database::from_parts(parts)
+}
+
+/// Every file under `dir`, relative, with its bytes.
+fn snapshot(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(next) = stack.pop() {
+        for entry in fs::read_dir(&next).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if let (Ok(relative), Ok(bytes)) = (path.strip_prefix(dir), fs::read(&path)) {
+                out.push((relative.to_string_lossy().replace('\\', "/"), bytes));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn a_new_project_loads_empty() -> Result<()> {
+    let dir = Scratch::new();
+    create(dir.path(), &manifest())?;
+    let (loaded_manifest, db) = load(dir.path())?;
+    assert_eq!(loaded_manifest, manifest());
+    assert_eq!(db, Database::new()?);
+    assert!(matches!(create(dir.path(), &manifest()), Err(Refusal::Invalid { .. })), "a folder that is not empty");
+    Ok(())
+}
+
+#[test]
+fn a_saved_design_reopens_identical() -> Result<()> {
+    let dir = Scratch::new();
+    create(dir.path(), &manifest())?;
+    let db = design()?;
+    assert_eq!(save(dir.path(), &db)?, db.revision()?);
+    let (_, loaded) = load(dir.path())?;
+    assert_eq!(loaded, db);
+    Ok(())
+}
+
+#[test]
+fn identical_designs_save_to_identical_bytes() -> Result<()> {
+    let (a, b) = (Scratch::new(), Scratch::new());
+    for dir in [&a, &b] {
+        create(dir.path(), &manifest())?;
+        save(dir.path(), &design()?)?;
+    }
+    let files = snapshot(a.path());
+    assert_eq!(files, snapshot(b.path()));
+    let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "design.json",
+            "layouts/V3.json",
+            "layouts/V7.json",
+            "libraries/L1.json",
+            "libraries/L12.json",
+            "project.toml",
+            "schematics/V8.json",
+            "views/V5.json",
+        ]
+    );
+    // Saving again without changes rewrites nothing.
+    save(a.path(), &design()?)?;
+    assert_eq!(snapshot(a.path()), files);
+    assert!(files.iter().all(|(_, bytes)| bytes.ends_with(b"\n") && !bytes.contains(&b'\r')));
+    Ok(())
+}
+
+#[test]
+fn a_save_removes_design_files_that_no_longer_exist_and_keeps_other_files() -> Result<()> {
+    let dir = Scratch::new();
+    create(dir.path(), &manifest())?;
+    let db = design()?;
+    save(dir.path(), &db)?;
+    write(&dir.path().join("README.md"), "notes")?;
+    write(&dir.path().join("layouts").join("notes.txt"), "mine")?;
+    // Drop the empty "digital" library, which nothing refers to.
+    let mut parts: DatabaseParts = db.to_parts();
+    parts.libraries.retain(|l| l.name != "digital");
+    let smaller = Database::from_parts(parts)?;
+    save(dir.path(), &smaller)?;
+    assert!(!dir.path().join("libraries").join("L12.json").exists());
+    assert!(dir.path().join("README.md").exists());
+    assert!(dir.path().join("layouts").join("notes.txt").exists());
+    assert_eq!(load(dir.path())?.1, smaller);
+    Ok(())
+}
+
+#[test]
+fn an_interrupted_save_leaves_the_old_or_the_new_design() -> Result<()> {
+    let old = design()?;
+    let mut parts = old.to_parts();
+    parts.libraries.retain(|l| l.name != "digital");
+    let mut new = Database::from_parts(parts)?;
+    // Change one existing file and add another as well as removing one.
+    let analog = new.libraries().next().map(|l| l.id).ok_or_else(|| Refusal::invalid("test", "no library"))?;
+    let amp = new.find_cell(analog, "amp")?;
+    let view = new.find_view(amp, ViewKind::Layout)?.ok_or_else(|| Refusal::invalid("test", "no amp layout"))?;
+    new.insert_shape(view, LayerId(1), rect(9, 9))?;
+    new.add_view(amp, ViewKind::Abstract)?;
+    let mut crash_at = 0;
+    loop {
+        let dir = Scratch::new();
+        create(dir.path(), &manifest())?;
+        save(dir.path(), &old)?;
+        let mut calls = 0;
+        let mut crash = |_: &str| {
+            calls += 1;
+            if calls > crash_at { Err(Refusal::io("test", "simulated crash")) } else { Ok(()) }
+        };
+        let finished = save_with(dir.path(), &new, &mut crash).is_ok();
+        let (_, loaded) = load(dir.path())?;
+        assert!(loaded == old || loaded == new, "crash after {crash_at} steps left a mixed design");
+        assert!(!dir.path().join(JOURNAL_DIR).exists(), "loading completed or discarded the journal");
+        if finished {
+            assert_eq!(loaded, new);
+            break;
+        }
+        // The next save after a crash works.
+        save(dir.path(), &new)?;
+        assert_eq!(load(dir.path())?.1, new);
+        crash_at += 1;
+    }
+    assert!(crash_at > 5, "the save has several steps to interrupt, not {crash_at}");
+    Ok(())
+}
+
+#[test]
+fn recovery_stops_when_another_program_changed_a_file() -> Result<()> {
+    let dir = Scratch::new();
+    create(dir.path(), &manifest())?;
+    let old = design()?;
+    save(dir.path(), &old)?;
+    let mut new = old.clone();
+    new.create_library("extra")?;
+    let mut crash = |step: &str| if step == "journal" { Err(Refusal::io("test", "simulated crash")) } else { Ok(()) };
+    assert!(save_with(dir.path(), &new, &mut crash).is_err());
+    write(&dir.path().join("design.json"), "{}")?;
+    assert!(matches!(load(dir.path()), Err(Refusal::Conflict { .. })));
+    assert!(dir.path().join(JOURNAL_DIR).exists(), "the journal is kept for a person to look at");
+    Ok(())
+}
+
+#[test]
+fn schemas_and_damage_are_refused() -> Result<()> {
+    let dir = Scratch::new();
+    assert!(matches!(load(dir.path()), Err(Refusal::Invalid { .. })), "no project here");
+    create(dir.path(), &manifest())?;
+    let newer = ProjectManifest { schema_version: SCHEMA_VERSION + 1, ..manifest() };
+    write(&dir.path().join(PROJECT_FILE), &toml::to_string(&newer).map_err(|e| Refusal::invalid("test", e.to_string()))?)?;
+    assert!(matches!(load(dir.path()), Err(Refusal::Unsupported { .. })));
+    write(&dir.path().join(PROJECT_FILE), &toml::to_string(&manifest()).map_err(|e| Refusal::invalid("test", e.to_string()))?)?;
+    save(dir.path(), &design()?)?;
+    write(&dir.path().join("layouts").join("V3.json"), "{ not json")?;
+    let refused = load(dir.path());
+    assert!(matches!(&refused, Err(Refusal::Invalid { reason, .. }) if reason.contains("layouts/V3.json")), "{refused:?}");
+    fs::remove_file(dir.path().join("layouts").join("V3.json")).map_err(|e| Refusal::io("test", e.to_string()))?;
+    assert!(matches!(load(dir.path()), Err(Refusal::Invalid { .. })), "a missing view file leaves a dangling reference");
+    Ok(())
+}
+
+#[test]
+fn the_technology_lock_round_trips() -> Result<()> {
+    let dir = Scratch::new();
+    create(dir.path(), &manifest())?;
+    let lock = PdkLock { name: "sky130".into(), version: "2026.1".into(), sha256: "ab".repeat(32) };
+    write_lock(dir.path(), &lock)?;
+    assert_eq!(read_lock(dir.path())?, lock);
+    Ok(())
+}
+
+fn write(path: &Path, text: &str) -> Result<()> {
+    fs::write(path, text).map_err(|e| Refusal::io("test", e.to_string()))
+}
