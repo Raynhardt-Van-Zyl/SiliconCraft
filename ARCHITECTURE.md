@@ -9,8 +9,9 @@ Every crate in DESIGN_SPEC.md §5.2 exists. Its types are the proposed design, a
 returns `Refusal::NotImplemented` (crate `siliconcraft-refusal`) naming itself and its spec section,
 so nothing panics and nothing pretends to work. Working code so far: `units`, `refusal`, the
 `geometry` primitives (points, rectangles, transforms, polygon measurements and predicates) and
-the `database` (representation in [ADR 0001](docs/adr/0001-design-database-representation.md)) and
-`commands` (transactions, undo, redo and the audit log).
+the `database` (representation in [ADR 0001](docs/adr/0001-design-database-representation.md)),
+`commands` (transactions, undo, redo and the audit log) and `storage` (project folders in
+[ADR 0002](docs/adr/0002-project-folder-format.md); autosave recovery and archives are still stubs).
 A stub is not a capability ([CAPABILITIES.md](CAPABILITIES.md)).
 
 The types are a starting point, not a contract. Change them in the PR that implements them, and say
@@ -49,7 +50,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `pdk` | §8 | M2 | 12 | geometry, units | Layers, GDS mapping, rules, devices, corners, locks |
 | `database` | §6 | M0 | done | geometry, pdk | Libraries, cells, views, instances, shapes, nets, revisions |
 | `commands` | §14.2 | M0 | done | database, geometry, pdk | Commands, transactions, undo, redo, audit |
-| `storage` | §12.3 | M0 | 9 | database, pdk | Project folders, deterministic saves, recovery, archives |
+| `storage` | §12.3 | M0 | 4 | database, pdk | Project folders, deterministic saves, recovery, archives |
 | `engine` | §5 | M0 | 10 | everything below the apps | Sessions every interface drives |
 | `formats` | §12.1 | M1 | 8 | database, geometry, pdk | GDSII, OASIS, LEF, DEF |
 | `layout` | §4.2 | M1 | 10 | database, geometry, pdk | Layer queries, booleans, alignment, grids, vias, matching |
@@ -76,7 +77,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `apps/desktop` | §13 | M1 | 1 | engine, rendering | `siliconcraft` |
 | `apps/web` | §13.3 | M1 | 1 | engine, rendering | Browser build |
 
-177 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
+172 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
 dependency graph above is declared before code uses it; set it back to `warn` once the crates are
 implemented.
 
@@ -84,8 +85,9 @@ implemented.
 
 Each crate's header names what it reuses. In short (DESIGN_SPEC.md §5.4):
 
-- **Ported from PCBCraft, with attribution:** `units` (done); planned for `storage`, `commands`,
-  `engine`, `schematic` and the canvas camera in `rendering`.
+- **Ported from PCBCraft, with attribution:** `units` (done); the designs of `commands` and the
+  `storage` crash-safe save (done, no code copied); planned for `engine`, `schematic` and the canvas
+  camera in `rendering`.
 - **Git dependencies on SolidCraft's shared crates:** UI kit, theme, text and viewport crates for
   `apps/desktop` and `apps/web`; `solidcraft-mcp-server` and `solidcraft-control` for `apps/mcp`;
   `craft-script` for scripted PCells; `craft-plugin` for `plugins`.

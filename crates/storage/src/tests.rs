@@ -217,6 +217,13 @@ fn schemas_and_damage_are_refused() -> Result<()> {
     assert!(matches!(load(dir.path()), Err(Refusal::Unsupported { .. })));
     write(&dir.path().join(PROJECT_FILE), &toml::to_string(&manifest()).map_err(|e| Refusal::invalid("test", e.to_string()))?)?;
     save(dir.path(), &design()?)?;
+    // A layout filed among the other views is refused, not silently re-filed.
+    let layout = dir.path().join("layouts").join("V3.json");
+    let moved = dir.path().join("views").join("V3.json");
+    fs::rename(&layout, &moved).map_err(|e| Refusal::io("test", e.to_string()))?;
+    assert!(matches!(load(dir.path()), Err(Refusal::Invalid { .. })));
+    fs::rename(&moved, &layout).map_err(|e| Refusal::io("test", e.to_string()))?;
+    assert!(load(dir.path()).is_ok());
     write(&dir.path().join("layouts").join("V3.json"), "{ not json")?;
     let refused = load(dir.path());
     assert!(matches!(&refused, Err(Refusal::Invalid { reason, .. }) if reason.contains("layouts/V3.json")), "{refused:?}");

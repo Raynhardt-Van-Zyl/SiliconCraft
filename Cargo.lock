@@ -390,6 +390,7 @@ dependencies = [
  "serde",
  "serde_json",
  "siliconcraft-database",
+ "siliconcraft-geometry",
  "siliconcraft-pdk",
  "siliconcraft-refusal",
  "toml",
