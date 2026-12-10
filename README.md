@@ -1,0 +1,58 @@
+# SiliconCraft
+
+**An open-source semiconductor design suite, from transistor to tapeout. Built in Rust.**
+
+> **Status: architectural skeleton.** There is no application yet. The design is in
+> [DESIGN_SPEC.md](DESIGN_SPEC.md). Every planned crate exists with its proposed types, and its
+> functions are stubs waiting for contributors ([ARCHITECTURE.md](ARCHITECTURE.md),
+> [CONTRIBUTING.md](CONTRIBUTING.md#finding-work)). What actually works is in
+> [CAPABILITIES.md](CAPABILITIES.md).
+
+SiliconCraft aims to be a free, cross-platform EDA platform for designing, simulating, verifying and
+laying out integrated circuits: schematic capture, physical layout, circuit simulation, DRC/LVS/PEX
+and, later, digital implementation. Its first target is custom transistor-level design on open
+process design kits (IHP SG13G2 first, then SKY130 and GF180MCU).
+
+Like the Craft projects it builds on, it has one headless Rust engine that the desktop app, the
+browser build, the command line and an MCP server all drive, so people and AI agents work on the same
+design through the same commands and undo history.
+
+## Built on the Tangency Labs Craft projects
+
+SiliconCraft follows the architecture of, and reuses code from:
+
+- [**PCBCraft**](https://github.com/tangency-labs/pcbcraft): open-source PCB design in Rust
+  (MIT OR Apache-2.0). Workspace conventions, contributor rules and the units crate come from it.
+- [**SolidCraft**](https://github.com/tangency-labs/solidcraft): parametric 3D CAD in Rust
+  (MIT OR Apache-2.0). Its shared UI kit, viewport, MCP server and control channel crates are the
+  planned basis for SiliconCraft's interfaces.
+- [**solidcore**](https://github.com/tangency-labs/solidcore): the B-rep kernel behind SolidCraft
+  (Apache-2.0), a candidate for 3D die and package views.
+
+What came from where, at which revision, is recorded in [ATTRIBUTION.md](ATTRIBUTION.md).
+SiliconCraft is an independent project and is not made or endorsed by Tangency Labs.
+
+## Building
+
+```sh
+cargo test --workspace
+```
+
+Rust 1.95 or later.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md).
+
+## Licence
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT License ([LICENSE-MIT](LICENSE-MIT))
+
+at your option. Unless you explicitly state otherwise, any contribution intentionally submitted for
+inclusion in SiliconCraft by you, as defined in the Apache-2.0 licence, shall be dual licensed as
+above, without any additional terms or conditions.
+
+PDKs, device models and standard-cell libraries used with SiliconCraft keep their own licences.

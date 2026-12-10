@@ -1,0 +1,10 @@
+# Text is stored with LF in the repository and checked out with LF everywhere, so fixtures and
+# digests stay byte-identical on Windows checkouts with core.autocrlf.
+* text=auto eol=lf
+
+# Layout and archive formats are binary.
+*.gds binary
+*.gds2 binary
+*.gdsii binary
+*.oas binary
+*.oasis binary

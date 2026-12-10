@@ -1,0 +1,58 @@
+# Attribution
+
+SiliconCraft's own code is MIT OR Apache-2.0. This file lists what came from elsewhere. Add to it in
+the same PR whenever you bring something in: source, revision, licence, and what changed. Each ported
+source file also names its origin in a header comment.
+
+SiliconCraft is an independent project. It is built on the work of the
+[Tangency Labs](https://github.com/tangency-labs) Craft projects and follows their architecture,
+but it is not made, endorsed or maintained by Tangency Labs.
+
+## Upstream projects
+
+| Project | Repository | Licence | Revision read | How SiliconCraft uses it |
+| --- | --- | --- | --- | --- |
+| PCBCraft | <https://github.com/tangency-labs/pcbcraft> | MIT OR Apache-2.0 | `94de587cd2fd09d391d1f5565225e5022cc6e6a4` | Workspace conventions, contributor rules, ported crates (below) |
+| SolidCraft | <https://github.com/tangency-labs/solidcraft> | MIT OR Apache-2.0; brand and icon artwork under the SolidCraft Brand Licence | `646061fe14418fe9e37a9209d5234ee273a4c2c5` | Planned git dependencies on its shared crates (DESIGN_SPEC.md §5.4) |
+| solidcore | <https://github.com/tangency-labs/solidcore> (mirror of `solidcraft/solidcore`) | Apache-2.0 (a port of NVIDIA's USD BRep SMLib) | `d0689e4255dcfad646b134097df645ef37eab376` | Not used yet; candidate for 3D die and package views (DESIGN_SPEC.md §5.4) |
+
+Copyright: PCBCraft is copyright 2026 PCBCraft contributors. SolidCraft is copyright 2026 SolidCraft
+contributors. solidcore is copyright 2026 The solidcore contributors; USD BRep is copyright
+2020-2026 NVIDIA CORPORATION & AFFILIATES. When SiliconCraft distributes solidcore or SolidCraft
+code, it carries their `NOTICE` files as Apache-2.0 section 4(d) requires.
+
+What SiliconCraft does **not** use: the SolidCraft and PCBCraft names, logos, app icons and brand
+kits, and SolidCraft's interface icon artwork (`solidcraft-look`). These are not under
+MIT OR Apache-2.0, and using them in another program needs the SolidCraft maintainers' written
+permission (SolidCraft `LICENSE-BRAND`).
+
+## Ported code
+
+### Units and quantities (`crates/units`)
+
+`crates/units` (`siliconcraft-units`) is ported from PCBCraft's `pcbcraft-units` (`crates/units`)
+at revision `94de587cd2fd09d391d1f5565225e5022cc6e6a4`, MIT OR Apache-2.0, copyright 2026 PCBCraft
+contributors.
+
+- `src/quantity.rs`, `src/quantity/model.rs` and `src/quantity/tests.rs` are unchanged apart from
+  a header comment naming their source.
+- `src/lib.rs` keeps PCBCraft's whole-nanometre `i64` length contract, `parse_length`,
+  `edit_label`, `LengthError` and `MAX_LENGTH_NM`. SiliconCraft adds the `Nm` and `Um` units and
+  the `micron` and `µm` spellings, makes the micrometre the default, replaces the two-unit
+  `toggled` with `Unit::ALL`, and rewrites the tests for IC-scale values.
+
+## Workspace conventions
+
+Adapted from PCBCraft at revision `94de587cd2fd09d391d1f5565225e5022cc6e6a4`, MIT OR Apache-2.0:
+
+- `rustfmt.toml` and `clippy.toml`: copied unchanged.
+- `Cargo.toml`: the workspace layout (`resolver = "3"`, edition 2024, Rust 1.95), the workspace
+  lints and the `ci` profile follow PCBCraft's. PCBCraft's dependencies, release profile and egui
+  patches are not included.
+- `deny.toml`: PCBCraft's licence allow-list and source rules, without its exceptions for the
+  SolidCraft brand-licensed crates, and allowing git dependencies from `tangency-labs/pcbcraft`.
+- `AGENTS.md`, "Licence and sources": adapted from PCBCraft's `AGENTS.md`, "License and sources:
+  the rule that can't be undone", with IC design tools in place of KiCad.
+- `LICENSE-APACHE`: the Apache License 2.0 text, as in PCBCraft. `LICENSE-MIT` follows PCBCraft's
+  with SiliconCraft's copyright line.
+- This file's format follows PCBCraft's `ATTRIBUTION.md`.

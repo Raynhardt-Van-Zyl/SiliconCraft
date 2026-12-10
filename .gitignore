@@ -1,0 +1,10 @@
+/target
+/dist
+# Installed PDKs are large and versioned on their own (DESIGN_SPEC.md §8.3); never commit them.
+/pdks/*/installed/
+# Simulation and verification output is derived data (DESIGN_SPEC.md §12.3).
+*.raw
+*.vcd
+*.fst
+# Private notes for the maintainers: never commit.
+/HANDOFF.md
