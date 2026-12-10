@@ -2,19 +2,30 @@
 //!
 //! - Design: DESIGN_SPEC.md §14.2
 //! - Milestone: M0
-//! - Reuse: Port the command, session and undo design of PCBCraft's `pcbcraft-engine` (tangency-labs/pcbcraft crates/engine/src/command_api, edits.rs) with attribution.
+//! - Reuse: follows the session and undo design of PCBCraft's `pcbcraft-engine` (`Session` in
+//!   crates/engine/src/authoring.rs, revision 94de587): whole-state snapshots for undo, an expected
+//!   revision on every change, previews that touch nothing, identifiers and revisions that undo never
+//!   rewinds. No code is copied; see ATTRIBUTION.md.
 //!
-//! **Status: architectural skeleton.** The types below are the proposed design. Every function
-//! returns [`Refusal::NotImplemented`] until someone implements it: pick one, read its spec
-//! section, and send a PR with tests (CONTRIBUTING.md, "Finding work").
-#![allow(unused_variables)] // Stub parameters. Remove once this crate's functions are implemented.
+//! **Status: implemented for M0.** A [`Transaction`] applies all of its commands or none. It names the
+//! revision it was written against, and a transaction written against an older revision is refused as
+//! a [`Refusal::Conflict`]. [`History`] keeps undo and redo as snapshots of the whole database, which
+//! is simple and exact; sharing structure between snapshots is a later optimisation.
+
+use std::collections::BTreeSet;
 
 use siliconcraft_database::{CellId, Database, Geometry, InstanceId, LibraryId, NetId, Revision, ShapeId, ViewId, ViewKind};
 use siliconcraft_geometry::Transform;
 use siliconcraft_pdk::LayerId;
 pub use siliconcraft_refusal::{Refusal, Result};
 
-/// Every change to a design. Each variant's name is its MCP tool name (DESIGN_SPEC.md §14.1).
+#[cfg(test)]
+mod tests;
+
+/// How many transactions [`History`] can undo. Older ones are dropped.
+pub const UNDO_LIMIT: usize = 200;
+
+/// Every change to a design. Each variant's [`Command::name`] is its MCP tool name (DESIGN_SPEC.md §14.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Command {
@@ -47,6 +58,9 @@ pub enum Permission {
 
 /// Commands applied together or not at all. `base` is the revision they were written against;
 /// committing onto a newer revision is a concurrent modification and is refused.
+///
+/// A command cannot yet refer to an object created earlier in the same transaction: create it in one
+/// transaction and use the id from [`ChangeSet::created`] in the next.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Transaction {
     pub label: String,
@@ -55,12 +69,28 @@ pub struct Transaction {
     pub commands: Vec<Command>,
 }
 
+/// An object a transaction created, in the order its commands ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Created {
+    Library(LibraryId),
+    Cell(CellId),
+    View(ViewId),
+    Shape(ShapeId),
+    Instance(InstanceId),
+    Net(NetId),
+}
+
 /// What a committed transaction changed: drives undo, result invalidation and the audit log.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ChangeSet {
+    /// The revision the database is at afterwards.
     pub revision: Revision,
+    /// Cells whose content changed, sorted. Results derived from them are stale (DB-010).
     pub cells: Vec<CellId>,
+    /// Views whose content changed, sorted.
     pub views: Vec<ViewId>,
+    /// Objects created, in command order. Empty for undo and redo.
+    pub created: Vec<Created>,
 }
 
 /// The result of a dry run: what would change, and warnings.
@@ -70,65 +100,256 @@ pub struct Preview {
     pub warnings: Vec<String>,
 }
 
+/// What an audit entry records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditAction {
+    Commit,
+    Undo,
+    Redo,
+}
+
 /// One audit log entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditEntry {
     pub revision: Revision,
+    pub action: AuditAction,
     pub label: String,
     pub origin: Origin,
 }
 
-/// Undo and redo stacks and the audit log for one session.
+/// One undoable step: the state to return to, and what the original transaction touched.
+#[derive(Debug, Clone)]
+struct Step {
+    label: String,
+    state: Database,
+    cells: Vec<CellId>,
+    views: Vec<ViewId>,
+}
+
+/// Undo and redo stacks and the audit log for one session. Every change to the database should go
+/// through one `History`, which refuses to undo over changes it did not make.
 #[derive(Debug, Clone, Default)]
 pub struct History {
-    _todo: (),
+    undo: Vec<Step>,
+    redo: Vec<Step>,
+    audit: Vec<AuditEntry>,
+    /// The revision this history last left the database at.
+    current: Option<Revision>,
+}
+
+/// Cells and views a command touches, gathered across a transaction.
+#[derive(Default)]
+struct Touched {
+    cells: BTreeSet<CellId>,
+    views: BTreeSet<ViewId>,
+    created: Vec<Created>,
+}
+
+impl Touched {
+    fn view(&mut self, database: &Database, view: ViewId) -> Result<()> {
+        self.cells.insert(database.view(view)?.cell);
+        self.views.insert(view);
+        Ok(())
+    }
+
+    fn into_changes(self, revision: Revision) -> ChangeSet {
+        ChangeSet { revision, cells: self.cells.into_iter().collect(), views: self.views.into_iter().collect(), created: self.created }
+    }
 }
 
 impl Command {
-    /// TODO(M0): The command's stable name, such as `layout.create_polygon`.
+    /// The command's stable name, such as `layout.create_shape`: its MCP tool name and audit name.
     pub fn name(&self) -> Result<&'static str> {
-        Err(Refusal::not_implemented("commands::Command::name", "§14.2"))
+        Ok(match self {
+            Command::CreateLibrary { .. } => "library.create",
+            Command::CreateCell { .. } => "library.create_cell",
+            Command::AddView { .. } => "cell.add_view",
+            Command::AddShape { .. } => "layout.create_shape",
+            Command::RemoveShape { .. } => "layout.remove_shape",
+            Command::PlaceInstance { .. } => "cell.place_instance",
+            Command::MoveInstance { .. } => "cell.move_instance",
+            Command::SetParameter { .. } => "cell.set_parameter",
+            Command::CreateNet { .. } => "net.create",
+            Command::AssignNet { .. } => "net.assign_shape",
+        })
     }
 
-    /// TODO(M0): The permission it needs.
+    /// The permission it needs. Every command changes the design, so all need [`Permission::Edit`].
     pub fn permission(&self) -> Result<Permission> {
-        Err(Refusal::not_implemented("commands::Command::permission", "§14.2"))
+        Ok(Permission::Edit)
     }
 
-    /// TODO(M0): Check the command against the database without changing it.
+    /// Check the command against the database without changing it: it runs on a copy.
     pub fn validate(&self, database: &Database) -> Result<()> {
-        Err(Refusal::not_implemented("commands::Command::validate", "§14.2"))
+        self.apply(&mut database.clone(), &mut Touched::default())
+    }
+
+    fn apply(&self, database: &mut Database, touched: &mut Touched) -> Result<()> {
+        match self {
+            Command::CreateLibrary { name } => {
+                touched.created.push(Created::Library(database.create_library(name)?));
+            }
+            Command::CreateCell { library, name } => {
+                let cell = database.create_cell(*library, name)?;
+                touched.cells.insert(cell);
+                touched.created.push(Created::Cell(cell));
+            }
+            Command::AddView { cell, kind } => {
+                let view = database.add_view(*cell, *kind)?;
+                touched.cells.insert(*cell);
+                touched.views.insert(view);
+                touched.created.push(Created::View(view));
+            }
+            Command::AddShape { view, layer, geometry } => {
+                touched.created.push(Created::Shape(database.insert_shape(*view, *layer, geometry.clone())?));
+                touched.view(database, *view)?;
+            }
+            Command::RemoveShape { view, shape } => {
+                database.remove_shape(*view, *shape)?;
+                touched.view(database, *view)?;
+            }
+            Command::PlaceInstance { view, master, name, transform } => {
+                touched.created.push(Created::Instance(database.place_instance(*view, *master, name, *transform)?));
+                touched.view(database, *view)?;
+            }
+            Command::MoveInstance { view, instance, transform } => {
+                database.move_instance(*view, *instance, *transform)?;
+                touched.view(database, *view)?;
+            }
+            Command::SetParameter { view, instance, name, value } => {
+                database.set_parameter(*view, *instance, name, value)?;
+                touched.view(database, *view)?;
+            }
+            Command::CreateNet { view, name } => {
+                touched.created.push(Created::Net(database.create_net(*view, name)?));
+                touched.view(database, *view)?;
+            }
+            Command::AssignNet { view, shape, net } => {
+                database.assign_net(*view, *shape, *net)?;
+                touched.view(database, *view)?;
+            }
+        }
+        Ok(())
     }
 }
 
 impl History {
-    /// TODO(M0): An empty history.
+    /// An empty history.
     pub fn new() -> Result<Self> {
-        Err(Refusal::not_implemented("commands::History::new", "§14.2"))
+        Ok(Self::default())
     }
 
-    /// TODO(M0): Apply a transaction atomically and record it for undo.
+    /// Whether there is a transaction to undo.
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    /// Whether there is an undone transaction to redo.
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    /// Apply a transaction to a copy of the database: the copy and what changed, or the first refusal.
+    fn plan(database: &Database, transaction: &Transaction) -> Result<(Database, ChangeSet)> {
+        const WHAT: &str = "commands::History::commit";
+        let current = database.revision()?;
+        if transaction.base != current {
+            return Err(Refusal::conflict(
+                WHAT,
+                format!(
+                    "{:?} was written against revision {}, and the design is now at revision {}",
+                    transaction.label, transaction.base.0, current.0
+                ),
+            ));
+        }
+        let mut next = database.clone();
+        let mut touched = Touched::default();
+        for command in &transaction.commands {
+            command.apply(&mut next, &mut touched)?;
+        }
+        let revision = next.revision()?;
+        Ok((next, touched.into_changes(revision)))
+    }
+
+    /// Refuse to undo or redo over changes made to the database outside this history.
+    fn check_current(&self, what: &'static str, database: &Database) -> Result<()> {
+        let revision = database.revision()?;
+        match self.current {
+            Some(expected) if expected != revision => Err(Refusal::conflict(
+                what,
+                format!("the design changed outside this history: expected revision {}, found {}", expected.0, revision.0),
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Apply a transaction atomically and record it for undo. A refused command leaves the database,
+    /// the history and the audit log as they were. An empty transaction changes nothing and is not
+    /// recorded.
     pub fn commit(&mut self, database: &mut Database, transaction: Transaction) -> Result<ChangeSet> {
-        Err(Refusal::not_implemented("commands::History::commit", "§14.2"))
+        let (next, changes) = Self::plan(database, &transaction)?;
+        if transaction.commands.is_empty() {
+            return Ok(changes);
+        }
+        // Changes made outside this history make its older steps unsafe to return to.
+        if self.current.is_some_and(|expected| Some(expected) != database.revision().ok()) {
+            self.undo.clear();
+            self.redo.clear();
+        }
+        let before = std::mem::replace(database, next);
+        self.undo.push(Step { label: transaction.label.clone(), state: before, cells: changes.cells.clone(), views: changes.views.clone() });
+        if self.undo.len() > UNDO_LIMIT {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        self.current = Some(changes.revision);
+        self.audit.push(AuditEntry { revision: changes.revision, action: AuditAction::Commit, label: transaction.label, origin: transaction.origin });
+        Ok(changes)
     }
 
-    /// TODO(M0): What a transaction would change, without changing anything.
+    /// What a transaction would change, without changing anything.
     pub fn preview(&self, database: &Database, transaction: &Transaction) -> Result<Preview> {
-        Err(Refusal::not_implemented("commands::History::preview", "§14.2"))
+        let (_, changes) = Self::plan(database, transaction)?;
+        let warnings = if transaction.commands.is_empty() { vec!["the transaction has no commands".to_string()] } else { Vec::new() };
+        Ok(Preview { changes, warnings })
     }
 
-    /// TODO(M0): Undo the last transaction; `None` when there is nothing to undo.
-    pub fn undo(&mut self, database: &mut Database) -> Result<Option<ChangeSet>> {
-        Err(Refusal::not_implemented("commands::History::undo", "§14.2"))
+    /// Move one step between the stacks: the shared body of undo and redo.
+    fn travel(&mut self, database: &mut Database, origin: Origin, action: AuditAction) -> Result<Option<ChangeSet>> {
+        let what = match action {
+            AuditAction::Redo => "commands::History::redo",
+            _ => "commands::History::undo",
+        };
+        self.check_current(what, database)?;
+        let (from, to) = match action {
+            AuditAction::Redo => (&mut self.redo, &mut self.undo),
+            _ => (&mut self.undo, &mut self.redo),
+        };
+        let Some(step) = from.pop() else {
+            return Ok(None);
+        };
+        let now = database.clone();
+        database.restore(step.state);
+        let revision = database.revision()?;
+        to.push(Step { label: step.label.clone(), state: now, cells: step.cells.clone(), views: step.views.clone() });
+        self.current = Some(revision);
+        self.audit.push(AuditEntry { revision, action, label: step.label, origin });
+        Ok(Some(ChangeSet { revision, cells: step.cells, views: step.views, created: Vec::new() }))
     }
 
-    /// TODO(M0): Redo the last undone transaction.
-    pub fn redo(&mut self, database: &mut Database) -> Result<Option<ChangeSet>> {
-        Err(Refusal::not_implemented("commands::History::redo", "§14.2"))
+    /// Undo the last transaction; `None` when there is nothing to undo. The revision moves forward
+    /// and identifiers are not reused, so results derived before the undo stay distinguishable.
+    pub fn undo(&mut self, database: &mut Database, origin: Origin) -> Result<Option<ChangeSet>> {
+        self.travel(database, origin, AuditAction::Undo)
     }
 
-    /// TODO(M0): Every committed transaction, oldest first.
+    /// Redo the last undone transaction; `None` when there is nothing to redo.
+    pub fn redo(&mut self, database: &mut Database, origin: Origin) -> Result<Option<ChangeSet>> {
+        self.travel(database, origin, AuditAction::Redo)
+    }
+
+    /// Every commit, undo and redo, oldest first.
     pub fn audit_log(&self) -> Result<Vec<AuditEntry>> {
-        Err(Refusal::not_implemented("commands::History::audit_log", "§14.2"))
+        Ok(self.audit.clone())
     }
 }

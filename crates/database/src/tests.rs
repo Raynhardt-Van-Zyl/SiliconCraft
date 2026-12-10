@@ -266,3 +266,40 @@ fn nested_transforms_apply_the_inner_placement_first() -> Result<()> {
     assert_eq!(db.bounding_box(top_view)?, bounds(80, 990, 100, 1000));
     Ok(())
 }
+
+#[test]
+fn instances_move_and_take_parameters_and_shapes_take_nets() -> Result<()> {
+    let mut db = Database::new()?;
+    let lib = db.create_library("lib")?;
+    let (leaf, _) = layout_cell(&mut db, lib, "leaf")?;
+    let (_, top) = layout_cell(&mut db, lib, "top")?;
+    let instance = db.place_instance(top, leaf, "l0", Transform::default())?;
+    assert_eq!(db.move_instance(top, instance, at(5, 5))?, Transform::default());
+    assert_eq!(db.view(top)?.instances.get(&instance).map(|i| i.transform), Some(at(5, 5)));
+    assert_eq!(db.set_parameter(top, instance, "w", "1u")?, None);
+    assert_eq!(db.set_parameter(top, instance, "l", "180n")?, None);
+    assert_eq!(db.set_parameter(top, instance, "w", "2u")?, Some("1u".to_string()));
+    let parameters = db.view(top)?.instances.get(&instance).map(|i| i.parameters.clone());
+    assert_eq!(parameters, Some(vec![("w".to_string(), "2u".to_string()), ("l".to_string(), "180n".to_string())]));
+    let shape = db.insert_shape(top, METAL1, rect(0, 0, 1, 1))?;
+    let net = db.create_net(top, "out")?;
+    assert_eq!(db.assign_net(top, shape, Some(net))?, None);
+    assert_eq!(db.assign_net(top, shape, None)?, Some(net));
+    assert!(matches!(db.assign_net(top, shape, Some(NetId(999))), Err(Refusal::Invalid { .. })));
+    assert!(matches!(db.move_instance(top, InstanceId(999), at(0, 0)), Err(Refusal::Invalid { .. })));
+    Ok(())
+}
+
+#[test]
+fn restoring_never_repeats_an_id_or_a_revision() -> Result<()> {
+    let mut db = Database::new()?;
+    let lib = db.create_library("lib")?;
+    let earlier = db.clone();
+    let cell = db.create_cell(lib, "a")?;
+    let revision = db.revision()?;
+    db.restore(earlier);
+    assert!(db.cell(cell).is_err(), "the cell is gone");
+    assert!(db.revision()? > revision, "the revision moved forward");
+    assert!(db.create_cell(lib, "b")? > cell, "the undone cell's id is not reused");
+    Ok(())
+}

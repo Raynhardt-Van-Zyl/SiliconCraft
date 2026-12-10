@@ -1,0 +1,188 @@
+use siliconcraft_geometry::{Point, Rect};
+
+use super::*;
+
+const METAL1: LayerId = LayerId(1);
+
+fn rect(x1: i64, y1: i64) -> Geometry {
+    Geometry::Rect(Rect { min: Point { x: 0, y: 0 }, max: Point { x: x1, y: y1 } })
+}
+
+fn transaction(database: &Database, label: &str, commands: Vec<Command>) -> Result<Transaction> {
+    Ok(Transaction { label: label.to_string(), origin: Origin::Person, base: database.revision()?, commands })
+}
+
+/// A library with a cell `top` and its layout view, built through commands.
+fn setup(history: &mut History, database: &mut Database) -> Result<(CellId, ViewId)> {
+    let created = history.commit(database, transaction(database, "library", vec![Command::CreateLibrary { name: "lib".into() }])?)?.created;
+    let [Created::Library(library)] = created[..] else {
+        return Err(Refusal::invalid("test", "expected one library"));
+    };
+    let created = history.commit(database, transaction(database, "cell", vec![Command::CreateCell { library, name: "top".into() }])?)?.created;
+    let [Created::Cell(cell)] = created[..] else {
+        return Err(Refusal::invalid("test", "expected one cell"));
+    };
+    let created = history.commit(database, transaction(database, "view", vec![Command::AddView { cell, kind: ViewKind::Layout }])?)?.created;
+    let [Created::View(view)] = created[..] else {
+        return Err(Refusal::invalid("test", "expected one view"));
+    };
+    Ok((cell, view))
+}
+
+#[test]
+fn a_transaction_applies_all_its_commands_or_none() -> Result<()> {
+    let (mut history, mut database) = (History::new()?, Database::new()?);
+    let (cell, view) = setup(&mut history, &mut database)?;
+    let before = database.clone();
+    let audit_before = history.audit_log()?;
+    let doomed = transaction(
+        &database,
+        "two shapes and a bad one",
+        vec![
+            Command::AddShape { view, layer: METAL1, geometry: rect(1, 1) },
+            Command::AddShape { view, layer: METAL1, geometry: rect(2, 2) },
+            Command::RemoveShape { view, shape: ShapeId(999) },
+        ],
+    )?;
+    assert!(matches!(history.commit(&mut database, doomed), Err(Refusal::Invalid { .. })));
+    assert_eq!(database, before, "nothing changed");
+    assert_eq!(history.audit_log()?, audit_before, "nothing was logged");
+    let good = transaction(
+        &database,
+        "two shapes",
+        vec![Command::AddShape { view, layer: METAL1, geometry: rect(1, 1) }, Command::AddShape { view, layer: METAL1, geometry: rect(2, 2) }],
+    )?;
+    let changes = history.commit(&mut database, good)?;
+    assert_eq!(database.view(view)?.shapes.len(), 2);
+    assert_eq!(changes.cells, vec![cell]);
+    assert_eq!(changes.views, vec![view]);
+    assert_eq!(changes.created.len(), 2);
+    assert_eq!(changes.revision, database.revision()?);
+    Ok(())
+}
+
+#[test]
+fn a_stale_transaction_is_a_conflict() -> Result<()> {
+    let (mut history, mut database) = (History::new()?, Database::new()?);
+    let (_, view) = setup(&mut history, &mut database)?;
+    let first = transaction(&database, "first", vec![Command::CreateNet { view, name: "a".into() }])?;
+    let second = transaction(&database, "second", vec![Command::CreateNet { view, name: "b".into() }])?;
+    history.commit(&mut database, first)?;
+    assert!(matches!(history.commit(&mut database, second.clone()), Err(Refusal::Conflict { .. })));
+    assert!(matches!(history.preview(&database, &second), Err(Refusal::Conflict { .. })));
+    Ok(())
+}
+
+#[test]
+fn a_preview_reports_without_changing_anything() -> Result<()> {
+    let (mut history, mut database) = (History::new()?, Database::new()?);
+    let (cell, view) = setup(&mut history, &mut database)?;
+    let before = database.clone();
+    let planned = transaction(&database, "shape", vec![Command::AddShape { view, layer: METAL1, geometry: rect(1, 1) }])?;
+    let preview = history.preview(&database, &planned)?;
+    assert_eq!(database, before);
+    assert_eq!(preview.changes.cells, vec![cell]);
+    assert!(preview.warnings.is_empty());
+    // The preview predicts the commit exactly.
+    assert_eq!(history.commit(&mut database, planned)?, preview.changes);
+    let empty = transaction(&database, "nothing", Vec::new())?;
+    assert_eq!(history.preview(&database, &empty)?.warnings.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn undo_and_redo_restore_states_without_rewinding() -> Result<()> {
+    let (mut history, mut database) = (History::new()?, Database::new()?);
+    let (_, view) = setup(&mut history, &mut database)?;
+    let without = database.view(view)?.clone();
+    let add = transaction(&database, "shape", vec![Command::AddShape { view, layer: METAL1, geometry: rect(1, 1) }])?;
+    let added = history.commit(&mut database, add)?;
+    let with = database.view(view)?.clone();
+    let Some(undone) = history.undo(&mut database, Origin::Person)? else {
+        return Err(Refusal::invalid("test", "nothing undone"));
+    };
+    assert_eq!(database.view(view)?, &without);
+    assert!(undone.revision > added.revision, "undo moves the revision forward");
+    assert_eq!(undone.views, vec![view]);
+    let Some(redone) = history.redo(&mut database, Origin::Person)? else {
+        return Err(Refusal::invalid("test", "nothing redone"));
+    };
+    assert_eq!(database.view(view)?, &with);
+    assert!(redone.revision > undone.revision);
+    // Undo, then a new edit: redo is gone, and the undone shape's id is not reused.
+    history.undo(&mut database, Origin::Person)?;
+    let again = transaction(&database, "another", vec![Command::AddShape { view, layer: METAL1, geometry: rect(3, 3) }])?;
+    let created = history.commit(&mut database, again)?.created;
+    assert!(!history.can_redo());
+    assert!(created[0] > added.created[0]);
+    Ok(())
+}
+
+#[test]
+fn undo_with_nothing_to_undo_is_none() -> Result<()> {
+    let (mut history, mut database) = (History::new()?, Database::new()?);
+    assert_eq!(history.undo(&mut database, Origin::Person)?, None);
+    assert_eq!(history.redo(&mut database, Origin::Person)?, None);
+    Ok(())
+}
+
+#[test]
+fn undo_refuses_to_discard_changes_made_elsewhere() -> Result<()> {
+    let (mut history, mut database) = (History::new()?, Database::new()?);
+    let (_, view) = setup(&mut history, &mut database)?;
+    database.create_net(view, "sneaky")?;
+    assert!(matches!(history.undo(&mut database, Origin::Person), Err(Refusal::Conflict { .. })));
+    // A new commit through the history accepts the outside change and drops the unsafe older steps.
+    let next = transaction(&database, "net", vec![Command::CreateNet { view, name: "n".into() }])?;
+    history.commit(&mut database, next)?;
+    history.undo(&mut database, Origin::Person)?;
+    assert!(!history.can_undo());
+    assert_eq!(database.view(view)?.nets.len(), 1, "the outside change survives");
+    Ok(())
+}
+
+#[test]
+fn the_audit_log_records_who_did_what() -> Result<()> {
+    let (mut history, mut database) = (History::new()?, Database::new()?);
+    let (_, view) = setup(&mut history, &mut database)?;
+    let agent = Origin::Agent { client: "test-client".into() };
+    let mut net = transaction(&database, "agent net", vec![Command::CreateNet { view, name: "n".into() }])?;
+    net.origin = agent.clone();
+    history.commit(&mut database, net)?;
+    history.undo(&mut database, Origin::Person)?;
+    let log = history.audit_log()?;
+    let tail: Vec<_> = log.iter().rev().take(2).map(|e| (e.action, e.label.as_str(), e.origin.clone())).collect();
+    assert_eq!(tail, vec![(AuditAction::Undo, "agent net", Origin::Person), (AuditAction::Commit, "agent net", agent)]);
+    assert!(log.windows(2).all(|w| w[0].revision < w[1].revision), "revisions only increase");
+    Ok(())
+}
+
+#[test]
+fn commands_have_stable_names_and_validate_on_a_copy() -> Result<()> {
+    let (mut history, mut database) = (History::new()?, Database::new()?);
+    let (_, view) = setup(&mut history, &mut database)?;
+    let command = Command::CreateNet { view, name: "n".into() };
+    assert_eq!(command.name()?, "net.create");
+    assert_eq!(command.permission()?, Permission::Edit);
+    let before = database.clone();
+    command.validate(&database)?;
+    assert_eq!(database, before);
+    assert!(Command::RemoveShape { view, shape: ShapeId(999) }.validate(&database).is_err());
+    Ok(())
+}
+
+#[test]
+fn undo_is_bounded() -> Result<()> {
+    let (mut history, mut database) = (History::new()?, Database::new()?);
+    let (_, view) = setup(&mut history, &mut database)?;
+    for i in 0..UNDO_LIMIT + 5 {
+        let t = transaction(&database, "net", vec![Command::CreateNet { view, name: format!("n{i}") }])?;
+        history.commit(&mut database, t)?;
+    }
+    let mut undone = 0;
+    while history.undo(&mut database, Origin::Person)?.is_some() {
+        undone += 1;
+    }
+    assert_eq!(undone, UNDO_LIMIT);
+    Ok(())
+}

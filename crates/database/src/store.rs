@@ -242,6 +242,63 @@ impl Database {
         Ok(removed)
     }
 
+    /// Move an instance to a new placement, returning the old one.
+    pub fn move_instance(&mut self, view: ViewId, instance: InstanceId, transform: Transform) -> Result<Transform> {
+        const WHAT: &str = "database::Database::move_instance";
+        let entry = self
+            .editable_view(WHAT, view)?
+            .instances
+            .get_mut(&instance)
+            .ok_or_else(|| Refusal::invalid(WHAT, format!("no instance {instance:?} in {view:?}")))?;
+        let old = std::mem::replace(&mut entry.transform, transform);
+        self.changed();
+        Ok(old)
+    }
+
+    /// Set an instance parameter, returning its previous value. Parameters keep the order they were
+    /// first set in.
+    pub fn set_parameter(&mut self, view: ViewId, instance: InstanceId, name: &str, value: &str) -> Result<Option<String>> {
+        const WHAT: &str = "database::Database::set_parameter";
+        check_name(WHAT, name)?;
+        let entry = self
+            .editable_view(WHAT, view)?
+            .instances
+            .get_mut(&instance)
+            .ok_or_else(|| Refusal::invalid(WHAT, format!("no instance {instance:?} in {view:?}")))?;
+        let old = match entry.parameters.iter_mut().find(|(n, _)| n == name) {
+            Some((_, existing)) => Some(std::mem::replace(existing, value.to_string())),
+            None => {
+                entry.parameters.push((name.to_string(), value.to_string()));
+                None
+            }
+        };
+        self.changed();
+        Ok(old)
+    }
+
+    /// Tie a shape to one of its view's nets, or untie it with `None`. Returns the previous net.
+    pub fn assign_net(&mut self, view: ViewId, shape: ShapeId, net: Option<NetId>) -> Result<Option<NetId>> {
+        const WHAT: &str = "database::Database::assign_net";
+        let here = self.editable_view(WHAT, view)?;
+        if let Some(net) = net.filter(|n| !here.nets.contains_key(n)) {
+            return Err(Refusal::invalid(WHAT, format!("no net {net:?} in {view:?}")));
+        }
+        let entry = here.shapes.get_mut(&shape).ok_or_else(|| Refusal::invalid(WHAT, format!("no shape {shape:?} in {view:?}")))?;
+        let old = std::mem::replace(&mut entry.net, net);
+        self.changed();
+        Ok(old)
+    }
+
+    /// Return to an earlier state of this database, for undo and redo. The identifier counter keeps its
+    /// highest value and the revision moves forward, so neither an id nor a revision is ever repeated.
+    pub fn restore(&mut self, earlier: Database) {
+        self.libraries = earlier.libraries;
+        self.cells = earlier.cells;
+        self.views = earlier.views;
+        self.next_id = self.next_id.max(earlier.next_id);
+        self.changed();
+    }
+
     /// Create a net in a view. Net names are unique per view.
     pub fn create_net(&mut self, view: ViewId, name: &str) -> Result<NetId> {
         const WHAT: &str = "database::Database::create_net";
