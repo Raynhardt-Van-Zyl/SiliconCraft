@@ -57,6 +57,12 @@ Every PR:
 - updates [CAPABILITIES.md](CAPABILITIES.md) when it adds or changes a capability;
 - names its known limitations.
 
+`main` only changes through pull requests, and a pull request merges (squash or rebase) once all
+five CI checks pass and its review threads are resolved. A maintainer approves CI runs for
+contributors from outside the repository, so the first run on your PR may wait for that.
+Workflows may only use GitHub's own actions and the few third-party actions already in
+`.github/workflows`, pinned to a full commit SHA.
+
 AI-generated contributions are welcome and held to the same standard as any other.
 
 ## Licence

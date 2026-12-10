@@ -1,0 +1,33 @@
+name: Implement a stub
+description: Claim a stub function so two people don't write the same one
+title: "[Stub]: "
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Every stub returns `Refusal::NotImplemented` and names its spec section.
+        `git grep -n "Refusal::not_implemented"` lists them; CONTRIBUTING.md explains the workflow.
+  - type: input
+    id: stub
+    attributes:
+      label: Stub
+      description: The function, as `crate::Type::function`, for example `geometry::decompose_rectangles`.
+    validations:
+      required: true
+  - type: input
+    id: spec
+    attributes:
+      label: DESIGN_SPEC.md section
+      description: The section named in the stub's refusal, for example §7.2.
+    validations:
+      required: true
+  - type: textarea
+    id: plan
+    attributes:
+      label: Approach
+      description: |
+        How you plan to implement and test it, and any change to the proposed types.
+        If you port code from another project, name it and its licence (AGENTS.md, "Licence and sources").
+    validations:
+      required: true

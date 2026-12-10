@@ -56,3 +56,4 @@ Adapted from PCBCraft at revision `94de587cd2fd09d391d1f5565225e5022cc6e6a4`, MI
 - `LICENSE-APACHE`: the Apache License 2.0 text, as in PCBCraft. `LICENSE-MIT` follows PCBCraft's
   with SiliconCraft's copyright line.
 - This file's format follows PCBCraft's `ATTRIBUTION.md`.
+- `.github/ISSUE_TEMPLATE/bug_report.yml`: adapted from PCBCraft's bug report form.
