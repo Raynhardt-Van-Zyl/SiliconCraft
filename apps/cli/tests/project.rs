@@ -287,6 +287,37 @@ fn refuses_managed_paths_through_directory_aliases() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn protects_an_addressed_project_with_a_symlinked_document_directory() {
+    use std::os::unix::fs::symlink;
+
+    let sandbox = Sandbox::new();
+    project_with_flat_layouts(&sandbox);
+    let created = sandbox.cli().args(["new", "receiver"]).output().unwrap();
+    stdout(&created);
+    let receiver = sandbox.0.join("receiver");
+    fs::create_dir_all(sandbox.0.join("external-layouts/sub")).unwrap();
+    symlink("../external-layouts", receiver.join("layouts")).unwrap();
+    let native = siliconcraft_storage::load(&receiver).unwrap();
+    let options = ["--library", "digital", "--layer-map", "31=5/0"];
+
+    for destination in ["receiver/layouts/V999.json", "receiver/layouts/sub/../V999.json"] {
+        let output = sandbox.cli().args(["export-gds", "amplifier", "AMP", destination]).args(options).output().unwrap();
+        assert!(stderr(&output).contains("managed project path"), "{}", stderr(&output));
+        assert!(!sandbox.0.join("external-layouts/V999.json").exists());
+    }
+
+    for (destination, effective) in [("receiver/layouts/layout-copy", "external-layouts/layout-copy"), ("receiver/layouts/../V999.json", "V999.json")]
+    {
+        let output = sandbox.cli().args(["export-gds", "amplifier", "AMP", destination]).args(options).output().unwrap();
+        stdout(&output);
+        let bytes = fs::read(sandbox.0.join(effective)).unwrap();
+        assert_eq!(gds_records(&bytes).last(), Some(&(0x0400, &[][..])));
+    }
+    assert_eq!(siliconcraft_storage::load(&receiver).unwrap(), native);
+}
+
 #[test]
 fn exports_a_library_name_starting_with_hyphens() {
     let sandbox = Sandbox::new();

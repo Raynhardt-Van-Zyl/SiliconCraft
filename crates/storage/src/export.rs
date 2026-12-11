@@ -11,8 +11,8 @@ const WHAT: &str = "storage::publish_export";
 const STAGE_PREFIX: &str = ".siliconcraft-export-";
 
 /// Publish the completed export to a new file. The destination must have an existing parent
-/// directory that supports hard links. Managed paths of the source and any project containing
-/// the resolved destination are reserved.
+/// directory that supports hard links. Managed paths of the source and of projects encountered
+/// through the addressed or resolved destination are reserved.
 pub fn publish_export(project: &Path, destination: &Path, bytes: &[u8]) -> Result<()> {
     let (parent, name) = export_location(project, destination)?;
     // Even a destination named like a staging directory must never be reserved as one.
@@ -40,14 +40,17 @@ fn export_location<'a>(project: &Path, destination: &'a Path) -> Result<(PathBuf
         .filter(|name| Path::new(name).file_name() == Some(*name))
         .filter(|name| destination.as_os_str().as_encoded_bytes().ends_with(name.as_encoded_bytes()))
         .ok_or_else(|| Refusal::invalid(WHAT, format!("{} must name an output file", destination.display())))?;
-    let parent = destination.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let parent = fs::canonicalize(parent).map_err(|error| folder::io_error(WHAT, parent, error))?;
+    let addressed = destination.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let parent = fs::canonicalize(addressed).map_err(|error| folder::io_error(WHAT, addressed, error))?;
     let project = fs::canonicalize(project).map_err(|error| folder::io_error(WHAT, project, error))?;
     let folded_name = fold_name(name);
     let managed_name = folded_name.as_str();
     #[cfg(windows)]
     let managed_name = managed_name.split(':').next().unwrap_or_default().trim_end_matches([' ', '.']);
-    if is_managed_source_path(&project, &parent, managed_name)? || is_managed_by_ancestor(&parent, managed_name)? {
+    if is_managed_source_path(&project, &parent, managed_name)?
+        || is_managed_by_ancestor(&parent, managed_name)?
+        || is_managed_by_addressed_project(addressed, &parent, managed_name)?
+    {
         return Err(Refusal::invalid(WHAT, format!("{} is a managed project path", destination.display())));
     }
     Ok((parent, name))
@@ -57,9 +60,11 @@ fn is_managed_source_path(project: &Path, parent: &Path, name: &str) -> Result<b
     if below(parent, project).is_some_and(|relative| is_managed_relative_path(relative, name)) {
         return Ok(true);
     }
+    is_managed_document_alias(project, parent, name)
+}
 
-    // Storage reads the numbered documents even when a project document directory is a symlink.
-    // Resolve those directories in the source project so their outside aliases remain reserved.
+/// Storage reads numbered documents through symlinked document directories.
+fn is_managed_document_alias(project: &Path, parent: &Path, name: &str) -> Result<bool> {
     for dir in folder::DOCUMENT_DIRS {
         if !is_numbered_document(dir, name) && !name.ends_with(folder::TEMP_SUFFIX) {
             continue;
@@ -69,6 +74,21 @@ fn is_managed_source_path(project: &Path, parent: &Path, name: &str) -> Result<b
             Ok(managed) if below(parent, &managed).is_some_and(|mut relative| relative.next().is_none()) => return Ok(true),
             Err(error) if error.kind() != ErrorKind::NotFound => return Err(folder::io_error(WHAT, &managed, error)),
             _ => {}
+        }
+    }
+    Ok(false)
+}
+
+fn is_managed_by_addressed_project(addressed: &Path, parent: &Path, name: &str) -> Result<bool> {
+    if addressed == parent || !(name.ends_with(folder::TEMP_SUFFIX) || folder::DOCUMENT_DIRS.iter().any(|dir| is_numbered_document(dir, name))) {
+        return Ok(false);
+    }
+    // Resolving a document-directory symlink can drop a project from the parent chain. Find
+    // those projects by spelling, then compare the effective parent to their actual document
+    // directories so a path that backs out of a directory is free to address another location.
+    for ancestor in addressed.ancestors() {
+        if has_project_manifest(ancestor)? && is_managed_document_alias(ancestor, parent, name)? {
+            return Ok(true);
         }
     }
     Ok(false)
