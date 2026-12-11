@@ -36,6 +36,40 @@ fn setup(history: &mut History, database: &mut Database) -> Result<(CellId, View
 }
 
 #[test]
+fn append_layouts_resolves_batch_local_masters_and_refuses_bad_indices_atomically() -> Result<()> {
+    let mut database = Database::new()?;
+    let library = database.create_library("import")?;
+    let mut history = History::new()?;
+    let parent = |master| LayoutDefinition {
+        name: "PARENT".into(),
+        shapes: vec![],
+        placements: vec![LayoutPlacement { name: "child".into(), master, transform: Transform::default(), array: None }],
+    };
+    let child = LayoutDefinition { name: "CHILD".into(), shapes: vec![(METAL1, rect(6, 8))], placements: vec![] };
+    let before = database.clone();
+    let invalid = transaction(&database, "bad batch", vec![Command::AppendLayouts { library, layouts: vec![parent(2), child.clone()] }])?;
+    assert!(matches!(history.commit(&mut database, invalid), Err(Refusal::Invalid { reason, .. }) if reason.contains("master index 2")));
+    assert_eq!(database, before);
+    assert!(history.audit_log()?.is_empty());
+
+    let command = Command::AppendLayouts { library, layouts: vec![parent(1), child] };
+    let good = transaction(&database, "forward layout batch", vec![command])?;
+    let preview = history.preview(&database, &good)?;
+    assert_eq!(database, before);
+    let changes = history.commit(&mut database, good)?;
+    assert_eq!(changes, preview.changes);
+    let [Created::Cell(parent), Created::View(view), Created::Cell(child), Created::View(_), Created::Instance(instance), Created::Shape(_)] =
+        changes.created[..]
+    else {
+        return Err(Refusal::invalid("test", "unexpected layout batch creations"));
+    };
+    assert_eq!(changes.cells, [parent, child]);
+    assert_eq!(database.view(view)?.instances[&instance].master, child);
+    assert_eq!(database.flatten(view)?.len(), 1);
+    Ok(())
+}
+
+#[test]
 fn a_transaction_applies_all_its_commands_or_none() -> Result<()> {
     let (mut history, mut database) = (History::new()?, Database::new()?);
     let (cell, view) = setup(&mut history, &mut database)?;

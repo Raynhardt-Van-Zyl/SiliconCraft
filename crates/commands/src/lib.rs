@@ -14,7 +14,7 @@
 
 use std::collections::BTreeSet;
 
-use siliconcraft_database::{CellId, Database, Geometry, InstanceId, LibraryId, NetId, Revision, ShapeId, ViewId, ViewKind};
+use siliconcraft_database::{ArraySpec, CellId, Database, Geometry, InstanceId, LibraryId, NetId, Revision, ShapeId, ViewId, ViewKind};
 use siliconcraft_geometry::Transform;
 use siliconcraft_pdk::LayerId;
 pub use siliconcraft_refusal::{Refusal, Result};
@@ -33,12 +33,31 @@ pub enum Command {
     CreateCell { library: LibraryId, name: String },
     AddView { cell: CellId, kind: ViewKind },
     AddShape { view: ViewId, layer: LayerId, geometry: Geometry },
+    AppendLayouts { library: LibraryId, layouts: Vec<LayoutDefinition> },
     RemoveShape { view: ViewId, shape: ShapeId },
     PlaceInstance { view: ViewId, master: CellId, name: String, transform: Transform },
     MoveInstance { view: ViewId, instance: InstanceId, transform: Transform },
     SetParameter { view: ViewId, instance: InstanceId, name: String, value: String },
     CreateNet { view: ViewId, name: String },
     AssignNet { view: ViewId, shape: ShapeId, net: Option<NetId> },
+}
+
+/// A new layout cell and its contents, ready to append to a library.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayoutDefinition {
+    pub name: String,
+    pub shapes: Vec<(LayerId, Geometry)>,
+    pub placements: Vec<LayoutPlacement>,
+}
+
+/// A placement within a batch of new layout cells.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayoutPlacement {
+    pub name: String,
+    /// Index of the master in `Command::AppendLayouts::layouts`.
+    pub master: usize,
+    pub transform: Transform,
+    pub array: Option<ArraySpec>,
 }
 
 /// Who made a change: shown in history and the audit log.
@@ -165,6 +184,7 @@ impl Command {
             Command::CreateCell { .. } => "library.create_cell",
             Command::AddView { .. } => "cell.add_view",
             Command::AddShape { .. } => "layout.create_shape",
+            Command::AppendLayouts { .. } => "layout.append",
             Command::RemoveShape { .. } => "layout.remove_shape",
             Command::PlaceInstance { .. } => "cell.place_instance",
             Command::MoveInstance { .. } => "cell.move_instance",
@@ -204,6 +224,7 @@ impl Command {
                 touched.created.push(Created::Shape(database.insert_shape(*view, *layer, geometry.clone())?));
                 touched.view(database, *view)?;
             }
+            Command::AppendLayouts { library, layouts } => append_layouts(database, *library, layouts, touched)?,
             Command::RemoveShape { view, shape } => {
                 database.remove_shape(*view, *shape)?;
                 touched.view(database, *view)?;
@@ -231,6 +252,43 @@ impl Command {
         }
         Ok(())
     }
+}
+
+fn append_layouts(database: &mut Database, library: LibraryId, layouts: &[LayoutDefinition], touched: &mut Touched) -> Result<()> {
+    const WHAT: &str = "commands::append_layouts";
+    if layouts.is_empty() {
+        return Err(Refusal::invalid(WHAT, "a layout batch must contain at least one cell"));
+    }
+
+    // Create the definitions first so a placement can reference any master in the batch.
+    let mut allocated = Vec::with_capacity(layouts.len());
+    for layout in layouts {
+        let cell = database.create_cell(library, &layout.name)?;
+        let view = database.add_view(cell, ViewKind::Layout)?;
+        touched.cells.insert(cell);
+        touched.views.insert(view);
+        touched.created.extend([Created::Cell(cell), Created::View(view)]);
+        allocated.push((cell, view));
+    }
+    for (layout, &(_, view)) in layouts.iter().zip(&allocated) {
+        for (layer, geometry) in &layout.shapes {
+            touched.created.push(Created::Shape(database.insert_shape(view, *layer, geometry.clone())?));
+        }
+        for placement in &layout.placements {
+            let &(master, _) = allocated.get(placement.master).ok_or_else(|| {
+                Refusal::invalid(
+                    WHAT,
+                    format!("placement {:?} in {:?} has an unknown layout master index {}", placement.name, layout.name, placement.master),
+                )
+            })?;
+            let instance = match placement.array {
+                Some(array) => database.place_array_instance(view, master, &placement.name, placement.transform, array)?,
+                None => database.place_instance(view, master, &placement.name, placement.transform)?,
+            };
+            touched.created.push(Created::Instance(instance));
+        }
+    }
+    Ok(())
 }
 
 impl History {

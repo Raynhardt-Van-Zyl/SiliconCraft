@@ -70,10 +70,8 @@ fn project_with_flat_layouts(sandbox: &Sandbox) -> Database {
     database
 }
 
-#[test]
-fn exports_an_editable_hierarchy_from_the_project_folder() {
-    let sandbox = Sandbox::new();
-    let mut database = project_with_flat_layouts(&sandbox);
+fn project_with_exported_hierarchy(sandbox: &Sandbox) -> (Database, Vec<u8>) {
+    let mut database = project_with_flat_layouts(sandbox);
     let library = database.libraries().find(|library| library.name == "digital").unwrap().id;
     let top = database.find_cell(library, "AMP").unwrap();
     let top_view = database.find_view(top, ViewKind::Layout).unwrap().unwrap();
@@ -94,12 +92,136 @@ fn exports_an_editable_hierarchy_from_the_project_folder() {
         .unwrap();
     stdout(&exported);
     let bytes = fs::read(sandbox.0.join("array.gds")).unwrap();
+    (database, bytes)
+}
+
+#[test]
+fn exports_an_editable_hierarchy_from_the_project_folder() {
+    let sandbox = Sandbox::new();
+    let (database, bytes) = project_with_exported_hierarchy(&sandbox);
     let records = gds_records(&bytes);
     let names: Vec<_> = records.iter().filter(|&&(code, _)| code == 0x0606).map(|&(_, name)| name).collect();
     assert_eq!(names, [b"LEAF", b"AMP\0"]);
     assert!(records.contains(&(0x0b00, &[][..])));
     assert!(records.contains(&(0x1302, &[0, 3, 0, 2][..])));
-    assert_eq!(siliconcraft_storage::load(&dir).unwrap().1, database);
+    assert_eq!(siliconcraft_storage::load(&sandbox.0.join("amplifier")).unwrap().1, database);
+}
+
+fn import_destination(sandbox: &Sandbox) -> PathBuf {
+    stdout(&sandbox.cli().args(["new", "received"]).output().unwrap());
+    stdout(&sandbox.cli().args(["add-library", "received", "incoming"]).output().unwrap());
+    sandbox.0.join("received")
+}
+
+#[test]
+fn imports_hierarchy_into_a_named_library_and_reports_saved_ids_and_names() {
+    let sandbox = Sandbox::new();
+    let (source, bytes) = project_with_exported_hierarchy(&sandbox);
+    let destination = import_destination(&sandbox);
+    stdout(&sandbox.cli().args(["add-library", "received", "--", "--text"]).output().unwrap());
+    let layers = ["--layer-map", "91=5/0", "--layer-map", "92=6/0"];
+    let imported = sandbox.cli().args(["import-gds", "received", "array.gds", "--library", "incoming", "--json"]).args(layers).output().unwrap();
+    let (_, reopened) = siliconcraft_storage::load(&destination).unwrap();
+    let incoming = reopened.libraries().find(|library| library.name == "incoming").unwrap().id;
+    let leaf = reopened.find_cell(incoming, "LEAF").unwrap();
+    let top = reopened.find_cell(incoming, "AMP").unwrap();
+    assert_eq!(
+        summary(&imported),
+        json!({
+            "library": "incoming",
+            "cells": [{"id": leaf.0, "name": "LEAF"}, {"id": top.0, "name": "AMP"}],
+            "file": "array.gds",
+            "revision": reopened.revision().unwrap().0,
+        })
+    );
+    let view = reopened.find_view(top, ViewKind::Layout).unwrap().unwrap();
+    let placement = reopened.view(view).unwrap().instances.values().next().unwrap();
+    assert_eq!(placement.master, leaf);
+    assert_eq!(placement.array.unwrap().row_pitch, Point { x: -8, y: 0 });
+    assert_eq!(placement.transform.rotation, Rotation::R90);
+    assert!(placement.transform.mirror_x);
+    let flat = reopened.flatten(view).unwrap();
+    assert_eq!(flat.len(), 7);
+    assert_eq!(flat.iter().filter(|placed| placed.shape.layer == LayerId(91)).count(), 6);
+    assert_eq!(flat.iter().filter(|placed| placed.shape.layer == LayerId(92)).count(), 1);
+
+    let imported = sandbox.cli().args(["import-gds", "received", "array.gds", "--library=--text"]).args(layers).output().unwrap();
+    let (_, reopened) = siliconcraft_storage::load(&destination).unwrap();
+    let text = reopened.libraries().find(|library| library.name == "--text").unwrap().id;
+    let text_leaf = reopened.find_cell(text, "LEAF").unwrap();
+    let text_top = reopened.find_cell(text, "AMP").unwrap();
+    assert_eq!(
+        stdout(&imported),
+        format!(
+            "Imported \"LEAF\" (ID {}), \"AMP\" (ID {}) into library \"--text\" at revision {} from array.gds\n",
+            text_leaf.0,
+            text_top.0,
+            reopened.revision().unwrap().0
+        )
+    );
+    assert_eq!(reopened.find_cell(incoming, "AMP").unwrap(), top);
+    let duplicate = sandbox.cli().args(["import-gds", "received", "array.gds", "--library", "incoming"]).args(layers).output().unwrap();
+    assert!(stderr(&duplicate).contains("already exists"));
+    assert_eq!(siliconcraft_storage::load(&destination).unwrap().1, reopened);
+    assert_eq!(siliconcraft_storage::load(&sandbox.0.join("amplifier")).unwrap().1, source);
+    assert_eq!(fs::read(sandbox.0.join("array.gds")).unwrap(), bytes);
+}
+
+#[test]
+fn failed_imports_leave_the_project_folder_intact() {
+    let sandbox = Sandbox::new();
+    let (_, mut stream) = project_with_exported_hierarchy(&sandbox);
+    let destination = import_destination(&sandbox);
+    let original = siliconcraft_storage::load(&destination).unwrap();
+    let design_json = destination.join("design.json");
+    let contents = fs::read(&design_json).unwrap();
+    stream.push(0);
+    fs::write(sandbox.0.join("malformed.gds"), stream).unwrap();
+
+    let examples: &[(&[&str], &str)] = &[
+        (&["array.gds"], "--library is required"),
+        (&["array.gds", "--library", "missing"], "no library named"),
+        (&["missing.gds", "--library", "incoming"], "missing.gds"),
+        (&["array.gds", "--library", "incoming", "--layer-map", "91=5"], "<native-id>=<layer>/<datatype>"),
+        (&["array.gds", "--library", "incoming", "--layer-map", "91=5/0", "--layer-map", "92=5/0"], "GDSII pair 5/0 is mapped more than once"),
+        (&["array.gds", "--library", "incoming", "--layer-map", "91=5/0", "--layer-map", "91=6/0"], "native layer 91 is mapped more than once"),
+        (&["array.gds", "--library", "incoming", "--layer-map", "91=5/0"], "unmapped GDSII pair"),
+        (&["malformed.gds", "--library", "incoming", "--layer-map", "91=5/0", "--layer-map", "92=6/0"], "trailing data after ENDLIB"),
+    ];
+    for (args, reason) in examples {
+        let output = sandbox.cli().args(["import-gds", "received", "--json"]).args(*args).output().unwrap();
+        assert!(stderr(&output).contains(reason), "{}", stderr(&output));
+        assert_eq!(siliconcraft_storage::load(&destination).unwrap(), original);
+        assert_eq!(fs::read(&design_json).unwrap(), contents);
+        assert!(!destination.join("layouts").exists());
+    }
+}
+
+// These fixture names contain bytes that APFS does not accept.
+#[cfg(target_os = "linux")]
+#[test]
+fn imports_gds_using_native_project_and_input_paths() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let sandbox = Sandbox::new();
+    project_with_exported_hierarchy(&sandbox);
+    let project = import_destination(&sandbox);
+    let native_project = OsStr::from_bytes(b"native-\xff");
+    let native_file = OsStr::from_bytes(b"-array-\xff.gds");
+    fs::rename(project, sandbox.0.join(native_project)).unwrap();
+    fs::rename(sandbox.0.join("array.gds"), sandbox.0.join(native_file)).unwrap();
+
+    let imported = sandbox
+        .cli()
+        .arg("import-gds")
+        .arg(native_project)
+        .args(["--library", "incoming", "--layer-map", "91=5/0", "--layer-map", "92=6/0", "--json", "--"])
+        .arg(native_file)
+        .output()
+        .unwrap();
+    assert_eq!(summary(&imported)["file"], Value::Null);
+    assert_eq!(summary(&imported)["cells"].as_array().unwrap().len(), 2);
 }
 
 fn gds_records(mut bytes: &[u8]) -> Vec<(u16, &[u8])> {
@@ -469,6 +591,7 @@ fn shows_help_and_refuses_invalid_usage() {
     assert!(stdout(&help).contains("siliconcraft-cli new <dir>"));
     assert!(stdout(&help).contains("siliconcraft-cli info <dir>"));
     assert!(stdout(&help).contains("siliconcraft-cli add-library <dir> <name>"));
+    assert!(stdout(&help).contains("siliconcraft-cli import-gds <dir> <file> --library <name>"));
     assert!(stdout(&help).contains("siliconcraft-cli export-gds <dir> <cell> <file> --library <name>"));
 
     let missing_path = sandbox.cli().args(["info", "--json"]).output().unwrap();
@@ -477,6 +600,8 @@ fn shows_help_and_refuses_invalid_usage() {
     assert!(stderr(&missing_flag_value).contains("--name requires a value"));
     let missing_library_name = sandbox.cli().args(["add-library", "test", "--json"]).output().unwrap();
     assert!(stderr(&missing_library_name).contains("a library name is required"));
+    let missing_input = sandbox.cli().args(["import-gds", "test", "--library", "incoming"]).output().unwrap();
+    assert!(stderr(&missing_input).contains("an input file is required"));
     let unknown = sandbox.cli().args(["info", "test", "--bogus"]).output().unwrap();
     assert!(stderr(&unknown).contains("unexpected option"));
     assert!(!sandbox.0.join("test").exists());

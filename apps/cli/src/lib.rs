@@ -9,7 +9,8 @@ use siliconcraft_engine::{Command, GdsLayer, LayerId, Origin, ProjectSummary, Se
 pub use siliconcraft_refusal::{Refusal, Result};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Write};
+use std::fs::File;
+use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
 
 const HELP: &str = "\
@@ -17,12 +18,15 @@ Usage
   siliconcraft-cli new <dir> [--name <name>] [--pdk <dir>] [--json]
   siliconcraft-cli info <dir> [--json]
   siliconcraft-cli add-library <dir> <name> [--json]
+  siliconcraft-cli import-gds <dir> <file> --library <name>
+      [--layer-map <native-id>=<layer>/<datatype>]... [--json]
   siliconcraft-cli export-gds <dir> <cell> <file> --library <name>
       [--gds-library <name>] [--layer-map <native-id>=<layer>/<datatype>]... [--json]
   siliconcraft-cli --help
 
 The directory name is used as the project name unless --name is supplied.
 Loading an installed PDK is planned.
+GDSII import requires an existing destination library and a mapping for every GDSII pair in use.
 GDSII export requires a new output file and a mapping for every native layer in use.
 The GDSII library name defaults to the selected native library name.
 Use --library=<name> for a native library name that starts with --.
@@ -50,6 +54,9 @@ pub enum CliCommand {
     ImportGds {
         dir: PathBuf,
         file: PathBuf,
+        library: String,
+        layer_map: BTreeMap<GdsLayer, LayerId>,
+        json: bool,
     },
     ExportGds {
         dir: PathBuf,
@@ -80,6 +87,7 @@ enum Subcommand {
     New,
     Info,
     AddLibrary,
+    ImportGds,
     ExportGds,
 }
 
@@ -98,14 +106,16 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
         Some("new") => Subcommand::New,
         Some("info") => Subcommand::Info,
         Some("add-library") => Subcommand::AddLibrary,
+        Some("import-gds") => Subcommand::ImportGds,
         Some("export-gds") => Subcommand::ExportGds,
         Some("help" | "--help" | "-h") => return Ok(CliCommand::Help),
-        Some("import-gds" | "drc" | "lvs" | "simulate" | "tools") => {
+        Some("drc" | "lvs" | "simulate" | "tools") => {
             return Err(Refusal::unsupported(WHAT, format!("{command:?} is planned")));
         }
         _ => return Err(Refusal::invalid(WHAT, format!("unknown command {command:?}. Use --help for usage."))),
     };
 
+    let is_gds = matches!(subcommand, Subcommand::ImportGds | Subcommand::ExportGds);
     let mut dir = None;
     let mut name = None;
     let mut pdk = None;
@@ -124,16 +134,16 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
             Some("--json") => json = true,
             Some("--name") if subcommand == Subcommand::New && name.is_none() => name = Some(text_option(&mut args, "--name")?.to_owned()),
             Some("--pdk") if subcommand == Subcommand::New && pdk.is_none() => pdk = Some(PathBuf::from(option_value(&mut args, "--pdk")?)),
-            Some("--library") if subcommand == Subcommand::ExportGds && library.is_none() => {
+            Some("--library") if is_gds && library.is_none() => {
                 library = Some(text_option(&mut args, "--library")?.to_owned());
             }
-            Some(value) if subcommand == Subcommand::ExportGds && library.is_none() && value.starts_with("--library=") => {
+            Some(value) if is_gds && library.is_none() && value.starts_with("--library=") => {
                 library = Some(value["--library=".len()..].to_owned());
             }
             Some("--gds-library") if subcommand == Subcommand::ExportGds && gds_library.is_none() => {
                 gds_library = Some(text_option(&mut args, "--gds-library")?.to_owned());
             }
-            Some("--layer-map") if subcommand == Subcommand::ExportGds => {
+            Some("--layer-map") if is_gds => {
                 let (native, target) = parse_layer_map(text_option(&mut args, "--layer-map")?)?;
                 if layer_map.insert(native, target).is_some() {
                     return Err(Refusal::invalid(WHAT, format!("native layer {} is mapped more than once", native.0)));
@@ -149,7 +159,7 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
             _ if subcommand == Subcommand::ExportGds && name.is_none() => {
                 name = Some(arg.to_str().ok_or_else(|| Refusal::invalid(WHAT, "the cell name must be valid UTF-8"))?.to_owned());
             }
-            _ if subcommand == Subcommand::ExportGds && file.is_none() => file = Some(PathBuf::from(arg)),
+            _ if is_gds && file.is_none() => file = Some(PathBuf::from(arg)),
             _ => return Err(Refusal::invalid(WHAT, format!("unexpected argument {arg:?}. Use --help for usage."))),
         }
     }
@@ -161,6 +171,17 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
         Subcommand::AddLibrary => {
             let name = name.ok_or_else(|| Refusal::invalid(WHAT, "a library name is required. Use --help for usage."))?;
             Ok(CliCommand::AddLibrary { dir, name, json })
+        }
+        Subcommand::ImportGds => {
+            let file = file.ok_or_else(|| Refusal::invalid(WHAT, "an input file is required. Use --help for usage."))?;
+            let library = library.ok_or_else(|| Refusal::invalid(WHAT, "--library is required to select the destination library"))?;
+            let mut input_layers = BTreeMap::new();
+            for (native, gds) in layer_map {
+                if input_layers.insert(gds, native).is_some() {
+                    return Err(Refusal::invalid(WHAT, format!("GDSII pair {}/{} is mapped more than once", gds.layer, gds.datatype)));
+                }
+            }
+            Ok(CliCommand::ImportGds { dir, file, library, layer_map: input_layers, json })
         }
         Subcommand::ExportGds => {
             let cell = name.ok_or_else(|| Refusal::invalid(WHAT, "a cell name is required. Use --help for usage."))?;
@@ -245,6 +266,23 @@ pub fn execute(command: &CliCommand) -> Result<()> {
             })?;
             let revision = session.save()?;
             if *json { summary_json(&session.summary()?) } else { format!("Added library {name:?} at revision {}", revision.0) }
+        }
+        CliCommand::ImportGds { dir, file, library, layer_map, json } => {
+            let mut session = Session::open(dir)?;
+            let base = session.database()?.revision()?;
+            let source = File::open(file).map_err(|error| Refusal::io("cli::import_gds", format!("{}: {error}", file.display())))?;
+            let origin = Origin::Script { name: "siliconcraft-cli".to_owned() };
+            let changes = session.import_gds(library, BufReader::new(source), layer_map, base, origin)?;
+            let database = session.database()?;
+            let cells = changes.cells.iter().map(|&id| database.cell(id).map(|cell| (cell.id.0, cell.name.clone()))).collect::<Result<Vec<_>>>()?;
+            let revision = session.save()?;
+            if *json {
+                let cells: Vec<_> = cells.iter().map(|(id, name)| serde_json::json!({ "id": id, "name": name })).collect();
+                serde_json::json!({ "library": library, "cells": cells, "file": file.to_str(), "revision": revision.0 }).to_string()
+            } else {
+                let cells = cells.iter().map(|(id, name)| format!("{name:?} (ID {id})")).collect::<Vec<_>>().join(", ");
+                format!("Imported {cells} into library {library:?} at revision {} from {}", revision.0, file.display())
+            }
         }
         CliCommand::ExportGds { dir, cell, file, library, gds_library, layer_map, json } => {
             let session = Session::open(dir)?;
