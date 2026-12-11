@@ -33,14 +33,16 @@ amplifier/
   cyclic hierarchy) make the load fail with the file named. Nothing is repaired silently.
 - **Crash safety:** a save stages every changed file and its previous bytes, publishes a journal
   by renaming the staging folder into `.siliconcraft-save`, then writes the files. The next save
-  or load finishes an interrupted save. After the new files are durable, recovery renames the
-  journal to `.siliconcraft-save-retired` before removing it. If another program changed one of
-  the files meanwhile, recovery stops and keeps the journal. This follows PCBCraft's
+  or load finishes an interrupted save. After the new files are durable, recovery moves the journal
+  into a fresh `.siliconcraft-save-retired-*` directory and makes the rename durable before removing
+  it. An interruption can leave an abandoned staging or retirement directory. If another program
+  changed one of the files meanwhile, recovery stops and keeps the journal. This follows PCBCraft's
   `pcbcraft-storage` design (ATTRIBUTION.md).
 - **Concurrent sessions:** storage uses an advisory lock on `project.toml` to serialise project
-  loads, journal recovery and saves. A session compares its saved baseline to the current design
-  under the same lock as publication and reports a conflict if they differ. A retry after an
-  interrupted save succeeds when the requested design is already on disk.
+  loads, journal recovery and saves. The engine reads the manifest, design and technology lock
+  together. A session compares the opened manifest and its saved design to the current files under
+  the same lock as publication and reports a conflict if they differ. With a matching manifest, a
+  retry after an interrupted save succeeds when the requested design is already on disk.
 - **Other files are left alone.** Only `design.json` and the numbered files in the four design
   folders belong to SiliconCraft; a README, notes or scripts in the folder survive every save.
 

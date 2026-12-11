@@ -8,7 +8,7 @@ use siliconcraft_geometry::{Point, Rect, Rotation, Transform};
 use siliconcraft_pdk::LayerId;
 
 use super::*;
-use crate::folder::{JOURNAL_DIR, RETIRED_JOURNAL_DIR};
+use crate::folder::{JOURNAL_DIR, RETIRED_PREFIX};
 
 /// A fresh, empty scratch folder, removed when dropped.
 struct Scratch(PathBuf);
@@ -119,7 +119,7 @@ fn a_saved_design_reopens_identical() -> Result<()> {
 fn competing_checked_saves_preserve_the_winning_design() -> Result<()> {
     let dir = Scratch::new();
     create(dir.path(), &manifest())?;
-    let (_, base) = load(dir.path())?;
+    let (manifest, base) = load(dir.path())?;
     let mut first = base.clone();
     first.create_library("first")?;
     let mut second = base.clone();
@@ -128,11 +128,11 @@ fn competing_checked_saves_preserve_the_winning_design() -> Result<()> {
     let (first_save, second_save) = thread::scope(|scope| {
         let first_save = scope.spawn(|| {
             both_ready.wait();
-            save_checked(dir.path(), &base, &first)
+            save_checked(dir.path(), &manifest, &base, &first)
         });
         let second_save = scope.spawn(|| {
             both_ready.wait();
-            save_checked(dir.path(), &base, &second)
+            save_checked(dir.path(), &manifest, &base, &second)
         });
         (first_save.join(), second_save.join())
     });
@@ -148,32 +148,60 @@ fn competing_checked_saves_preserve_the_winning_design() -> Result<()> {
     };
     assert_eq!(load(dir.path())?.1, winner);
     assert_eq!(winner.revision()?, loser.revision()?);
-    assert!(matches!(save_checked(dir.path(), &loser, &base), Err(Refusal::Conflict { .. })), "equal revisions can hold different designs");
+    assert!(
+        matches!(save_checked(dir.path(), &manifest, &loser, &base), Err(Refusal::Conflict { .. })),
+        "equal revisions can hold different designs"
+    );
     assert_eq!(load(dir.path())?.1, winner);
     Ok(())
 }
 
 #[test]
 fn a_checked_save_can_retry_an_interrupted_commit() -> Result<()> {
-    for step in ["journal", "retired"] {
+    for step in ["journal", "retirement-renamed", "retirement-synced"] {
         let dir = Scratch::new();
         create(dir.path(), &manifest())?;
-        let (_, base) = load(dir.path())?;
+        let (manifest, base) = load(dir.path())?;
         let mut next = base.clone();
         next.create_library("extra")?;
         let mut crash = |at: &str| if at == step { Err(Refusal::io("test", "simulated crash")) } else { Ok(()) };
-        assert!(save_with(dir.path(), Some(&base), &next, &mut crash).is_err());
-        if step == "retired" {
-            // Simulate an interruption halfway through deleting the retired journal.
-            let index = dir.path().join(RETIRED_JOURNAL_DIR).join("journal.json");
+        assert!(save_with(dir.path(), Some((&manifest, &base)), &next, &mut crash).is_err());
+        let entries = fs::read_dir(dir.path()).map_err(|e| folder::io_error("test", dir.path(), e))?;
+        let retired = entries.flatten().find(|entry| entry.file_name().to_string_lossy().starts_with(RETIRED_PREFIX));
+        if step == "retirement-synced" {
+            let entry = retired.as_ref().ok_or_else(|| Refusal::invalid("test", "missing retired journal"))?;
+            let index = entry.path().join(JOURNAL_DIR).join("journal.json");
+            // Simulate an interruption halfway through deleting the durable retired journal.
             fs::remove_file(&index).map_err(|e| folder::io_error("test", &index, e))?;
-            assert_eq!(load(dir.path())?.1, next);
         }
-        assert_eq!(save_checked(dir.path(), &base, &next)?, next.revision()?);
+        assert_eq!(save_checked(dir.path(), &manifest, &base, &next)?, next.revision()?);
         assert_eq!(load(dir.path())?.1, next);
         assert!(!dir.path().join(JOURNAL_DIR).exists());
-        assert!(!dir.path().join(RETIRED_JOURNAL_DIR).exists());
+        if step == "retirement-renamed" {
+            let entry = retired.ok_or_else(|| Refusal::invalid("test", "missing retired journal"))?;
+            assert!(entry.path().join(JOURNAL_DIR).join("journal.json").is_file());
+        }
     }
+    Ok(())
+}
+
+#[test]
+fn saving_keeps_user_files_at_preexisting_retirement_paths() -> Result<()> {
+    let dir = Scratch::new();
+    let manifest = manifest();
+    create(dir.path(), &manifest)?;
+    let (_, base) = load(dir.path())?;
+    let user_folder = dir.path().join(".siliconcraft-save-retired");
+    fs::create_dir(&user_folder).map_err(|e| folder::io_error("test", &user_folder, e))?;
+    let notes = user_folder.join("notes.txt");
+    write(&notes, "keep this folder")?;
+
+    save_checked(dir.path(), &manifest, &base, &base)?;
+    let mut next = base.clone();
+    next.create_library("extra")?;
+    save_checked(dir.path(), &manifest, &base, &next)?;
+    assert_eq!(load(dir.path())?.1, next);
+    assert_eq!(fs::read(&notes).map_err(|e| folder::io_error("test", &notes, e))?, b"keep this folder");
     Ok(())
 }
 

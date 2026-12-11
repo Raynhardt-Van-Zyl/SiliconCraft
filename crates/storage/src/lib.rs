@@ -21,7 +21,7 @@
 //!
 //! A save writes only files that changed, removes design files that no longer exist, and leaves every
 //! other file in the folder alone. The names `.siliconcraft-create`, `.siliconcraft-save`,
-//! `.siliconcraft-save-retired`, `.siliconcraft-stage-*` and `*.siliconcraft-tmp` are reserved
+//! `.siliconcraft-save-retired-*`, `.siliconcraft-stage-*` and `*.siliconcraft-tmp` are reserved
 //! for project creation and saving.
 #![allow(unused_variables)] // Stub parameters. Remove once this crate's functions are implemented.
 
@@ -159,6 +159,17 @@ pub fn create(dir: &Path, manifest: &ProjectManifest) -> Result<()> {
 /// Load a project, first completing any save that was interrupted. Refuses a newer schema, an older
 /// one (until migrations exist) and any design that is inconsistent.
 pub fn load(dir: &Path) -> Result<(ProjectManifest, Database)> {
+    let (manifest, database, _) = load_project(dir, false)?;
+    Ok((manifest, database))
+}
+
+/// Load the manifest, design and optional technology lock as one snapshot. A present lock must be
+/// readable and valid.
+pub fn load_with_technology(dir: &Path) -> Result<(ProjectManifest, Database, Option<PdkLock>)> {
+    load_project(dir, true)
+}
+
+fn load_project(dir: &Path, include_technology: bool) -> Result<(ProjectManifest, Database, Option<PdkLock>)> {
     const WHAT: &str = "storage::load";
     let (lock, manifest) = lock_project(WHAT, dir, ProjectLock::Shared)?;
     let (_lock, manifest) = if folder::has_journal(dir)? {
@@ -170,7 +181,8 @@ pub fn load(dir: &Path) -> Result<(ProjectManifest, Database)> {
         (lock, manifest)
     };
     let database = documents::from_documents(&folder::read_documents(dir)?)?;
-    Ok((manifest, database))
+    let technology = if include_technology { read_optional_lock(dir)? } else { None };
+    Ok((manifest, database, technology))
 }
 
 /// Save the design, crash-safely, with byte-identical output for identical designs (DB-009). Returns
@@ -179,18 +191,23 @@ pub fn save(dir: &Path, database: &Database) -> Result<Revision> {
     save_with(dir, None, database, &mut |_| Ok(()))
 }
 
-/// Save only if the current on-disk design matches `base`. A retry succeeds if the requested
-/// design is already on disk. The comparison includes all design data, including its revision.
-pub fn save_checked(dir: &Path, base: &Database, database: &Database) -> Result<Revision> {
-    save_with(dir, Some(base), database, &mut |_| Ok(()))
+/// Save only if the current manifest and design match the ones opened. When the manifest still
+/// matches, a retry succeeds if the requested design is already on disk.
+pub fn save_checked(dir: &Path, manifest: &ProjectManifest, base: &Database, database: &Database) -> Result<Revision> {
+    save_with(dir, Some((manifest, base)), database, &mut |_| Ok(()))
 }
 
-fn save_with(dir: &Path, base: Option<&Database>, database: &Database, checkpoint: folder::Checkpoint<'_>) -> Result<Revision> {
+fn save_with(dir: &Path, base: Option<(&ProjectManifest, &Database)>, database: &Database, checkpoint: folder::Checkpoint<'_>) -> Result<Revision> {
     let what = if base.is_some() { "storage::save_checked" } else { "storage::save" };
-    let (_lock, _) = lock_project(what, dir, ProjectLock::Exclusive)?;
+    let (_lock, manifest) = lock_project(what, dir, ProjectLock::Exclusive)?;
+    if let Some((expected, _)) = base
+        && manifest != *expected
+    {
+        return Err(Refusal::conflict(what, format!("the project manifest in {} changed since opening", dir.display())));
+    }
     folder::recover(dir, &mut |_| Ok(()))?;
     let baseline = folder::read_documents(dir)?;
-    if let Some(base) = base {
+    if let Some((_, base)) = base {
         let current = documents::from_documents(&baseline)?;
         if current == *database {
             return database.revision();

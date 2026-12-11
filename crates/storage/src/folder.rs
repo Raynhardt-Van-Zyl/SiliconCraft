@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde::{Deserialize, Serialize};
 use siliconcraft_refusal::{Refusal, Result};
@@ -22,7 +23,7 @@ pub(crate) type Documents = BTreeMap<String, Vec<u8>>;
 
 /// A save's journal, present only while a save is being published.
 pub(crate) const JOURNAL_DIR: &str = ".siliconcraft-save";
-pub(crate) const RETIRED_JOURNAL_DIR: &str = ".siliconcraft-save-retired";
+pub(crate) const RETIRED_PREFIX: &str = ".siliconcraft-save-retired-";
 const STAGE_PREFIX: &str = ".siliconcraft-stage-";
 const WHAT: &str = "storage::save";
 const RECOVER: &str = "storage::recover";
@@ -143,6 +144,20 @@ fn relative_path(root: &Path, relative: &str) -> PathBuf {
     relative.split('/').fold(root.to_path_buf(), |path, piece| path.join(piece))
 }
 
+/// Reserve a fresh directory without moving or deleting any existing project entries.
+fn reserve_dir(what: &'static str, root: &Path, prefix: &str) -> Result<PathBuf> {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    loop {
+        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = root.join(format!("{prefix}{}-{sequence}", std::process::id()));
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(io_error(what, &path, error)),
+        }
+    }
+}
+
 /// Publish `documents` as the folder's complete set of documents: changed ones are written, missing
 /// ones removed, files that are not documents left alone.
 pub(crate) fn save(root: &Path, baseline: &Documents, documents: &Documents, checkpoint: Checkpoint<'_>) -> Result<()> {
@@ -152,11 +167,7 @@ pub(crate) fn save(root: &Path, baseline: &Documents, documents: &Documents, che
     if baseline == documents {
         return Ok(());
     }
-    let stage = root.join(format!("{STAGE_PREFIX}{}", std::process::id()));
-    if stage.exists() {
-        fs::remove_dir_all(&stage).map_err(|e| io_error(WHAT, &stage, e))?;
-    }
-    fs::create_dir(&stage).map_err(|e| io_error(WHAT, &stage, e))?;
+    let stage = reserve_dir(WHAT, root, STAGE_PREFIX)?;
     let mut changes = Vec::new();
     let paths: BTreeSet<&String> = baseline.keys().chain(documents.keys()).collect();
     for path in paths {
@@ -192,10 +203,7 @@ pub(crate) fn save(root: &Path, baseline: &Documents, documents: &Documents, che
 pub(crate) fn recover(root: &Path, checkpoint: Checkpoint<'_>) -> Result<()> {
     const WHAT: &str = RECOVER;
     let journal_dir = root.join(JOURNAL_DIR);
-    let retired = root.join(RETIRED_JOURNAL_DIR);
     if !has_journal(root)? {
-        // Cleanup is optional once the active journal has been retired.
-        let _ = fs::remove_dir_all(&retired);
         return Ok(());
     }
     let journal_path = journal_dir.join("journal.json");
@@ -244,16 +252,17 @@ pub(crate) fn recover(root: &Path, checkpoint: Checkpoint<'_>) -> Result<()> {
         }
         checkpoint("published")?;
     }
-    match fs::remove_dir_all(&retired) {
-        Ok(()) => {}
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Err(io_error(WHAT, &retired, e)),
-    }
     // Persist any newly created document directories before the old journal can disappear.
     sync_dir(root)?;
-    fs::rename(&journal_dir, &retired).map_err(|e| io_error(WHAT, &retired, e))?;
+    let retired = reserve_dir(WHAT, root, RETIRED_PREFIX)?;
+    let retired_journal = retired.join(JOURNAL_DIR);
+    fs::rename(&journal_dir, &retired_journal).map_err(|e| io_error(WHAT, &retired_journal, e))?;
+    checkpoint("retirement-renamed")?;
+    // A later operation leaves this directory alone, so a crash before the rename is durable
+    // cannot leave a replayable journal with its payloads removed.
+    sync_dir(&retired)?;
     sync_dir(root)?;
-    checkpoint("retired")?;
+    checkpoint("retirement-synced")?;
     let _ = fs::remove_dir_all(&retired);
     checkpoint("completed")
 }

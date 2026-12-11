@@ -121,6 +121,26 @@ fn a_stale_session_cannot_overwrite_saved_edits() -> std::result::Result<(), Box
 }
 
 #[test]
+fn a_stale_session_cannot_save_to_a_replacement_project() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let scratch = Scratch::new()?;
+    let original_dir = scratch.0.join("amplifier");
+    let moved_dir = scratch.0.join("moved");
+    let mut original = Session::create(&original_dir, "Amplifier", None)?;
+    fs::rename(&original_dir, &moved_dir)?;
+    let replacement = Session::create(&original_dir, "Oscillator", None)?;
+    assert_eq!(original.database()?, replacement.database()?);
+
+    assert!(matches!(original.save(), Err(Refusal::Conflict { .. })), "check the manifest even when the requested design is already on disk");
+    original.execute(transaction(Revision(0), vec![create_library("analog")]))?;
+    let events = original.subscribe()?;
+    assert!(matches!(original.save(), Err(Refusal::Conflict { .. })));
+    assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
+    assert_eq!(Session::open(&original_dir)?.summary()?, replacement.summary()?);
+    assert_eq!(Session::open(&moved_dir)?.summary()?.revision, Revision(0));
+    Ok(())
+}
+
+#[test]
 fn technology_locks_are_visible_and_loading_a_pdk_is_refused() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let scratch = Scratch::new()?;
     let dir = scratch.0.join("amplifier");
@@ -136,5 +156,6 @@ fn technology_locks_are_visible_and_loading_a_pdk_is_refused() -> std::result::R
 
     fs::write(dir.join(storage::TECHNOLOGY_LOCK), "invalid TOML")?;
     assert!(matches!(Session::open(&dir), Err(Refusal::Invalid { .. })));
+    assert_eq!(storage::load(&dir)?.1.revision()?, Revision(0));
     Ok(())
 }

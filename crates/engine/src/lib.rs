@@ -76,8 +76,7 @@ impl Session {
     }
 
     fn open_project(dir: PathBuf) -> Result<Session> {
-        let (manifest, database) = storage::load(&dir)?;
-        let technology_lock = storage::read_optional_lock(&dir)?;
+        let (manifest, database, technology_lock) = storage::load_with_technology(&dir)?;
         Ok(Self { dir, manifest, technology_lock, saved_database: database.clone(), database, history: History::default(), subscribers: Vec::new() })
     }
 
@@ -142,9 +141,9 @@ impl Session {
         })
     }
 
-    /// Save the current design. Refuses to overwrite changes saved by another session.
+    /// Save the current design. Refuses if the saved project differs from the one opened.
     pub fn save(&mut self) -> Result<Revision> {
-        let revision = storage::save_checked(&self.dir, &self.saved_database, &self.database)?;
+        let revision = storage::save_checked(&self.dir, &self.manifest, &self.saved_database, &self.database)?;
         self.saved_database.clone_from(&self.database);
         self.publish(Event::Saved { revision });
         Ok(revision)
