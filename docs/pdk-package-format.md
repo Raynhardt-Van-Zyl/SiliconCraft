@@ -32,6 +32,7 @@ conducting = true
 Each `[[layers]]` entry has a unique native ID, exact name and GDS layer and datatype pair. Purpose
 is one of `drawing`, `pin`, `label`, `blockage`, `fill` or `marker`. Layer lookups use the exact name
 or GDS pair. The list retains the authored order.
+The current GDSII codec supports layer and datatype numbers from 0 through 63.
 
 ## Package identity
 
@@ -43,3 +44,5 @@ file bytes. The stream begins with `SiliconCraft PDK package v1` followed by a z
 `siliconcraft_pdk::verify` compares a lock to an installed directory. Package files and directory
 entries must use UTF-8 names, and files inside a package must be regular files. Moving an unchanged
 package preserves its digest.
+The loader checks the file list and metadata again after reading a package and refuses observed
+changes during the read.

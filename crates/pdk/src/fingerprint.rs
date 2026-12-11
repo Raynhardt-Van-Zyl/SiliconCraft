@@ -4,10 +4,12 @@
 //! lexical UTF-8 relative path order. Each entry contains a big-endian u64 path byte count,
 //! the slash-separated path, a big-endian u64 content byte count, and the content. Directory
 //! entries and filesystem metadata are outside the fingerprint.
+//! File metadata and membership are checked again after reading to catch concurrent edits.
 
-use std::fs::{self, File, FileType};
+use std::fs::{self, File, FileType, Metadata};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use sha2::{Digest, Sha256};
 
@@ -27,6 +29,54 @@ pub(super) struct HashedPackage {
 struct PackageFile {
     relative: String,
     path: PathBuf,
+    stamp: FileStamp,
+}
+
+impl PackageFile {
+    fn check_metadata(&self, metadata: &Metadata) -> Result<()> {
+        check_entry(&self.path, metadata.file_type())?;
+        if !metadata.is_file() {
+            return Err(Refusal::conflict(WHAT, format!("{} is no longer a regular file", self.path.display())));
+        }
+        self.stamp.check(&self.path, &FileStamp::new(metadata))
+    }
+
+    fn check_path(&self) -> Result<()> {
+        let metadata = fs::symlink_metadata(&self.path).map_err(|error| io_error(&self.path, error))?;
+        self.check_metadata(&metadata)
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct FileStamp {
+    size: u64,
+    modified: Option<SystemTime>,
+    created: Option<SystemTime>,
+    #[cfg(unix)]
+    unix_identity_and_change_time: (u64, u64, i64, i64),
+}
+
+impl FileStamp {
+    fn new(metadata: &Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        Self {
+            size: metadata.len(),
+            modified: metadata.modified().ok(),
+            created: metadata.created().ok(),
+            #[cfg(unix)]
+            unix_identity_and_change_time: (metadata.dev(), metadata.ino(), metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
+
+    fn check(&self, path: &Path, current: &Self) -> Result<()> {
+        check_length(path, self.size, current.size)?;
+        if self != current {
+            return Err(Refusal::conflict(WHAT, format!("{} changed identity or timestamps while reading", path.display())));
+        }
+        Ok(())
+    }
 }
 
 /// Hash a package and capture the root metadata files from the bytes fed into the digest.
@@ -41,14 +91,15 @@ pub(super) fn read_package(dir: &Path) -> Result<HashedPackage> {
     let mut manifest = Vec::new();
     let mut layer_map = None;
     let mut buffer = [0; 32 * 1024];
-    for file in files {
+    for file in &files {
         let capture = match file.relative.as_str() {
             MANIFEST => Some(&mut manifest),
             LAYERS => Some(layer_map.insert(Vec::new())),
             _ => None,
         };
-        hash_file(&file, &mut digest, &mut buffer, capture)?;
+        hash_file(file, &mut digest, &mut buffer, capture)?;
     }
+    check_package_snapshot(dir, &files)?;
     let sha256 = format!("{:x}", digest.finalize());
     Ok(HashedPackage { manifest, layer_map, sha256 })
 }
@@ -71,7 +122,8 @@ fn package_files(dir: &Path) -> Result<Vec<PackageFile>> {
             let filename = entry.file_name();
             let name = filename.to_str().ok_or_else(|| Refusal::unsupported(WHAT, format!("package entry {path:?} does not have a UTF-8 name")))?;
             let relative = if prefix.is_empty() { name.to_owned() } else { format!("{prefix}/{name}") };
-            let kind = entry.file_type().map_err(|error| io_error(&path, error))?;
+            let metadata = fs::symlink_metadata(&path).map_err(|error| io_error(&path, error))?;
+            let kind = metadata.file_type();
             check_entry(&path, kind)?;
             if kind.is_dir() {
                 if matches!(relative.as_str(), MANIFEST | LAYERS) {
@@ -79,12 +131,23 @@ fn package_files(dir: &Path) -> Result<Vec<PackageFile>> {
                 }
                 directories.push((path, relative));
             } else {
-                files.push(PackageFile { relative, path });
+                files.push(PackageFile { relative, path, stamp: FileStamp::new(&metadata) });
             }
         }
     }
     files.sort_unstable_by(|left, right| left.relative.cmp(&right.relative));
     Ok(files)
+}
+
+fn check_package_snapshot(dir: &Path, expected: &[PackageFile]) -> Result<()> {
+    let current = package_files(dir)?;
+    if !expected.iter().map(|file| &file.relative).eq(current.iter().map(|file| &file.relative)) {
+        return Err(Refusal::conflict(WHAT, format!("package members in {} changed while reading", dir.display())));
+    }
+    for (before, after) in expected.iter().zip(current) {
+        before.stamp.check(&before.path, &after.stamp)?;
+    }
+    Ok(())
 }
 
 fn check_entry(path: &Path, kind: FileType) -> Result<()> {
@@ -99,31 +162,19 @@ fn check_entry(path: &Path, kind: FileType) -> Result<()> {
 
 fn hash_file(file: &PackageFile, digest: &mut Sha256, buffer: &mut [u8], capture: Option<&mut Vec<u8>>) -> Result<()> {
     let path = &file.path;
-    let listed = fs::symlink_metadata(path).map_err(|error| io_error(path, error))?;
-    check_entry(path, listed.file_type())?;
-    if !listed.is_file() {
-        return Err(Refusal::conflict(WHAT, format!("{} is no longer a regular file", path.display())));
-    }
+    file.check_path()?;
     let mut input = File::open(path).map_err(|error| io_error(path, error))?;
     let opened = input.metadata().map_err(|error| io_error(path, error))?;
-    if !opened.is_file() {
-        return Err(Refusal::conflict(WHAT, format!("{} is no longer a regular file", path.display())));
-    }
-    let size = listed.len();
-    check_length(path, size, opened.len())?;
+    file.check_metadata(&opened)?;
+    let size = file.stamp.size;
     let path_length = u64::try_from(file.relative.len()).map_err(|_| Refusal::overflow(WHAT))?;
     digest.update(path_length.to_be_bytes());
     digest.update(file.relative.as_bytes());
     digest.update(size.to_be_bytes());
     hash_contents(&mut input, path, size, digest, buffer, capture)?;
     let finished = input.metadata().map_err(|error| io_error(path, error))?;
-    check_length(path, size, finished.len())?;
-    let current = fs::symlink_metadata(path).map_err(|error| io_error(path, error))?;
-    check_entry(path, current.file_type())?;
-    if !current.is_file() {
-        return Err(Refusal::conflict(WHAT, format!("{} is no longer a regular file", path.display())));
-    }
-    check_length(path, size, current.len())
+    file.check_metadata(&finished)?;
+    file.check_path()
 }
 
 fn hash_contents(
@@ -172,6 +223,7 @@ fn io_error(path: &Path, error: impl std::fmt::Display) -> Refusal {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 
@@ -196,6 +248,11 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    fn set_modified(path: &Path, seconds: u64) -> io::Result<()> {
+        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+        File::options().write(true).open(path)?.set_times(fs::FileTimes::new().set_modified(modified))
     }
 
     #[test]
@@ -252,6 +309,80 @@ mod tests {
             let result = hash_contents(&mut bytes.as_slice(), file, length, &mut Sha256::new(), &mut buffer, None);
             assert!(matches!(result, Err(Refusal::Conflict { reason, .. }) if reason.contains("changed length")));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_rechecks_same_length_rewrites_after_a_file_was_hashed() -> TestResult {
+        let root = Scratch::new()?;
+        let earlier = root.0.join("a-model");
+        let later = root.0.join("z-model");
+        fs::write(root.0.join(MANIFEST), b"manifest")?;
+        for path in [&earlier, &later] {
+            fs::write(path, b"old\n")?;
+            set_modified(path, 1_000_000_000)?;
+        }
+        let listed = package_files(&root.0)?;
+        let mut digest = Sha256::new();
+        let mut buffer = [0; 8];
+        hash_file(&listed[0], &mut digest, &mut buffer, None)?;
+
+        // This update order never puts the old first file beside the new last file.
+        for path in [&earlier, &later] {
+            fs::write(path, b"new\n")?;
+            set_modified(path, 1_000_000_060)?;
+        }
+        let last = listed.last().ok_or("missing last package member")?;
+        assert!(matches!(hash_file(last, &mut digest, &mut buffer, None), Err(Refusal::Conflict { reason, .. })
+            if reason.contains("z-model") && reason.contains("timestamps")));
+        assert!(matches!(check_package_snapshot(&root.0, &listed), Err(Refusal::Conflict { reason, .. })
+            if reason.contains("a-model") && reason.contains("timestamps")));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_refuses_a_remapped_path_with_the_same_size_and_mtime() -> TestResult {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = Scratch::new()?;
+        let other = Scratch::new()?;
+        let member = root.0.join(MANIFEST);
+        let replacement = other.0.join("replacement");
+        fs::write(&member, b"old\n")?;
+        fs::write(&replacement, b"new\n")?;
+        set_modified(&member, 1_000_000_000)?;
+        set_modified(&replacement, 1_000_000_000)?;
+        let original = File::open(&member)?.metadata()?;
+        let listed = package_files(&root.0)?;
+
+        fs::rename(&member, other.0.join("retired"))?;
+        fs::rename(&replacement, &member)?;
+        let current = File::open(&member)?.metadata()?;
+        assert_eq!(original.len(), current.len());
+        assert_eq!(original.modified()?, current.modified()?);
+        assert_ne!(original.ino(), current.ino());
+        assert!(matches!(listed[0].check_metadata(&current), Err(Refusal::Conflict { reason, .. }) if reason.contains("identity")));
+        assert!(matches!(check_package_snapshot(&root.0, &listed), Err(Refusal::Conflict { reason, .. }) if reason.contains("identity")));
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_refuses_added_and_removed_files() -> TestResult {
+        let root = Scratch::new()?;
+        let member = root.0.join("old-model");
+        let extra = root.0.join("new-model");
+        fs::write(root.0.join(MANIFEST), b"manifest")?;
+        fs::write(&member, b"model")?;
+        let listed = package_files(&root.0)?;
+
+        fs::create_dir(root.0.join("empty"))?;
+        check_package_snapshot(&root.0, &listed)?;
+        fs::write(&extra, b"model")?;
+        assert!(matches!(check_package_snapshot(&root.0, &listed), Err(Refusal::Conflict { reason, .. }) if reason.contains("package members")));
+        fs::remove_file(&extra)?;
+        fs::remove_file(&member)?;
+        assert!(matches!(check_package_snapshot(&root.0, &listed), Err(Refusal::Conflict { reason, .. }) if reason.contains("package members")));
         Ok(())
     }
 
