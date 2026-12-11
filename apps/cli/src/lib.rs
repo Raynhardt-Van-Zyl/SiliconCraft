@@ -3,9 +3,9 @@
 //! - Design: DESIGN_SPEC.md §19
 //! - Milestone: M0
 //!
-//! Create or inspect a native project folder using the shared engine.
+//! Create, inspect or edit a native project folder using the shared engine.
 
-use siliconcraft_engine::{ProjectSummary, Session};
+use siliconcraft_engine::{Command, Origin, ProjectSummary, Session, Transaction};
 pub use siliconcraft_refusal::{Refusal, Result};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
@@ -15,6 +15,7 @@ const HELP: &str = "\
 Usage
   siliconcraft-cli new <dir> [--name <name>] [--pdk <dir>] [--json]
   siliconcraft-cli info <dir> [--json]
+  siliconcraft-cli add-library <dir> <name> [--json]
   siliconcraft-cli --help
 
 The directory name is used as the project name unless --name is supplied.
@@ -26,6 +27,7 @@ Loading an installed PDK is planned.
 pub enum CliCommand {
     New { dir: PathBuf, name: Option<String>, pdk: Option<PathBuf>, json: bool },
     Info { dir: PathBuf, json: bool },
+    AddLibrary { dir: PathBuf, name: String, json: bool },
     Help,
     ImportGds { dir: PathBuf, file: PathBuf },
     ExportGds { dir: PathBuf, cell: String, file: PathBuf },
@@ -33,6 +35,13 @@ pub enum CliCommand {
     Lvs { dir: PathBuf, cell: String },
     Simulate { dir: PathBuf, testbench: String },
     Tools,
+}
+
+#[derive(PartialEq, Eq)]
+enum Subcommand {
+    New,
+    Info,
+    AddLibrary,
 }
 
 /// Parse arguments, excluding the executable name.
@@ -46,9 +55,10 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
     let Some(command) = args.next() else {
         return Ok(CliCommand::Help);
     };
-    let new = match command.to_str() {
-        Some("new") => true,
-        Some("info") => false,
+    let subcommand = match command.to_str() {
+        Some("new") => Subcommand::New,
+        Some("info") => Subcommand::Info,
+        Some("add-library") => Subcommand::AddLibrary,
         Some("help" | "--help" | "-h") => return Ok(CliCommand::Help),
         Some("import-gds" | "export-gds" | "drc" | "lvs" | "simulate" | "tools") => {
             return Err(Refusal::unsupported(WHAT, format!("{command:?} is planned")));
@@ -68,21 +78,31 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
             Some("--") => positional_only = true,
             Some("--help" | "-h") => return Ok(CliCommand::Help),
             Some("--json") => json = true,
-            Some("--name") if new && name.is_none() => {
+            Some("--name") if subcommand == Subcommand::New && name.is_none() => {
                 let value = option_value(&mut args, "--name")?;
                 name = Some(value.to_str().ok_or_else(|| Refusal::invalid(WHAT, "--name must be valid UTF-8"))?.to_owned());
             }
-            Some("--pdk") if new && pdk.is_none() => pdk = Some(PathBuf::from(option_value(&mut args, "--pdk")?)),
+            Some("--pdk") if subcommand == Subcommand::New && pdk.is_none() => pdk = Some(PathBuf::from(option_value(&mut args, "--pdk")?)),
             _ if !positional_only && arg.as_encoded_bytes().starts_with(b"-") => {
                 return Err(Refusal::invalid(WHAT, format!("unexpected option {arg:?}. Use --help for usage.")));
             }
             _ if dir.is_none() => dir = Some(PathBuf::from(arg)),
-            _ => return Err(Refusal::invalid(WHAT, format!("unexpected argument {arg:?}. Only one project folder is accepted."))),
+            _ if subcommand == Subcommand::AddLibrary && name.is_none() => {
+                name = Some(arg.to_str().ok_or_else(|| Refusal::invalid(WHAT, "the library name must be valid UTF-8"))?.to_owned());
+            }
+            _ => return Err(Refusal::invalid(WHAT, format!("unexpected argument {arg:?}. Use --help for usage."))),
         }
     }
 
     let dir = dir.ok_or_else(|| Refusal::invalid(WHAT, "a project folder is required. Use --help for usage."))?;
-    if new { Ok(CliCommand::New { dir, name, pdk, json }) } else { Ok(CliCommand::Info { dir, json }) }
+    match subcommand {
+        Subcommand::New => Ok(CliCommand::New { dir, name, pdk, json }),
+        Subcommand::Info => Ok(CliCommand::Info { dir, json }),
+        Subcommand::AddLibrary => {
+            let name = name.ok_or_else(|| Refusal::invalid(WHAT, "a library name is required. Use --help for usage."))?;
+            Ok(CliCommand::AddLibrary { dir, name, json })
+        }
+    }
 }
 
 fn option_value<'a>(args: &mut impl Iterator<Item = &'a OsStr>, option: &str) -> Result<&'a OsStr> {
@@ -133,6 +153,18 @@ pub fn execute(command: &CliCommand) -> Result<()> {
         CliCommand::Info { dir, json } => {
             let summary = Session::open(dir)?.summary()?;
             if *json { summary_json(&summary) } else { summary_text(&summary) }
+        }
+        CliCommand::AddLibrary { dir, name, json } => {
+            let mut session = Session::open(dir)?;
+            let base = session.database()?.revision()?;
+            session.execute(Transaction {
+                label: format!("Add library {name:?}"),
+                origin: Origin::Script { name: "siliconcraft-cli".to_owned() },
+                base,
+                commands: vec![Command::CreateLibrary { name: name.clone() }],
+            })?;
+            let revision = session.save()?;
+            if *json { summary_json(&session.summary()?) } else { format!("Added library {name:?} at revision {}", revision.0) }
         }
         CliCommand::Help => HELP.trim_end().to_owned(),
         _ => return Err(Refusal::unsupported("cli::execute", "this workflow is planned")),
