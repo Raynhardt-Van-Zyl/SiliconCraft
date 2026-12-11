@@ -1,6 +1,7 @@
 //! Creating, finding and removing design objects (DESIGN_SPEC.md §6).
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 
 use siliconcraft_geometry::Transform;
 use siliconcraft_pdk::LayerId;
@@ -33,25 +34,29 @@ pub(super) fn check_geometry(what: &'static str, geometry: &Geometry) -> Result<
     }
 }
 
+impl Revision {
+    fn next(self, what: &'static str) -> Result<Self> {
+        self.0.checked_add(1).map(Self).ok_or(Refusal::overflow(what))
+    }
+}
+
 impl Database {
     /// An empty database at revision 0.
     pub fn new() -> Result<Self> {
         Ok(Self::default())
     }
 
-    /// The next identifier: one counter for every kind of object, never reused.
+    /// Reserve both counters for an edit that creates an object.
     fn allocate(&mut self, what: &'static str) -> Result<u64> {
         let id = self.next_id;
-        self.next_id = id.checked_add(1).ok_or(Refusal::overflow(what))?;
+        let next_id = id.checked_add(1).ok_or(Refusal::overflow(what))?;
+        let revision = self.revision.next(what)?;
+        self.next_id = next_id;
+        self.revision = revision;
         Ok(id)
     }
 
-    /// Every successful change ends here.
-    fn changed(&mut self) {
-        self.revision = Revision(self.revision.0.saturating_add(1));
-    }
-
-    /// The current revision.
+    /// The current revision. Edits are refused once the revision counter reaches its limit.
     pub fn revision(&self) -> Result<Revision> {
         Ok(self.revision)
     }
@@ -100,18 +105,16 @@ impl Database {
         }
         let id = LibraryId(self.allocate(WHAT)?);
         self.libraries.insert(id, Library { id, name: name.to_string(), cells: Vec::new(), read_only: false });
-        self.changed();
         Ok(id)
     }
 
     /// Mark a library read-only (PDK and IP libraries) or editable again.
     pub fn set_read_only(&mut self, library: LibraryId, read_only: bool) -> Result<()> {
-        let entry = self
-            .libraries
-            .get_mut(&library)
-            .ok_or_else(|| Refusal::invalid("database::Database::set_read_only", format!("no library {library:?}")))?;
+        const WHAT: &str = "database::Database::set_read_only";
+        let entry = self.libraries.get_mut(&library).ok_or_else(|| Refusal::invalid(WHAT, format!("no library {library:?}")))?;
+        let revision = self.revision.next(WHAT)?;
         entry.read_only = read_only;
-        self.changed();
+        self.revision = revision;
         Ok(())
     }
 
@@ -145,7 +148,6 @@ impl Database {
         if let Some(entry) = self.libraries.get_mut(&library) {
             entry.cells.push(id);
         }
-        self.changed();
         Ok(id)
     }
 
@@ -165,7 +167,6 @@ impl Database {
         if let Some(entry) = self.cells.get_mut(&cell) {
             entry.views.push(id);
         }
-        self.changed();
         Ok(id)
     }
 
@@ -177,16 +178,19 @@ impl Database {
         self.editable_view(WHAT, view)?;
         let id = ShapeId(self.allocate(WHAT)?);
         self.editable_view(WHAT, view)?.shapes.insert(id, Shape { id, layer, geometry, net: None });
-        self.changed();
         Ok(id)
     }
 
     /// Remove a shape, returning it.
     pub fn remove_shape(&mut self, view: ViewId, shape: ShapeId) -> Result<Shape> {
         const WHAT: &str = "database::Database::remove_shape";
-        let removed =
-            self.editable_view(WHAT, view)?.shapes.remove(&shape).ok_or_else(|| Refusal::invalid(WHAT, format!("no shape {shape:?} in {view:?}")))?;
-        self.changed();
+        let revision = self.revision;
+        let Entry::Occupied(entry) = self.editable_view(WHAT, view)?.shapes.entry(shape) else {
+            return Err(Refusal::invalid(WHAT, format!("no shape {shape:?} in {view:?}")));
+        };
+        let next_revision = revision.next(WHAT)?;
+        let removed = entry.remove();
+        self.revision = next_revision;
         Ok(removed)
     }
 
@@ -206,7 +210,6 @@ impl Database {
         let id = InstanceId(self.allocate(WHAT)?);
         let instance = Instance { id, name: name.to_string(), master, transform, array: None, parameters: Vec::new() };
         self.editable_view(WHAT, view)?.instances.insert(id, instance);
-        self.changed();
         Ok(id)
     }
 
@@ -233,25 +236,28 @@ impl Database {
     /// Remove an instance, returning it.
     pub fn remove_instance(&mut self, view: ViewId, instance: InstanceId) -> Result<Instance> {
         const WHAT: &str = "database::Database::remove_instance";
-        let removed = self
-            .editable_view(WHAT, view)?
-            .instances
-            .remove(&instance)
-            .ok_or_else(|| Refusal::invalid(WHAT, format!("no instance {instance:?} in {view:?}")))?;
-        self.changed();
+        let revision = self.revision;
+        let Entry::Occupied(entry) = self.editable_view(WHAT, view)?.instances.entry(instance) else {
+            return Err(Refusal::invalid(WHAT, format!("no instance {instance:?} in {view:?}")));
+        };
+        let next_revision = revision.next(WHAT)?;
+        let removed = entry.remove();
+        self.revision = next_revision;
         Ok(removed)
     }
 
     /// Move an instance to a new placement, returning the old one.
     pub fn move_instance(&mut self, view: ViewId, instance: InstanceId, transform: Transform) -> Result<Transform> {
         const WHAT: &str = "database::Database::move_instance";
+        let revision = self.revision;
         let entry = self
             .editable_view(WHAT, view)?
             .instances
             .get_mut(&instance)
             .ok_or_else(|| Refusal::invalid(WHAT, format!("no instance {instance:?} in {view:?}")))?;
+        let next_revision = revision.next(WHAT)?;
         let old = std::mem::replace(&mut entry.transform, transform);
-        self.changed();
+        self.revision = next_revision;
         Ok(old)
     }
 
@@ -260,11 +266,13 @@ impl Database {
     pub fn set_parameter(&mut self, view: ViewId, instance: InstanceId, name: &str, value: &str) -> Result<Option<String>> {
         const WHAT: &str = "database::Database::set_parameter";
         check_name(WHAT, name)?;
+        let revision = self.revision;
         let entry = self
             .editable_view(WHAT, view)?
             .instances
             .get_mut(&instance)
             .ok_or_else(|| Refusal::invalid(WHAT, format!("no instance {instance:?} in {view:?}")))?;
+        let next_revision = revision.next(WHAT)?;
         let old = match entry.parameters.iter_mut().find(|(n, _)| n == name) {
             Some((_, existing)) => Some(std::mem::replace(existing, value.to_string())),
             None => {
@@ -272,31 +280,32 @@ impl Database {
                 None
             }
         };
-        self.changed();
+        self.revision = next_revision;
         Ok(old)
     }
 
     /// Tie a shape to one of its view's nets, or untie it with `None`. Returns the previous net.
     pub fn assign_net(&mut self, view: ViewId, shape: ShapeId, net: Option<NetId>) -> Result<Option<NetId>> {
         const WHAT: &str = "database::Database::assign_net";
+        let revision = self.revision;
         let here = self.editable_view(WHAT, view)?;
         if let Some(net) = net.filter(|n| !here.nets.contains_key(n)) {
             return Err(Refusal::invalid(WHAT, format!("no net {net:?} in {view:?}")));
         }
         let entry = here.shapes.get_mut(&shape).ok_or_else(|| Refusal::invalid(WHAT, format!("no shape {shape:?} in {view:?}")))?;
+        let next_revision = revision.next(WHAT)?;
         let old = std::mem::replace(&mut entry.net, net);
-        self.changed();
+        self.revision = next_revision;
         Ok(old)
     }
 
     /// Return to an earlier state of this database, for undo and redo. The identifier counter keeps its
     /// highest value and the revision moves forward, so neither an id nor a revision is ever repeated.
-    pub fn restore(&mut self, earlier: Database) {
-        self.libraries = earlier.libraries;
-        self.cells = earlier.cells;
-        self.views = earlier.views;
-        self.next_id = self.next_id.max(earlier.next_id);
-        self.changed();
+    pub fn restore(&mut self, mut earlier: Database) -> Result<()> {
+        earlier.revision = self.revision.next("database::Database::restore")?;
+        earlier.next_id = self.next_id.max(earlier.next_id);
+        *self = earlier;
+        Ok(())
     }
 
     /// Create a net in a view. Net names are unique per view.
@@ -308,7 +317,6 @@ impl Database {
         }
         let id = NetId(self.allocate(WHAT)?);
         self.editable_view(WHAT, view)?.nets.insert(id, Net { id, name: name.to_string(), global: false });
-        self.changed();
         Ok(id)
     }
 

@@ -73,6 +73,66 @@ fn identifiers_are_never_reused_and_revisions_track_changes() -> Result<()> {
 }
 
 #[test]
+fn edits_refuse_to_change_an_exhausted_revision() -> Result<()> {
+    let mut db = Database::new()?;
+    let lib = db.create_library("lib")?;
+    let (cell, view) = layout_cell(&mut db, lib, "top")?;
+    let leaf = db.create_cell(lib, "leaf")?;
+    let shape = db.insert_shape(view, METAL1, rect(0, 0, 1, 1))?;
+    let instance = db.place_instance(view, leaf, "i0", Transform::default())?;
+    let net = db.create_net(view, "vdd")?;
+    db.set_parameter(view, instance, "w", "1u")?;
+
+    let mut parts = db.to_parts();
+    parts.revision = Revision(u64::MAX - 1);
+    let mut db = Database::from_parts(parts)?;
+    db.create_library("last")?;
+    assert_eq!(db.revision()?, Revision(u64::MAX));
+    let exhausted = db.clone();
+
+    let attempts = [
+        ("create library", db.create_library("extra").map(|_| ())),
+        ("set read-only", db.set_read_only(lib, true)),
+        ("create cell", db.create_cell(lib, "other").map(|_| ())),
+        ("add view", db.add_view(cell, ViewKind::Schematic).map(|_| ())),
+        ("insert shape", db.insert_shape(view, METAL1, rect(0, 0, 2, 2)).map(|_| ())),
+        ("remove shape", db.remove_shape(view, shape).map(|_| ())),
+        ("place instance", db.place_instance(view, leaf, "i1", Transform::default()).map(|_| ())),
+        ("remove instance", db.remove_instance(view, instance).map(|_| ())),
+        ("move instance", db.move_instance(view, instance, at(5, 5)).map(|_| ())),
+        ("add parameter", db.set_parameter(view, instance, "l", "180n").map(|_| ())),
+        ("replace parameter", db.set_parameter(view, instance, "w", "2u").map(|_| ())),
+        ("assign net", db.assign_net(view, shape, Some(net)).map(|_| ())),
+        ("create net", db.create_net(view, "out").map(|_| ())),
+    ];
+    for (operation, result) in attempts {
+        assert!(matches!(result, Err(Refusal::Overflow { .. })), "{operation} returned {result:?}");
+    }
+
+    assert!(matches!(db.create_library(""), Err(Refusal::Invalid { .. })));
+    assert!(matches!(db.remove_shape(view, ShapeId(999)), Err(Refusal::Invalid { .. })));
+    assert!(matches!(db.assign_net(view, shape, Some(NetId(999))), Err(Refusal::Invalid { .. })));
+    assert_eq!(db, exhausted);
+    Ok(())
+}
+
+#[test]
+fn an_exhausted_id_counter_does_not_consume_the_last_revision() -> Result<()> {
+    let mut db = Database::new()?;
+    let library = db.create_library("lib")?;
+    let mut parts = db.to_parts();
+    parts.next_id = u64::MAX;
+    parts.revision = Revision(u64::MAX - 1);
+    let mut db = Database::from_parts(parts)?;
+    let before = db.clone();
+    assert!(matches!(db.create_library("extra"), Err(Refusal::Overflow { .. })));
+    assert_eq!(db, before);
+    db.set_read_only(library, true)?;
+    assert_eq!(db.revision()?, Revision(u64::MAX));
+    Ok(())
+}
+
+#[test]
 fn shapes_are_validated_and_removed() -> Result<()> {
     let mut db = Database::new()?;
     let lib = db.create_library("lib")?;
@@ -297,9 +357,26 @@ fn restoring_never_repeats_an_id_or_a_revision() -> Result<()> {
     let earlier = db.clone();
     let cell = db.create_cell(lib, "a")?;
     let revision = db.revision()?;
-    db.restore(earlier);
+    db.restore(earlier)?;
     assert!(db.cell(cell).is_err(), "the cell is gone");
     assert!(db.revision()? > revision, "the revision moved forward");
     assert!(db.create_cell(lib, "b")? > cell, "the undone cell's id is not reused");
+    Ok(())
+}
+
+#[test]
+fn a_restore_that_would_exhaust_the_revision_leaves_the_design_intact() -> Result<()> {
+    let mut earlier = Database::new()?;
+    earlier.create_library("earlier")?;
+    let mut parts = Database::new()?.to_parts();
+    parts.revision = Revision(u64::MAX - 1);
+    let mut current = Database::from_parts(parts)?;
+    current.restore(earlier)?;
+    assert_eq!(current.revision()?, Revision(u64::MAX));
+    assert_eq!(current.libraries().count(), 1);
+
+    let before = current.clone();
+    assert!(matches!(current.restore(Database::new()?), Err(Refusal::Overflow { .. })));
+    assert_eq!(current, before);
     Ok(())
 }
