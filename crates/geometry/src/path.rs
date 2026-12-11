@@ -1,6 +1,7 @@
 //! Wires (DESIGN_SPEC.md §7).
 
 use crate::arith::{add, coord, delta};
+use crate::polygon::rotate_to_lowest_vertex;
 use crate::{Path, PathEnd, Point, Polygon, Rect, Refusal, Result};
 
 const OUTLINE: &str = "geometry::Path::to_polygon";
@@ -102,8 +103,8 @@ impl Path {
 
     /// A canonical outline for an open Manhattan centreline with a positive even width, square
     /// corners, and flush, half-width or nonnegative explicit end extensions. Contacts between
-    /// nonadjacent swept segments and collapsed or reversed offset edges are refused. The contact
-    /// and polygon checks take quadratic time in the number of segments.
+    /// nonadjacent swept segments and collapsed or reversed offset edges are refused. Contact
+    /// checking takes quadratic time in the number of segments.
     pub fn to_polygon(&self) -> Result<Polygon> {
         if self.width < 0 {
             return Err(Refusal::invalid(OUTLINE, "the path width cannot be negative"));
@@ -138,11 +139,12 @@ impl Path {
         }
         sides.push(offset_pair(points[points.len() - 1], (end * last.0, end * last.1), left_normal(last), half_width)?);
         validate_strips(&sides, &directions)?;
-        let outline = Polygon { points: sides.iter().map(|side| side[1]).chain(sides.iter().rev().map(|side| side[0])).collect() };
-        if !outline.is_simple()? {
-            return Err(Refusal::unsupported(OUTLINE, "the wire does not have a simple outline"));
-        }
-        outline.normalized()
+        // Adjacent strips overlap at their bend, and every other pair is disjoint. The two sides
+        // and caps therefore bound one simple contour. All its joins are right angles, and this
+        // traversal keeps the wire interior on the left.
+        let mut points: Vec<Point> = sides.iter().map(|side| side[1]).chain(sides.iter().rev().map(|side| side[0])).collect();
+        rotate_to_lowest_vertex(&mut points);
+        Ok(Polygon { points })
     }
 }
 
@@ -256,7 +258,18 @@ mod tests {
         let cap_overflow = wire(&[(i64::MIN, 0), (0, 0)], 2, PathEnd::HalfWidth);
         assert_eq!(lateral_overflow.to_polygon(), Err(Refusal::overflow(OUTLINE)));
         assert_eq!(cap_overflow.to_polygon(), Err(Refusal::overflow(OUTLINE)));
-        assert!(matches!(Path { width: i64::MAX - 1, ..spanning }.to_polygon(), Err(Refusal::Overflow { .. })));
+        let wide = Path { width: i64::MAX - 1, ..spanning };
+        assert_eq!(wide.to_polygon()?.bounding_box()?, Rect::from_corners(p(i64::MIN, -wide.width / 2), p(i64::MAX, wide.width / 2)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_bend_can_span_both_coordinate_axes() -> Result<()> {
+        let (min, max) = (i64::MIN, i64::MAX);
+        let wire = wire(&[(min, min + 1), (max - 1, min + 1), (max - 1, max)], 2, PathEnd::Flush);
+        let outline = wire.to_polygon()?;
+        assert_eq!(outline.points, [p(min, min), p(max, min), p(max, max), p(max - 2, max), p(max - 2, min + 2), p(min, min + 2)]);
+        assert_eq!(outline.bounding_box()?, Rect::from_corners(p(min, min), p(max, max)));
         Ok(())
     }
 
@@ -299,6 +312,33 @@ mod tests {
             let transform = Transform { rotation: Rotation::from_quarter_turns(rotation), mirror_x, offset: p(x, y) };
             let placed = Path { points: wire.points.iter().map(|&point| transform.apply(point)).collect::<Result<Vec<_>>>()?, ..wire };
             prop_assert_eq!(placed.to_polygon()?, outline.transformed(&transform)?.normalized()?);
+        }
+
+        #[test]
+        fn accepted_paths_with_mixed_turns_have_simple_outlines(
+            half_width in 1i64..=8,
+            legs in prop::collection::vec((any::<bool>(), 1i64..=50), 2..10),
+        ) {
+            let mut point = p(0, 0);
+            let mut points = vec![point];
+            for (index, &(positive, length)) in legs.iter().enumerate() {
+                let offset = if positive { length } else { -length };
+                if index % 2 == 0 {
+                    point.x += offset;
+                } else {
+                    point.y += offset;
+                }
+                points.push(point);
+            }
+            let wire = Path { points, width: 2 * half_width, end: PathEnd::Flush };
+            match wire.to_polygon() {
+                Ok(outline) => {
+                    prop_assert!(outline.is_simple()?);
+                    prop_assert_eq!(outline.signed_area2()?, 2 * i128::from(wire.width) * i128::from(wire.length()?));
+                }
+                Err(Refusal::Unsupported { .. }) => {}
+                Err(error) => prop_assert!(false, "unexpected refusal: {error}"),
+            }
         }
     }
 }
