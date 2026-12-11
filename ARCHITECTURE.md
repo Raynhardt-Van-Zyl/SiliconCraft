@@ -41,7 +41,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | --- | --- | --- | --- | --- | --- |
 | `refusal` | §3 | M0 | done | | The error every stub and every unsupported case returns |
 | `units` | §7.1 | M0 | done | | Integer-nanometre lengths and SI quantities (ported from PCBCraft) |
-| `geometry` | §7 | M0-M1 | 12 | | Exact integer polygons, paths, transforms and booleans |
+| `geometry` | §7 | M0-M1 | 11 | | Exact integer polygons, paths, transforms and booleans |
 | `spatial` | §7.3 | M1 | 7 | geometry | R-tree and hierarchical spatial queries |
 | `pdk` | §8 | M2 | 12 | geometry, units | Layers, GDS mapping, rules, devices, corners, locks |
 | `database` | §6 | M0 | done | geometry, pdk | Libraries, cells, views, instances, shapes, nets, revisions |
@@ -73,7 +73,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `apps/desktop` | §13 | M1 | 1 | engine, rendering | `siliconcraft` |
 | `apps/web` | §13.3 | M1 | 1 | engine, rendering | Browser build |
 
-159 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
+158 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
 dependency graph above is declared before code uses it; set it back to `warn` once the crates are
 implemented.
 

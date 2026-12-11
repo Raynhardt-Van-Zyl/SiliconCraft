@@ -6,7 +6,8 @@
 //!
 //! **Status: partly implemented.** Working, with tests: grid checks and snapping, checked point
 //! arithmetic, [`Rect`], [`Transform`], the [`Polygon`] predicates and measurements,
-//! [`segments_intersect`], [`min_distance_squared`] (Manhattan) and [`Path::length`] (Manhattan).
+//! [`segments_intersect`], [`min_distance_squared`] (Manhattan) and Manhattan path lengths and
+//! outlines ([`Path::length`], [`Path::to_polygon`]).
 //! Every other function returns [`Refusal::NotImplemented`] until someone implements it: pick one,
 //! read its spec section, and send a PR with tests (CONTRIBUTING.md, "Finding work").
 //!
@@ -113,13 +114,6 @@ pub enum CornerStyle {
     Square,
     Octagonal,
     Round,
-}
-
-impl Path {
-    /// TODO(M0-M1): The outline of the wire, honouring its end style. Refuse widths that give off-grid vertices.
-    pub fn to_polygon(&self) -> Result<Polygon> {
-        Err(Refusal::not_implemented("geometry::Path::to_polygon", "§7"))
-    }
 }
 
 impl Region {

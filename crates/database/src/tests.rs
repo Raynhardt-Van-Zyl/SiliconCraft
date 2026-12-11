@@ -214,11 +214,26 @@ fn what_cannot_be_measured_is_refused() -> Result<()> {
     let (_, top) = layout_cell(&mut db, lib, "top")?;
     db.place_instance(top, symbol_only, "s0", Transform::default())?;
     assert!(matches!(db.flatten(top), Err(Refusal::Invalid { .. })));
-    // A path's outline is not implemented yet, and the refusal says so instead of guessing.
     let (_, wired) = layout_cell(&mut db, lib, "wired")?;
-    let wire = Path { points: vec![Point::default(), Point { x: 100, y: 0 }], width: 10, end: PathEnd::Flush };
+    let wire = Path { points: vec![Point::default(), Point { x: 100, y: 0 }], width: 10, end: PathEnd::Round };
     db.insert_shape(wired, METAL1, Geometry::Path(wire))?;
-    assert!(matches!(db.bounding_box(wired), Err(Refusal::NotImplemented { .. })));
+    assert!(matches!(db.bounding_box(wired), Err(Refusal::Unsupported { .. })));
+    Ok(())
+}
+
+#[test]
+fn bounding_boxes_include_wire_width_and_caps_through_hierarchy() -> Result<()> {
+    let mut db = Database::new()?;
+    let lib = db.create_library("lib")?;
+    let (leaf, leaf_view) = layout_cell(&mut db, lib, "wired")?;
+    let wire =
+        Path { points: vec![Point::default(), Point { x: 10, y: 0 }, Point { x: 10, y: 8 }], width: 4, end: PathEnd::Extended { begin: 3, end: 5 } };
+    db.insert_shape(leaf_view, METAL1, Geometry::Path(wire))?;
+    assert_eq!(db.bounding_box(leaf_view)?, bounds(-3, -2, 12, 13));
+
+    let (_, top_view) = layout_cell(&mut db, lib, "top")?;
+    db.place_instance(top_view, leaf, "wired", Transform { mirror_x: true, rotation: Rotation::R90, offset: Point { x: 100, y: -50 } })?;
+    assert_eq!(db.bounding_box(top_view)?, bounds(98, -53, 113, -38));
     Ok(())
 }
 
