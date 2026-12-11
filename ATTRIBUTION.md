@@ -66,7 +66,7 @@ generated inputs. [Crates.io](https://crates.io/crates/proptest/1.12.0)
 
 ## GDSII stream format
 
-The GDSII writer follows the public translation of the Calma GDSII Stream Format Release 6 manual
+The GDSII reader and writer follow the public translation of the Calma GDSII Stream Format Release 6 manual
 at revision `9b181ad`. The generated streams were checked with GDSTK 1.0.0 (BSL-1.0).
 [Stream format reference](https://github.com/nescirem/GDSII_Stream_Format/blob/9b181ad6b57037acca16f6f69e23407fa06d74e4/README.md)
 · [GDSTK release](https://github.com/heitzmann/gdstk/releases/tag/v1.0.0)

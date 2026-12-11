@@ -48,7 +48,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `commands` | §14.2 | M0 | done | database, geometry, pdk | Commands, transactions, undo, redo, audit |
 | `storage` | §12.3 | M0 | 4 | database, pdk | Project folders, deterministic saves, recovery, archives |
 | `engine` | §5 | M0 | done | everything below the apps | Project sessions, commands and events. Installed PDK loading awaits M2. |
-| `formats` | §12.1 | M1 | 7 | database, geometry, pdk | Flat GDSII boundary export. GDSII import, OASIS, LEF and DEF are planned. |
+| `formats` | §12.1 | M1 | 6 | database, geometry, pdk | Flat GDSII boundary import and export. OASIS, LEF and DEF are planned. |
 | `layout` | §4.2 | M1 | 10 | database, geometry, pdk | Layer queries, booleans, alignment, grids, vias, matching |
 | `rendering` | §13 | M1 | 7 | database, geometry, pdk | Layer styles, level of detail, tessellation, picking |
 | `netlist` | §12.2 | M2 | 5 | | SPICE and CDL netlists, SPICE numbers |
@@ -73,7 +73,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `apps/desktop` | §13 | M1 | 1 | engine, rendering | `siliconcraft` |
 | `apps/web` | §13.3 | M1 | 1 | engine, rendering | Browser build |
 
-156 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
+155 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
 dependency graph above is declared before code uses it; set it back to `warn` once the crates are
 implemented.
 
