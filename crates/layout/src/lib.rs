@@ -14,9 +14,11 @@ pub use siliconcraft_refusal::{Refusal, Result};
 
 mod layers;
 mod spatial;
+mod viewport;
 
 pub use layers::{boolean_layers, layer_region, shapes_on_layer};
 pub use spatial::ViewSpatialIndex;
+pub use viewport::{HierarchySpatialIndex, PlacedShapeBounds};
 
 fn layout_view<'a>(database: &'a Database, view: ViewId, what: &'static str) -> Result<&'a CellView> {
     let view = database.view(view)?;

@@ -17,7 +17,7 @@ pub use siliconcraft_commands::{Command, Origin, Transaction};
 use siliconcraft_database::{CellId, Database, Geometry, Revision, SCHEMA_VERSION, ViewId, ViewKind};
 use siliconcraft_formats::{GdsOptions, encode_gds, read_gds};
 use siliconcraft_layout::boolean_layers;
-pub use siliconcraft_layout::{BooleanOp, ViewSpatialIndex};
+pub use siliconcraft_layout::{BooleanOp, HierarchySpatialIndex, PlacedShapeBounds, ViewSpatialIndex};
 use siliconcraft_pdk::{self as pdk, PdkLock, Technology};
 pub use siliconcraft_pdk::{GdsLayer, LayerId};
 pub use siliconcraft_refusal::{Refusal, Result};
@@ -209,6 +209,12 @@ impl Session {
     /// including unsaved edits.
     pub fn layout_spatial_index(&self, view: ViewId) -> Result<ViewSpatialIndex> {
         ViewSpatialIndex::build(&self.database, view)
+    }
+
+    /// Build a reusable viewport snapshot of the layout and its reachable placements at the
+    /// current revision, including unsaved edits.
+    pub fn layout_hierarchy_spatial_index(&self, view: ViewId) -> Result<HierarchySpatialIndex> {
+        HierarchySpatialIndex::build(&self.database, view)
     }
 
     /// The loaded and verified technology. Lock metadata is available in [`Self::summary`].

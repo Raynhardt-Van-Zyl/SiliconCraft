@@ -49,7 +49,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `storage` | §12.3 | M0 | 4 | database, pdk | Project folders, deterministic saves, recovery, archives |
 | `engine` | §5 | M0-M2 | done | everything below the apps | Project sessions, commands, events, transactional layer Boolean edits, layout snapshots and verified PDK binding |
 | `formats` | §12.1 | M1 | 6 | database, geometry, pdk | GDSII boundary and hierarchy import and export. OASIS, LEF and DEF are planned. |
-| `layout` | §4.2 | M1 | 7 | database, geometry, pdk, spatial | Hierarchical layer queries and booleans, plus spatial snapshots of individual layout views |
+| `layout` | §4.2, §7.3 | M1 | 7 | database, geometry, pdk, spatial | Hierarchical layer queries and booleans, plus authored and placed spatial snapshots |
 | `rendering` | §13 | M1 | 7 | database, geometry, pdk | Layer styles, level of detail, tessellation, picking |
 | `netlist` | §12.2 | M2 | 5 | | SPICE and CDL netlists, SPICE numbers |
 | `schematic` | §4.1 | M2 | 7 | database, geometry, netlist | Symbols, wires, nets, ERC, netlisting |
