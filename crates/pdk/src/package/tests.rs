@@ -136,7 +136,7 @@ fn installed_packages_follow_name_version_directories() -> std::result::Result<(
     write_release(&scratch.0.join("alpha/2"), "alpha", "2")?;
     write_release(&scratch.0.join("alpha/1"), "alpha", "1")?;
     fs::create_dir_all(scratch.0.join("cache/download"))?;
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         use std::os::unix::ffi::OsStringExt;
         fs::create_dir(scratch.0.join(OsString::from_vec(vec![0xff])))?;
