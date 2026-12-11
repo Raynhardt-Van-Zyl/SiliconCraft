@@ -157,6 +157,17 @@ impl IndexRange {
         Some([Self { last: middle, ..self }, Self { first: middle + 1, ..self }])
     }
 
+    /// Split off the first `count` indices in the chosen direction, leaving a nonempty tail.
+    fn split_prefix(self, count: u32, reversed: bool) -> [Self; 2] {
+        if reversed {
+            let cut = self.last - count;
+            [Self { first: cut + 1, ..self }, Self { last: cut, ..self }]
+        } else {
+            let cut = self.first + count;
+            [Self { last: cut - 1, ..self }, Self { first: cut, ..self }]
+        }
+    }
+
     fn displacement(self, pitch: Point) -> u128 {
         u128::from(self.last - self.first) * u128::from(pitch.x.unsigned_abs().max(pitch.y.unsigned_abs()))
     }
@@ -189,6 +200,22 @@ pub(super) struct IndexBlock {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub(super) struct EquivalentIndices {
+    block: IndexBlock,
+    column_step: i64,
+    row_step: i64,
+}
+
+impl EquivalentIndices {
+    pub(super) fn next(self, (column, row): (u32, u32)) -> Option<(u32, u32)> {
+        let column = u32::try_from(i64::from(column) + self.column_step).ok()?;
+        let row = u32::try_from(i64::from(row) + self.row_step).ok()?;
+        let within = |index, range: IndexRange| (range.first..=range.last).contains(&index);
+        (within(column, self.block.columns) && within(row, self.block.rows)).then_some((column, row))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
 pub(super) enum ArrayWindow {
     Bounds(WideRect),
     Collinear(CollinearWindow),
@@ -199,6 +226,13 @@ impl ArrayWindow {
         match self {
             Self::Bounds(bounds) => block.envelope(array).intersection(bounds).is_some(),
             Self::Collinear(collinear) => collinear.intersects(block),
+        }
+    }
+
+    pub(super) fn representatives(self, block: IndexBlock) -> Option<([IndexBlock; 2], EquivalentIndices)> {
+        match self {
+            Self::Bounds(_) => None,
+            Self::Collinear(collinear) => collinear.representatives(block),
         }
     }
 }

@@ -10,7 +10,7 @@ use siliconcraft_spatial::RTree;
 
 use crate::spatial::authored_bounds;
 use crate::{Refusal, Result, layout_view};
-use placement::{ArrayWindow, IndexBlock, WideRect, WideTransform};
+use placement::{ArrayWindow, EquivalentIndices, IndexBlock, WideRect, WideTransform};
 
 mod placement;
 #[cfg(test)]
@@ -130,9 +130,10 @@ impl HierarchySpatialIndex {
     }
 
     /// Visit placed bounds touching or overlapping `area` in deterministic depth-first order.
-    /// A break from the callback returns its value immediately. Inverted areas are refused, and
-    /// zero-width and zero-height areas retain closed-box contact. Required widened arithmetic
-    /// outside i128 returns [`Refusal::Overflow`].
+    /// Parallel array occurrences with the same translation are visited together. A break from
+    /// the callback returns its value immediately. Inverted areas are refused, and zero-width and
+    /// zero-height areas retain closed-box contact. Required widened arithmetic outside i128
+    /// returns [`Refusal::Overflow`].
     pub fn visit<B>(&self, area: &Rect, mut visitor: impl FnMut(PlacedShapeBounds) -> ControlFlow<B>) -> Result<ControlFlow<B>> {
         if area.min.x > area.max.x || area.min.y > area.max.y {
             return Err(Refusal::invalid(WHAT, format!("inverted viewport bounds {area:?}")));
@@ -176,12 +177,19 @@ impl HierarchySpatialIndex {
                     for placement in layout.placements.iter().rev() {
                         let window = local_area.offset_window(placement.bounds)?;
                         if let Some((block, window)) = placement.block.restrict(placement.array, window) {
-                            pending.push(Task::Array(ArrayTask { placement, to_top, window, block }));
+                            let task = ArrayTask { placement, to_top, window, block, equivalents: None };
+                            if let Some((representatives, equivalents)) = window.representatives(block) {
+                                for block in representatives.into_iter().rev() {
+                                    pending.push(Task::Array(ArrayTask { block, equivalents: Some(equivalents), ..task }));
+                                }
+                            } else {
+                                pending.push(Task::Array(task));
+                            }
                         }
                     }
                 }
                 Task::Array(task) => {
-                    let ArrayTask { placement, to_top, window, block } = task;
+                    let ArrayTask { placement, to_top, window, block, equivalents } = task;
                     if !window.intersects(block, placement.array) {
                         continue;
                     }
@@ -191,24 +199,38 @@ impl HierarchySpatialIndex {
                             // Both halves place the same master at the same coordinates. If the
                             // first subtree emits nothing, every occurrence in the second is empty too.
                             let earlier_hit = std::mem::take(&mut produced_hit);
-                            pending.push(Task::RepeatIfHit { second, earlier_hit });
+                            pending.push(Task::RepeatIfHit { remaining: Remaining::Array(second), earlier_hit });
                         } else {
                             pending.push(Task::Array(second));
                         }
                         pending.push(Task::Array(ArrayTask { block: first, ..task }));
                     } else {
-                        let (column, row) = block.first();
-                        let transform = placement.transform.translated(block.offset(placement.array)?)?.compose(to_top)?;
-                        path.push(PathStep { instance: placement.id, column, row });
-                        pending.push(Task::Leave);
-                        pending.push(Task::Layout { cell: placement.master, to_top: transform });
+                        let indices = block.first();
+                        let to_top = placement.transform.translated(block.offset(placement.array)?)?.compose(to_top)?;
+                        if let Some(equivalents) = equivalents {
+                            let occurrence = EquivalentTask { placement, to_top, indices, equivalents };
+                            if let Some(next) = occurrence.next() {
+                                let earlier_hit = std::mem::take(&mut produced_hit);
+                                pending.push(Task::RepeatIfHit { remaining: Remaining::Equivalent(next), earlier_hit });
+                            }
+                        }
+                        enqueue_occurrence(&mut pending, &mut path, placement, to_top, indices);
                     }
                 }
-                Task::RepeatIfHit { second, earlier_hit } => {
+                Task::RepeatIfHit { remaining, earlier_hit } => {
                     if produced_hit {
-                        pending.push(Task::Array(second));
+                        pending.push(match remaining {
+                            Remaining::Array(task) => Task::Array(task),
+                            Remaining::Equivalent(task) => Task::Equivalent(task),
+                        });
                     }
                     produced_hit |= earlier_hit;
+                }
+                Task::Equivalent(task) => {
+                    if let Some(next) = task.next() {
+                        pending.push(Task::Equivalent(next));
+                    }
+                    enqueue_occurrence(&mut pending, &mut path, task.placement, task.to_top, task.indices);
                 }
                 Task::Leave => {
                     path.pop();
@@ -223,11 +245,29 @@ fn merge(bounds: Option<WideRect>, next: WideRect) -> Option<WideRect> {
     Some(bounds.map_or(next, |bounds| bounds.union(next)))
 }
 
+fn enqueue_occurrence<'a>(
+    pending: &mut Vec<Task<'a>>,
+    path: &mut Vec<PathStep>,
+    placement: &'a IndexedPlacement,
+    to_top: WideTransform,
+    (column, row): (u32, u32),
+) {
+    path.push(PathStep { instance: placement.id, column, row });
+    pending.push(Task::Leave);
+    pending.push(Task::Layout { cell: placement.master, to_top });
+}
+
 enum Task<'a> {
     Layout { cell: CellId, to_top: WideTransform },
     Array(ArrayTask<'a>),
-    RepeatIfHit { second: ArrayTask<'a>, earlier_hit: bool },
+    RepeatIfHit { remaining: Remaining<'a>, earlier_hit: bool },
+    Equivalent(EquivalentTask<'a>),
     Leave,
+}
+
+enum Remaining<'a> {
+    Array(ArrayTask<'a>),
+    Equivalent(EquivalentTask<'a>),
 }
 
 #[derive(Clone, Copy)]
@@ -236,4 +276,19 @@ struct ArrayTask<'a> {
     to_top: WideTransform,
     window: ArrayWindow,
     block: IndexBlock,
+    equivalents: Option<EquivalentIndices>,
+}
+
+#[derive(Clone, Copy)]
+struct EquivalentTask<'a> {
+    placement: &'a IndexedPlacement,
+    to_top: WideTransform,
+    indices: (u32, u32),
+    equivalents: EquivalentIndices,
+}
+
+impl EquivalentTask<'_> {
+    fn next(self) -> Option<Self> {
+        Some(Self { indices: self.equivalents.next(self.indices)?, ..self })
+    }
 }

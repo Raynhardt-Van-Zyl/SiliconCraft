@@ -135,6 +135,47 @@ fn giant_parallel_arrays_prune_unattainable_offsets() -> Result<()> {
 }
 
 #[test]
+fn giant_canceling_arrays_skip_repeated_misses_and_keep_occurrence_paths() -> Result<()> {
+    let mut database = Database::new()?;
+    let library = database.create_library("native")?;
+    let (_, top) = add_layout(&mut database, library, "top")?;
+    let (leaf, view) = add_layout(&mut database, library, "leaf")?;
+    let left = database.insert_shape(view, METAL, Geometry::Label { at: p(0, 0), text: "left".into() })?;
+    let array = ArraySpec { columns: u32::MAX, rows: u32::MAX, column_pitch: p(2, 0), row_pitch: p(-2, 0) };
+    let instance = database.place_array_instance(top, leaf, "canceling", Transform::default(), array)?;
+    for x in [2, 6] {
+        let right = database.insert_shape(view, METAL, Geometry::Label { at: p(x, 0), text: "right".into() })?;
+        let snapshot = HierarchySpatialIndex::build(&database, top)?;
+        // The union box intersects the viewport at one or three reachable translations.
+        assert!(snapshot.query(&rect(x / 2, 0, x / 2, 0))?.is_empty());
+        database.remove_shape(view, right)?;
+    }
+
+    let snapshot = HierarchySpatialIndex::build(&database, top)?;
+    let column = u32::MAX - 3;
+    let x = 2 * Coord::from(column);
+    let area = rect(x, 0, x, 0);
+    let expected = [0, 1, 2].map(|row| PlacedShapeBounds {
+        view,
+        shape: left,
+        layer: METAL,
+        path: vec![PathStep { instance, column: column + row, row }],
+        clipped_bounds: area,
+    });
+    assert_eq!(snapshot.query(&area)?, expected);
+    let mut visited = Vec::new();
+    assert_eq!(
+        snapshot.visit(&area, |hit| {
+            visited.push(hit);
+            if visited.len() == 2 { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+        })?,
+        ControlFlow::Break(())
+    );
+    assert_eq!(visited, expected[..2]);
+    Ok(())
+}
+
+#[test]
 fn parallel_pruning_handles_a_reflected_extreme_signed_pitch() -> Result<()> {
     let mut database = Database::new()?;
     let library = database.create_library("native")?;
