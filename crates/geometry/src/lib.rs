@@ -7,8 +7,8 @@
 //! **Status: partly implemented.** Working, with tests: grid checks and snapping, checked point
 //! arithmetic, [`Rect`], [`Transform`], the [`Polygon`] predicates and measurements,
 //! [`segments_intersect`], [`min_distance_squared`] (Manhattan) and Manhattan path lengths and
-//! outlines ([`Path::length`], [`Path::to_polygon`]), and Manhattan rectangle decomposition
-//! ([`decompose_rectangles`]).
+//! outlines ([`Path::length`], [`Path::to_polygon`]), Manhattan rectangle decomposition
+//! ([`decompose_rectangles`]) and exact Manhattan region booleans.
 //! Every other function returns [`Refusal::NotImplemented`] until someone implements it: pick one,
 //! read its spec section, and send a PR with tests (CONTRIBUTING.md, "Finding work").
 //!
@@ -25,11 +25,13 @@ mod grid;
 mod path;
 mod polygon;
 mod rect;
+mod region;
 mod segment;
 mod transform;
 
 pub use decompose::decompose_rectangles;
 pub use grid::{checked_add, is_on_grid, snap_to_grid};
+pub use region::{Region, difference, intersection, union, xor};
 pub use segment::{min_distance_squared, segments_intersect};
 
 /// A coordinate in database units: whole nanometres (`siliconcraft-units`).
@@ -77,12 +79,6 @@ pub struct Path {
     pub end: PathEnd,
 }
 
-/// Merged polygons on one layer with holes resolved: the result of every boolean operation.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Region {
-    pub polygons: Vec<Polygon>,
-}
-
 /// Manhattan rotations, which is what IC layout hierarchy uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -117,48 +113,6 @@ pub enum CornerStyle {
     Square,
     Octagonal,
     Round,
-}
-
-impl Region {
-    /// TODO(M0-M1): Merge overlapping polygons into a canonical region.
-    pub fn from_polygons(polygons: Vec<Polygon>) -> Result<Region> {
-        Err(Refusal::not_implemented("geometry::Region::from_polygons", "§7"))
-    }
-
-    /// TODO(M0-M1): Total area in square nanometres, exact.
-    pub fn area(&self) -> Result<i128> {
-        Err(Refusal::not_implemented("geometry::Region::area", "§7"))
-    }
-
-    /// TODO(M0-M1): The bounding box of the whole region.
-    pub fn bounding_box(&self) -> Result<Rect> {
-        Err(Refusal::not_implemented("geometry::Region::bounding_box", "§7"))
-    }
-
-    /// TODO(M0-M1): Split into polygons that each have no holes, for GDSII export.
-    pub fn without_holes(&self) -> Result<Vec<Polygon>> {
-        Err(Refusal::not_implemented("geometry::Region::without_holes", "§7"))
-    }
-}
-
-/// TODO(M0-M1): Boolean OR of two regions. Manhattan first; exact for every input it accepts.
-pub fn union(a: &Region, b: &Region) -> Result<Region> {
-    Err(Refusal::not_implemented("geometry::union", "§7.2"))
-}
-
-/// TODO(M0-M1): Boolean AND of two regions.
-pub fn intersection(a: &Region, b: &Region) -> Result<Region> {
-    Err(Refusal::not_implemented("geometry::intersection", "§7.2"))
-}
-
-/// TODO(M0-M1): Boolean A NOT B.
-pub fn difference(a: &Region, b: &Region) -> Result<Region> {
-    Err(Refusal::not_implemented("geometry::difference", "§7.2"))
-}
-
-/// TODO(M0-M1): Boolean XOR: the layout-compare primitive.
-pub fn xor(a: &Region, b: &Region) -> Result<Region> {
-    Err(Refusal::not_implemented("geometry::xor", "§7.2"))
 }
 
 /// TODO(M0-M1): Grow (positive) or shrink (negative) a region by `delta` nanometres.
