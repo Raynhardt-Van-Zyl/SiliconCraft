@@ -7,8 +7,8 @@ use siliconcraft_geometry::{AngleClass, Point, Polygon};
 use siliconcraft_pdk::{GdsLayer, LayerId};
 
 use super::{
-    BGNLIB, BGNSTR, BOUNDARY, DATATYPE, DATES, ENDEL, ENDLIB, ENDSTR, HEADER, LAYER, LIBNAME, LIBRARY_PUNCTUATION, MAX_LAYER_VALUE, MAX_NAME_BYTES,
-    MAX_VERTICES, ONE_NM_UNITS, RELEASE_6, STRNAME, STRUCTURE_PUNCTUATION, UNITS, XY, valid_name,
+    BGNLIB, BGNSTR, BOUNDARY, DATATYPE, DATES, ENDEL, ENDLIB, ENDSTR, HEADER, LAYER, LIBNAME, MAX_LAYER_VALUE, MAX_NAME_BYTES, MAX_VERTICES,
+    ONE_NM_UNITS, RELEASE_6, STRNAME, STRUCTURE_PUNCTUATION, UNITS, XY, valid_name,
 };
 use crate::{ImportReport, Refusal, Result};
 
@@ -81,7 +81,8 @@ fn read_structure_start<R: Read>(stream: &mut Stream<R>) -> Result<String> {
         return Err(header.unsupported(format_args!("GDSII version {version}, expected Release 6")));
     }
     stream.expect(BGNLIB)?.fixed::<{ DATES.len() }>()?;
-    name(&stream.expect(LIBNAME)?, "library", LIBRARY_PUNCTUATION)?;
+    // Release 6 source library names may include a file extension such as `.DB`.
+    name(&stream.expect(LIBNAME)?, "library", b"_.")?;
     check_units(&stream.expect(UNITS)?)?;
     let structure = stream.record()?;
     if structure.code == ENDLIB {

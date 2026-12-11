@@ -38,7 +38,7 @@ fn header(units: &[u8; 16]) -> Vec<u8> {
     let dates = [0, 125, 0, 5, 0, 8, 0, 12, 0, 1, 0, 2, 0, 125, 0, 5, 0, 8, 0, 12, 0, 1, 0, 2];
     append_record(&mut stream, [0x00, 0x02], &[0x02, 0x58]);
     append_record(&mut stream, [0x01, 0x02], &dates);
-    append_record(&mut stream, [0x02, 0x06], b"LAB\0");
+    append_record(&mut stream, [0x02, 0x06], b"LAB.DB");
     append_record(&mut stream, [0x03, 0x05], units);
     append_record(&mut stream, [0x05, 0x02], &dates);
     append_record(&mut stream, [0x06, 0x06], b"BOX$?\0");
