@@ -4,9 +4,17 @@
 //! Names and shape geometry follow the same rules as the corresponding editing methods.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 use crate::store::{check_geometry, check_name};
 use crate::{Cell, CellView, Database, Library, Refusal, Result, Revision};
+
+fn with_record_context(error: Refusal, record: fmt::Arguments<'_>) -> Refusal {
+    match error {
+        Refusal::Invalid { what, reason } => Refusal::invalid(what, format!("invalid {record} ({reason})")),
+        other => other,
+    }
+}
 
 /// Everything a database holds, as lists in id order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,7 +64,8 @@ impl Database {
                     return Err(invalid(format!("shape {:?} is filed under {key:?}", shape.id)));
                 }
                 claim(shape.id.0)?;
-                check_geometry(WHAT, &shape.geometry)?;
+                check_geometry(WHAT, &shape.geometry)
+                    .map_err(|error| with_record_context(error, format_args!("shape {:?} in view {:?}", shape.id, view.id)))?;
             }
             for (key, instance) in &view.instances {
                 if *key != instance.id {
@@ -104,14 +113,15 @@ impl Database {
         let duplicate = |kind: &str, name: &str| Refusal::invalid(what, format!("two {kind} are named {name:?}"));
         let mut libraries = BTreeSet::new();
         for library in self.libraries.values() {
-            check_name(what, &library.name)?;
+            check_name(what, &library.name).map_err(|error| with_record_context(error, format_args!("library {:?}", library.id)))?;
             if !libraries.insert(library.name.as_str()) {
                 return Err(duplicate("libraries", &library.name));
             }
         }
         let mut cells = BTreeSet::new();
         for cell in self.cells.values() {
-            check_name(what, &cell.name)?;
+            check_name(what, &cell.name)
+                .map_err(|error| with_record_context(error, format_args!("cell {:?} in library {:?}", cell.id, cell.library)))?;
             if !cells.insert((cell.library, cell.name.as_str())) {
                 return Err(duplicate("cells in one library", &cell.name));
             }
@@ -125,20 +135,23 @@ impl Database {
         for view in self.views.values() {
             let mut nets = BTreeSet::new();
             for net in view.nets.values() {
-                check_name(what, &net.name)?;
+                check_name(what, &net.name).map_err(|error| with_record_context(error, format_args!("net {:?} in view {:?}", net.id, view.id)))?;
                 if !nets.insert(net.name.as_str()) {
                     return Err(duplicate("nets in one view", &net.name));
                 }
             }
             let mut instances = BTreeSet::new();
             for instance in view.instances.values() {
-                check_name(what, &instance.name)?;
+                check_name(what, &instance.name)
+                    .map_err(|error| with_record_context(error, format_args!("instance {:?} in view {:?}", instance.id, view.id)))?;
                 if !instances.insert(instance.name.as_str()) {
                     return Err(duplicate("instances in one view", &instance.name));
                 }
                 let mut parameters = BTreeSet::new();
                 for (name, _) in &instance.parameters {
-                    check_name(what, name)?;
+                    check_name(what, name).map_err(|error| {
+                        with_record_context(error, format_args!("parameter name on instance {:?} in view {:?}", instance.id, view.id))
+                    })?;
                     if !parameters.insert(name.as_str()) {
                         return Err(Refusal::invalid(what, format!("instance {:?} lists parameter {name:?} twice", instance.name)));
                     }
@@ -175,9 +188,12 @@ mod tests {
         parts.views.iter_mut().flat_map(|view| view.instances.values_mut()).next().ok_or_else(|| Refusal::invalid("test", "missing sample instance"))
     }
 
-    fn assert_refused(parts: DatabaseParts, expected: &str) {
+    fn assert_refused(parts: DatabaseParts, expected: &[&str]) {
         let result = Database::from_parts(parts);
-        assert!(matches!(&result, Err(Refusal::Invalid { reason, .. }) if reason.contains(expected)), "expected {expected:?}, got {result:?}");
+        assert!(
+            matches!(&result, Err(Refusal::Invalid { what: "database::Database::from_parts", reason }) if expected.iter().all(|&text| reason.contains(text))),
+            "expected {expected:?}, got {result:?}"
+        );
     }
 
     #[test]
@@ -193,25 +209,36 @@ mod tests {
         let invalid = "is not a valid name";
 
         let mut parts = db.to_parts();
-        parts.libraries[0].name.clear();
-        assert_refused(parts, invalid);
+        let library = &mut parts.libraries[0];
+        library.name.clear();
+        let context = format!("library {:?}", library.id);
+        assert_refused(parts, &[&context, invalid]);
 
         let mut parts = db.to_parts();
-        parts.cells[0].name = " leading".into();
-        assert_refused(parts, invalid);
+        let cell = &mut parts.cells[0];
+        cell.name = " leading".into();
+        let context = format!("cell {:?} in library {:?}", cell.id, cell.library);
+        assert_refused(parts, &[&context, invalid]);
 
         let mut parts = db.to_parts();
-        let net = parts.views[1].nets.values_mut().next().ok_or_else(|| Refusal::invalid("test", "missing sample net"))?;
+        let view = &mut parts.views[1];
+        let net = view.nets.values_mut().next().ok_or_else(|| Refusal::invalid("test", "missing sample net"))?;
         net.name = "trailing ".into();
-        assert_refused(parts, invalid);
+        let context = format!("net {:?} in view {:?}", net.id, view.id);
+        assert_refused(parts, &[&context, invalid]);
 
         let mut parts = db.to_parts();
-        sample_instance(&mut parts)?.name.clear();
-        assert_refused(parts, invalid);
+        let view_id = parts.views[1].id;
+        let instance = sample_instance(&mut parts)?;
+        instance.name.clear();
+        let context = format!("instance {:?} in view {view_id:?}", instance.id);
+        assert_refused(parts, &[&context, invalid]);
 
         let mut parts = db.to_parts();
-        sample_instance(&mut parts)?.parameters[0].0 = " w".into();
-        assert_refused(parts, invalid);
+        let instance = sample_instance(&mut parts)?;
+        instance.parameters[0].0 = " w".into();
+        let context = format!("parameter name on instance {:?} in view {view_id:?}", instance.id);
+        assert_refused(parts, &[&context, invalid]);
         Ok(())
     }
 
@@ -228,9 +255,11 @@ mod tests {
         ];
         for (geometry, expected) in invalid_shapes {
             let mut parts = db.to_parts();
-            let shape = parts.views[0].shapes.values_mut().next().ok_or_else(|| Refusal::invalid("test", "missing sample shape"))?;
+            let view = &mut parts.views[0];
+            let shape = view.shapes.values_mut().next().ok_or_else(|| Refusal::invalid("test", "missing sample shape"))?;
             shape.geometry = geometry;
-            assert_refused(parts, expected);
+            let context = format!("shape {:?} in view {:?}", shape.id, view.id);
+            assert_refused(parts, &[&context, expected]);
         }
         Ok(())
     }
@@ -241,11 +270,11 @@ mod tests {
         let mut parts = db.to_parts();
         let cell = parts.cells[0].id;
         parts.libraries[0].cells.push(cell);
-        assert_refused(parts, &format!("lists cell {cell:?} twice"));
+        assert_refused(parts, &[&format!("lists cell {cell:?} twice")]);
 
         let mut parts = db.to_parts();
         sample_instance(&mut parts)?.parameters.push(("w".into(), "3u".into()));
-        assert_refused(parts, "lists parameter \"w\" twice");
+        assert_refused(parts, &["lists parameter \"w\" twice"]);
         Ok(())
     }
 

@@ -361,7 +361,11 @@ fn saved_shapes_are_subject_to_the_editing_rules() -> std::result::Result<(), Bo
     fs::write(path, serde_json::to_vec(&layout)?)?;
 
     let result = load(dir.path());
-    assert!(matches!(&result, Err(Refusal::Invalid { what: "storage::load", reason }) if reason.contains("inverted rectangle")), "{result:?}");
+    assert!(
+        matches!(&result, Err(Refusal::Invalid { what: "storage::load", reason })
+            if reason.contains("shape ShapeId(4) in view ViewId(3)") && reason.contains("inverted rectangle")),
+        "{result:?}"
+    );
     Ok(())
 }
 
