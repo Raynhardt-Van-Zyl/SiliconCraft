@@ -3,15 +3,17 @@
 //! - Design: DESIGN_SPEC.md §4.2
 //! - Milestone: M1
 //!
-//! **Status: architectural skeleton.** The types below are the proposed design. Every function
-//! returns [`Refusal::NotImplemented`] until someone implements it: pick one, read its spec
-//! section, and send a PR with tests (CONTRIBUTING.md, "Finding work").
-#![allow(unused_variables)] // Stub parameters. Remove once this crate's functions are implemented.
+//! **Status:** layer queries and layer booleans are implemented. Other editing helpers are planned.
+#![allow(unused_variables)] // Stub parameters. Remove once the other editing helpers are implemented.
 
 use siliconcraft_database::{Database, Geometry, ShapeId, ViewId};
-use siliconcraft_geometry::{Coord, Point, Rect, Region};
+use siliconcraft_geometry::{Coord, Point};
 use siliconcraft_pdk::{LayerId, Technology};
 pub use siliconcraft_refusal::{Refusal, Result};
+
+mod layers;
+
+pub use layers::{boolean_layers, layer_region, shapes_on_layer};
 
 /// Boolean operations between layers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,21 +40,6 @@ pub enum AlignEdge {
 pub struct ShapeEdit {
     pub shape: ShapeId,
     pub geometry: Geometry,
-}
-
-/// TODO(M1): Shapes on one layer of a view, optionally through the hierarchy.
-pub fn shapes_on_layer(database: &Database, view: ViewId, layer: LayerId, hierarchical: bool) -> Result<Vec<ShapeId>> {
-    Err(Refusal::not_implemented("layout::shapes_on_layer", "§4.2"))
-}
-
-/// TODO(M1): The merged region of one layer in an area.
-pub fn layer_region(database: &Database, view: ViewId, layer: LayerId, area: &Rect) -> Result<Region> {
-    Err(Refusal::not_implemented("layout::layer_region", "§4.2"))
-}
-
-/// TODO(M1): A boolean between two layers.
-pub fn boolean_layers(database: &Database, view: ViewId, a: LayerId, b: LayerId, op: BooleanOp) -> Result<Region> {
-    Err(Refusal::not_implemented("layout::boolean_layers", "§4.2"))
 }
 
 /// TODO(M1): Align shapes on an edge.

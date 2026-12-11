@@ -13,8 +13,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use siliconcraft_commands::{AuditEntry, ChangeSet, History, Preview};
 pub use siliconcraft_commands::{Command, Origin, Transaction};
-use siliconcraft_database::{CellId, Database, Revision, SCHEMA_VERSION};
+use siliconcraft_database::{CellId, Database, Geometry, Revision, SCHEMA_VERSION, ViewId};
 use siliconcraft_formats::{GdsOptions, encode_gds};
+pub use siliconcraft_layout::BooleanOp;
+use siliconcraft_layout::boolean_layers;
 pub use siliconcraft_pdk::{GdsLayer, LayerId};
 use siliconcraft_pdk::{PdkLock, Technology};
 pub use siliconcraft_refusal::{Refusal, Result};
@@ -44,6 +46,16 @@ pub struct ProjectSummary {
     pub revision: Revision,
     pub technology: Option<PdkLock>,
     pub libraries: Vec<String>,
+}
+
+/// Append the result of a layer boolean to the same layout view as its inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LayerBooleanEdit {
+    pub view: ViewId,
+    pub left: LayerId,
+    pub right: LayerId,
+    pub operation: BooleanOp,
+    pub output: LayerId,
 }
 
 /// An open project with a validated design and a session-local command history.
@@ -92,6 +104,33 @@ impl Session {
             self.publish_changes(&changes);
         }
         Ok(changes)
+    }
+
+    /// Evaluate the input layers at `base` and append the result as shapes on the output layer.
+    ///
+    /// Adds unassigned rectangles by increasing bottom coordinate, then left coordinate, in one
+    /// undoable transaction. Either input layer may also be the output layer. An empty result
+    /// returns an empty change set at the current revision.
+    pub fn apply_layer_boolean(&mut self, edit: LayerBooleanEdit, base: Revision, origin: Origin) -> Result<ChangeSet> {
+        const WHAT: &str = "engine::Session::apply_layer_boolean";
+        let current = self.database.revision()?;
+        if base != current {
+            return Err(Refusal::conflict(
+                WHAT,
+                format!("the layer boolean was written against revision {}, and the design is at revision {}", base.0, current.0),
+            ));
+        }
+        let result = boolean_layers(&self.database, edit.view, edit.left, edit.right, edit.operation)?;
+        if result.is_empty() {
+            return Ok(ChangeSet { revision: current, ..ChangeSet::default() });
+        }
+        let commands = result
+            .rectangles()
+            .iter()
+            .map(|&rect| Command::AddShape { view: edit.view, layer: edit.output, geometry: Geometry::Rect(rect) })
+            .collect();
+        let label = format!("Layer boolean {:?} into layer {}", edit.operation, edit.output.0);
+        self.execute(Transaction { label, origin, base, commands })
     }
 
     /// Validate a proposed transaction and report what it would change.

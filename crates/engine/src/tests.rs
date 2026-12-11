@@ -4,6 +4,7 @@ use std::sync::mpsc::TryRecvError;
 
 use siliconcraft_commands::{AuditAction, Command, Created};
 use siliconcraft_database::ViewKind;
+use siliconcraft_geometry::{Point, Polygon, Rect};
 
 use super::*;
 
@@ -158,5 +159,99 @@ fn technology_locks_are_visible_and_loading_a_pdk_is_refused() -> std::result::R
     fs::write(dir.join(storage::TECHNOLOGY_LOCK), "invalid TOML")?;
     assert!(matches!(Session::open(&dir), Err(Refusal::Invalid { .. })));
     assert_eq!(storage::load(&dir)?.1.revision()?, Revision(0));
+    Ok(())
+}
+
+fn rect(x0: i64, y0: i64, x1: i64, y1: i64) -> Rect {
+    Rect { min: Point { x: x0, y: y0 }, max: Point { x: x1, y: y1 } }
+}
+
+fn boolean_project(dir: &Path, read_only: bool) -> Result<(Session, LayerBooleanEdit)> {
+    Session::create(dir, "Layout", None)?;
+    let mut database = Database::new()?;
+    let library = database.create_library("layout")?;
+    let cell = database.create_cell(library, "top")?;
+    let view = database.add_view(cell, ViewKind::Layout)?;
+    let edit = LayerBooleanEdit { view, left: LayerId(1), right: LayerId(2), operation: BooleanOp::Difference, output: LayerId(3) };
+    database.insert_shape(view, edit.left, Geometry::Rect(rect(0, 0, 6, 6)))?;
+    database.insert_shape(view, edit.right, Geometry::Rect(rect(2, 2, 4, 4)))?;
+    database.insert_shape(view, edit.output, Geometry::Rect(rect(20, 20, 22, 22)))?;
+    let diagonal = Polygon { points: vec![Point { x: 0, y: 0 }, Point { x: 5, y: 0 }, Point { x: 5, y: 5 }] };
+    database.insert_shape(view, LayerId(4), Geometry::Polygon(diagonal))?;
+    database.set_read_only(library, read_only)?;
+    storage::save(dir, &database)?;
+    Ok((Session::open(dir)?, edit))
+}
+
+#[test]
+fn layer_boolean_appends_one_undoable_transaction_and_persists() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let scratch = Scratch::new()?;
+    let (mut session, edit) = boolean_project(&scratch.0, false)?;
+    let base = session.database()?.revision()?;
+    let before = session.database()?.view(edit.view)?.clone();
+    let events = session.subscribe()?;
+    let origin = Origin::Script { name: "make ring".into() };
+    let changes = session.apply_layer_boolean(edit, base, origin.clone())?;
+    let after = session.database()?.view(edit.view)?.clone();
+    let expected = [rect(0, 0, 6, 2), rect(0, 2, 2, 4), rect(4, 2, 6, 4), rect(0, 4, 6, 6)];
+    assert_eq!(changes.created.len(), expected.len());
+    assert_eq!(changes.revision, Revision(base.0 + 4));
+    assert_eq!(changes.views, [edit.view]);
+    assert_eq!(changes.cells, [before.cell]);
+    assert_eq!(after.shapes.len(), before.shapes.len() + expected.len());
+    for (id, shape) in &before.shapes {
+        assert_eq!(after.shapes.get(id), Some(shape));
+    }
+    for (created, expected) in changes.created.iter().zip(expected) {
+        let Created::Shape(id) = created else {
+            return Err("expected a created rectangle".into());
+        };
+        let shape = after.shapes.get(id).ok_or("missing boolean rectangle")?;
+        assert_eq!(shape.layer, edit.output);
+        assert_eq!(shape.geometry, Geometry::Rect(expected));
+        assert_eq!(shape.net, None);
+    }
+    let audit = session.audit_log()?;
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0].origin, origin);
+    assert_eq!(audit[0].action, AuditAction::Commit);
+    assert_eq!(events.try_recv()?, Event::Changed(changes));
+    assert_eq!(events.try_recv()?, Event::ResultsStale { cells: vec![before.cell] });
+    assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
+
+    let undone = session.undo()?.ok_or("missing boolean undo")?;
+    assert_eq!(session.database()?.view(edit.view)?, &before);
+    let undo_audit = session.audit_log()?;
+    let events = session.subscribe()?;
+    let no_result = LayerBooleanEdit { right: edit.left, operation: BooleanOp::Xor, ..edit };
+    let empty = session.apply_layer_boolean(no_result, undone.revision, Origin::Person)?;
+    assert_eq!(empty, ChangeSet { revision: undone.revision, ..ChangeSet::default() });
+    assert_eq!(session.audit_log()?, undo_audit);
+    assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
+    let redone = session.redo()?.ok_or("the empty result must preserve redo")?;
+    assert_eq!(session.database()?.view(edit.view)?, &after);
+
+    assert_eq!(session.save()?, redone.revision);
+    assert_eq!(Session::open(&scratch.0)?.database()?, session.database()?);
+    Ok(())
+}
+
+#[test]
+fn layer_boolean_refusals_leave_the_session_intact() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let scratch = Scratch::new()?;
+    let (mut session, edit) = boolean_project(&scratch.0, true)?;
+    let before = session.database()?.clone();
+    let base = before.revision()?;
+    let events = session.subscribe()?;
+    let unsupported = LayerBooleanEdit { left: LayerId(4), ..edit };
+    assert!(matches!(session.apply_layer_boolean(unsupported, Revision(0), Origin::Person), Err(Refusal::Conflict { .. })));
+    assert!(matches!(session.apply_layer_boolean(unsupported, base, Origin::Person), Err(Refusal::Unsupported { .. })));
+    let read_only = session.apply_layer_boolean(edit, base, Origin::Person);
+    assert!(matches!(&read_only, Err(Refusal::Invalid { reason, .. }) if reason.contains("read-only")), "{read_only:?}");
+    assert_eq!(session.database()?, &before);
+    assert!(session.audit_log()?.is_empty());
+    assert_eq!(session.undo()?, None);
+    assert_eq!(session.redo()?, None);
+    assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
     Ok(())
 }

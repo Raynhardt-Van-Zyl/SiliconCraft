@@ -36,3 +36,6 @@ siliconcraft-placement = { workspace = true }
 siliconcraft-routing = { workspace = true }
 siliconcraft-timing = { workspace = true }
 siliconcraft-optimisation = { workspace = true }
+
+[dev-dependencies]
+siliconcraft-geometry = { workspace = true }

@@ -13,6 +13,37 @@ fn toggle(crossings: &mut BTreeSet<Coord>, x: Coord) {
     }
 }
 
+/// Output rectangles accumulated from successive horizontal slabs with sorted, disjoint spans.
+#[derive(Default)]
+pub(crate) struct RectangleSlabs {
+    rectangles: Vec<Rect>,
+    previous: BTreeMap<(Coord, Coord), usize>,
+}
+
+impl RectangleSlabs {
+    pub(crate) fn push(&mut self, bottom: Coord, top: Coord, spans: impl IntoIterator<Item = (Coord, Coord)>) {
+        let mut current = BTreeMap::new();
+        for (left, right) in spans {
+            let span = (left, right);
+            let index = if let Some(&index) = self.previous.get(&span) {
+                self.rectangles[index].max.y = top;
+                index
+            } else {
+                let index = self.rectangles.len();
+                self.rectangles.push(Rect { min: Point { x: left, y: bottom }, max: Point { x: right, y: top } });
+                index
+            };
+            current.insert(span, index);
+        }
+        // Keep only this slab's spans so an interval cannot bridge a gap.
+        self.previous = current;
+    }
+
+    pub(crate) fn into_rectangles(self) -> Vec<Rect> {
+        self.rectangles
+    }
+}
+
 /// Partition a simple Manhattan polygon into positive-area rectangles with disjoint interiors.
 /// Equal horizontal spans in consecutive slabs are joined vertically. Rectangles are returned
 /// in increasing bottom coordinate, then increasing left coordinate. Boundary contact between
@@ -38,8 +69,7 @@ pub fn decompose_rectangles(polygon: &Polygon) -> Result<Vec<Rect>> {
     levels.retain(|_, changes| !changes.is_empty());
     let mut levels = levels.into_iter().peekable();
     let mut active = BTreeSet::new();
-    let mut rectangles: Vec<Rect> = Vec::new();
-    let mut previous: BTreeMap<(Coord, Coord), usize> = BTreeMap::new();
+    let mut slabs = RectangleSlabs::default();
     while let Some((bottom, changes)) = levels.next() {
         for x in changes {
             toggle(&mut active, x);
@@ -48,25 +78,14 @@ pub fn decompose_rectangles(polygon: &Polygon) -> Result<Vec<Rect>> {
             break;
         };
 
-        // Within this open slab, sorted crossings alternate between entering and leaving the
-        // polygon. Keep only the spans from this slab so an interval cannot bridge a gap.
-        let mut crossings = active.iter().copied();
-        let mut current = BTreeMap::new();
-        while let Some(left) = crossings.next() {
-            let right = crossings.next().ok_or_else(|| Refusal::invalid(WHAT, format!("an unpaired boundary crossing above y={bottom}")))?;
-            let span = (left, right);
-            let index = if let Some(&index) = previous.get(&span) {
-                rectangles[index].max.y = top;
-                index
-            } else {
-                let index = rectangles.len();
-                rectangles.push(Rect { min: Point { x: left, y: bottom }, max: Point { x: right, y: top } });
-                index
-            };
-            current.insert(span, index);
+        // Within this open slab, sorted crossings alternate between entering and leaving the polygon.
+        if active.len() % 2 != 0 {
+            return Err(Refusal::invalid(WHAT, format!("an unpaired boundary crossing above y={bottom}")));
         }
-        previous = current;
+        let mut crossings = active.iter().copied();
+        slabs.push(bottom, top, std::iter::from_fn(|| crossings.next().zip(crossings.next())));
     }
+    let rectangles = slabs.into_rectangles();
     if !active.is_empty() || rectangles.is_empty() {
         return Err(Refusal::invalid(WHAT, "the polygon needs a closed boundary enclosing a nonzero area"));
     }
