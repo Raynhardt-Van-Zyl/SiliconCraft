@@ -19,10 +19,14 @@ const WHAT: &str = "pdk::read_package";
 const DOMAIN: &[u8] = b"SiliconCraft PDK package v1\0";
 const MANIFEST: &str = "pdk.toml";
 const LAYERS: &str = "layers.toml";
+pub(super) const RULES: &str = "rules.toml";
+pub(super) const VIAS: &str = "vias.toml";
 
 pub(super) struct HashedPackage {
     pub(super) manifest: Vec<u8>,
     pub(super) layer_map: Option<Vec<u8>>,
+    pub(super) rules: Option<Vec<u8>>,
+    pub(super) vias: Option<Vec<u8>>,
     pub(super) sha256: String,
 }
 
@@ -90,18 +94,22 @@ pub(super) fn read_package(dir: &Path) -> Result<HashedPackage> {
     digest.update(DOMAIN);
     let mut manifest = Vec::new();
     let mut layer_map = None;
+    let mut rules = None;
+    let mut vias = None;
     let mut buffer = [0; 32 * 1024];
     for file in &files {
         let capture = match file.relative.as_str() {
             MANIFEST => Some(&mut manifest),
             LAYERS => Some(layer_map.insert(Vec::new())),
+            RULES => Some(rules.insert(Vec::new())),
+            VIAS => Some(vias.insert(Vec::new())),
             _ => None,
         };
         hash_file(file, &mut digest, &mut buffer, capture)?;
     }
     check_package_snapshot(dir, &files)?;
     let sha256 = format!("{:x}", digest.finalize());
-    Ok(HashedPackage { manifest, layer_map, sha256 })
+    Ok(HashedPackage { manifest, layer_map, rules, vias, sha256 })
 }
 
 fn package_files(dir: &Path) -> Result<Vec<PackageFile>> {

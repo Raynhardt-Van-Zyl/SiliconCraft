@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use siliconcraft_geometry::Coord;
 
-use super::fingerprint::read_package;
+use super::declarations::{parse_rules, parse_vias, validate_rule_layers};
+use super::fingerprint::{RULES, VIAS, read_package};
 use super::{GdsLayer, LayerDef, LayerId, LayerPurpose, PdkLock, Qualification, Refusal, Result, Technology};
 
 #[cfg(test)]
@@ -23,6 +24,8 @@ struct Manifest {
     version: String,
     process: String,
     grid_nm: Coord,
+    rules_file: Option<String>,
+    vias_file: Option<String>,
 }
 
 impl Manifest {
@@ -40,6 +43,11 @@ impl Manifest {
         }
         if manifest.grid_nm <= 0 {
             return Err(Refusal::invalid(what, "pdk.toml grid_nm must be positive"));
+        }
+        for (field, path, supported) in [("rules_file", &manifest.rules_file, RULES), ("vias_file", &manifest.vias_file, VIAS)] {
+            if path.as_deref().is_some_and(|path| path != supported) {
+                return Err(Refusal::unsupported(what, format!("pdk.toml {field} must name {supported}")));
+            }
         }
         Ok(manifest)
     }
@@ -73,6 +81,15 @@ pub fn load(dir: &Path) -> Result<Technology> {
     let manifest = Manifest::parse(WHAT, &package.manifest)?;
     let layer_map = package.layer_map.ok_or_else(|| Refusal::invalid(WHAT, "the package has no layers.toml"))?;
     let layers = parse_layer_map(WHAT, utf8(WHAT, "layers.toml", &layer_map)?)?;
+    let rules = declared_file(WHAT, manifest.rules_file.as_deref(), package.rules.as_deref())?
+        .map(|text| parse_rules(WHAT, text))
+        .transpose()?
+        .unwrap_or_default();
+    validate_rule_layers(WHAT, &rules, &layers)?;
+    let vias = declared_file(WHAT, manifest.vias_file.as_deref(), package.vias.as_deref())?
+        .map(|text| parse_vias(WHAT, text, &layers))
+        .transpose()?
+        .unwrap_or_default();
     Ok(Technology {
         lock: PdkLock { name: manifest.name.clone(), version: manifest.version, sha256: package.sha256 },
         name: manifest.name,
@@ -80,11 +97,19 @@ pub fn load(dir: &Path) -> Result<Technology> {
         qualification: Qualification::Experimental,
         grid: manifest.grid_nm,
         layers,
-        vias: Vec::new(),
-        rules: Vec::new(),
+        vias,
+        rules,
         devices: Vec::new(),
         corners: Vec::new(),
     })
+}
+
+fn declared_file<'a>(what: &'static str, name: Option<&str>, bytes: Option<&'a [u8]>) -> Result<Option<&'a str>> {
+    name.map(|name| {
+        let bytes = bytes.ok_or_else(|| Refusal::invalid(what, format!("the package declares {name} but the file is missing")))?;
+        utf8(what, name, bytes)
+    })
+    .transpose()
 }
 
 /// Verify the installed release name, version and content hash against a project lock.
@@ -166,7 +191,7 @@ fn parse_layer_map(what: &'static str, text: &str) -> Result<Vec<LayerDef>> {
     Ok(layers)
 }
 
-fn parse_toml<T: for<'de> Deserialize<'de>>(what: &'static str, name: &str, text: &str) -> Result<T> {
+pub(super) fn parse_toml<T: for<'de> Deserialize<'de>>(what: &'static str, name: &str, text: &str) -> Result<T> {
     toml::from_str(text).map_err(|error| Refusal::invalid(what, format!("{name}: {error}")))
 }
 

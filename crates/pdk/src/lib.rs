@@ -4,8 +4,8 @@
 //! - Milestone: M2
 //! - Reuse: PDK content comes from the open PDK repositories (IHP SG13G2 first) under their own licences; never commit it here (AGENTS.md).
 //!
-//! Local packages supply process metadata, a manufacturing grid and physical layers. A content
-//! hash identifies the installed revision. Rule decks, devices and remote installation are planned.
+//! Local packages supply process metadata, a manufacturing grid, layers, rules and vias. A
+//! content hash identifies the installed revision. Rule execution and remote installation are planned.
 #![allow(unused_variables)] // Parameters of remaining stubs.
 
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,7 @@ use siliconcraft_geometry::Coord;
 pub use siliconcraft_refusal::{Refusal, Result};
 use std::path::Path as FsPath;
 
+mod declarations;
 mod fingerprint;
 mod package;
 
@@ -171,9 +172,10 @@ impl Technology {
             .ok_or_else(|| Refusal::invalid("pdk::Technology::layer_by_gds", format!("no layer maps to GDS {}/{}", gds.layer, gds.datatype)))
     }
 
-    /// TODO(M2): Rules that constrain this layer.
+    /// Declared rules that constrain this layer, in package order.
     pub fn rules_for(&self, layer: LayerId) -> Result<Vec<&Rule>> {
-        Err(Refusal::not_implemented("pdk::Technology::rules_for", "§8"))
+        self.require_layer("pdk::Technology::rules_for", layer)?;
+        Ok(self.rules.iter().filter(|rule| declarations::rule_layers(&rule.rule).any(|candidate| candidate == layer)).collect())
     }
 
     /// TODO(M2): The device with this name.
@@ -181,14 +183,21 @@ impl Technology {
         Err(Refusal::not_implemented("pdk::Technology::device", "§8"))
     }
 
-    /// TODO(M2): Vias that connect these two conducting layers, bottom first.
+    /// Vias that connect the declared layers, in bottom-to-top order.
     pub fn via_between(&self, bottom: LayerId, top: LayerId) -> Result<Vec<&ViaDef>> {
-        Err(Refusal::not_implemented("pdk::Technology::via_between", "§8"))
+        const WHAT: &str = "pdk::Technology::via_between";
+        self.require_layer(WHAT, bottom)?;
+        self.require_layer(WHAT, top)?;
+        Ok(self.vias.iter().filter(|via| via.bottom == bottom && via.top == top).collect())
     }
 
     /// TODO(M2): What native and external DRC cover of this PDK's rules.
     pub fn coverage(&self) -> Result<RuleCoverage> {
         Err(Refusal::not_implemented("pdk::Technology::coverage", "§8"))
+    }
+
+    fn require_layer(&self, what: &'static str, id: LayerId) -> Result<()> {
+        if self.layers.iter().any(|layer| layer.id == id) { Ok(()) } else { Err(Refusal::invalid(what, format!("unknown native layer id {}", id.0))) }
     }
 }
 
@@ -197,7 +206,7 @@ pub fn install(name: &str, version: &str, dest: &FsPath) -> Result<PdkLock> {
     Err(Refusal::not_implemented("pdk::install", "§8"))
 }
 
-/// TODO(M2): Read the design rules SiliconCraft can express from a PDK's rule description.
+/// Read native design rule declarations. Package loading also validates their layer references.
 pub fn read_rules(text: &str) -> Result<Vec<Rule>> {
-    Err(Refusal::not_implemented("pdk::read_rules", "§8"))
+    declarations::parse_rules("pdk::read_rules", text)
 }

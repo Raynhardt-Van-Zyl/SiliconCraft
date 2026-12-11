@@ -20,6 +20,69 @@ purpose = "pin"
 conducting = true
 "#;
 
+const VIA_LAYERS: &str = r#"
+[[layers]]
+id = 29
+name = "metal2"
+gds_layer = 22
+gds_datatype = 0
+purpose = "drawing"
+conducting = true
+
+[[layers]]
+id = 45
+name = "via12"
+gds_layer = 23
+gds_datatype = 0
+purpose = "drawing"
+conducting = false
+"#;
+
+const NATIVE_RULES: &str = r#"
+[[rules]]
+id = "M1.width"
+kind = "min_width"
+layer = 17
+width_nm = 30
+
+[[rules]]
+id = "M1.M2.spacing"
+kind = "min_spacing"
+layer = 17
+other = 29
+spacing_nm = 15
+
+[[rules]]
+id = "V1.enclosure"
+kind = "min_enclosure"
+inner = 45
+outer = 29
+enclosure_nm = 5
+
+[[rules]]
+id = "antenna"
+kind = "unsupported"
+description = "Describe the antenna rule for future verification"
+"#;
+
+const VIAS: &str = r#"
+[[vias]]
+name = "via12_small"
+bottom = 17
+cut = 45
+top = 29
+cut_size_nm = 10
+cut_spacing_nm = 5
+
+[[vias]]
+name = "via12_wide"
+bottom = 17
+cut = 45
+top = 29
+cut_size_nm = 20
+cut_spacing_nm = 10
+"#;
+
 struct Scratch(PathBuf);
 
 impl Scratch {
@@ -151,5 +214,58 @@ fn installed_packages_follow_name_version_directories() -> std::result::Result<(
     }
     write_release(&scratch.0.join("zeta/misnamed"), "zeta", "4")?;
     assert!(matches!(list_installed(&scratch.0), Err(Refusal::Invalid { reason, .. }) if reason.contains("misnamed") && reason.contains("zeta/4")));
+    Ok(())
+}
+
+#[test]
+fn load_verifies_and_resolves_declared_rules_and_vias() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let scratch = Scratch::new()?;
+    write_release(&scratch.0, "example", "1")?;
+    let metadata = manifest("example", "1");
+    fs::write(scratch.0.join("pdk.toml"), format!("{metadata}rules_file = 'rules.toml'\nvias_file = 'vias.toml'\n"))?;
+    fs::write(scratch.0.join("layers.toml"), format!("{LAYERS}{VIA_LAYERS}"))?;
+    fs::write(scratch.0.join("rules.toml"), NATIVE_RULES)?;
+    fs::write(scratch.0.join("vias.toml"), VIAS)?;
+    let technology = load(&scratch.0)?;
+    assert_eq!(technology.rules, crate::read_rules(NATIVE_RULES)?);
+    assert_eq!(technology.rules_for(LayerId(17))?.iter().map(|rule| rule.id.as_str()).collect::<Vec<_>>(), ["M1.width", "M1.M2.spacing"]);
+    assert_eq!(technology.rules_for(LayerId(29))?.iter().map(|rule| rule.id.as_str()).collect::<Vec<_>>(), ["M1.M2.spacing", "V1.enclosure"]);
+    assert_eq!(technology.rules_for(LayerId(45))?.len(), 1);
+    assert_eq!(
+        technology.via_between(LayerId(17), LayerId(29))?.iter().map(|via| via.name.as_str()).collect::<Vec<_>>(),
+        ["via12_small", "via12_wide"]
+    );
+    assert!(technology.via_between(LayerId(29), LayerId(17))?.is_empty());
+    assert!(matches!(technology.rules_for(LayerId(999)), Err(Refusal::Invalid { .. })));
+    assert!(matches!(technology.via_between(LayerId(17), LayerId(999)), Err(Refusal::Invalid { .. })));
+    assert!(verify(&technology.lock, &scratch.0)?);
+
+    fs::write(scratch.0.join("rules.toml"), NATIVE_RULES.replace("width_nm = 30", "width_nm = 40"))?;
+    assert!(!verify(&technology.lock, &scratch.0)?);
+    fs::write(scratch.0.join("rules.toml"), NATIVE_RULES.replace("other = 29", "other = 999"))?;
+    assert!(matches!(load(&scratch.0), Err(Refusal::Invalid { reason, .. }) if reason.contains("999")));
+    fs::write(scratch.0.join("rules.toml"), NATIVE_RULES)?;
+    fs::write(scratch.0.join("vias.toml"), VIAS.replace("cut = 45", "cut = 999"))?;
+    assert!(matches!(load(&scratch.0), Err(Refusal::Invalid { reason, .. }) if reason.contains("999")));
+    Ok(())
+}
+
+#[test]
+fn declarations_require_manifest_opt_in_and_named_package_files() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let scratch = Scratch::new()?;
+    write_release(&scratch.0, "example", "1")?;
+    let unrelated = scratch.0.join("rules.toml");
+    fs::write(&unrelated, b"opaque companion metadata")?;
+    let technology = load(&scratch.0)?;
+    assert!(technology.rules.is_empty());
+    assert!(technology.vias.is_empty());
+    fs::write(&unrelated, b"modified opaque metadata")?;
+    assert!(!verify(&technology.lock, &scratch.0)?);
+
+    let metadata = manifest("example", "1");
+    fs::write(scratch.0.join("pdk.toml"), format!("{metadata}rules_file = '../rules.toml'\n"))?;
+    assert!(matches!(load(&scratch.0), Err(Refusal::Unsupported { reason, .. }) if reason.contains("rules_file")));
+    fs::write(scratch.0.join("pdk.toml"), format!("{metadata}vias_file = 'vias.toml'\n"))?;
+    assert!(matches!(load(&scratch.0), Err(Refusal::Invalid { reason, .. }) if reason.contains("vias.toml")));
     Ok(())
 }
