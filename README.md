@@ -50,7 +50,16 @@ cargo run -p siliconcraft-cli -- info ./amplifier --json
 `new` accepts a new or empty folder and defaults to its directory name. `add-library` saves an
 empty library to an existing project. All three commands accept `--json`, which reports the
 project name, design revision, technology lock and library names.
-New projects have no PDK binding while installed PDK loading is in development.
+
+To create a project with an installed package and verify it again when reopening, pass the
+package directory explicitly. `info` can display the recorded lock when the package is unavailable.
+
+```sh
+cargo run -p siliconcraft-cli -- new ./amplifier --pdk ./pdks/example/1.0.0
+cargo run -p siliconcraft-cli -- info ./amplifier --pdk ./pdks/example/1.0.0 --json
+```
+
+[Installed package format](docs/pdk-package-format.md)
 
 ## Exporting a layout hierarchy
 
