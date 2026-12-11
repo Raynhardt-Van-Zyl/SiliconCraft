@@ -4,14 +4,19 @@
 //! - Milestone: M1
 //! - Reuse: Write from the published format specifications only; never read KLayout's readers (GPL, AGENTS.md).
 //!
-//! **Status: architectural skeleton.** The types below are the proposed design. Every function
-//! returns [`Refusal::NotImplemented`] until someone implements it: pick one, read its spec
-//! section, and send a PR with tests (CONTRIBUTING.md, "Finding work").
+//! **Status:** flat GDSII export is implemented. The other format operations are planned.
 #![allow(unused_variables)] // Stub parameters. Remove once this crate's functions are implemented.
 
-use siliconcraft_database::{CellId, Database, LibraryId};
-pub use siliconcraft_refusal::{Refusal, Result};
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
+
+use siliconcraft_database::{CellId, Database, LibraryId};
+use siliconcraft_pdk::{GdsLayer, LayerId};
+pub use siliconcraft_refusal::{Refusal, Result};
+
+mod gds;
+
+pub use gds::write_gds;
 
 /// A record an importer could not represent. Nothing is dropped silently (DESIGN_SPEC.md §12.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,19 +39,18 @@ pub struct ImportReport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GdsOptions {
     pub library_name: String,
+    /// The layout cell to export. Flat GDSII export requires exactly one cell.
     pub top_cells: Vec<CellId>,
-    /// Database units per user unit; 1000 means 1 nm database units with micrometre user units.
+    /// The writer supports 1000 database units per micrometre user unit on the native 1 nm grid.
     pub db_units_per_user_unit: u32,
+    /// GDSII layer and datatype pairs for the native layers used by the exported cell.
+    /// Used layers must map to distinct pairs, each with a layer and datatype in `0..=63`.
+    pub layer_map: BTreeMap<LayerId, GdsLayer>,
 }
 
 /// TODO(M1): Read a GDSII stream into a library.
 pub fn read_gds<R: Read>(input: R, database: &mut Database, library: LibraryId) -> Result<ImportReport> {
     Err(Refusal::not_implemented("formats::read_gds", "§12.1"))
-}
-
-/// TODO(M1): Write cells as a GDSII stream. Output is byte-identical for identical input (DB-009).
-pub fn write_gds<W: Write>(database: &Database, options: &GdsOptions, output: W) -> Result<()> {
-    Err(Refusal::not_implemented("formats::write_gds", "§12.1"))
 }
 
 /// TODO(M1): Read an OASIS file.

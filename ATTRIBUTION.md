@@ -64,6 +64,13 @@ open project manifest on Windows. [Crates.io](https://crates.io/crates/winapi-ut
 `siliconcraft-geometry` uses `proptest` 1.12.0 (MIT OR Apache-2.0) to check geometric invariants across
 generated inputs. [Crates.io](https://crates.io/crates/proptest/1.12.0)
 
+## GDSII stream format
+
+The GDSII writer follows the public translation of the Calma GDSII Stream Format Release 6 manual
+at revision `9b181ad`. The generated streams were checked with GDSTK 1.0.0 (BSL-1.0).
+[Stream format reference](https://github.com/nescirem/GDSII_Stream_Format/blob/9b181ad6b57037acca16f6f69e23407fa06d74e4/README.md)
+· [GDSTK release](https://github.com/heitzmann/gdstk/releases/tag/v1.0.0)
+
 ## Workspace conventions
 
 Adapted from PCBCraft at revision `94de587cd2fd09d391d1f5565225e5022cc6e6a4`, MIT OR Apache-2.0:
