@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::TryRecvError;
 
 use siliconcraft_commands::{AuditAction, Command, Created};
-use siliconcraft_database::ViewKind;
+use siliconcraft_database::{ArraySpec, ViewKind};
 use siliconcraft_geometry::{Path as WirePath, PathEnd, Point, Polygon, Rect, Transform};
 
 use super::*;
@@ -307,5 +307,113 @@ fn layout_spatial_index_uses_authored_bounds_and_keeps_its_revision() -> std::re
     let round = WirePath { end: PathEnd::Round, ..path };
     session.execute(transaction(undo.revision, vec![Command::AddShape { view, layer, geometry: Geometry::Path(round) }]))?;
     assert!(matches!(session.layout_spatial_index(view), Err(Refusal::Unsupported { .. })));
+    Ok(())
+}
+
+fn gds_import_fixture() -> Result<(Vec<u8>, BTreeMap<GdsLayer, LayerId>)> {
+    let mut source = Database::new()?;
+    let library = source.create_library("source")?;
+    let top = source.create_cell(library, "AMP")?;
+    let leaf = source.create_cell(library, "DEVICE")?;
+    let top_view = source.add_view(top, ViewKind::Layout)?;
+    let leaf_view = source.add_view(leaf, ViewKind::Layout)?;
+    let layer = LayerId(3);
+    let pair = GdsLayer { layer: 5, datatype: 2 };
+    source.insert_shape(leaf_view, layer, Geometry::Rect(rect(0, 0, 5, 7)))?;
+    let array = ArraySpec { columns: 2, rows: 2, column_pitch: Point { x: -12, y: 0 }, row_pitch: Point { x: 0, y: 20 } };
+    source.place_array_instance(top_view, leaf, "array", Transform::default(), array)?;
+    let options =
+        GdsOptions { library_name: "SOURCE".into(), top_cells: vec![top], db_units_per_user_unit: 1000, layer_map: BTreeMap::from([(layer, pair)]) };
+    Ok((encode_gds(&source, &options)?, BTreeMap::from([(pair, LayerId(17))])))
+}
+
+#[test]
+fn gds_import_publishes_one_undoable_edit_with_rebased_instances() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let scratch = Scratch::new()?;
+    let mut session = Session::create(&scratch.0, "Import", None)?;
+    let libraries = session.execute(transaction(Revision(0), vec![create_library("untouched"), create_library("analog")]))?;
+    let [Created::Library(_), Created::Library(library)] = libraries.created[..] else {
+        return Err("expected two libraries".into());
+    };
+    let (stream, layer_map) = gds_import_fixture()?;
+    let events = session.subscribe()?;
+    let audit_before = session.audit_log()?.len();
+    let changes = session.import_gds("analog", stream.as_slice(), &layer_map, libraries.revision, Origin::Person)?;
+    let database = session.database()?;
+    let top = database.find_cell(library, "AMP")?;
+    let leaf = database.find_cell(library, "DEVICE")?;
+    let top_view = database.find_view(top, ViewKind::Layout)?.ok_or("missing top layout")?;
+    let leaf_view = database.find_view(leaf, ViewKind::Layout)?.ok_or("missing leaf layout")?;
+    assert_eq!(changes.cells, [leaf, top]);
+    assert_eq!(changes.views, [leaf_view, top_view]);
+    let instance = database.view(top_view)?.instances.values().next().ok_or("missing array")?;
+    assert_eq!(instance.master, leaf);
+    assert_eq!(instance.array.ok_or("missing array pitch")?.column_pitch.x, -12);
+    let flat = database.flatten(top_view)?;
+    assert_eq!(flat.len(), 4);
+    assert!(flat.iter().all(|placed| placed.shape.layer == LayerId(17)));
+    assert_eq!(session.audit_log()?.len(), audit_before + 1);
+    assert_eq!(events.try_recv()?, Event::Changed(changes.clone()));
+    assert_eq!(events.try_recv()?, Event::ResultsStale { cells: changes.cells });
+    assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
+    session.undo()?.ok_or("import should be undoable")?;
+    assert!(session.database()?.find_cell(library, "DEVICE").is_err());
+    assert!(session.database()?.find_cell(library, "AMP").is_err());
+    session.redo()?.ok_or("import should be redoable")?;
+    assert_eq!(session.database()?.flatten(top_view)?, flat);
+    session.save()?;
+    assert_eq!(Session::open(&scratch.0)?.database()?, session.database()?);
+    Ok(())
+}
+
+struct FailedGdsRead;
+
+impl Read for FailedGdsRead {
+    fn read(&mut self, _output: &mut [u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::other("test stream read error"))
+    }
+}
+
+#[test]
+fn gds_import_refusals_leave_history_events_and_project_unchanged() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let scratch = Scratch::new()?;
+    let mut session = Session::create(&scratch.0, "Import", None)?;
+    let changes = session.execute(transaction(Revision(0), vec![create_library("analog")]))?;
+    let [Created::Library(library)] = changes.created[..] else {
+        return Err("expected a destination library".into());
+    };
+    let revision = session.execute(transaction(changes.revision, vec![Command::CreateCell { library, name: "AMP".into() }]))?.revision;
+    session.save()?;
+    let (stream, layer_map) = gds_import_fixture()?;
+    let before = session.database()?.clone();
+    let audit = session.audit_log()?;
+    let events = session.subscribe()?;
+    let mut import = |stream: &mut dyn Read, base| session.import_gds("analog", stream, &layer_map, base, Origin::Person);
+    assert!(matches!(import(&mut FailedGdsRead, Revision(0)), Err(Refusal::Conflict { .. })));
+    assert!(matches!(import(&mut FailedGdsRead, revision), Err(Refusal::Io { .. })));
+    assert!(matches!(import(&mut &stream[..stream.len() - 1], revision), Err(Refusal::Invalid { .. })));
+    assert!(matches!(import(&mut stream.as_slice(), revision), Err(Refusal::Invalid { reason, .. }) if reason.contains("AMP")));
+    assert_eq!(session.database()?, &before);
+    assert_eq!(Session::open(&scratch.0)?.database()?, &before);
+    assert_eq!(session.audit_log()?, audit);
+    assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
+    Ok(())
+}
+
+#[test]
+fn a_successful_import_cannot_save_over_another_sessions_edit() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let scratch = Scratch::new()?;
+    let mut existing = Session::create(&scratch.0, "Import", None)?;
+    existing.execute(transaction(Revision(0), vec![create_library("analog")]))?;
+    let base = existing.save()?;
+    let mut importing = Session::open(&scratch.0)?;
+    let (stream, layer_map) = gds_import_fixture()?;
+    importing.import_gds("analog", stream.as_slice(), &layer_map, base, Origin::Person)?;
+
+    existing.execute(transaction(base, vec![create_library("later")]))?;
+    existing.save()?;
+    assert!(matches!(importing.save(), Err(Refusal::Conflict { .. })));
+    assert_eq!(Session::open(&scratch.0)?.database()?, existing.database()?);
+    assert!(importing.undo()?.is_some());
     Ok(())
 }

@@ -8,13 +8,14 @@
 //! Undo, redo and audit history last for the lifetime of an open session.
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use siliconcraft_commands::{AuditEntry, ChangeSet, History, Preview};
+use siliconcraft_commands::{AuditEntry, ChangeSet, History, LayoutDefinition, LayoutPlacement, Preview};
 pub use siliconcraft_commands::{Command, Origin, Transaction};
-use siliconcraft_database::{CellId, Database, Geometry, Revision, SCHEMA_VERSION, ViewId};
-use siliconcraft_formats::{GdsOptions, encode_gds};
+use siliconcraft_database::{CellId, Database, Geometry, Revision, SCHEMA_VERSION, ViewId, ViewKind};
+use siliconcraft_formats::{GdsOptions, encode_gds, read_gds};
 use siliconcraft_layout::boolean_layers;
 pub use siliconcraft_layout::{BooleanOp, ViewSpatialIndex};
 pub use siliconcraft_pdk::{GdsLayer, LayerId};
@@ -190,6 +191,41 @@ impl Session {
         })
     }
 
+    /// Append layouts from a GDSII stream to the named project library in one undoable transaction.
+    pub fn import_gds<R: Read>(
+        &mut self,
+        library: &str,
+        input: R,
+        layer_map: &BTreeMap<GdsLayer, LayerId>,
+        base: Revision,
+        origin: Origin,
+    ) -> Result<ChangeSet> {
+        const WHAT: &str = "engine::Session::import_gds";
+        let current = self.database.revision()?;
+        if base != current {
+            return Err(Refusal::conflict(
+                WHAT,
+                format!("the import was written against revision {}, and the design is at revision {}", base.0, current.0),
+            ));
+        }
+        let target = self
+            .database
+            .libraries()
+            .find(|candidate| candidate.name == library)
+            .ok_or_else(|| Refusal::invalid(WHAT, format!("no library named {library:?}")))?;
+        if target.read_only {
+            return Err(Refusal::invalid(WHAT, format!("library {library:?} is read-only")));
+        }
+        let library_id = target.id;
+        let layouts = decode_layouts(input, layer_map)?;
+        self.execute(Transaction {
+            label: format!("Import GDSII into {library:?}"),
+            origin,
+            base,
+            commands: vec![Command::AppendLayouts { library: library_id, layouts }],
+        })
+    }
+
     /// Encode one layout cell and its reachable masters on the native 1 nm GDSII grid.
     /// The library and cell names select an exact cell in this session's design.
     pub fn export_gds(&self, library: &str, cell: &str, gds_library: &str, layer_map: BTreeMap<LayerId, GdsLayer>) -> Result<Vec<u8>> {
@@ -245,6 +281,35 @@ impl Session {
     fn publish(&mut self, event: Event) {
         self.subscribers.retain(|sender| sender.send(event.clone()).is_ok());
     }
+}
+
+fn decode_layouts<R: Read>(input: R, layer_map: &BTreeMap<GdsLayer, LayerId>) -> Result<Vec<LayoutDefinition>> {
+    const WHAT: &str = "engine::Session::import_gds";
+    // Decode without copying the caller's project. History stages only the final append.
+    let mut incoming = Database::new()?;
+    let library = incoming.create_library("import")?;
+    let report = read_gds(input, &mut incoming, library, layer_map)?;
+    let indices: BTreeMap<_, _> = report.cells.iter().enumerate().map(|(index, &cell)| (cell, index)).collect();
+    report
+        .cells
+        .into_iter()
+        .map(|cell_id| {
+            let cell = incoming.cell(cell_id)?;
+            let view_id = incoming.find_view(cell_id, ViewKind::Layout)?.ok_or_else(|| Refusal::invalid(WHAT, "the imported cell has no layout"))?;
+            let view = incoming.view(view_id)?;
+            let shapes = view.shapes.values().map(|shape| (shape.layer, shape.geometry.clone())).collect();
+            let placements = view
+                .instances
+                .values()
+                .map(|instance| {
+                    let master =
+                        *indices.get(&instance.master).ok_or_else(|| Refusal::invalid(WHAT, "the imported placement references an unknown cell"))?;
+                    Ok(LayoutPlacement { name: instance.name.clone(), master, transform: instance.transform, array: instance.array })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(LayoutDefinition { name: cell.name.clone(), shapes, placements })
+        })
+        .collect()
 }
 
 fn absolute_dir(what: &'static str, dir: &Path) -> Result<PathBuf> {

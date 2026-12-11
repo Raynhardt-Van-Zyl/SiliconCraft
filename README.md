@@ -68,6 +68,21 @@ library name is unsuitable as a GDSII identifier. Use `--library=<name>` for nat
 start with `--`. The destination directory must support hard links so the CLI can publish the
 completed file atomically.
 
+## Importing a layout hierarchy
+
+Import an existing GDSII file into a library in an existing project. Use the same layer mapping
+syntax as export. Here, GDSII layer 5 and datatype 0 become native layer 11.
+
+```sh
+cargo run -p siliconcraft-cli -- import-gds ./amplifier ./reference.gds \
+  --library analog --layer-map 11=5/0 --json
+```
+
+The import keeps the named structures and their placements as editable cells. The command saves
+the entire import together and reports the resulting revision and cell IDs. Choose a destination
+library with no conflicting cell names. The shared Rust session applies the import as one undoable
+transaction.
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md).
