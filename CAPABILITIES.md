@@ -14,7 +14,7 @@ functions work.
 | Transactions, undo, redo and audit log | Implemented | `crates/commands` | All-or-nothing transactions written against a revision; stale ones are refused as conflicts. Previews change nothing. Undo and redo never rewind revisions or reuse ids. Snapshot-based, last 200 transactions. A command cannot yet refer to an object created earlier in the same transaction. |
 | Project folders, journaled saves and technology locks | Implemented | `crates/storage` | One JSON file per library and view. Identical designs produce identical bytes. Loading validates design files and finishes interrupted saves. [ADR 0002](docs/adr/0002-project-folder-format.md). |
 | Headless session: create, edit, undo, redo, save and reopen | Implemented | `crates/engine` | The shared session supports previews, a session-local audit log and change events. Saves check the manifest and last loaded or saved design for conflicts. Installed PDK loading remains planned. |
-| CLI creation and inspection of project folders | Implemented | `apps/cli` | `new` and `info` support human-readable and JSON output. Inspection displays any recorded technology lock. |
+| CLI project creation, library creation and inspection | Implemented | `apps/cli` | `new`, `add-library` and `info` support human-readable and JSON output. Inspection displays any recorded technology lock. |
 | Physical quantities with SI prefixes (Ω, F, H, V, A, W, Hz, s, m, K) | Implemented | `crates/units` | Ported from PCBCraft. SI prefixes, case-sensitive: `M` is mega. SPICE's case-insensitive suffixes (`M` = milli, `meg` = mega) need their own parser. |
 
 States: **Implemented** (tested), **Experimental** (works, not yet trusted for real designs),

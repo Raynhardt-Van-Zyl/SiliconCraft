@@ -7,8 +7,8 @@ what, what it depends on, and how much of it is still a stub.
 
 Every crate in DESIGN_SPEC.md §5.2 exists. Functions awaiting implementation return
 `Refusal::NotImplemented` and name their section in the design spec. The shared engine now connects
-the design database, transaction history and project folders, and the CLI can create and inspect
-projects through that engine. The implemented features are listed in [CAPABILITIES.md](CAPABILITIES.md).
+the design database, transaction history and project folders. The CLI uses the engine to create and
+inspect projects and add libraries. The implemented features are listed in [CAPABILITIES.md](CAPABILITIES.md).
 
 The types are a starting point, not a contract. Change them in the PR that implements them, and say
 why in the PR.
@@ -68,7 +68,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `routing` | §11.1 | M2-M6 | 4 | geometry, pdk, database, synthesis, placement, floorplan | Analog routes, global and detailed routing |
 | `timing` | §11.1 | M6 | 3 | synthesis, pex | Static timing analysis |
 | `plugins` | §14.2 | M7 | 3 | | Plugin manifests and permissions |
-| `apps/cli` | §19 | M0 | done | engine, storage, formats, drc, lvs, adapters | `siliconcraft-cli new` and `info`. Engineering commands are planned. |
+| `apps/cli` | §19 | M0 | done | engine, storage, formats, drc, lvs, adapters | `siliconcraft-cli new`, `add-library` and `info`. Other engineering commands are planned. |
 | `apps/mcp` | §14 | M2 | 4 | engine, commands | `siliconcraft-mcp` |
 | `apps/desktop` | §13 | M1 | 1 | engine, rendering | `siliconcraft` |
 | `apps/web` | §13.3 | M1 | 1 | engine, rendering | Browser build |

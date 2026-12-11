@@ -59,6 +59,39 @@ fn creates_and_reopens_a_project_with_json() {
 }
 
 #[test]
+fn adds_a_library_and_reports_the_saved_project_as_json() {
+    let sandbox = Sandbox::new();
+    let created = sandbox.cli().args(["new", "amplifier"]).output().unwrap();
+    stdout(&created);
+
+    let added = sandbox.cli().args(["add-library", "amplifier", "Analog input", "--json"]).output().unwrap();
+    assert_eq!(summary(&added), json!({"name": "amplifier", "revision": 1, "technology": null, "libraries": ["Analog input"]}));
+
+    let reopened = sandbox.cli().args(["info", "amplifier", "--json"]).output().unwrap();
+    assert_eq!(summary(&reopened), summary(&added));
+}
+
+#[test]
+fn refuses_duplicate_and_invalid_library_names_without_saving() {
+    let sandbox = Sandbox::new();
+    let created = sandbox.cli().args(["new", "amplifier"]).output().unwrap();
+    stdout(&created);
+    let added = sandbox.cli().args(["add-library", "amplifier", "analog"]).output().unwrap();
+    assert_eq!(stdout(&added), "Added library \"analog\" at revision 1\n");
+    let design = sandbox.0.join("amplifier/design.json");
+    let before = fs::read(&design).unwrap();
+
+    let duplicate = sandbox.cli().args(["add-library", "amplifier", "analog", "--json"]).output().unwrap();
+    assert!(stderr(&duplicate).contains("already exists"));
+    let invalid = sandbox.cli().args(["add-library", "amplifier", " analog "]).output().unwrap();
+    assert!(stderr(&invalid).contains("not a valid name"));
+    assert_eq!(fs::read(design).unwrap(), before);
+
+    let reopened = sandbox.cli().args(["info", "amplifier", "--json"]).output().unwrap();
+    assert_eq!(summary(&reopened), json!({"name": "amplifier", "revision": 1, "technology": null, "libraries": ["analog"]}));
+}
+
+#[test]
 fn shows_the_explicit_name_and_technology_lock() {
     let sandbox = Sandbox::new();
     let created = sandbox.cli().args(["new", ".", "--name", "Analog input"]).output().unwrap();
@@ -101,11 +134,14 @@ fn shows_help_and_refuses_invalid_usage() {
     let help = sandbox.cli().args(["--help"]).output().unwrap();
     assert!(stdout(&help).contains("siliconcraft-cli new <dir>"));
     assert!(stdout(&help).contains("siliconcraft-cli info <dir>"));
+    assert!(stdout(&help).contains("siliconcraft-cli add-library <dir> <name>"));
 
     let missing_path = sandbox.cli().args(["info", "--json"]).output().unwrap();
     assert!(stderr(&missing_path).contains("a project folder is required"));
     let missing_flag_value = sandbox.cli().args(["new", "test", "--name", "--json"]).output().unwrap();
     assert!(stderr(&missing_flag_value).contains("--name requires a value"));
+    let missing_library_name = sandbox.cli().args(["add-library", "test", "--json"]).output().unwrap();
+    assert!(stderr(&missing_library_name).contains("a library name is required"));
     let unknown = sandbox.cli().args(["info", "test", "--bogus"]).output().unwrap();
     assert!(stderr(&unknown).contains("unexpected option"));
     assert!(!sandbox.0.join("test").exists());

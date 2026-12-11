@@ -3,7 +3,7 @@
 **An open-source semiconductor design suite, from transistor to tapeout. Built in Rust.**
 
 > **Status: engineering foundations.** The headless engine supports project creation, editing,
-> undo, redo and saves. The CLI can create and inspect project folders. See
+> undo, redo and saves. The CLI can create and inspect project folders and add libraries. See
 > [CAPABILITIES.md](CAPABILITIES.md) for implemented features and [ARCHITECTURE.md](ARCHITECTURE.md)
 > for planned work.
 
@@ -39,15 +39,17 @@ cargo test --workspace
 
 Rust 1.95 or later.
 
-## Creating and inspecting a project
+## Creating and editing a project
 
 ```sh
 cargo run -p siliconcraft-cli -- new ./amplifier --name "Amplifier"
+cargo run -p siliconcraft-cli -- add-library ./amplifier analog
 cargo run -p siliconcraft-cli -- info ./amplifier --json
 ```
 
-`new` accepts a new or empty folder and defaults to its directory name. Both commands accept
-`--json`, which reports the project name, design revision, technology lock and library names.
+`new` accepts a new or empty folder and defaults to its directory name. `add-library` saves an
+empty library to an existing project. All three commands accept `--json`, which reports the
+project name, design revision, technology lock and library names.
 New projects have no PDK binding while installed PDK loading is in development.
 
 ## Contributing
