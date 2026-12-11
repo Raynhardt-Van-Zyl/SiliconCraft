@@ -351,6 +351,25 @@ fn schemas_and_damage_are_refused() -> Result<()> {
 }
 
 #[test]
+fn saved_shapes_are_subject_to_the_editing_rules() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let dir = Scratch::new();
+    create(dir.path(), &manifest())?;
+    save(dir.path(), &design()?)?;
+    let path = dir.path().join("layouts").join("V3.json");
+    let mut layout: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+    layout["shapes"][0]["geometry"]["rect"]["max"]["x"] = (-1).into();
+    fs::write(path, serde_json::to_vec(&layout)?)?;
+
+    let result = load(dir.path());
+    assert!(
+        matches!(&result, Err(Refusal::Invalid { what: "storage::load", reason })
+            if reason.contains("shape ShapeId(4) in view ViewId(3)") && reason.contains("inverted rectangle")),
+        "{result:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn the_technology_lock_round_trips() -> Result<()> {
     let dir = Scratch::new();
     create(dir.path(), &manifest())?;
