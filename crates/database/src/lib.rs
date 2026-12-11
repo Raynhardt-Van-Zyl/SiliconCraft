@@ -88,6 +88,22 @@ pub enum Geometry {
     Label { at: Point, text: String },
 }
 
+impl Geometry {
+    /// Exact bounds in the geometry's own coordinates. A label contributes its anchor and a
+    /// path contributes its supported outline, including its width and end extensions.
+    pub fn bounding_box(&self) -> Result<Rect> {
+        match self {
+            Self::Rect(r) if r.min.x > r.max.x || r.min.y > r.max.y => {
+                Err(Refusal::invalid("database::Geometry::bounding_box", "an inverted rectangle"))
+            }
+            Self::Rect(r) => Ok(*r),
+            Self::Polygon(p) => p.bounding_box(),
+            Self::Path(p) => p.to_polygon()?.bounding_box(),
+            Self::Label { at, .. } => Ok(Rect { min: *at, max: *at }),
+        }
+    }
+}
+
 /// A shape on a layer, optionally tied to an intended net.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

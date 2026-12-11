@@ -4,7 +4,7 @@ use std::sync::mpsc::TryRecvError;
 
 use siliconcraft_commands::{AuditAction, Command, Created};
 use siliconcraft_database::ViewKind;
-use siliconcraft_geometry::{Point, Polygon, Rect};
+use siliconcraft_geometry::{Path as WirePath, PathEnd, Point, Polygon, Rect, Transform};
 
 use super::*;
 
@@ -253,5 +253,59 @@ fn layer_boolean_refusals_leave_the_session_intact() -> std::result::Result<(), 
     assert_eq!(session.undo()?, None);
     assert_eq!(session.redo()?, None);
     assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
+    Ok(())
+}
+
+#[test]
+fn layout_spatial_index_uses_authored_bounds_and_keeps_its_revision() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let scratch = Scratch::new()?;
+    Session::create(&scratch.0, "Layout", None)?;
+    let mut database = Database::new()?;
+    let library = database.create_library("layout")?;
+    let cell = database.create_cell(library, "top")?;
+    let view = database.add_view(cell, ViewKind::Layout)?;
+    let symbol = database.add_view(cell, ViewKind::Symbol)?;
+    let child = database.create_cell(library, "child")?;
+    let child_view = database.add_view(child, ViewKind::Layout)?;
+    let layer = LayerId(1);
+    database.insert_shape(child_view, layer, Geometry::Rect(rect(2, -2, 3, 0)))?;
+    database.place_instance(view, child, "placed", Transform::default())?;
+    let anchor = Point { x: -1, y: 3 };
+    let label = database.insert_shape(view, layer, Geometry::Label { at: anchor, text: "input".to_owned() })?;
+    let path = WirePath { points: vec![Point { x: 4, y: 0 }, Point { x: 8, y: 0 }], width: 4, end: PathEnd::HalfWidth };
+    let wire = database.insert_shape(view, layer, Geometry::Path(path.clone()))?;
+    let triangle = Polygon { points: vec![Point { x: -20, y: -20 }, Point { x: -10, y: -20 }, Point { x: -10, y: -10 }] };
+    let polygon = database.insert_shape(view, layer, Geometry::Polygon(triangle))?;
+    storage::save(&scratch.0, &database)?;
+
+    let mut session = Session::open(&scratch.0)?;
+    let snapshot = session.layout_spatial_index(view)?;
+    assert_eq!(snapshot.view(), view);
+    assert_eq!(snapshot.revision(), session.database()?.revision()?);
+    assert_eq!(snapshot.query(&rect(2, -2, 2, -2))?, [wire]);
+    assert_eq!(snapshot.query(&Rect::from_corners(anchor, anchor))?, [label]);
+    assert_eq!(snapshot.query(&rect(-20, -10, -20, -10))?, [polygon]);
+    assert_eq!(snapshot.nearest(Point { x: 1, y: 0 }, 2)?, [wire, label]);
+    assert!(matches!(session.layout_spatial_index(symbol), Err(Refusal::Invalid { .. })));
+
+    let touched = rect(1, -3, 2, -2);
+    let change = session.execute(transaction(snapshot.revision(), vec![Command::AddShape { view, layer, geometry: Geometry::Rect(touched) }]))?;
+    let [Created::Shape(added)] = change.created.as_slice() else {
+        return Err("expected a created rectangle".into());
+    };
+    let edited = session.layout_spatial_index(view)?;
+    assert_eq!(edited.revision(), change.revision);
+    assert_eq!(edited.query(&touched)?, [wire, *added]);
+    assert_eq!(snapshot.query(&touched)?, [wire]);
+
+    let undo = session.undo()?.ok_or("missing shape undo")?;
+    let undone = session.layout_spatial_index(view)?;
+    assert_eq!(undone.revision(), undo.revision);
+    assert_eq!(undone.query(&touched)?, [wire]);
+    assert_eq!(edited.query(&touched)?, [wire, *added]);
+
+    let round = WirePath { end: PathEnd::Round, ..path };
+    session.execute(transaction(undo.revision, vec![Command::AddShape { view, layer, geometry: Geometry::Path(round) }]))?;
+    assert!(matches!(session.layout_spatial_index(view), Err(Refusal::Unsupported { .. })));
     Ok(())
 }
