@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::TryRecvError;
 
 use siliconcraft_commands::{AuditAction, Command, Created};
-use siliconcraft_database::{ArraySpec, ViewKind};
-use siliconcraft_geometry::{Path as WirePath, PathEnd, Point, Polygon, Rect, Transform};
+use siliconcraft_database::{ArraySpec, PathStep, ViewKind};
+use siliconcraft_geometry::{Path as WirePath, PathEnd, Point, Polygon, Rect, Rotation, Transform};
 
 use super::*;
 
@@ -307,6 +307,51 @@ fn layout_spatial_index_uses_authored_bounds_and_keeps_its_revision() -> std::re
     let round = WirePath { end: PathEnd::Round, ..path };
     session.execute(transaction(undo.revision, vec![Command::AddShape { view, layer, geometry: Geometry::Path(round) }]))?;
     assert!(matches!(session.layout_spatial_index(view), Err(Refusal::Unsupported { .. })));
+    Ok(())
+}
+
+#[test]
+fn hierarchical_viewport_snapshots_follow_session_revisions_and_keep_prior_hits() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let scratch = Scratch::new()?;
+    Session::create(&scratch.0, "Viewport", None)?;
+    let mut database = Database::new()?;
+    let library = database.create_library("layout")?;
+    let top = database.create_cell(library, "top")?;
+    let view = database.add_view(top, ViewKind::Layout)?;
+    let leaf = database.create_cell(library, "leaf")?;
+    let leaf_view = database.add_view(leaf, ViewKind::Layout)?;
+    let layer = LayerId(3);
+    let shape = database.insert_shape(leaf_view, layer, Geometry::Rect(rect(0, 0, 4, 7)))?;
+    let array = ArraySpec { columns: 2, rows: 1, column_pitch: Point { x: 30, y: 0 }, row_pitch: Point::default() };
+    let transform = Transform { mirror_x: true, rotation: Rotation::R90, offset: Point { x: 14, y: -8 } };
+    let instance = database.place_array_instance(view, leaf, "repeated", transform, array)?;
+    storage::save(&scratch.0, &database)?;
+
+    let mut session = Session::open(&scratch.0)?;
+    let snapshot = session.layout_hierarchy_spatial_index(view)?;
+    assert_eq!(snapshot.view(), view);
+    assert_eq!(snapshot.revision(), session.database()?.revision()?);
+    let initial = rect(15, -8, 17, -7);
+    let expected =
+        [PlacedShapeBounds { view: leaf_view, shape, layer, path: vec![PathStep { instance, column: 0, row: 0 }], clipped_bounds: initial }];
+    assert_eq!(snapshot.query(&initial)?, expected);
+
+    let next = Transform { offset: Point { x: 60, y: -8 }, ..transform };
+    let moved = session.execute(transaction(snapshot.revision(), vec![Command::MoveInstance { view, instance, transform: next }]))?;
+    let edited = session.layout_hierarchy_spatial_index(view)?;
+    assert_eq!(edited.revision(), moved.revision);
+    assert!(edited.query(&initial)?.is_empty());
+    let new_bounds = rect(61, -8, 63, -7);
+    assert_eq!(edited.query(&new_bounds)?, [PlacedShapeBounds { clipped_bounds: new_bounds, ..expected[0].clone() }]);
+    assert_eq!(snapshot.query(&initial)?, expected);
+
+    let undo = session.undo()?.ok_or("missing array move undo")?;
+    assert_eq!(session.layout_hierarchy_spatial_index(view)?.query(&initial)?, expected);
+    assert_eq!(session.save()?, undo.revision);
+    let reopened = Session::open(&scratch.0)?.layout_hierarchy_spatial_index(view)?;
+    assert_eq!(reopened.revision(), undo.revision);
+    assert_eq!(reopened.query(&initial)?, expected);
+    assert!(edited.query(&initial)?.is_empty());
     Ok(())
 }
 

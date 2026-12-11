@@ -1,10 +1,16 @@
 //! Bounding-box queries for the authored shapes of a layout view.
 
-use siliconcraft_database::{Database, Revision, ShapeId, ViewId};
+use siliconcraft_database::{CellView, Database, Revision, ShapeId, ViewId};
 use siliconcraft_geometry::{Point, Rect};
+use siliconcraft_pdk::LayerId;
 use siliconcraft_spatial::{Entry, RTree};
 
 use crate::{Result, layout_view};
+
+/// Resolve each authored shape's bounds once, before either spatial snapshot indexes it.
+pub(crate) fn authored_bounds(view: &CellView) -> impl Iterator<Item = Result<(Entry<ShapeId>, LayerId)>> + '_ {
+    view.shapes.values().map(|shape| Ok((Entry { bbox: shape.geometry.bounding_box()?, key: shape.id }, shape.layer)))
+}
 
 /// An owned snapshot of the shape bounds in one layout view, in the view's coordinates.
 /// Queries use authored shapes directly in the view. Rebuild after an edit to query the new
@@ -21,8 +27,7 @@ impl ViewSpatialIndex {
     /// outlines are refused.
     pub fn build(database: &Database, view: ViewId) -> Result<Self> {
         let layout = layout_view(database, view, "layout::ViewSpatialIndex::build")?;
-        let entries =
-            layout.shapes.values().map(|shape| Ok(Entry { bbox: shape.geometry.bounding_box()?, key: shape.id })).collect::<Result<Vec<_>>>()?;
+        let entries = authored_bounds(layout).map(|entry| entry.map(|(bounds, _)| bounds)).collect::<Result<Vec<_>>>()?;
         Ok(Self { view, revision: database.revision()?, entries: RTree::bulk_load(entries)? })
     }
 
