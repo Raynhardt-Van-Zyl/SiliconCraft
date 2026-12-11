@@ -9,7 +9,6 @@ use siliconcraft_engine::{Command, GdsLayer, LayerId, Origin, ProjectSummary, Se
 pub use siliconcraft_refusal::{Refusal, Result};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -26,6 +25,7 @@ The directory name is used as the project name unless --name is supplied.
 Loading an installed PDK is planned.
 GDSII export requires a new output file and a mapping for every native layer in use.
 The GDSII library name defaults to the selected native library name.
+Use --library=<name> for a native library name that starts with --.
 ";
 
 /// A CLI command.
@@ -127,6 +127,9 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
             Some("--library") if subcommand == Subcommand::ExportGds && library.is_none() => {
                 library = Some(text_option(&mut args, "--library")?.to_owned());
             }
+            Some(value) if subcommand == Subcommand::ExportGds && library.is_none() && value.starts_with("--library=") => {
+                library = Some(value["--library=".len()..].to_owned());
+            }
             Some("--gds-library") if subcommand == Subcommand::ExportGds && gds_library.is_none() => {
                 gds_library = Some(text_option(&mut args, "--gds-library")?.to_owned());
             }
@@ -188,27 +191,6 @@ fn parse_layer_map(value: &str) -> Result<(LayerId, GdsLayer)> {
     ))
 }
 
-fn write_new_export(file: &Path, bytes: &[u8]) -> Result<()> {
-    const WHAT: &str = "cli::export_gds";
-    let mut output = File::create_new(file).map_err(|error| {
-        if error.kind() == io::ErrorKind::AlreadyExists {
-            Refusal::invalid(WHAT, format!("{} already exists. Choose a new output file.", file.display()))
-        } else {
-            Refusal::io(WHAT, format!("{}: {error}", file.display()))
-        }
-    })?;
-    if let Err(error) = output.write_all(bytes).and_then(|()| output.sync_all()) {
-        drop(output);
-        let reason = match fs::remove_file(file) {
-            Ok(()) => error.to_string(),
-            Err(cleanup) if cleanup.kind() == io::ErrorKind::NotFound => error.to_string(),
-            Err(cleanup) => format!("{error}. Could not remove the incomplete output ({cleanup})"),
-        };
-        return Err(Refusal::io(WHAT, format!("{}: {reason}", file.display())));
-    }
-    Ok(())
-}
-
 fn project_name(dir: &Path) -> Result<String> {
     const WHAT: &str = "cli::project_name";
     let path = std::path::absolute(dir).map_err(|error| Refusal::io(WHAT, format!("{}: {error}", dir.display())))?;
@@ -268,8 +250,7 @@ pub fn execute(command: &CliCommand) -> Result<()> {
             let session = Session::open(dir)?;
             let revision = session.database()?.revision()?;
             let gds_library = gds_library.as_deref().unwrap_or(library);
-            let bytes = session.export_gds(library, cell, gds_library, layer_map.clone())?;
-            write_new_export(file, &bytes)?;
+            let bytes = session.export_gds_file(library, cell, gds_library, layer_map.clone(), file)?;
             if *json {
                 serde_json::json!({
                     "library": library,
@@ -277,7 +258,7 @@ pub fn execute(command: &CliCommand) -> Result<()> {
                     "cell": cell,
                     "file": file.to_str(),
                     "revision": revision.0,
-                    "bytes": bytes.len(),
+                    "bytes": bytes,
                 })
                 .to_string()
             } else {

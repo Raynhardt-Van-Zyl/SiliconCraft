@@ -35,11 +35,13 @@ use siliconcraft_pdk::PdkLock;
 pub use siliconcraft_refusal::{Refusal, Result};
 
 mod documents;
+mod export;
 mod folder;
 #[cfg(test)]
 mod tests;
 
 pub use documents::DESIGN_FORMAT;
+pub use export::publish_export;
 
 /// The project manifest file.
 pub const PROJECT_FILE: &str = "project.toml";

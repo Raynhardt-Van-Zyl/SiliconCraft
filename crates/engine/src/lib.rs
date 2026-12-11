@@ -160,6 +160,21 @@ impl Session {
         )
     }
 
+    /// Publish a validated flat GDSII export to a new file without changing the native project.
+    /// Returns the number of bytes published.
+    pub fn export_gds_file(
+        &self,
+        library: &str,
+        cell: &str,
+        gds_library: &str,
+        layer_map: BTreeMap<LayerId, GdsLayer>,
+        destination: &Path,
+    ) -> Result<usize> {
+        let bytes = self.export_gds(library, cell, gds_library, layer_map)?;
+        storage::publish_export(&self.dir, destination, &bytes)?;
+        Ok(bytes.len())
+    }
+
     /// Save the current design. Refuses if the saved project differs from the one opened.
     pub fn save(&mut self) -> Result<Revision> {
         let revision = storage::save_checked(&self.dir, &self.project, &self.saved_database, &self.database)?;

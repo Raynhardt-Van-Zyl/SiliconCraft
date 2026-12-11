@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
@@ -55,7 +55,7 @@ fn project_with_flat_layouts(sandbox: &Sandbox) -> Database {
     stdout(&created);
 
     let mut database = Database::new().unwrap();
-    let libraries = [("digital", &[31][..]), ("Analog input", &[11, 21][..])];
+    let libraries = [("digital", &[31][..]), ("Analog input", &[11, 21][..]), ("--power", &[17][..])];
     for (name, layers) in libraries {
         let library = database.create_library(name).unwrap();
         let cell = database.create_cell(library, "AMP").unwrap();
@@ -190,6 +190,108 @@ fn refuses_to_replace_an_existing_export_destination() {
     let output = sandbox.cli().args(["export-gds", "amplifier", "AMP", "amp.gds", "--library", "digital", "--layer-map", "31=5/0"]).output().unwrap();
     assert!(stderr(&output).contains("amp.gds already exists"));
     assert_eq!(fs::read(file).unwrap(), b"existing output");
+    assert_eq!(fs::read_dir(&sandbox.0).unwrap().count(), 2, "no staging files remain");
+}
+
+#[test]
+fn refuses_managed_project_paths_and_accepts_an_ordinary_export() {
+    let sandbox = Sandbox::new();
+    let design = project_with_flat_layouts(&sandbox);
+    let options = ["--library", "digital", "--layer-map", "31=5/0"];
+    for relative in [
+        "project.toml",
+        "technology.lock",
+        "TeChNoLoGy.LoCk",
+        "design.json",
+        ".siliconcraft-save",
+        ".siliconcraft-create",
+        ".SiliconCraft-Stage-1",
+        ".siliconcraft-save-retired-1",
+        "design.json.siliconcraft-tmp",
+        "layouts",
+        "views",
+        "verification",
+        "libraries/L999.json",
+        "layouts/v999.JSON",
+    ] {
+        let destination = format!("amplifier/{relative}");
+        let output = sandbox.cli().args(["export-gds", "amplifier", "AMP", &destination]).args(options).output().unwrap();
+        assert!(stderr(&output).contains("managed project path"), "{}", stderr(&output));
+    }
+    assert!(!sandbox.0.join("amplifier/technology.lock").exists());
+    assert!(!sandbox.0.join("amplifier/views").exists());
+
+    let exported = sandbox.cli().args(["export-gds", "amplifier", "AMP", "amplifier/amp.gds"]).args(options).output().unwrap();
+    stdout(&exported);
+    assert!(sandbox.0.join("amplifier/amp.gds").is_file());
+    let (_, reopened) = siliconcraft_storage::load(&sandbox.0.join("amplifier")).unwrap();
+    assert_eq!(reopened, design);
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_managed_paths_through_directory_aliases() {
+    use std::os::unix::fs::symlink;
+
+    let sandbox = Sandbox::new();
+    project_with_flat_layouts(&sandbox);
+    let project = sandbox.0.join("amplifier");
+    symlink("amplifier", sandbox.0.join("project-alias")).unwrap();
+    fs::rename(project.join("layouts"), sandbox.0.join("external-layouts")).unwrap();
+    symlink("../external-layouts", project.join("layouts")).unwrap();
+
+    for path in ["amplifier/../project-alias/technology.lock", "external-layouts/V999.json"] {
+        let output =
+            sandbox.cli().args(["export-gds", "project-alias", "AMP", path, "--library", "digital", "--layer-map", "31=5/0"]).output().unwrap();
+        assert!(stderr(&output).contains("managed project path"), "{}", stderr(&output));
+        assert!(!sandbox.0.join(path).exists());
+    }
+}
+
+#[test]
+fn exports_a_library_name_starting_with_hyphens() {
+    let sandbox = Sandbox::new();
+    project_with_flat_layouts(&sandbox);
+    let output = sandbox
+        .cli()
+        .args(["export-gds", "amplifier", "AMP", "power.gds", "--library=--power", "--gds-library", "POWER", "--layer-map", "17=5/0", "--json"])
+        .output()
+        .unwrap();
+    let result = summary(&output);
+    assert_eq!(result["library"], "--power");
+    assert_eq!(result["gds_library"], "POWER");
+    let bytes = fs::read(sandbox.0.join("power.gds")).unwrap();
+    assert!(gds_records(&bytes).contains(&(0x0206, b"POWER\0")));
+}
+
+#[test]
+fn concurrent_exports_publish_only_one_complete_file() {
+    let sandbox = Sandbox::new();
+    project_with_flat_layouts(&sandbox);
+    let spawn = |name| {
+        sandbox
+            .cli()
+            .args(["export-gds", "amplifier", "AMP", "amp.gds", "--library", "digital", "--gds-library", name, "--layer-map", "31=5/0", "--json"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let first = spawn("FIRST");
+    let second = spawn("SECOND");
+    let first = first.wait_with_output().unwrap();
+    let second = second.wait_with_output().unwrap();
+    assert_ne!(first.status.success(), second.status.success());
+    let (winner, loser) = if first.status.success() { (&first, &second) } else { (&second, &first) };
+    assert!(stderr(loser).contains("amp.gds already exists"));
+    let bytes = fs::read(sandbox.0.join("amp.gds")).unwrap();
+    let winner = summary(winner);
+    assert_eq!(winner["bytes"], bytes.len());
+    let records = gds_records(&bytes);
+    let (_, library) = records.iter().find(|(code, _)| *code == 0x0206).unwrap();
+    assert_eq!(library.strip_suffix(b"\0").unwrap_or(library), winner["gds_library"].as_str().unwrap().as_bytes());
+    assert_eq!(records.last(), Some(&(0x0400, &[][..])));
+    assert_eq!(fs::read_dir(&sandbox.0).unwrap().count(), 2, "no staging files remain");
 }
 
 #[test]
