@@ -202,6 +202,7 @@ fn refuses_managed_project_paths_and_accepts_an_ordinary_export() {
         "project.toml",
         "technology.lock",
         "TeChNoLoGy.LoCk",
+        "technology.locK",
         "design.json",
         ".siliconcraft-save",
         ".siliconcraft-create",
@@ -226,6 +227,44 @@ fn refuses_managed_project_paths_and_accepts_an_ordinary_export() {
     assert!(sandbox.0.join("amplifier/amp.gds").is_file());
     let (_, reopened) = siliconcraft_storage::load(&sandbox.0.join("amplifier")).unwrap();
     assert_eq!(reopened, design);
+}
+
+#[test]
+fn protects_managed_paths_in_another_project() {
+    let sandbox = Sandbox::new();
+    project_with_flat_layouts(&sandbox);
+    let created = sandbox.cli().args(["new", "receiver"]).output().unwrap();
+    stdout(&created);
+    let receiver = sandbox.0.join("receiver");
+    fs::create_dir(receiver.join("layouts")).unwrap();
+    let native = siliconcraft_storage::load(&receiver).unwrap();
+    let options = ["--library", "digital", "--layer-map", "31=5/0"];
+
+    for relative in ["technology.lock", "technology.locK", "layouts/V999.json"] {
+        let destination = format!("receiver/{relative}");
+        let output = sandbox.cli().args(["export-gds", "amplifier", "AMP", &destination]).args(options).output().unwrap();
+        assert!(stderr(&output).contains("managed project path"), "{}", stderr(&output));
+        assert!(!receiver.join(relative).exists());
+    }
+    assert!(siliconcraft_storage::read_optional_lock(&receiver).unwrap().is_none());
+
+    let export = sandbox.cli().args(["export-gds", "amplifier", "AMP", "receiver/layout-copy"]).args(options).output().unwrap();
+    stdout(&export);
+    let bytes = fs::read(receiver.join("layout-copy")).unwrap();
+    assert_eq!(gds_records(&bytes).last(), Some(&(0x0400, &[][..])));
+    assert_eq!(siliconcraft_storage::load(&receiver).unwrap(), native);
+}
+
+#[test]
+fn leaves_unrelated_project_manifests_out_of_destination_checks() {
+    let sandbox = Sandbox::new();
+    project_with_flat_layouts(&sandbox);
+    fs::write(sandbox.0.join("project.toml"), "[workspace]\n").unwrap();
+
+    let output =
+        sandbox.cli().args(["export-gds", "amplifier", "AMP", "technology.lock", "--library", "digital", "--layer-map", "31=5/0"]).output().unwrap();
+    stdout(&output);
+    assert!(sandbox.0.join("technology.lock").is_file());
 }
 
 #[cfg(unix)]
