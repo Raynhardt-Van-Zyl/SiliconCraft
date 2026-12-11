@@ -314,6 +314,7 @@ dependencies = [
  "siliconcraft-drc",
  "siliconcraft-floorplan",
  "siliconcraft-formats",
+ "siliconcraft-geometry",
  "siliconcraft-layout",
  "siliconcraft-lvs",
  "siliconcraft-netlist",

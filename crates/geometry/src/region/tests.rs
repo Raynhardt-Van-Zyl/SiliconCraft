@@ -1,0 +1,240 @@
+use std::collections::BTreeSet;
+
+use proptest::prelude::*;
+use proptest::test_runner::TestCaseResult;
+
+use super::*;
+use crate::Point;
+
+fn p(x: Coord, y: Coord) -> Point {
+    Point { x, y }
+}
+
+fn rect(left: Coord, bottom: Coord, right: Coord, top: Coord) -> Rect {
+    Rect { min: p(left, bottom), max: p(right, top) }
+}
+
+fn polygon(points: &[(Coord, Coord)]) -> Polygon {
+    Polygon { points: points.iter().map(|&(x, y)| p(x, y)).collect() }
+}
+
+fn one(left: Coord, bottom: Coord, right: Coord, top: Coord) -> Result<Region> {
+    Region::from_rectangles(vec![rect(left, bottom, right, top)])
+}
+
+#[test]
+fn overlapping_and_touching_inputs_merge_regardless_of_winding_or_order() -> Result<()> {
+    let mut reverse = rect(2, 0, 6, 3).to_polygon()?;
+    reverse.points.reverse();
+    let mut input = vec![rect(0, 3, 8, 4).to_polygon()?, reverse, rect(6, 0, 8, 3).to_polygon()?, rect(0, 0, 4, 3).to_polygon()?];
+    input.push(rect(1, 1, 2, 2).to_polygon()?);
+    input.push(input[1].clone());
+
+    let merged = Region::from_polygons(input.clone())?;
+    assert_eq!(merged.rectangles(), &[rect(0, 0, 8, 4)]);
+    assert_eq!(merged.area()?, 32);
+    assert_eq!(merged.bounding_box()?, rect(0, 0, 8, 4));
+    input.reverse();
+    assert_eq!(Region::from_polygons(input)?, merged);
+    Ok(())
+}
+
+#[test]
+fn exact_booleans_produce_canonical_rectangles() -> Result<()> {
+    let a = one(0, 0, 4, 4)?;
+    let b = one(2, 2, 6, 6)?;
+    let combined = union(&a, &b)?;
+    assert_eq!(combined.rectangles(), &[rect(0, 0, 4, 2), rect(0, 2, 6, 4), rect(2, 4, 6, 6)]);
+    assert_eq!(combined.area()?, 28);
+    assert_eq!(combined.bounding_box()?, rect(0, 0, 6, 6));
+    assert_eq!(intersection(&a, &b)?.rectangles(), &[rect(2, 2, 4, 4)]);
+    assert_eq!(difference(&a, &b)?.rectangles(), &[rect(0, 0, 4, 2), rect(0, 2, 2, 4)]);
+    assert_eq!(difference(&b, &a)?.rectangles(), &[rect(4, 2, 6, 4), rect(2, 4, 6, 6)]);
+    assert_eq!(xor(&a, &b)?.rectangles(), &[rect(0, 0, 4, 2), rect(0, 2, 2, 4), rect(4, 2, 6, 4), rect(2, 4, 6, 6)]);
+    assert_eq!(union(&b, &a)?, combined);
+    assert_eq!(intersection(&b, &a)?, intersection(&a, &b)?);
+    assert_eq!(xor(&b, &a)?, xor(&a, &b)?);
+    Ok(())
+}
+
+#[test]
+fn subtracting_an_interior_region_preserves_the_hole() -> Result<()> {
+    let outer = one(0, 0, 8, 8)?;
+    let inner = one(2, 2, 6, 6)?;
+    let ring = difference(&outer, &inner)?;
+    assert_eq!(ring.rectangles(), &[rect(0, 0, 8, 2), rect(0, 2, 2, 6), rect(6, 2, 8, 6), rect(0, 6, 8, 8)]);
+    assert_eq!(ring.area()?, 48);
+    assert_eq!(ring.bounding_box()?, outer.bounding_box()?);
+    assert_eq!(xor(&outer, &inner)?, ring);
+    assert!(intersection(&ring, &inner)?.is_empty());
+    assert_eq!(union(&ring, &inner)?, outer);
+
+    let pieces = ring.without_holes()?;
+    assert_eq!(pieces.len(), 4);
+    for (piece, rect) in pieces.iter().zip(ring.rectangles()) {
+        assert!(piece.is_simple()?);
+        assert_eq!(piece.points.len(), 4);
+        assert_eq!(piece.signed_area2()?, 2 * rect.area()?);
+    }
+    assert_eq!(Region::from_polygons(pieces)?, ring);
+    Ok(())
+}
+
+#[test]
+fn edge_and_corner_contact_have_no_intersection_area() -> Result<()> {
+    let original = one(0, 0, 2, 2)?;
+    let across_x = one(2, 0, 4, 2)?;
+    let across_y = one(0, 2, 2, 4)?;
+    let across_corner = one(2, 2, 4, 4)?;
+    for other in [&across_x, &across_y, &across_corner] {
+        assert!(intersection(&original, other)?.is_empty());
+        assert_eq!(difference(&original, other)?, original);
+        assert_eq!(xor(&original, other)?, union(&original, other)?);
+    }
+    assert_eq!(union(&original, &across_x)?.rectangles(), &[rect(0, 0, 4, 2)]);
+    assert_eq!(union(&original, &across_y)?.rectangles(), &[rect(0, 0, 2, 4)]);
+    assert_eq!(union(&original, &across_corner)?.rectangles(), &[rect(0, 0, 2, 2), rect(2, 2, 4, 4)]);
+    Ok(())
+}
+
+#[test]
+fn empty_regions_and_covered_inputs_have_set_identities() -> Result<()> {
+    let empty = Region::default();
+    let a = one(-4, -3, 2, 1)?;
+    assert_eq!(Region::from_polygons(Vec::new())?, empty);
+    assert_eq!(Region::from_rectangles(vec![rect(0, 0, 0, 4), rect(-1, 2, 9, 2)])?, empty);
+    assert_eq!(empty.area()?, 0);
+    assert!(empty.without_holes()?.is_empty());
+    assert!(matches!(empty.bounding_box(), Err(Refusal::Invalid { .. })));
+    assert_eq!(union(&a, &empty)?, a);
+    assert_eq!(intersection(&a, &empty)?, empty);
+    assert_eq!(difference(&a, &empty)?, a);
+    assert_eq!(difference(&empty, &a)?, empty);
+    assert_eq!(xor(&empty, &a)?, a);
+    assert_eq!(union(&a, &a)?, a);
+    assert_eq!(intersection(&a, &a)?, a);
+    assert_eq!(difference(&a, &a)?, empty);
+    assert_eq!(xor(&a, &a)?, empty);
+    Ok(())
+}
+
+#[test]
+fn invalid_boundaries_and_non_manhattan_edges_are_refused() -> Result<()> {
+    for bad in [rect(2, 0, 1, 1), rect(0, 2, 1, 1)] {
+        assert!(matches!(Region::from_rectangles(vec![rect(0, 0, 1, 1), bad]), Err(Refusal::Invalid { .. })));
+    }
+    let good = rect(0, 0, 1, 1).to_polygon()?;
+    let retraced = polygon(&[(0, 0), (3, 0), (3, -2), (3, 0), (6, 0), (6, 6), (0, 6)]);
+    let touching = polygon(&[(0, 0), (2, 0), (2, 2), (0, 2), (0, 0), (-2, 0), (-2, -2), (0, -2)]);
+    for bad in [Polygon::default(), polygon(&[(0, 0), (1, 0), (2, 0)]), retraced, touching] {
+        assert!(matches!(Region::from_polygons(vec![good.clone(), bad]), Err(Refusal::Invalid { .. })));
+    }
+    let angled = polygon(&[(0, 0), (6, 0), (0, 4)]);
+    assert!(matches!(Region::from_polygons(vec![good, angled]), Err(Refusal::Unsupported { .. })));
+    Ok(())
+}
+
+#[test]
+fn full_range_geometry_works_even_when_measurement_overflows() -> Result<()> {
+    let (lo, hi) = (Coord::MIN, Coord::MAX);
+    let whole = one(lo, lo, hi, hi)?;
+    assert_eq!(whole.bounding_box()?, rect(lo, lo, hi, hi));
+    assert!(matches!(whole.area(), Err(Refusal::Overflow { .. })));
+    assert_eq!(Region::from_polygons(whole.without_holes()?)?, whole);
+
+    let clipping_strip = one(lo, -1, hi, 1)?;
+    let punched = difference(&whole, &clipping_strip)?;
+    assert_eq!(punched.rectangles(), &[rect(lo, lo, hi, -1), rect(lo, 1, hi, hi)]);
+    assert_eq!(intersection(&whole, &clipping_strip)?, clipping_strip);
+    assert_eq!(clipping_strip.area()?, 2 * (i128::from(hi) - i128::from(lo)));
+    assert_eq!(union(&punched, &clipping_strip)?, whole);
+    Ok(())
+}
+
+#[test]
+fn summing_representable_parts_can_overflow_the_total_area() -> Result<()> {
+    let (lo, hi) = (Coord::MIN, Coord::MAX);
+    let height = (1i64 << 62) + 1;
+    let bottom = rect(lo, lo, hi, lo + height);
+    let top = rect(lo, 0, hi, height);
+    assert!(bottom.area().is_ok());
+    assert!(top.area().is_ok());
+    let region = Region::from_rectangles(vec![top, bottom])?;
+    assert_eq!(region.rectangles(), &[bottom, top]);
+    assert_eq!(region.area(), Err(Refusal::overflow("geometry::Region::area")));
+    Ok(())
+}
+
+type Cell = (Coord, Coord);
+
+#[derive(Debug)]
+struct ModelShape {
+    polygon: Polygon,
+    cells: BTreeSet<Cell>,
+}
+
+fn generated_shapes() -> impl Strategy<Value = Vec<ModelShape>> {
+    let shape = (-5i64..=5, -5i64..=5, 1i64..=7, 1i64..=7, any::<bool>(), any::<bool>()).prop_map(|(x, y, width, height, notch, reverse)| {
+        let (right, top) = (x + width, y + height);
+        let (split_x, split_y) = (x + width / 2, y + height / 2);
+        let notch = notch && width > 1 && height > 1;
+        let mut points = vec![p(x, y), p(right, y)];
+        if notch {
+            points.extend([p(right, split_y), p(split_x, split_y), p(split_x, top)]);
+        } else {
+            points.push(p(right, top));
+        }
+        points.push(p(x, top));
+        if reverse {
+            points.reverse();
+        }
+        let mut cells = BTreeSet::new();
+        for cell_x in x..right {
+            for cell_y in y..top {
+                if !notch || cell_x < split_x || cell_y < split_y {
+                    cells.insert((cell_x, cell_y));
+                }
+            }
+        }
+        ModelShape { polygon: Polygon { points }, cells }
+    });
+    prop::collection::vec(shape, 0..8)
+}
+
+/// Compare coverage at independently generated unit-square centres. Integral coordinates ensure
+/// every positive-area overlap or omission covers at least one such centre.
+fn expect_cells(region: &Region, expected: &BTreeSet<Cell>) -> TestCaseResult {
+    let mut covered = BTreeSet::new();
+    for part in region.rectangles() {
+        prop_assert!(-5 <= part.min.x && part.min.x < part.max.x && part.max.x <= 12);
+        prop_assert!(-5 <= part.min.y && part.min.y < part.max.y && part.max.y <= 12);
+        for x in part.min.x..part.max.x {
+            for y in part.min.y..part.max.y {
+                prop_assert!(covered.insert((x, y)), "overlapping pieces cover a cell twice");
+            }
+        }
+    }
+    prop_assert_eq!(&covered, expected);
+    prop_assert_eq!(region.area()?, expected.len() as i128);
+
+    // Different input partitions of the same occupied space must produce identical pieces.
+    let tiles = expected.iter().map(|&(x, y)| rect(x, y, x + 1, y + 1)).collect();
+    prop_assert_eq!(region, &Region::from_rectangles(tiles)?);
+    Ok(())
+}
+
+proptest! {
+    #[test]
+    fn boolean_pieces_match_independent_cell_sets(left in generated_shapes(), right in generated_shapes()) {
+        let a = Region::from_polygons(left.iter().map(|shape| shape.polygon.clone()).collect())?;
+        let b = Region::from_polygons(right.iter().map(|shape| shape.polygon.clone()).collect())?;
+        let a_cells: BTreeSet<_> = left.into_iter().flat_map(|shape| shape.cells).collect();
+        let b_cells: BTreeSet<_> = right.into_iter().flat_map(|shape| shape.cells).collect();
+        expect_cells(&a, &a_cells)?;
+        expect_cells(&b, &b_cells)?;
+        expect_cells(&union(&a, &b)?, &a_cells.union(&b_cells).copied().collect())?;
+        expect_cells(&intersection(&a, &b)?, &a_cells.intersection(&b_cells).copied().collect())?;
+        expect_cells(&difference(&a, &b)?, &a_cells.difference(&b_cells).copied().collect())?;
+        expect_cells(&xor(&a, &b)?, &a_cells.symmetric_difference(&b_cells).copied().collect())?;
+    }
+}
