@@ -69,17 +69,6 @@ fn transform_geometry(geometry: &Geometry, t: &Transform) -> Result<Geometry> {
     })
 }
 
-fn geometry_box(geometry: &Geometry) -> Result<Rect> {
-    match geometry {
-        Geometry::Rect(r) => Ok(*r),
-        Geometry::Polygon(p) => p.bounding_box(),
-        // A path's outline depends on its width and end style: `Path::to_polygon` decides it.
-        Geometry::Path(p) => p.to_polygon()?.bounding_box(),
-        // A label has no extent; its anchor counts, as in most layout tools.
-        Geometry::Label { at, .. } => Ok(Rect { min: *at, max: *at }),
-    }
-}
-
 fn grow(acc: Option<Rect>, next: Rect) -> Result<Option<Rect>> {
     Ok(Some(match acc {
         Some(acc) => acc.union(&next)?,
@@ -189,7 +178,7 @@ impl Database {
         let here = self.view(view)?;
         let mut acc = None;
         for shape in here.shapes.values() {
-            acc = grow(acc, geometry_box(&shape.geometry)?)?;
+            acc = grow(acc, shape.geometry.bounding_box()?)?;
         }
         for instance in here.instances.values() {
             let master = self.master_view(WHAT, instance.master, here.kind)?;

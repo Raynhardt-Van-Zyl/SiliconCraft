@@ -15,8 +15,8 @@ use siliconcraft_commands::{AuditEntry, ChangeSet, History, Preview};
 pub use siliconcraft_commands::{Command, Origin, Transaction};
 use siliconcraft_database::{CellId, Database, Geometry, Revision, SCHEMA_VERSION, ViewId};
 use siliconcraft_formats::{GdsOptions, encode_gds};
-pub use siliconcraft_layout::BooleanOp;
 use siliconcraft_layout::boolean_layers;
+pub use siliconcraft_layout::{BooleanOp, ViewSpatialIndex};
 pub use siliconcraft_pdk::{GdsLayer, LayerId};
 use siliconcraft_pdk::{PdkLock, Technology};
 pub use siliconcraft_refusal::{Refusal, Result};
@@ -164,6 +164,12 @@ impl Session {
     /// Read-only access to the current design, including unsaved edits.
     pub fn database(&self) -> Result<&Database> {
         Ok(&self.database)
+    }
+
+    /// Build a reusable shape bounds snapshot for a layout view at the current revision,
+    /// including unsaved edits.
+    pub fn layout_spatial_index(&self, view: ViewId) -> Result<ViewSpatialIndex> {
+        ViewSpatialIndex::build(&self.database, view)
     }
 
     /// Refuses until the project's installed PDK can be loaded. Lock metadata is available in

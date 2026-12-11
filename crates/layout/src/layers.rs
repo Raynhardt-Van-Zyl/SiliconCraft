@@ -6,7 +6,7 @@ use siliconcraft_database::{CellView, Database, Geometry, Instance, Shape, Shape
 use siliconcraft_geometry::{Path, Point, Polygon, Rect, Region, Transform, difference, intersection, union, xor};
 use siliconcraft_pdk::LayerId;
 
-use crate::{BooleanOp, Refusal, Result};
+use crate::{BooleanOp, Refusal, Result, layout_view};
 
 /// Stored shape IDs on one layer, in ID order, including labels. With hierarchy enabled, each
 /// referenced layout view is queried once. IDs describe definitions, regardless of array size or
@@ -57,14 +57,6 @@ pub fn boolean_layers(database: &Database, view: ViewId, a: LayerId, b: LayerId,
     }
     let right = Region::from_polygons(polygons.remove(&b).unwrap_or_default())?;
     apply(&left, &right)
-}
-
-fn layout_view<'a>(database: &'a Database, view: ViewId, what: &'static str) -> Result<&'a CellView> {
-    let view = database.view(view)?;
-    if view.kind != ViewKind::Layout {
-        return Err(Refusal::invalid(what, format!("{:?} is a {:?} view, expected a layout", view.id, view.kind)));
-    }
-    Ok(view)
 }
 
 /// Unique reachable layouts, with masters before the layouts that place them.

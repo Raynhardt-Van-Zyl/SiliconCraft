@@ -3,17 +3,28 @@
 //! - Design: DESIGN_SPEC.md §4.2
 //! - Milestone: M1
 //!
-//! **Status:** layer queries and layer booleans are implemented. Other editing helpers are planned.
+//! **Status:** layer queries, layer booleans and spatial snapshots are implemented. Other editing
+//! helpers are planned.
 #![allow(unused_variables)] // Stub parameters. Remove once the other editing helpers are implemented.
 
-use siliconcraft_database::{Database, Geometry, ShapeId, ViewId};
+use siliconcraft_database::{CellView, Database, Geometry, ShapeId, ViewId, ViewKind};
 use siliconcraft_geometry::{Coord, Point};
 use siliconcraft_pdk::{LayerId, Technology};
 pub use siliconcraft_refusal::{Refusal, Result};
 
 mod layers;
+mod spatial;
 
 pub use layers::{boolean_layers, layer_region, shapes_on_layer};
+pub use spatial::ViewSpatialIndex;
+
+fn layout_view<'a>(database: &'a Database, view: ViewId, what: &'static str) -> Result<&'a CellView> {
+    let view = database.view(view)?;
+    if view.kind != ViewKind::Layout {
+        return Err(Refusal::invalid(what, format!("{:?} is a {:?} view, expected a layout", view.id, view.kind)));
+    }
+    Ok(view)
+}
 
 /// Boolean operations between layers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

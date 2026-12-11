@@ -374,6 +374,7 @@ dependencies = [
  "siliconcraft-geometry",
  "siliconcraft-pdk",
  "siliconcraft-refusal",
+ "siliconcraft-spatial",
 ]
 
 [[package]]
@@ -499,6 +500,7 @@ dependencies = [
 name = "siliconcraft-spatial"
 version = "0.0.1"
 dependencies = [
+ "proptest",
  "siliconcraft-geometry",
  "siliconcraft-refusal",
 ]
