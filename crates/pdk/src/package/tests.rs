@@ -269,3 +269,26 @@ fn declarations_require_manifest_opt_in_and_named_package_files() -> std::result
     assert!(matches!(load(&scratch.0), Err(Refusal::Invalid { reason, .. }) if reason.contains("vias.toml")));
     Ok(())
 }
+
+#[test]
+fn verification_hashes_declared_files_without_interpreting_them() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let scratch = Scratch::new()?;
+    write_release(&scratch.0, "example", "1")?;
+    let root = &scratch.0;
+    let metadata = manifest("example", "1");
+    fs::write(root.join("pdk.toml"), format!("{metadata}rules_file = 'rules.toml'\nvias_file = 'vias.toml'\n"))?;
+    fs::write(root.join("rules.toml"), b"\xff")?;
+    fs::write(root.join("vias.toml"), b"\xff")?;
+    let mut lock = PdkLock { name: "example".to_owned(), version: "1".to_owned(), sha256: read_package(root)?.sha256 };
+    assert!(verify(&lock, root)?);
+    assert!(matches!(load(root), Err(Refusal::Invalid { reason, .. }) if reason.contains("rules.toml")));
+
+    // A missing layer map contributes no file bytes and is allowed during verification.
+    fs::remove_file(root.join("layers.toml"))?;
+    assert!(!verify(&lock, root)?);
+    lock.sha256 = read_package(root)?.sha256;
+    assert!(verify(&lock, root)?);
+    fs::create_dir(root.join("layers.toml"))?;
+    assert!(matches!(verify(&lock, root), Err(Refusal::Invalid { reason, .. }) if reason.contains("layers.toml")));
+    Ok(())
+}

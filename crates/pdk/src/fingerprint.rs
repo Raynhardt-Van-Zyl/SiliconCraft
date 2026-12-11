@@ -30,6 +30,12 @@ pub(super) struct HashedPackage {
     pub(super) sha256: String,
 }
 
+#[derive(Default)]
+pub(super) struct DeclarationCapture {
+    pub(super) rules: bool,
+    pub(super) vias: bool,
+}
+
 struct PackageFile {
     relative: String,
     path: PathBuf,
@@ -83,8 +89,13 @@ impl FileStamp {
     }
 }
 
-/// Hash a package and capture the root metadata files from the bytes fed into the digest.
+/// Hash a package and capture the manifest and layer map for the package metadata.
 pub(super) fn read_package(dir: &Path) -> Result<HashedPackage> {
+    read_package_with_declarations(dir, |_| DeclarationCapture::default())
+}
+
+/// Capture any selected declaration files from the same bytes fed into the digest.
+pub(super) fn read_package_with_declarations(dir: &Path, mut select: impl FnMut(&[u8]) -> DeclarationCapture) -> Result<HashedPackage> {
     let files = package_files(dir)?;
     if !files.iter().any(|file| file.relative == MANIFEST) {
         return Err(Refusal::invalid(WHAT, format!("{} has no {MANIFEST}", dir.display())));
@@ -96,16 +107,21 @@ pub(super) fn read_package(dir: &Path) -> Result<HashedPackage> {
     let mut layer_map = None;
     let mut rules = None;
     let mut vias = None;
+    let mut declarations = DeclarationCapture::default();
     let mut buffer = [0; 32 * 1024];
     for file in &files {
         let capture = match file.relative.as_str() {
             MANIFEST => Some(&mut manifest),
             LAYERS => Some(layer_map.insert(Vec::new())),
-            RULES => Some(rules.insert(Vec::new())),
-            VIAS => Some(vias.insert(Vec::new())),
+            RULES if declarations.rules => Some(rules.insert(Vec::new())),
+            VIAS if declarations.vias => Some(vias.insert(Vec::new())),
             _ => None,
         };
         hash_file(file, &mut digest, &mut buffer, capture)?;
+        // Lexical order puts the captured manifest before either declaration file.
+        if file.relative == MANIFEST {
+            declarations = select(&manifest);
+        }
     }
     check_package_snapshot(dir, &files)?;
     let sha256 = format!("{:x}", digest.finalize());
@@ -288,6 +304,35 @@ mod tests {
         assert_eq!(a.sha256, b.sha256);
         fs::write(second.0.join("models/a.spice"), b"Rtest a b 2k\n")?;
         assert_ne!(a.sha256, read_package(&second.0)?.sha256);
+        Ok(())
+    }
+
+    #[test]
+    fn captures_only_selected_declarations_without_changing_the_digest() -> TestResult {
+        let root = Scratch::new()?;
+        let manifest = b"declarations\n";
+        let layers = b"layers = []\n";
+        let rules = b"opaque rules\n";
+        let vias = b"opaque vias\n";
+        let files: [(&str, &[u8]); 4] = [(MANIFEST, manifest), (LAYERS, layers), (RULES, rules), (VIAS, vias)];
+        for (name, contents) in files.into_iter().rev() {
+            fs::write(root.0.join(name), contents)?;
+        }
+        let checked = read_package(&root.0)?;
+        assert!(checked.rules.is_none() && checked.vias.is_none());
+        assert_eq!(checked.layer_map.as_deref(), Some(layers.as_slice()));
+        assert_eq!(checked.sha256, "b337804734a5568f113dd983c47b25ceb1416496bc59ebcffdff5a069454c735");
+
+        for (capture_rules, capture_vias) in [(true, false), (false, true), (true, true)] {
+            let loaded = read_package_with_declarations(&root.0, |bytes| {
+                assert_eq!(bytes, manifest);
+                DeclarationCapture { rules: capture_rules, vias: capture_vias }
+            })?;
+            assert_eq!(loaded.rules.as_deref(), capture_rules.then_some(rules.as_slice()));
+            assert_eq!(loaded.vias.as_deref(), capture_vias.then_some(vias.as_slice()));
+            assert_eq!(loaded.layer_map, checked.layer_map);
+            assert_eq!(loaded.sha256, checked.sha256);
+        }
         Ok(())
     }
 

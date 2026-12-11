@@ -8,7 +8,7 @@ use serde::Deserialize;
 use siliconcraft_geometry::Coord;
 
 use super::declarations::{parse_rules, parse_vias, validate_rule_layers};
-use super::fingerprint::{RULES, VIAS, read_package};
+use super::fingerprint::{DeclarationCapture, RULES, VIAS, read_package, read_package_with_declarations};
 use super::{GdsLayer, LayerDef, LayerId, LayerPurpose, PdkLock, Qualification, Refusal, Result, Technology};
 
 #[cfg(test)]
@@ -77,8 +77,17 @@ struct LayerRecord {
 /// Load an installed package and identify the exact contents used for this technology.
 pub fn load(dir: &Path) -> Result<Technology> {
     const WHAT: &str = "pdk::load";
-    let package = read_package(dir)?;
-    let manifest = Manifest::parse(WHAT, &package.manifest)?;
+    let mut manifest = None;
+    let package = read_package_with_declarations(dir, |bytes| {
+        let parsed = Manifest::parse(WHAT, bytes);
+        let capture = parsed.as_ref().map_or_else(
+            |_| DeclarationCapture::default(),
+            |manifest| DeclarationCapture { rules: manifest.rules_file.is_some(), vias: manifest.vias_file.is_some() },
+        );
+        manifest = Some(parsed);
+        capture
+    })?;
+    let manifest = manifest.ok_or_else(|| Refusal::invalid(WHAT, "the package has no pdk.toml"))??;
     let layer_map = package.layer_map.ok_or_else(|| Refusal::invalid(WHAT, "the package has no layers.toml"))?;
     let layers = parse_layer_map(WHAT, utf8(WHAT, "layers.toml", &layer_map)?)?;
     let rules = declared_file(WHAT, manifest.rules_file.as_deref(), package.rules.as_deref())?
