@@ -7,7 +7,8 @@
 //! **Status: partly implemented.** Working, with tests: grid checks and snapping, checked point
 //! arithmetic, [`Rect`], [`Transform`], the [`Polygon`] predicates and measurements,
 //! [`segments_intersect`], [`min_distance_squared`] (Manhattan) and Manhattan path lengths and
-//! outlines ([`Path::length`], [`Path::to_polygon`]).
+//! outlines ([`Path::length`], [`Path::to_polygon`]), and Manhattan rectangle decomposition
+//! ([`decompose_rectangles`]).
 //! Every other function returns [`Refusal::NotImplemented`] until someone implements it: pick one,
 //! read its spec section, and send a PR with tests (CONTRIBUTING.md, "Finding work").
 //!
@@ -19,6 +20,7 @@ use serde::{Deserialize, Serialize};
 pub use siliconcraft_refusal::{Refusal, Result};
 
 mod arith;
+mod decompose;
 mod grid;
 mod path;
 mod polygon;
@@ -26,6 +28,7 @@ mod rect;
 mod segment;
 mod transform;
 
+pub use decompose::decompose_rectangles;
 pub use grid::{checked_add, is_on_grid, snap_to_grid};
 pub use segment::{min_distance_squared, segments_intersect};
 
@@ -161,11 +164,6 @@ pub fn xor(a: &Region, b: &Region) -> Result<Region> {
 /// TODO(M0-M1): Grow (positive) or shrink (negative) a region by `delta` nanometres.
 pub fn size(region: &Region, delta: Coord, corners: CornerStyle) -> Result<Region> {
     Err(Refusal::not_implemented("geometry::size", "§7.2"))
-}
-
-/// TODO(M0-M1): Decompose a Manhattan polygon into non-overlapping rectangles.
-pub fn decompose_rectangles(polygon: &Polygon) -> Result<Vec<Rect>> {
-    Err(Refusal::not_implemented("geometry::decompose_rectangles", "§7.2"))
 }
 
 /// TODO(M0-M1): Decompose any polygon into trapezoids (for rendering and some rule checks).

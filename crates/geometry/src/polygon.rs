@@ -98,10 +98,17 @@ impl Polygon {
         if n < 3 {
             return Ok(false);
         }
+        let manhattan = edges(&points).all(|(a, b)| a.x == b.x || a.y == b.y);
         // Adjacent edges share a vertex; they overlap if the path doubles back there.
         for (i, &vertex) in points.iter().enumerate() {
             let (before, after) = neighbours(&points, i);
-            if cross(WHAT, vertex, before, after)? == 0 && dot(WHAT, vertex, before, after)? > 0 {
+            let retraces = if manhattan {
+                let direction = |point: Point| (point.x.cmp(&vertex.x), point.y.cmp(&vertex.y));
+                direction(before) == direction(after)
+            } else {
+                cross(WHAT, vertex, before, after)? == 0 && dot(WHAT, vertex, before, after)? > 0
+            };
+            if retraces {
                 return Ok(false);
             }
         }
@@ -113,7 +120,10 @@ impl Polygon {
                 }
                 let a = (points[i], points[(i + 1) % n]);
                 let b = (points[j], points[(j + 1) % n]);
-                if segments_intersect(a, b)? {
+                // An axis-aligned segment fills its bounding rectangle, even at coordinate limits.
+                let intersects =
+                    if manhattan { Rect::from_corners(a.0, a.1).intersects(&Rect::from_corners(b.0, b.1))? } else { segments_intersect(a, b)? };
+                if intersects {
                     return Ok(false);
                 }
             }
