@@ -3,7 +3,7 @@
 //! The simplicity check is a brute-force O(n²) edge comparison. It is exact, which is what M0
 //! needs; a sweep-line check belongs with the boolean operations.
 
-use crate::arith::{add, cross, delta, dot, on_segment};
+use crate::arith::{cross, delta, dot, on_segment};
 use crate::segment::segments_intersect;
 use crate::{AngleClass, Point, Polygon, Rect, Refusal, Result, Transform};
 
@@ -47,18 +47,24 @@ fn at_least_three(what: &'static str, polygon: &Polygon) -> Result<()> {
 
 impl Polygon {
     /// Twice the signed area, exact in i128 (positive when counter-clockwise). Twice, so that it
-    /// stays an integer for any-angle polygons.
+    /// stays an integer for any-angle polygons. A final area outside i128 returns [`Refusal::Overflow`].
     pub fn signed_area2(&self) -> Result<i128> {
         const WHAT: &str = "geometry::Polygon::signed_area2";
-        let Some(&origin) = self.points.first() else {
-            return Ok(0);
-        };
-        // Fan triangles from the first vertex: the terms stay small for polygons far from the origin.
-        let mut sum = 0i128;
+        // The exact partial sum is low + carry * 2^128. There can be at most one carry per edge,
+        // and the number of vertices in a Vec<Point> is bounded by isize::MAX.
+        let mut low = 0i128;
+        let mut carry = 0isize;
         for (a, b) in edges(&self.points) {
-            sum = add(WHAT, sum, cross(WHAT, origin, a, b)?)?;
+            // Each product is at most 2^126 and strictly above -2^126, so the difference fits.
+            let term = i128::from(a.x) * i128::from(b.y) - i128::from(a.y) * i128::from(b.x);
+            let (next, overflow) = low.overflowing_add(term);
+            if overflow {
+                carry += if term < 0 { -1 } else { 1 };
+            }
+            low = next;
         }
-        Ok(sum)
+        // A nonzero carry puts the sum outside the signed range of the low word.
+        if carry == 0 { Ok(low) } else { Err(Refusal::overflow(WHAT)) }
     }
 
     /// The bounding box. An empty polygon has none and is refused.
@@ -223,6 +229,8 @@ pub(crate) fn polygon_edges(polygon: &Polygon) -> impl Iterator<Item = (Point, P
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
     use crate::Rotation;
 
@@ -243,9 +251,85 @@ mod tests {
         assert_eq!(clockwise.signed_area2(), Ok(-2 * 12));
         // A 45-degree triangle with an odd doubled area.
         assert_eq!(poly(&[(0, 0), (1, 0), (0, 1)]).signed_area2(), Ok(1));
-        // Far from the origin the fan from the first vertex keeps the terms small.
+        // Large coordinate products cancel, leaving the area of the same small triangle.
         let far = i64::MAX - 10;
         assert_eq!(poly(&[(far, far), (far + 4, far), (far + 4, far + 3)]).signed_area2(), Ok(12));
+    }
+
+    #[test]
+    fn signed_area_survives_full_range_coordinate_differences() {
+        let (lo, hi) = (i64::MIN, i64::MAX);
+        let mut ell = poly(&[(lo, lo), (hi, lo), (hi, hi), (hi - 2, hi), (hi - 2, lo + 2), (lo, lo + 2)]);
+        let expected = 8 * ((1i128 << 64) - 2);
+        for _ in 0..ell.points.len() {
+            assert_eq!(ell.signed_area2(), Ok(expected));
+            ell.points.rotate_left(1);
+        }
+        ell.points.reverse();
+        for _ in 0..ell.points.len() {
+            assert_eq!(ell.signed_area2(), Ok(-expected));
+            ell.points.rotate_left(1);
+        }
+    }
+
+    #[test]
+    fn only_final_overflow_is_refused() {
+        let (lo, hi) = (i64::MIN, i64::MAX);
+        let overflow = Err(Refusal::overflow("geometry::Polygon::signed_area2"));
+        let mut full = poly(&[(lo, lo), (hi, lo), (hi, hi), (lo, hi)]);
+        assert_eq!(full.signed_area2(), overflow);
+        full.points.reverse();
+        assert_eq!(full.signed_area2(), overflow);
+
+        // Traverse the full-range rectangle and retrace the entire boundary in reverse.
+        let mut cancelled = poly(&[(lo, lo), (hi, lo), (hi, hi), (lo, hi), (lo, lo), (lo, hi), (hi, hi), (hi, lo)]);
+        assert_eq!(cancelled.signed_area2(), Ok(0));
+        cancelled.points.reverse();
+        assert_eq!(cancelled.signed_area2(), Ok(0));
+    }
+
+    #[test]
+    fn both_signed_area_limits_are_representable() {
+        // Each traversal of the triangle contributes 2^126.
+        let twice = poly(&[(0, 0), (i64::MIN, 0), (0, i64::MIN), (0, 0), (i64::MIN, 0), (0, i64::MIN)]);
+        assert_eq!(twice.signed_area2(), Err(Refusal::overflow("geometry::Polygon::signed_area2")));
+        let mut negative = twice.clone();
+        negative.points.reverse();
+        assert_eq!(negative.signed_area2(), Ok(i128::MIN));
+
+        let mut at_max = twice;
+        at_max.points.extend(poly(&[(0, 0), (0, 1), (1, 0)]).points);
+        assert_eq!(at_max.signed_area2(), Ok(i128::MAX));
+    }
+
+    #[test]
+    fn signed_area_is_an_algebraic_measurement_of_the_boundary() {
+        for points in [&[][..], &[(2, -3)], &[(2, -3), (5, 7)], &[(2, 1), (2, 6), (2, 3)]] {
+            assert_eq!(poly(points).signed_area2(), Ok(0));
+        }
+        let crossing = poly(&[(0, 0), (4, 4), (0, 4), (3, 0)]);
+        assert_eq!(crossing.signed_area2(), Ok(4));
+    }
+
+    proptest! {
+        #[test]
+        fn signed_area_agrees_with_triangle_fan_after_translation(
+            points in prop::collection::vec((any::<i32>(), any::<i32>()), 0..20),
+            high_x in any::<bool>(),
+            high_y in any::<bool>(),
+        ) {
+            let polygon = Polygon { points: points.into_iter().map(|(x, y)| Point { x: i64::from(x), y: i64::from(y) }).collect() };
+            let origin = polygon.points.first().copied().unwrap_or_default();
+            let expected = edges(&polygon.points).try_fold(0, |sum, (a, b)| cross("test triangle fan", origin, a, b).map(|term| sum + term))?;
+            prop_assert_eq!(polygon.signed_area2()?, expected);
+
+            let offset = |high| if high { i64::MAX - i64::from(i32::MAX) } else { i64::MIN - i64::from(i32::MIN) };
+            let transform = Transform { offset: Point { x: offset(high_x), y: offset(high_y) }, ..Transform::default() };
+            let mut placed = polygon.transformed(&transform)?;
+            prop_assert_eq!(placed.signed_area2()?, expected);
+            placed.points.reverse();
+            prop_assert_eq!(placed.signed_area2()?, -expected);
+        }
     }
 
     #[test]

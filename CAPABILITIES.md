@@ -8,7 +8,7 @@ functions work.
 | Capability | State | Where | Notes |
 | --- | --- | --- | --- |
 | Integer-nanometre length input (nm, um, mm, mil, in) | Implemented | `crates/units` | Ported from PCBCraft. No manufacturing-grid check yet. |
-| Exact integer geometry primitives | Implemented | `crates/geometry` | Grid check and snap, checked point arithmetic, rectangles, the eight Manhattan placement transforms (apply, compose, invert), polygon area, bounding box, angle class, simplicity, point containment, canonical form, segment intersection. Overflow is refused, never wrapped. |
+| Exact integer geometry primitives | Implemented | `crates/geometry` | Grid check and snap, checked point arithmetic, rectangles, the eight Manhattan placement transforms (apply, compose, invert), polygon area, bounding box, angle class, simplicity, point containment, canonical form and segment intersection. Doubled polygon area is exact whenever the result fits `i128`. |
 | Minimum distance between polygons, path length | Implemented | `crates/geometry` | Manhattan only; any-angle input is refused. |
 | Manhattan path outlines | Implemented | `crates/geometry` | Exact integer polygons for supported open centrelines of positive even width, with square joins and flush, half-width or explicit nonnegative end extensions. Closed, reversing and self-contacting wires are refused. |
 | Manhattan polygon decomposition | Implemented | `crates/geometry` | Simple axis-aligned polygons partition into deterministic rectangles with disjoint interiors. The decomposition uses integer comparisons across the full coordinate range. |
