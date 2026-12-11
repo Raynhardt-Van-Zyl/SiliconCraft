@@ -5,9 +5,11 @@
 //!
 //! Create, inspect or edit a native project folder using the shared engine.
 
-use siliconcraft_engine::{Command, Origin, ProjectSummary, Session, Transaction};
+use siliconcraft_engine::{Command, GdsLayer, LayerId, Origin, ProjectSummary, Session, Transaction};
 pub use siliconcraft_refusal::{Refusal, Result};
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -16,24 +18,60 @@ Usage
   siliconcraft-cli new <dir> [--name <name>] [--pdk <dir>] [--json]
   siliconcraft-cli info <dir> [--json]
   siliconcraft-cli add-library <dir> <name> [--json]
+  siliconcraft-cli export-gds <dir> <cell> <file> --library <name>
+      [--gds-library <name>] [--layer-map <native-id>=<layer>/<datatype>]... [--json]
   siliconcraft-cli --help
 
 The directory name is used as the project name unless --name is supplied.
 Loading an installed PDK is planned.
+GDSII export requires a new output file and a mapping for every native layer in use.
+The GDSII library name defaults to the selected native library name.
 ";
 
 /// A CLI command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
-    New { dir: PathBuf, name: Option<String>, pdk: Option<PathBuf>, json: bool },
-    Info { dir: PathBuf, json: bool },
-    AddLibrary { dir: PathBuf, name: String, json: bool },
+    New {
+        dir: PathBuf,
+        name: Option<String>,
+        pdk: Option<PathBuf>,
+        json: bool,
+    },
+    Info {
+        dir: PathBuf,
+        json: bool,
+    },
+    AddLibrary {
+        dir: PathBuf,
+        name: String,
+        json: bool,
+    },
     Help,
-    ImportGds { dir: PathBuf, file: PathBuf },
-    ExportGds { dir: PathBuf, cell: String, file: PathBuf },
-    Drc { dir: PathBuf, cell: String },
-    Lvs { dir: PathBuf, cell: String },
-    Simulate { dir: PathBuf, testbench: String },
+    ImportGds {
+        dir: PathBuf,
+        file: PathBuf,
+    },
+    ExportGds {
+        dir: PathBuf,
+        cell: String,
+        file: PathBuf,
+        library: String,
+        gds_library: Option<String>,
+        layer_map: BTreeMap<LayerId, GdsLayer>,
+        json: bool,
+    },
+    Drc {
+        dir: PathBuf,
+        cell: String,
+    },
+    Lvs {
+        dir: PathBuf,
+        cell: String,
+    },
+    Simulate {
+        dir: PathBuf,
+        testbench: String,
+    },
     Tools,
 }
 
@@ -42,6 +80,7 @@ enum Subcommand {
     New,
     Info,
     AddLibrary,
+    ExportGds,
 }
 
 /// Parse arguments, excluding the executable name.
@@ -59,8 +98,9 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
         Some("new") => Subcommand::New,
         Some("info") => Subcommand::Info,
         Some("add-library") => Subcommand::AddLibrary,
+        Some("export-gds") => Subcommand::ExportGds,
         Some("help" | "--help" | "-h") => return Ok(CliCommand::Help),
-        Some("import-gds" | "export-gds" | "drc" | "lvs" | "simulate" | "tools") => {
+        Some("import-gds" | "drc" | "lvs" | "simulate" | "tools") => {
             return Err(Refusal::unsupported(WHAT, format!("{command:?} is planned")));
         }
         _ => return Err(Refusal::invalid(WHAT, format!("unknown command {command:?}. Use --help for usage."))),
@@ -69,6 +109,10 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
     let mut dir = None;
     let mut name = None;
     let mut pdk = None;
+    let mut file = None;
+    let mut library = None;
+    let mut gds_library = None;
+    let mut layer_map = BTreeMap::new();
     let mut json = false;
     let mut positional_only = false;
 
@@ -78,11 +122,20 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
             Some("--") => positional_only = true,
             Some("--help" | "-h") => return Ok(CliCommand::Help),
             Some("--json") => json = true,
-            Some("--name") if subcommand == Subcommand::New && name.is_none() => {
-                let value = option_value(&mut args, "--name")?;
-                name = Some(value.to_str().ok_or_else(|| Refusal::invalid(WHAT, "--name must be valid UTF-8"))?.to_owned());
-            }
+            Some("--name") if subcommand == Subcommand::New && name.is_none() => name = Some(text_option(&mut args, "--name")?.to_owned()),
             Some("--pdk") if subcommand == Subcommand::New && pdk.is_none() => pdk = Some(PathBuf::from(option_value(&mut args, "--pdk")?)),
+            Some("--library") if subcommand == Subcommand::ExportGds && library.is_none() => {
+                library = Some(text_option(&mut args, "--library")?.to_owned());
+            }
+            Some("--gds-library") if subcommand == Subcommand::ExportGds && gds_library.is_none() => {
+                gds_library = Some(text_option(&mut args, "--gds-library")?.to_owned());
+            }
+            Some("--layer-map") if subcommand == Subcommand::ExportGds => {
+                let (native, target) = parse_layer_map(text_option(&mut args, "--layer-map")?)?;
+                if layer_map.insert(native, target).is_some() {
+                    return Err(Refusal::invalid(WHAT, format!("native layer {} is mapped more than once", native.0)));
+                }
+            }
             _ if !positional_only && arg.as_encoded_bytes().starts_with(b"-") => {
                 return Err(Refusal::invalid(WHAT, format!("unexpected option {arg:?}. Use --help for usage.")));
             }
@@ -90,6 +143,10 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
             _ if subcommand == Subcommand::AddLibrary && name.is_none() => {
                 name = Some(arg.to_str().ok_or_else(|| Refusal::invalid(WHAT, "the library name must be valid UTF-8"))?.to_owned());
             }
+            _ if subcommand == Subcommand::ExportGds && name.is_none() => {
+                name = Some(arg.to_str().ok_or_else(|| Refusal::invalid(WHAT, "the cell name must be valid UTF-8"))?.to_owned());
+            }
+            _ if subcommand == Subcommand::ExportGds && file.is_none() => file = Some(PathBuf::from(arg)),
             _ => return Err(Refusal::invalid(WHAT, format!("unexpected argument {arg:?}. Use --help for usage."))),
         }
     }
@@ -102,6 +159,12 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
             let name = name.ok_or_else(|| Refusal::invalid(WHAT, "a library name is required. Use --help for usage."))?;
             Ok(CliCommand::AddLibrary { dir, name, json })
         }
+        Subcommand::ExportGds => {
+            let cell = name.ok_or_else(|| Refusal::invalid(WHAT, "a cell name is required. Use --help for usage."))?;
+            let file = file.ok_or_else(|| Refusal::invalid(WHAT, "an output file is required. Use --help for usage."))?;
+            let library = library.ok_or_else(|| Refusal::invalid(WHAT, "--library is required to select a cell's library"))?;
+            Ok(CliCommand::ExportGds { dir, cell, file, library, gds_library, layer_map, json })
+        }
     }
 }
 
@@ -109,6 +172,41 @@ fn option_value<'a>(args: &mut impl Iterator<Item = &'a OsStr>, option: &str) ->
     args.next()
         .filter(|value| !value.as_encoded_bytes().starts_with(b"--"))
         .ok_or_else(|| Refusal::invalid("cli::parse_args", format!("{option} requires a value")))
+}
+
+fn text_option<'a>(args: &mut impl Iterator<Item = &'a OsStr>, option: &str) -> Result<&'a str> {
+    option_value(args, option)?.to_str().ok_or_else(|| Refusal::invalid("cli::parse_args", format!("{option} must be valid UTF-8")))
+}
+
+fn parse_layer_map(value: &str) -> Result<(LayerId, GdsLayer)> {
+    let invalid = || Refusal::invalid("cli::parse_args", format!("layer mapping {value:?} must use decimal <native-id>=<layer>/<datatype>"));
+    let (native, pair) = value.split_once('=').ok_or_else(invalid)?;
+    let (layer, datatype) = pair.split_once('/').ok_or_else(invalid)?;
+    Ok((
+        LayerId(native.parse().map_err(|_| invalid())?),
+        GdsLayer { layer: layer.parse().map_err(|_| invalid())?, datatype: datatype.parse().map_err(|_| invalid())? },
+    ))
+}
+
+fn write_new_export(file: &Path, bytes: &[u8]) -> Result<()> {
+    const WHAT: &str = "cli::export_gds";
+    let mut output = File::create_new(file).map_err(|error| {
+        if error.kind() == io::ErrorKind::AlreadyExists {
+            Refusal::invalid(WHAT, format!("{} already exists. Choose a new output file.", file.display()))
+        } else {
+            Refusal::io(WHAT, format!("{}: {error}", file.display()))
+        }
+    })?;
+    if let Err(error) = output.write_all(bytes).and_then(|()| output.sync_all()) {
+        drop(output);
+        let reason = match fs::remove_file(file) {
+            Ok(()) => error.to_string(),
+            Err(cleanup) if cleanup.kind() == io::ErrorKind::NotFound => error.to_string(),
+            Err(cleanup) => format!("{error}. Could not remove the incomplete output ({cleanup})"),
+        };
+        return Err(Refusal::io(WHAT, format!("{}: {reason}", file.display())));
+    }
+    Ok(())
 }
 
 fn project_name(dir: &Path) -> Result<String> {
@@ -165,6 +263,26 @@ pub fn execute(command: &CliCommand) -> Result<()> {
             })?;
             let revision = session.save()?;
             if *json { summary_json(&session.summary()?) } else { format!("Added library {name:?} at revision {}", revision.0) }
+        }
+        CliCommand::ExportGds { dir, cell, file, library, gds_library, layer_map, json } => {
+            let session = Session::open(dir)?;
+            let revision = session.database()?.revision()?;
+            let gds_library = gds_library.as_deref().unwrap_or(library);
+            let bytes = session.export_gds(library, cell, gds_library, layer_map.clone())?;
+            write_new_export(file, &bytes)?;
+            if *json {
+                serde_json::json!({
+                    "library": library,
+                    "gds_library": gds_library,
+                    "cell": cell,
+                    "file": file.to_str(),
+                    "revision": revision.0,
+                    "bytes": bytes.len(),
+                })
+                .to_string()
+            } else {
+                format!("Exported cell {cell:?} from library {library:?} at revision {} to {}", revision.0, file.display())
+            }
         }
         CliCommand::Help => HELP.trim_end().to_owned(),
         _ => return Err(Refusal::unsupported("cli::execute", "this workflow is planned")),

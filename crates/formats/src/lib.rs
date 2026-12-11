@@ -16,7 +16,7 @@ pub use siliconcraft_refusal::{Refusal, Result};
 
 mod gds;
 
-pub use gds::{read_gds, write_gds};
+pub use gds::{encode_gds, read_gds, write_gds};
 
 /// A record an importer could not represent. Nothing is dropped silently (DESIGN_SPEC.md §12.2).
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -24,3 +24,7 @@ siliconcraft-formats = { workspace = true }
 siliconcraft-drc = { workspace = true }
 siliconcraft-lvs = { workspace = true }
 siliconcraft-adapters = { workspace = true }
+
+[dev-dependencies]
+siliconcraft-database = { workspace = true }
+siliconcraft-geometry = { workspace = true }
