@@ -12,6 +12,12 @@ fn transaction(database: &Database, label: &str, commands: Vec<Command>) -> Resu
     Ok(Transaction { label: label.to_string(), origin: Origin::Person, base: database.revision()?, commands })
 }
 
+fn empty_database_at_revision(revision: u64) -> Result<Database> {
+    let mut parts = Database::new()?.to_parts();
+    parts.revision = Revision(revision);
+    Database::from_parts(parts)
+}
+
 /// A library with a cell `top` and its layout view, built through commands.
 fn setup(history: &mut History, database: &mut Database) -> Result<(CellId, ViewId)> {
     let created = history.commit(database, transaction(database, "library", vec![Command::CreateLibrary { name: "lib".into() }])?)?.created;
@@ -58,6 +64,35 @@ fn a_transaction_applies_all_its_commands_or_none() -> Result<()> {
     assert_eq!(changes.views, vec![view]);
     assert_eq!(changes.created.len(), 2);
     assert_eq!(changes.revision, database.revision()?);
+    Ok(())
+}
+
+#[test]
+fn a_transaction_that_runs_out_of_revisions_leaves_no_partial_changes() -> Result<()> {
+    let (mut history, mut database) = (History::new()?, empty_database_at_revision(u64::MAX - 3)?);
+    let earlier = transaction(&database, "earlier", vec![Command::CreateLibrary { name: "earlier".into() }])?;
+    history.commit(&mut database, earlier)?;
+    history.undo(&mut database, Origin::Person)?;
+    assert_eq!(database.revision()?, Revision(u64::MAX - 1));
+    let before = database.clone();
+    let audit = history.audit_log()?;
+    let doomed = transaction(
+        &database,
+        "two libraries",
+        vec![Command::CreateLibrary { name: "first".into() }, Command::CreateLibrary { name: "second".into() }],
+    )?;
+
+    assert!(matches!(history.preview(&database, &doomed), Err(Refusal::Overflow { .. })));
+    assert!(matches!(history.commit(&mut database, doomed), Err(Refusal::Overflow { .. })));
+    assert_eq!(database, before);
+    assert_eq!(history.audit_log()?, audit);
+    assert_eq!(history.current, Some(Revision(u64::MAX - 1)));
+    assert!(!history.can_undo());
+    assert!(history.can_redo());
+
+    let redone = history.redo(&mut database, Origin::Person)?;
+    assert_eq!(redone.map(|changes| changes.revision), Some(Revision(u64::MAX)));
+    assert_eq!(database.libraries().map(|library| library.name.as_str()).collect::<Vec<_>>(), ["earlier"]);
     Ok(())
 }
 
@@ -120,9 +155,50 @@ fn undo_and_redo_restore_states_without_rewinding() -> Result<()> {
 
 #[test]
 fn undo_with_nothing_to_undo_is_none() -> Result<()> {
-    let (mut history, mut database) = (History::new()?, Database::new()?);
-    assert_eq!(history.undo(&mut database, Origin::Person)?, None);
-    assert_eq!(history.redo(&mut database, Origin::Person)?, None);
+    for revision in [0, u64::MAX] {
+        let (mut history, mut database) = (History::new()?, empty_database_at_revision(revision)?);
+        let empty = transaction(&database, "nothing", Vec::new())?;
+        assert_eq!(history.commit(&mut database, empty)?.revision, Revision(revision));
+        assert!(history.audit_log()?.is_empty());
+        assert_eq!(history.undo(&mut database, Origin::Person)?, None);
+        assert_eq!(history.redo(&mut database, Origin::Person)?, None);
+    }
+    Ok(())
+}
+
+#[test]
+fn undo_overflow_keeps_the_design_and_history() -> Result<()> {
+    let (mut history, mut database) = (History::new()?, empty_database_at_revision(u64::MAX - 1)?);
+    let transaction = transaction(&database, "library", vec![Command::CreateLibrary { name: "lib".into() }])?;
+    assert_eq!(history.commit(&mut database, transaction)?.revision, Revision(u64::MAX));
+    let before = database.clone();
+    let audit = history.audit_log()?;
+
+    assert!(matches!(history.undo(&mut database, Origin::Person), Err(Refusal::Overflow { what: "commands::History::undo" })));
+    assert_eq!(database, before);
+    assert_eq!(history.audit_log()?, audit);
+    assert_eq!(history.current, Some(Revision(u64::MAX)));
+    assert_eq!(history.undo.len(), 1);
+    assert!(!history.can_redo());
+    Ok(())
+}
+
+#[test]
+fn redo_overflow_keeps_the_design_and_history() -> Result<()> {
+    let (mut history, mut database) = (History::new()?, empty_database_at_revision(u64::MAX - 2)?);
+    let transaction = transaction(&database, "library", vec![Command::CreateLibrary { name: "lib".into() }])?;
+    history.commit(&mut database, transaction)?;
+    let undone = history.undo(&mut database, Origin::Person)?;
+    assert_eq!(undone.map(|changes| changes.revision), Some(Revision(u64::MAX)));
+    let before = database.clone();
+    let audit = history.audit_log()?;
+
+    assert!(matches!(history.redo(&mut database, Origin::Person), Err(Refusal::Overflow { what: "commands::History::redo" })));
+    assert_eq!(database, before);
+    assert_eq!(history.audit_log()?, audit);
+    assert_eq!(history.current, Some(Revision(u64::MAX)));
+    assert_eq!(history.redo.len(), 1);
+    assert!(!history.can_undo());
     Ok(())
 }
 

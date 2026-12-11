@@ -325,11 +325,15 @@ impl History {
             AuditAction::Redo => (&mut self.redo, &mut self.undo),
             _ => (&mut self.undo, &mut self.redo),
         };
+        // A restore consumes its snapshot, so check the revision limit before taking a step.
+        if !from.is_empty() && database.revision()?.0 == u64::MAX {
+            return Err(Refusal::overflow(what));
+        }
         let Some(step) = from.pop() else {
             return Ok(None);
         };
         let now = database.clone();
-        database.restore(step.state);
+        database.restore(step.state)?;
         let revision = database.revision()?;
         to.push(Step { label: step.label.clone(), state: now, cells: step.cells.clone(), views: step.views.clone() });
         self.current = Some(revision);

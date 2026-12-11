@@ -19,7 +19,9 @@ instances, nets and ports, also as `BTreeMap`s keyed by id.
   therefore serialising, the same edits gives the same result (DB-009).
 - **Revisions:** every successful change advances the revision by one; a refused change does not
   (DB-010). Transactions in `siliconcraft-commands` group changes; the revision a transaction ends at
-  is the one its results name.
+  is the one its results name. At the counter limit the database remains readable, and operations
+  that would advance the revision return `Refusal::Overflow`. A refused transaction, undo or redo
+  leaves the design and its history intact.
 - **Integrity:** the editing methods cannot create a dangling reference or a cyclic hierarchy (a
   placement that would is refused, across every kind of view). `Database::from_parts` checks data
   that arrives another way, such as from disk (DB-005). It also applies the edit-time name and
