@@ -21,8 +21,10 @@ instances, nets and ports, also as `BTreeMap`s keyed by id.
   (DB-010). Transactions in `siliconcraft-commands` group changes; the revision a transaction ends at
   is the one its results name.
 - **Integrity:** the editing methods cannot create a dangling reference or a cyclic hierarchy (a
-  placement that would is refused, across every kind of view). `dangling_references` checks data
-  that arrives another way, such as from disk (DB-005).
+  placement that would is refused, across every kind of view). `Database::from_parts` checks data
+  that arrives another way, such as from disk (DB-005). It also applies the edit-time name and
+  geometry checks and rejects repeated cell IDs in a library and repeated parameter names in an
+  instance.
 - **Hierarchy:** an instance in a view of one kind places the master's view of the same kind. Array
   pitches are in the parent's coordinates, as in GDSII. Bounding boxes are computed per master and
   reused, not by flattening (DB-001); `flatten` exists but is explicit.

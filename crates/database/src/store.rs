@@ -11,14 +11,14 @@ use crate::{
 };
 
 /// Names must be non-empty and free of surrounding whitespace, so they round-trip through every format.
-fn check_name(what: &'static str, name: &str) -> Result<()> {
+pub(super) fn check_name(what: &'static str, name: &str) -> Result<()> {
     if name.is_empty() || name.trim() != name {
         return Err(Refusal::invalid(what, format!("{name:?} is not a valid name: it must be non-empty with no leading or trailing spaces")));
     }
     Ok(())
 }
 
-fn check_geometry(what: &'static str, geometry: &Geometry) -> Result<()> {
+pub(super) fn check_geometry(what: &'static str, geometry: &Geometry) -> Result<()> {
     let problem = match geometry {
         Geometry::Rect(r) if r.min.x > r.max.x || r.min.y > r.max.y => Some("an inverted rectangle".to_string()),
         Geometry::Polygon(p) if p.points.len() < 3 => Some(format!("a polygon with {} points", p.points.len())),

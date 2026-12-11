@@ -1,11 +1,11 @@
 //! A database taken apart into plain lists and put back together: the boundary with storage.
 //!
-//! `from_parts` is where data from disk or another tool enters, so it checks every invariant the
-//! editing methods keep: unique ids, names unique in their scope, no dangling references and no
-//! cyclic hierarchy (DB-005).
+//! `from_parts` checks the references and hierarchy of data from disk or another tool (DB-005).
+//! Names and shape geometry follow the same rules as the corresponding editing methods.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::store::{check_geometry, check_name};
 use crate::{Cell, CellView, Database, Library, Refusal, Result, Revision};
 
 /// Everything a database holds, as lists in id order.
@@ -31,7 +31,7 @@ impl Database {
         }
     }
 
-    /// Rebuild a database from parts, refusing anything the editing methods could not have produced.
+    /// Rebuild a database from its records, checking their contents and references.
     pub fn from_parts(parts: DatabaseParts) -> Result<Database> {
         const WHAT: &str = "database::Database::from_parts";
         let invalid = |reason: String| Refusal::invalid(WHAT, reason);
@@ -41,6 +41,10 @@ impl Database {
         let mut claim = |id: u64| if ids.insert(id) { Ok(()) } else { Err(invalid(format!("identifier {id} is used twice"))) };
         for library in &parts.libraries {
             claim(library.id.0)?;
+            let mut cells = BTreeSet::new();
+            if let Some(cell) = library.cells.iter().copied().find(|&cell| !cells.insert(cell)) {
+                return Err(invalid(format!("library {:?} lists cell {cell:?} twice", library.name)));
+            }
         }
         for cell in &parts.cells {
             claim(cell.id.0)?;
@@ -52,6 +56,7 @@ impl Database {
                     return Err(invalid(format!("shape {:?} is filed under {key:?}", shape.id)));
                 }
                 claim(shape.id.0)?;
+                check_geometry(WHAT, &shape.geometry)?;
             }
             for (key, instance) in &view.instances {
                 if *key != instance.id {
@@ -94,17 +99,19 @@ impl Database {
         Ok(database)
     }
 
-    /// Names unique in their scope, and one view of each kind per cell.
+    /// Editable names valid and unique in their scope, and one view of each kind per cell.
     fn check_names(&self, what: &'static str) -> Result<()> {
         let duplicate = |kind: &str, name: &str| Refusal::invalid(what, format!("two {kind} are named {name:?}"));
         let mut libraries = BTreeSet::new();
         for library in self.libraries.values() {
+            check_name(what, &library.name)?;
             if !libraries.insert(library.name.as_str()) {
                 return Err(duplicate("libraries", &library.name));
             }
         }
         let mut cells = BTreeSet::new();
         for cell in self.cells.values() {
+            check_name(what, &cell.name)?;
             if !cells.insert((cell.library, cell.name.as_str())) {
                 return Err(duplicate("cells in one library", &cell.name));
             }
@@ -117,12 +124,25 @@ impl Database {
         }
         for view in self.views.values() {
             let mut nets = BTreeSet::new();
-            if let Some(net) = view.nets.values().find(|n| !nets.insert(n.name.as_str())) {
-                return Err(duplicate("nets in one view", &net.name));
+            for net in view.nets.values() {
+                check_name(what, &net.name)?;
+                if !nets.insert(net.name.as_str()) {
+                    return Err(duplicate("nets in one view", &net.name));
+                }
             }
             let mut instances = BTreeSet::new();
-            if let Some(instance) = view.instances.values().find(|i| !instances.insert(i.name.as_str())) {
-                return Err(duplicate("instances in one view", &instance.name));
+            for instance in view.instances.values() {
+                check_name(what, &instance.name)?;
+                if !instances.insert(instance.name.as_str()) {
+                    return Err(duplicate("instances in one view", &instance.name));
+                }
+                let mut parameters = BTreeSet::new();
+                for (name, _) in &instance.parameters {
+                    check_name(what, name)?;
+                    if !parameters.insert(name.as_str()) {
+                        return Err(Refusal::invalid(what, format!("instance {:?} lists parameter {name:?} twice", instance.name)));
+                    }
+                }
             }
         }
         Ok(())
@@ -131,7 +151,7 @@ impl Database {
 
 #[cfg(test)]
 mod tests {
-    use siliconcraft_geometry::{Point, Rect, Transform};
+    use siliconcraft_geometry::{Path, PathEnd, Point, Polygon, Rect, Transform};
     use siliconcraft_pdk::LayerId;
 
     use crate::*;
@@ -142,17 +162,90 @@ mod tests {
         let leaf = db.create_cell(lib, "leaf")?;
         let leaf_view = db.add_view(leaf, ViewKind::Layout)?;
         db.insert_shape(leaf_view, LayerId(1), Geometry::Rect(Rect { min: Point { x: 0, y: 0 }, max: Point { x: 5, y: 5 } }))?;
+        db.insert_shape(leaf_view, LayerId(1), Geometry::Path(Path { points: vec![Point::default()], width: 0, end: PathEnd::Flush }))?;
         let top = db.create_cell(lib, "top")?;
         let top_view = db.add_view(top, ViewKind::Layout)?;
-        db.place_instance(top_view, leaf, "l0", Transform::default())?;
+        let instance = db.place_instance(top_view, leaf, "l0", Transform::default())?;
+        db.set_parameter(top_view, instance, "w", "2u")?;
         db.create_net(top_view, "vdd")?;
         Ok(db)
+    }
+
+    fn sample_instance(parts: &mut DatabaseParts) -> Result<&mut Instance> {
+        parts.views.iter_mut().flat_map(|view| view.instances.values_mut()).next().ok_or_else(|| Refusal::invalid("test", "missing sample instance"))
+    }
+
+    fn assert_refused(parts: DatabaseParts, expected: &str) {
+        let result = Database::from_parts(parts);
+        assert!(matches!(&result, Err(Refusal::Invalid { reason, .. }) if reason.contains(expected)), "expected {expected:?}, got {result:?}");
     }
 
     #[test]
     fn parts_round_trip_exactly() -> Result<()> {
         let db = sample()?;
         assert_eq!(Database::from_parts(db.to_parts())?, db);
+        Ok(())
+    }
+
+    #[test]
+    fn imported_names_follow_the_editing_rules() -> Result<()> {
+        let db = sample()?;
+        let invalid = "is not a valid name";
+
+        let mut parts = db.to_parts();
+        parts.libraries[0].name.clear();
+        assert_refused(parts, invalid);
+
+        let mut parts = db.to_parts();
+        parts.cells[0].name = " leading".into();
+        assert_refused(parts, invalid);
+
+        let mut parts = db.to_parts();
+        let net = parts.views[1].nets.values_mut().next().ok_or_else(|| Refusal::invalid("test", "missing sample net"))?;
+        net.name = "trailing ".into();
+        assert_refused(parts, invalid);
+
+        let mut parts = db.to_parts();
+        sample_instance(&mut parts)?.name.clear();
+        assert_refused(parts, invalid);
+
+        let mut parts = db.to_parts();
+        sample_instance(&mut parts)?.parameters[0].0 = " w".into();
+        assert_refused(parts, invalid);
+        Ok(())
+    }
+
+    #[test]
+    fn imported_shapes_follow_the_editing_rules() -> Result<()> {
+        let db = sample()?;
+        let origin = Point::default();
+        let invalid_shapes = [
+            (Geometry::Rect(Rect { min: Point { x: 1, y: 0 }, max: origin }), "inverted rectangle"),
+            (Geometry::Polygon(Polygon { points: vec![origin, Point { x: 1, y: 0 }] }), "polygon with 2 points"),
+            (Geometry::Path(Path { points: vec![], width: 0, end: PathEnd::Flush }), "path with no points"),
+            (Geometry::Path(Path { points: vec![origin], width: -1, end: PathEnd::Flush }), "path of negative width"),
+            (Geometry::Label { at: origin, text: String::new() }, "empty label"),
+        ];
+        for (geometry, expected) in invalid_shapes {
+            let mut parts = db.to_parts();
+            let shape = parts.views[0].shapes.values_mut().next().ok_or_else(|| Refusal::invalid("test", "missing sample shape"))?;
+            shape.geometry = geometry;
+            assert_refused(parts, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn imported_memberships_and_parameters_cannot_repeat() -> Result<()> {
+        let db = sample()?;
+        let mut parts = db.to_parts();
+        let cell = parts.cells[0].id;
+        parts.libraries[0].cells.push(cell);
+        assert_refused(parts, &format!("lists cell {cell:?} twice"));
+
+        let mut parts = db.to_parts();
+        sample_instance(&mut parts)?.parameters.push(("w".into(), "3u".into()));
+        assert_refused(parts, "lists parameter \"w\" twice");
         Ok(())
     }
 
