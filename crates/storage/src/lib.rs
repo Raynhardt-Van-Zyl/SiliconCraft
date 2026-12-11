@@ -20,11 +20,13 @@
 //! ```
 //!
 //! A save writes only files that changed, removes design files that no longer exist, and leaves every
-//! other file in the folder alone.
+//! other file in the folder alone. The names `.siliconcraft-create`, `.siliconcraft-save`,
+//! `.siliconcraft-save-retired`, `.siliconcraft-stage-*` and `*.siliconcraft-tmp` are reserved
+//! for project creation and saving.
 #![allow(unused_variables)] // Stub parameters. Remove once this crate's functions are implemented.
 
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -43,6 +45,8 @@ pub use documents::DESIGN_FORMAT;
 pub const PROJECT_FILE: &str = "project.toml";
 /// The PDK lock file.
 pub const TECHNOLOGY_LOCK: &str = "technology.lock";
+/// Reserves an empty project folder while its initial design is written.
+const CREATE_FILE: &str = ".siliconcraft-create";
 /// Folders of authored data in a project (DESIGN_SPEC.md §12.3). `libraries`, `layouts` and
 /// `schematics` hold design files today; the rest are reserved.
 pub const AUTHORED_DIRS: [&str; 6] = ["libraries", "schematics", "layouts", "testbenches", "constraints", "verification"];
@@ -63,24 +67,45 @@ pub struct RecoveryPoint {
     pub path: PathBuf,
 }
 
-fn read_toml<T: serde::de::DeserializeOwned>(what: &'static str, path: &Path) -> Result<T> {
-    let text = fs::read_to_string(path).map_err(|e| folder::io_error(what, path, e))?;
-    toml::from_str(&text).map_err(|e| Refusal::invalid(what, format!("{}: {e}", path.display())))
+fn parse_toml<T: serde::de::DeserializeOwned>(what: &'static str, path: &Path, text: &str) -> Result<T> {
+    toml::from_str(text).map_err(|e| Refusal::invalid(what, format!("{}: {e}", path.display())))
 }
 
-fn write_toml<T: Serialize>(what: &'static str, path: &Path, value: &T) -> Result<()> {
-    let text = toml::to_string(value).map_err(|e| Refusal::invalid(what, e.to_string()))?;
-    folder::write_atomic(what, path, text.as_bytes())
+enum ProjectLock {
+    Shared,
+    Exclusive,
 }
 
-/// Read and check the manifest: a newer schema is refused, and so is an older one, because no
-/// migration exists yet.
-fn read_manifest(what: &'static str, dir: &Path) -> Result<ProjectManifest> {
+/// Hold the manifest open and locked until the caller finishes accessing the project. No storage
+/// operation replaces the manifest once it has been published.
+fn lock_project(what: &'static str, dir: &Path, mode: ProjectLock) -> Result<(File, ProjectManifest)> {
     let path = dir.join(PROJECT_FILE);
-    if !path.is_file() {
+    let regular_file = match fs::metadata(&path) {
+        Ok(metadata) => metadata.is_file(),
+        Err(e) if e.kind() == ErrorKind::NotFound => false,
+        Err(e) => return Err(folder::io_error(what, &path, e)),
+    };
+    if !regular_file {
         return Err(Refusal::invalid(what, format!("{} is not a SiliconCraft project: it has no {PROJECT_FILE}", dir.display())));
     }
-    let manifest: ProjectManifest = read_toml(what, &path)?;
+    let mut file = match mode {
+        ProjectLock::Shared => File::open(&path),
+        ProjectLock::Exclusive => match OpenOptions::new().read(true).write(true).open(&path) {
+            // Some filesystems require write access to acquire an exclusive lock. Locally a
+            // read-only manifest can still serve as the lock when the project folder is writable.
+            Err(e) if matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem) => File::open(&path),
+            result => result,
+        },
+    }
+    .map_err(|e| folder::io_error(what, &path, e))?;
+    match mode {
+        ProjectLock::Shared => file.lock_shared(),
+        ProjectLock::Exclusive => file.lock(),
+    }
+    .map_err(|e| folder::io_error(what, &path, e))?;
+    let mut text = String::new();
+    file.read_to_string(&mut text).map_err(|e| folder::io_error(what, &path, e))?;
+    let manifest: ProjectManifest = parse_toml(what, &path, &text)?;
     if manifest.schema_version > SCHEMA_VERSION {
         return Err(Refusal::unsupported(
             what,
@@ -90,11 +115,13 @@ fn read_manifest(what: &'static str, dir: &Path) -> Result<ProjectManifest> {
     if manifest.schema_version < SCHEMA_VERSION {
         return Err(Refusal::unsupported(what, format!("no migration from schema {} to {SCHEMA_VERSION} exists", manifest.schema_version)));
     }
-    Ok(manifest)
+    Ok((file, manifest))
 }
 
 /// Create a project folder holding the manifest and an empty design. The folder may exist only if it
-/// is empty; the manifest must name the current schema.
+/// is empty; the manifest must name the current schema. If creation is interrupted before the
+/// manifest is published, it can leave temporary files or an empty design. Retry in a new or empty
+/// folder.
 pub fn create(dir: &Path, manifest: &ProjectManifest) -> Result<()> {
     const WHAT: &str = "storage::create";
     if manifest.name.trim().is_empty() {
@@ -103,24 +130,45 @@ pub fn create(dir: &Path, manifest: &ProjectManifest) -> Result<()> {
     if manifest.schema_version != SCHEMA_VERSION {
         return Err(Refusal::invalid(WHAT, format!("new projects use schema {SCHEMA_VERSION}, not {}", manifest.schema_version)));
     }
-    match fs::read_dir(dir) {
-        Ok(mut entries) => {
-            if entries.next().is_some() {
-                return Err(Refusal::invalid(WHAT, format!("{} is not empty; choose a new or empty folder", dir.display())));
+    let text = toml::to_string(manifest).map_err(|e| Refusal::invalid(WHAT, e.to_string()))?;
+    fs::create_dir_all(dir).map_err(|e| folder::io_error(WHAT, dir, e))?;
+    let nonempty = || Refusal::invalid(WHAT, format!("{} is not empty; choose a new or empty folder", dir.display()));
+    let pending = dir.join(CREATE_FILE);
+    let mut file = OpenOptions::new().write(true).create_new(true).open(&pending).map_err(|e| match e.kind() {
+        ErrorKind::AlreadyExists => nonempty(),
+        _ => folder::io_error(WHAT, &pending, e),
+    })?;
+    let result = (|| {
+        for entry in fs::read_dir(dir).map_err(|e| folder::io_error(WHAT, dir, e))? {
+            if entry.map_err(|e| folder::io_error(WHAT, dir, e))?.file_name() != CREATE_FILE {
+                return Err(nonempty());
             }
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => fs::create_dir_all(dir).map_err(|e| folder::io_error(WHAT, dir, e))?,
-        Err(e) => return Err(folder::io_error(WHAT, dir, e)),
+        file.write_all(text.as_bytes()).and_then(|()| file.sync_all()).map_err(|e| folder::io_error(WHAT, &pending, e))?;
+        folder::save(dir, &folder::Documents::new(), &documents::to_documents(&Database::new()?)?, &mut |_| Ok(()))
+    })();
+    drop(file);
+    if let Err(err) = result {
+        let _ = fs::remove_file(&pending);
+        return Err(err);
     }
-    write_toml(WHAT, &dir.join(PROJECT_FILE), manifest)?;
-    folder::save(dir, &documents::to_documents(&Database::new()?)?, &mut |_| Ok(()))
+    // Other operations can only open the project after its design is ready.
+    folder::publish_file(WHAT, &pending, &dir.join(PROJECT_FILE))
 }
 
 /// Load a project, first completing any save that was interrupted. Refuses a newer schema, an older
 /// one (until migrations exist) and any design that is inconsistent.
 pub fn load(dir: &Path) -> Result<(ProjectManifest, Database)> {
-    let manifest = read_manifest("storage::load", dir)?;
-    folder::recover(dir, &mut |_| Ok(()))?;
+    const WHAT: &str = "storage::load";
+    let (lock, manifest) = lock_project(WHAT, dir, ProjectLock::Shared)?;
+    let (_lock, manifest) = if folder::has_journal(dir)? {
+        drop(lock);
+        let locked = lock_project(WHAT, dir, ProjectLock::Exclusive)?;
+        folder::recover(dir, &mut |_| Ok(()))?;
+        locked
+    } else {
+        (lock, manifest)
+    };
     let database = documents::from_documents(&folder::read_documents(dir)?)?;
     Ok((manifest, database))
 }
@@ -128,24 +176,70 @@ pub fn load(dir: &Path) -> Result<(ProjectManifest, Database)> {
 /// Save the design, crash-safely, with byte-identical output for identical designs (DB-009). Returns
 /// the revision saved.
 pub fn save(dir: &Path, database: &Database) -> Result<Revision> {
-    save_with(dir, database, &mut |_| Ok(()))
+    save_with(dir, None, database, &mut |_| Ok(()))
 }
 
-fn save_with(dir: &Path, database: &Database, checkpoint: folder::Checkpoint<'_>) -> Result<Revision> {
-    read_manifest("storage::save", dir)?;
-    folder::save(dir, &documents::to_documents(database)?, checkpoint)?;
+/// Save only if the current on-disk design matches `base`. A retry succeeds if the requested
+/// design is already on disk. The comparison includes all design data, including its revision.
+pub fn save_checked(dir: &Path, base: &Database, database: &Database) -> Result<Revision> {
+    save_with(dir, Some(base), database, &mut |_| Ok(()))
+}
+
+fn save_with(dir: &Path, base: Option<&Database>, database: &Database, checkpoint: folder::Checkpoint<'_>) -> Result<Revision> {
+    let what = if base.is_some() { "storage::save_checked" } else { "storage::save" };
+    let (_lock, _) = lock_project(what, dir, ProjectLock::Exclusive)?;
+    folder::recover(dir, &mut |_| Ok(()))?;
+    let baseline = folder::read_documents(dir)?;
+    if let Some(base) = base {
+        let current = documents::from_documents(&baseline)?;
+        if current == *database {
+            return database.revision();
+        }
+        if current != *base {
+            return Err(Refusal::conflict(
+                what,
+                format!(
+                    "the saved design differs from the one opened (revision {} on disk, revision {} when opened)",
+                    current.revision()?.0,
+                    base.revision()?.0
+                ),
+            ));
+        }
+    }
+    folder::save(dir, &baseline, &documents::to_documents(database)?, checkpoint)?;
     database.revision()
 }
 
 /// Write `technology.lock`.
 pub fn write_lock(dir: &Path, lock: &PdkLock) -> Result<()> {
-    read_manifest("storage::write_lock", dir)?;
-    write_toml("storage::write_lock", &dir.join(TECHNOLOGY_LOCK), lock)
+    const WHAT: &str = "storage::write_lock";
+    let (_lock, _) = lock_project(WHAT, dir, ProjectLock::Exclusive)?;
+    let text = toml::to_string(lock).map_err(|e| Refusal::invalid(WHAT, e.to_string()))?;
+    folder::write_atomic(WHAT, &dir.join(TECHNOLOGY_LOCK), text.as_bytes())
 }
 
 /// Read `technology.lock`.
 pub fn read_lock(dir: &Path) -> Result<PdkLock> {
-    read_toml("storage::read_lock", &dir.join(TECHNOLOGY_LOCK))
+    const WHAT: &str = "storage::read_lock";
+    let path = dir.join(TECHNOLOGY_LOCK);
+    read_optional_lock(dir)?.ok_or_else(|| folder::io_error(WHAT, &path, std::io::Error::from(ErrorKind::NotFound)))
+}
+
+/// Read `technology.lock`, distinguishing an absent lock from an unreadable or malformed one.
+pub fn read_optional_lock(dir: &Path) -> Result<Option<PdkLock>> {
+    const WHAT: &str = "storage::read_lock";
+    let path = dir.join(TECHNOLOGY_LOCK);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(folder::io_error(WHAT, &path, e)),
+    };
+    let metadata = if metadata.is_symlink() { fs::metadata(&path).map_err(|e| folder::io_error(WHAT, &path, e))? } else { metadata };
+    if !metadata.is_file() {
+        return Err(folder::io_error(WHAT, &path, "not a regular file"));
+    }
+    let text = fs::read_to_string(&path).map_err(|e| folder::io_error(WHAT, &path, e))?;
+    parse_toml(WHAT, &path, &text).map(Some)
 }
 
 /// TODO(M0): Autosaves newer than the last save.

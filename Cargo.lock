@@ -119,6 +119,7 @@ dependencies = [
 name = "siliconcraft-cli"
 version = "0.0.1"
 dependencies = [
+ "serde_json",
  "siliconcraft-adapters",
  "siliconcraft-drc",
  "siliconcraft-engine",

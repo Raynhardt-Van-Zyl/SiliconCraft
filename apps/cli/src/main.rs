@@ -3,8 +3,8 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match siliconcraft_cli::run(&args) {
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    match siliconcraft_cli::run_os(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(refusal) => {
             eprintln!("{refusal}");

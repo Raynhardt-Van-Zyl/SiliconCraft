@@ -51,8 +51,8 @@ contributors.
 - `crates/storage/src/folder.rs` follows the crash-safe save of PCBCraft's `pcbcraft-storage`
   (`crates/storage/src/folder.rs`, same revision): stage changed documents with their previous
   bytes, publish a journal by renaming the staging folder, replay it, and stop recovery when a
-  file changed outside the save. SiliconCraft's version compares payloads byte for byte instead of
-  by SHA-256 and has no folder lock or handle-bound traversal yet. The code is SiliconCraft's own.
+  file changed outside the save. SiliconCraft compares payloads byte for byte and uses the project
+  manifest for its advisory lock. The code is SiliconCraft's own.
 
 ## Workspace conventions
 

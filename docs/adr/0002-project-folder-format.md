@@ -33,9 +33,14 @@ amplifier/
   cyclic hierarchy) make the load fail with the file named. Nothing is repaired silently.
 - **Crash safety:** a save stages every changed file and its previous bytes, publishes a journal
   by renaming the staging folder into `.siliconcraft-save`, then writes the files. The next save
-  or load finishes an interrupted save, so the folder is always wholly old or wholly new. If
-  another program changed one of the files meanwhile, recovery stops and keeps the journal. This
-  follows PCBCraft's `pcbcraft-storage` design (ATTRIBUTION.md).
+  or load finishes an interrupted save. After the new files are durable, recovery renames the
+  journal to `.siliconcraft-save-retired` before removing it. If another program changed one of
+  the files meanwhile, recovery stops and keeps the journal. This follows PCBCraft's
+  `pcbcraft-storage` design (ATTRIBUTION.md).
+- **Concurrent sessions:** storage uses an advisory lock on `project.toml` to serialise project
+  loads, journal recovery and saves. A session compares its saved baseline to the current design
+  under the same lock as publication and reports a conflict if they differ. A retry after an
+  interrupted save succeeds when the requested design is already on disk.
 - **Other files are left alone.** Only `design.json` and the numbered files in the four design
   folders belong to SiliconCraft; a README, notes or scripts in the folder survive every save.
 
@@ -51,5 +56,6 @@ amplifier/
 
 - Pretty-printed coordinates take four lines per point; a compact one-line form for points may
   come later as a new format version.
-- There is no folder lock yet: two programs saving the same folder at once is not prevented.
+- The advisory lock coordinates SiliconCraft operations. External tools should avoid replacing
+  `project.toml` or modifying design files while an operation is underway.
 - Autosave recovery points and portable archives are still stubs.

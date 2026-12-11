@@ -2,11 +2,10 @@
 
 **An open-source semiconductor design suite, from transistor to tapeout. Built in Rust.**
 
-> **Status: architectural skeleton.** There is no application yet. The design is in
-> [DESIGN_SPEC.md](DESIGN_SPEC.md). Every planned crate exists with its proposed types, and its
-> functions are stubs waiting for contributors ([ARCHITECTURE.md](ARCHITECTURE.md),
-> [CONTRIBUTING.md](CONTRIBUTING.md#finding-work)). What actually works is in
-> [CAPABILITIES.md](CAPABILITIES.md).
+> **Status: engineering foundations.** The headless engine supports project creation, editing,
+> undo, redo and saves. The CLI can create and inspect project folders. See
+> [CAPABILITIES.md](CAPABILITIES.md) for implemented features and [ARCHITECTURE.md](ARCHITECTURE.md)
+> for planned work.
 
 SiliconCraft aims to be a free, cross-platform EDA platform for designing, simulating, verifying and
 laying out integrated circuits: schematic capture, physical layout, circuit simulation, DRC/LVS/PEX
@@ -39,6 +38,17 @@ cargo test --workspace
 ```
 
 Rust 1.95 or later.
+
+## Creating and inspecting a project
+
+```sh
+cargo run -p siliconcraft-cli -- new ./amplifier --name "Amplifier"
+cargo run -p siliconcraft-cli -- info ./amplifier --json
+```
+
+`new` accepts a new or empty folder and defaults to its directory name. Both commands accept
+`--json`, which reports the project name, design revision, technology lock and library names.
+New projects have no PDK binding while installed PDK loading is in development.
 
 ## Contributing
 

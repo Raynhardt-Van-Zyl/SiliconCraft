@@ -16,6 +16,7 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+serde_json = { workspace = true }
 siliconcraft-refusal = { workspace = true }
 siliconcraft-engine = { workspace = true }
 siliconcraft-storage = { workspace = true }
