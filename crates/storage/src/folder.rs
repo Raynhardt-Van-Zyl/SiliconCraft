@@ -168,6 +168,20 @@ pub(crate) fn save(root: &Path, baseline: &Documents, documents: &Documents, che
         return Ok(());
     }
     let stage = reserve_dir(WHAT, root, STAGE_PREFIX)?;
+    let journal_dir = root.join(JOURNAL_DIR);
+    let publication = stage_documents(&stage, baseline, documents, checkpoint)
+        .and_then(|()| fs::rename(&stage, &journal_dir).map_err(|e| io_error(WHAT, &journal_dir, e)));
+    if let Err(error) = publication {
+        let _ = fs::remove_dir_all(&stage);
+        return Err(error);
+    }
+    // Renaming the staging folder into place is the commit point.
+    sync_dir(root)?;
+    checkpoint("journal")?;
+    recover(root, checkpoint)
+}
+
+fn stage_documents(stage: &Path, baseline: &Documents, documents: &Documents, checkpoint: Checkpoint<'_>) -> Result<()> {
     let mut changes = Vec::new();
     let paths: BTreeSet<&String> = baseline.keys().chain(documents.keys()).collect();
     for path in paths {
@@ -187,14 +201,8 @@ pub(crate) fn save(root: &Path, baseline: &Documents, documents: &Documents, che
     }
     let journal = serde_json::to_vec(&Journal { version: 1, changes }).map_err(|e| Refusal::invalid(WHAT, e.to_string()))?;
     write_synced(&stage.join("journal.json"), &journal)?;
-    sync_dir(&stage)?;
-    checkpoint("staged")?;
-    // Renaming the staging folder into place is the commit point.
-    let journal_dir = root.join(JOURNAL_DIR);
-    fs::rename(&stage, &journal_dir).map_err(|e| io_error(WHAT, &journal_dir, e))?;
-    sync_dir(root)?;
-    checkpoint("journal")?;
-    recover(root, checkpoint)
+    sync_dir(stage)?;
+    checkpoint("staged")
 }
 
 /// Complete an interrupted save, if there is one. Every document named in the journal must still

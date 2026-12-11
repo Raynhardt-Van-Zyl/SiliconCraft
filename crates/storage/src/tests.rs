@@ -119,7 +119,7 @@ fn a_saved_design_reopens_identical() -> Result<()> {
 fn competing_checked_saves_preserve_the_winning_design() -> Result<()> {
     let dir = Scratch::new();
     create(dir.path(), &manifest())?;
-    let (manifest, base) = load(dir.path())?;
+    let (identity, base, _) = load_with_technology(dir.path())?;
     let mut first = base.clone();
     first.create_library("first")?;
     let mut second = base.clone();
@@ -128,11 +128,11 @@ fn competing_checked_saves_preserve_the_winning_design() -> Result<()> {
     let (first_save, second_save) = thread::scope(|scope| {
         let first_save = scope.spawn(|| {
             both_ready.wait();
-            save_checked(dir.path(), &manifest, &base, &first)
+            save_checked(dir.path(), &identity, &base, &first)
         });
         let second_save = scope.spawn(|| {
             both_ready.wait();
-            save_checked(dir.path(), &manifest, &base, &second)
+            save_checked(dir.path(), &identity, &base, &second)
         });
         (first_save.join(), second_save.join())
     });
@@ -149,7 +149,7 @@ fn competing_checked_saves_preserve_the_winning_design() -> Result<()> {
     assert_eq!(load(dir.path())?.1, winner);
     assert_eq!(winner.revision()?, loser.revision()?);
     assert!(
-        matches!(save_checked(dir.path(), &manifest, &loser, &base), Err(Refusal::Conflict { .. })),
+        matches!(save_checked(dir.path(), &identity, &loser, &base), Err(Refusal::Conflict { .. })),
         "equal revisions can hold different designs"
     );
     assert_eq!(load(dir.path())?.1, winner);
@@ -161,11 +161,11 @@ fn a_checked_save_can_retry_an_interrupted_commit() -> Result<()> {
     for step in ["journal", "retirement-renamed", "retirement-synced"] {
         let dir = Scratch::new();
         create(dir.path(), &manifest())?;
-        let (manifest, base) = load(dir.path())?;
+        let (identity, base, _) = load_with_technology(dir.path())?;
         let mut next = base.clone();
         next.create_library("extra")?;
         let mut crash = |at: &str| if at == step { Err(Refusal::io("test", "simulated crash")) } else { Ok(()) };
-        assert!(save_with(dir.path(), Some((&manifest, &base)), &next, &mut crash).is_err());
+        assert!(save_with(dir.path(), Some((&identity, &base)), &next, &mut crash).is_err());
         let entries = fs::read_dir(dir.path()).map_err(|e| folder::io_error("test", dir.path(), e))?;
         let retired = entries.flatten().find(|entry| entry.file_name().to_string_lossy().starts_with(RETIRED_PREFIX));
         if step == "retirement-synced" {
@@ -174,7 +174,7 @@ fn a_checked_save_can_retry_an_interrupted_commit() -> Result<()> {
             // Simulate an interruption halfway through deleting the durable retired journal.
             fs::remove_file(&index).map_err(|e| folder::io_error("test", &index, e))?;
         }
-        assert_eq!(save_checked(dir.path(), &manifest, &base, &next)?, next.revision()?);
+        assert_eq!(save_checked(dir.path(), &identity, &base, &next)?, next.revision()?);
         assert_eq!(load(dir.path())?.1, next);
         assert!(!dir.path().join(JOURNAL_DIR).exists());
         if step == "retirement-renamed" {
@@ -188,20 +188,35 @@ fn a_checked_save_can_retry_an_interrupted_commit() -> Result<()> {
 #[test]
 fn saving_keeps_user_files_at_preexisting_retirement_paths() -> Result<()> {
     let dir = Scratch::new();
-    let manifest = manifest();
-    create(dir.path(), &manifest)?;
-    let (_, base) = load(dir.path())?;
+    create(dir.path(), &manifest())?;
+    let (identity, base, _) = load_with_technology(dir.path())?;
     let user_folder = dir.path().join(".siliconcraft-save-retired");
     fs::create_dir(&user_folder).map_err(|e| folder::io_error("test", &user_folder, e))?;
     let notes = user_folder.join("notes.txt");
     write(&notes, "keep this folder")?;
 
-    save_checked(dir.path(), &manifest, &base, &base)?;
+    save_checked(dir.path(), &identity, &base, &base)?;
     let mut next = base.clone();
     next.create_library("extra")?;
-    save_checked(dir.path(), &manifest, &base, &next)?;
+    save_checked(dir.path(), &identity, &base, &next)?;
     assert_eq!(load(dir.path())?.1, next);
     assert_eq!(fs::read(&notes).map_err(|e| folder::io_error("test", &notes, e))?, b"keep this folder");
+    Ok(())
+}
+
+#[test]
+fn a_save_error_before_publication_cleans_up_its_staging_data() -> Result<()> {
+    let dir = Scratch::new();
+    create(dir.path(), &manifest())?;
+    let before = snapshot(dir.path());
+    let next = design()?;
+
+    for step in ["payload", "staged"] {
+        let mut fail = |at: &str| if at == step { Err(Refusal::io("test", "simulated write error")) } else { Ok(()) };
+        assert!(save_with(dir.path(), None, &next, &mut fail).is_err());
+        assert_eq!(snapshot(dir.path()), before);
+    }
+    assert_eq!(save(dir.path(), &next)?, next.revision()?);
     Ok(())
 }
 

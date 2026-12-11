@@ -34,15 +34,16 @@ amplifier/
 - **Crash safety:** a save stages every changed file and its previous bytes, publishes a journal
   by renaming the staging folder into `.siliconcraft-save`, then writes the files. The next save
   or load finishes an interrupted save. After the new files are durable, recovery moves the journal
-  into a fresh `.siliconcraft-save-retired-*` directory and makes the rename durable before removing
-  it. An interruption can leave an abandoned staging or retirement directory. If another program
-  changed one of the files meanwhile, recovery stops and keeps the journal. This follows PCBCraft's
+  into a fresh `.siliconcraft-save-retired-*` directory. It syncs the renamed directory entries before
+  removing the journal on platforms that support directory syncing. A terminated process can leave
+  an abandoned staging or retirement directory. If another program changed one of the files
+  meanwhile, recovery stops and keeps the journal. This follows PCBCraft's
   `pcbcraft-storage` design (ATTRIBUTION.md).
 - **Concurrent sessions:** storage uses an advisory lock on `project.toml` to serialise project
   loads, journal recovery and saves. The engine reads the manifest, design and technology lock
-  together. A session compares the opened manifest and its saved design to the current files under
-  the same lock as publication and reports a conflict if they differ. With a matching manifest, a
-  retry after an interrupted save succeeds when the requested design is already on disk.
+  together. A session checks the opened manifest's file identity and contents and compares its saved
+  design to the current files under the same lock as publication. With a matching manifest, a retry
+  after an interrupted save succeeds when the requested design is already on disk.
 - **Other files are left alone.** Only `design.json` and the numbered files in the four design
   folders belong to SiliconCraft; a README, notes or scripts in the folder survive every save.
 
@@ -60,4 +61,6 @@ amplifier/
   come later as a new format version.
 - The advisory lock coordinates SiliconCraft operations. External tools should avoid replacing
   `project.toml` or modifying design files while an operation is underway.
+- Storage can recover from an interrupted process on Windows. Power-loss durability depends on
+  directory syncing, which this implementation currently performs on Unix.
 - Autosave recovery points and portable archives are still stubs.

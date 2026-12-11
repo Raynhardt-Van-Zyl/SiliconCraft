@@ -60,6 +60,78 @@ pub struct ProjectManifest {
     pub created_with: String,
 }
 
+/// The manifest and filesystem identity captured when opening a project for checked saves.
+#[derive(Debug)]
+pub struct ProjectIdentity {
+    manifest: ProjectManifest,
+    // Keep the inode allocated even if the manifest is unlinked. An unlocked file handle
+    // does not prevent renaming or unlinking on Unix.
+    #[cfg(unix)]
+    file: File,
+    // Windows may refuse to move a directory containing open files.
+    #[cfg(windows)]
+    file_id: WindowsFileId,
+}
+
+impl ProjectIdentity {
+    /// The manifest as read when opening the project.
+    pub fn manifest(&self) -> &ProjectManifest {
+        &self.manifest
+    }
+
+    fn from_locked_file(manifest: ProjectManifest, file: File) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        {
+            file.unlock()?;
+            Ok(Self { manifest, file })
+        }
+        #[cfg(windows)]
+        {
+            let file_id = WindowsFileId::read(&file)?;
+            Ok(Self { manifest, file_id })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Err(ErrorKind::Unsupported.into())
+        }
+    }
+
+    fn matches_file(&self, file: &File) -> std::io::Result<bool> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let original = self.file.metadata()?;
+            let current = file.metadata()?;
+            Ok(original.dev() == current.dev() && original.ino() == current.ino())
+        }
+        #[cfg(windows)]
+        {
+            Ok(self.file_id == WindowsFileId::read(file)?)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Err(ErrorKind::Unsupported.into())
+        }
+    }
+}
+
+#[cfg(windows)]
+#[derive(Debug, PartialEq, Eq)]
+struct WindowsFileId {
+    volume: u64,
+    index: u64,
+    created: Option<u64>,
+}
+
+#[cfg(windows)]
+impl WindowsFileId {
+    fn read(file: &File) -> std::io::Result<Self> {
+        let information = winapi_util::file::information(file)?;
+        // Creation time helps distinguish file indexes reused after a manifest is deleted.
+        Ok(Self { volume: information.volume_serial_number(), index: information.file_index(), created: information.creation_time() })
+    }
+}
+
 /// A recoverable autosave.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecoveryPoint {
@@ -159,20 +231,23 @@ pub fn create(dir: &Path, manifest: &ProjectManifest) -> Result<()> {
 /// Load a project, first completing any save that was interrupted. Refuses a newer schema, an older
 /// one (until migrations exist) and any design that is inconsistent.
 pub fn load(dir: &Path) -> Result<(ProjectManifest, Database)> {
-    let (manifest, database, _) = load_project(dir, false)?;
+    let (_lock, manifest, database) = load_project(dir)?;
     Ok((manifest, database))
 }
 
-/// Load the manifest, design and optional technology lock as one snapshot. A present lock must be
-/// readable and valid.
-pub fn load_with_technology(dir: &Path) -> Result<(ProjectManifest, Database, Option<PdkLock>)> {
-    load_project(dir, true)
+/// Load the project identity, design and optional technology lock as one snapshot. A present lock
+/// must be readable and valid.
+pub fn load_with_technology(dir: &Path) -> Result<(ProjectIdentity, Database, Option<PdkLock>)> {
+    let (lock, manifest, database) = load_project(dir)?;
+    let technology = read_optional_lock(dir)?;
+    let project = ProjectIdentity::from_locked_file(manifest, lock).map_err(|e| folder::io_error("storage::load", &dir.join(PROJECT_FILE), e))?;
+    Ok((project, database, technology))
 }
 
-fn load_project(dir: &Path, include_technology: bool) -> Result<(ProjectManifest, Database, Option<PdkLock>)> {
+fn load_project(dir: &Path) -> Result<(File, ProjectManifest, Database)> {
     const WHAT: &str = "storage::load";
     let (lock, manifest) = lock_project(WHAT, dir, ProjectLock::Shared)?;
-    let (_lock, manifest) = if folder::has_journal(dir)? {
+    let (lock, manifest) = if folder::has_journal(dir)? {
         drop(lock);
         let locked = lock_project(WHAT, dir, ProjectLock::Exclusive)?;
         folder::recover(dir, &mut |_| Ok(()))?;
@@ -181,8 +256,7 @@ fn load_project(dir: &Path, include_technology: bool) -> Result<(ProjectManifest
         (lock, manifest)
     };
     let database = documents::from_documents(&folder::read_documents(dir)?)?;
-    let technology = if include_technology { read_optional_lock(dir)? } else { None };
-    Ok((manifest, database, technology))
+    Ok((lock, manifest, database))
 }
 
 /// Save the design, crash-safely, with byte-identical output for identical designs (DB-009). Returns
@@ -191,19 +265,22 @@ pub fn save(dir: &Path, database: &Database) -> Result<Revision> {
     save_with(dir, None, database, &mut |_| Ok(()))
 }
 
-/// Save only if the current manifest and design match the ones opened. When the manifest still
-/// matches, a retry succeeds if the requested design is already on disk.
-pub fn save_checked(dir: &Path, manifest: &ProjectManifest, base: &Database, database: &Database) -> Result<Revision> {
-    save_with(dir, Some((manifest, base)), database, &mut |_| Ok(()))
+/// Save only if the current manifest file and contents match the opened project and the design
+/// matches `base`. A retry succeeds if the manifest still matches and the requested design is
+/// already on disk.
+pub fn save_checked(dir: &Path, project: &ProjectIdentity, base: &Database, database: &Database) -> Result<Revision> {
+    save_with(dir, Some((project, base)), database, &mut |_| Ok(()))
 }
 
-fn save_with(dir: &Path, base: Option<(&ProjectManifest, &Database)>, database: &Database, checkpoint: folder::Checkpoint<'_>) -> Result<Revision> {
+fn save_with(dir: &Path, base: Option<(&ProjectIdentity, &Database)>, database: &Database, checkpoint: folder::Checkpoint<'_>) -> Result<Revision> {
     let what = if base.is_some() { "storage::save_checked" } else { "storage::save" };
-    let (_lock, manifest) = lock_project(what, dir, ProjectLock::Exclusive)?;
-    if let Some((expected, _)) = base
-        && manifest != *expected
-    {
-        return Err(Refusal::conflict(what, format!("the project manifest in {} changed since opening", dir.display())));
+    let (lock, manifest) = lock_project(what, dir, ProjectLock::Exclusive)?;
+    if let Some((project, _)) = base {
+        let path = dir.join(PROJECT_FILE);
+        let same_file = project.matches_file(&lock).map_err(|e| folder::io_error(what, &path, e))?;
+        if !same_file || manifest != *project.manifest() {
+            return Err(Refusal::conflict(what, format!("the project manifest at {} changed or was replaced since opening", path.display())));
+        }
     }
     folder::recover(dir, &mut |_| Ok(()))?;
     let baseline = folder::read_documents(dir)?;

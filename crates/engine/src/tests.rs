@@ -127,10 +127,11 @@ fn a_stale_session_cannot_save_to_a_replacement_project() -> std::result::Result
     let moved_dir = scratch.0.join("moved");
     let mut original = Session::create(&original_dir, "Amplifier", None)?;
     fs::rename(&original_dir, &moved_dir)?;
-    let replacement = Session::create(&original_dir, "Oscillator", None)?;
+    let replacement = Session::create(&original_dir, "Amplifier", None)?;
+    assert_eq!(fs::read(moved_dir.join(storage::PROJECT_FILE))?, fs::read(original_dir.join(storage::PROJECT_FILE))?);
     assert_eq!(original.database()?, replacement.database()?);
 
-    assert!(matches!(original.save(), Err(Refusal::Conflict { .. })), "check the manifest even when the requested design is already on disk");
+    assert!(matches!(original.save(), Err(Refusal::Conflict { .. })), "check file identity even when the requested design is already on disk");
     original.execute(transaction(Revision(0), vec![create_library("analog")]))?;
     let events = original.subscribe()?;
     assert!(matches!(original.save(), Err(Refusal::Conflict { .. })));

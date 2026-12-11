@@ -111,7 +111,8 @@ fn shows_help_and_refuses_invalid_usage() {
     assert!(!sandbox.0.join("test").exists());
 }
 
-#[cfg(unix)]
+// The fixture uses arbitrary filename bytes, which APFS does not accept.
+#[cfg(target_os = "linux")]
 #[test]
 fn accepts_a_project_path_with_non_utf8_bytes() {
     use std::ffi::OsStr;

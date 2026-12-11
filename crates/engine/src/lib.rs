@@ -14,7 +14,7 @@ use siliconcraft_commands::{AuditEntry, ChangeSet, History, Origin, Preview, Tra
 use siliconcraft_database::{CellId, Database, Revision, SCHEMA_VERSION};
 use siliconcraft_pdk::{PdkLock, Technology};
 pub use siliconcraft_refusal::{Refusal, Result};
-use siliconcraft_storage::{self as storage, ProjectManifest};
+use siliconcraft_storage::{self as storage, ProjectIdentity, ProjectManifest};
 
 #[cfg(test)]
 mod tests;
@@ -46,7 +46,7 @@ pub struct ProjectSummary {
 #[derive(Debug)]
 pub struct Session {
     dir: PathBuf,
-    manifest: ProjectManifest,
+    project: ProjectIdentity,
     technology_lock: Option<PdkLock>,
     database: Database,
     saved_database: Database,
@@ -76,8 +76,8 @@ impl Session {
     }
 
     fn open_project(dir: PathBuf) -> Result<Session> {
-        let (manifest, database, technology_lock) = storage::load_with_technology(&dir)?;
-        Ok(Self { dir, manifest, technology_lock, saved_database: database.clone(), database, history: History::default(), subscribers: Vec::new() })
+        let (project, database, technology_lock) = storage::load_with_technology(&dir)?;
+        Ok(Self { dir, project, technology_lock, saved_database: database.clone(), database, history: History::default(), subscribers: Vec::new() })
     }
 
     /// Commit a transaction through the shared command path.
@@ -134,7 +134,7 @@ impl Session {
     /// Summarise the current design and its recorded technology lock.
     pub fn summary(&self) -> Result<ProjectSummary> {
         Ok(ProjectSummary {
-            name: self.manifest.name.clone(),
+            name: self.project.manifest().name.clone(),
             revision: self.database.revision()?,
             technology: self.technology_lock.clone(),
             libraries: self.database.libraries().map(|library| library.name.clone()).collect(),
@@ -143,7 +143,7 @@ impl Session {
 
     /// Save the current design. Refuses if the saved project differs from the one opened.
     pub fn save(&mut self) -> Result<Revision> {
-        let revision = storage::save_checked(&self.dir, &self.manifest, &self.saved_database, &self.database)?;
+        let revision = storage::save_checked(&self.dir, &self.project, &self.saved_database, &self.database)?;
         self.saved_database.clone_from(&self.database);
         self.publish(Event::Saved { revision });
         Ok(revision)
