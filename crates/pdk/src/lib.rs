@@ -4,15 +4,19 @@
 //! - Milestone: M2
 //! - Reuse: PDK content comes from the open PDK repositories (IHP SG13G2 first) under their own licences; never commit it here (AGENTS.md).
 //!
-//! **Status: architectural skeleton.** The types below are the proposed design. Every function
-//! returns [`Refusal::NotImplemented`] until someone implements it: pick one, read its spec
-//! section, and send a PR with tests (CONTRIBUTING.md, "Finding work").
-#![allow(unused_variables)] // Stub parameters. Remove once this crate's functions are implemented.
+//! Local packages supply process metadata, a manufacturing grid and physical layers. A content
+//! hash identifies the installed revision. Rule decks, devices and remote installation are planned.
+#![allow(unused_variables)] // Parameters of remaining stubs.
 
 use serde::{Deserialize, Serialize};
 use siliconcraft_geometry::Coord;
 pub use siliconcraft_refusal::{Refusal, Result};
 use std::path::Path as FsPath;
+
+mod fingerprint;
+mod package;
+
+pub use package::{list_installed, load, read_layer_map, verify};
 
 /// A layer of the active technology.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -27,7 +31,8 @@ pub struct GdsLayer {
 }
 
 /// What a layer's shapes are for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LayerPurpose {
     Drawing,
     Pin,
@@ -150,14 +155,20 @@ pub struct Technology {
 }
 
 impl Technology {
-    /// TODO(M2): The layer with this name.
+    /// The physical layer with this exact name.
     pub fn layer(&self, name: &str) -> Result<&LayerDef> {
-        Err(Refusal::not_implemented("pdk::Technology::layer", "§8"))
+        self.layers
+            .iter()
+            .find(|layer| layer.name == name)
+            .ok_or_else(|| Refusal::invalid("pdk::Technology::layer", format!("unknown layer {name:?}")))
     }
 
-    /// TODO(M2): The layer with these GDS numbers.
+    /// The physical layer mapped to this GDS layer and datatype.
     pub fn layer_by_gds(&self, gds: GdsLayer) -> Result<&LayerDef> {
-        Err(Refusal::not_implemented("pdk::Technology::layer_by_gds", "§8"))
+        self.layers
+            .iter()
+            .find(|layer| layer.gds == gds)
+            .ok_or_else(|| Refusal::invalid("pdk::Technology::layer_by_gds", format!("no layer maps to GDS {}/{}", gds.layer, gds.datatype)))
     }
 
     /// TODO(M2): Rules that constrain this layer.
@@ -181,29 +192,9 @@ impl Technology {
     }
 }
 
-/// TODO(M2): Load a technology package from an installed PDK directory.
-pub fn load(dir: &FsPath) -> Result<Technology> {
-    Err(Refusal::not_implemented("pdk::load", "§8"))
-}
-
-/// TODO(M2): Hash an installed PDK and compare it with a project's lock.
-pub fn verify(lock: &PdkLock, dir: &FsPath) -> Result<bool> {
-    Err(Refusal::not_implemented("pdk::verify", "§8"))
-}
-
 /// TODO(M2): Install a PDK version from its upstream release into `dest`, returning its lock.
 pub fn install(name: &str, version: &str, dest: &FsPath) -> Result<PdkLock> {
     Err(Refusal::not_implemented("pdk::install", "§8"))
-}
-
-/// TODO(M2): PDKs installed under `root`.
-pub fn list_installed(root: &FsPath) -> Result<Vec<PdkLock>> {
-    Err(Refusal::not_implemented("pdk::list_installed", "§8"))
-}
-
-/// TODO(M2): Read a PDK's GDS layer map file into layer definitions.
-pub fn read_layer_map(text: &str) -> Result<Vec<LayerDef>> {
-    Err(Refusal::not_implemented("pdk::read_layer_map", "§8"))
 }
 
 /// TODO(M2): Read the design rules SiliconCraft can express from a PDK's rule description.
