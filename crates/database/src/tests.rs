@@ -249,16 +249,42 @@ fn arrays_expand_by_pitch_in_parent_coordinates() -> Result<()> {
     let (leaf, leaf_view) = layout_cell(&mut db, lib, "leaf")?;
     db.insert_shape(leaf_view, METAL1, rect(0, 0, 10, 20))?;
     let (_, top_view) = layout_cell(&mut db, lib, "top")?;
-    let instance = db.place_instance(top_view, leaf, "arr", Transform { mirror_x: false, rotation: Rotation::R90, offset: Point::default() })?;
-    // Arrays come from GDSII import, which does not exist yet: set one up directly.
-    if let Some(i) = db.views.get_mut(&top_view).and_then(|v| v.instances.get_mut(&instance)) {
-        i.array = Some(ArraySpec { columns: 3, rows: 2, column_pitch: Point { x: 50, y: 0 }, row_pitch: Point { x: 0, y: 40 } });
-    }
+    let array = ArraySpec { columns: 3, rows: 2, column_pitch: Point { x: 50, y: 0 }, row_pitch: Point { x: 0, y: 40 } };
+    let revision = db.revision()?;
+    let instance = db.place_array_instance(top_view, leaf, "arr", Transform { rotation: Rotation::R90, ..Transform::default() }, array)?;
+    assert_eq!(db.revision()?, Revision(revision.0 + 1));
+    assert_eq!(db.view(top_view)?.instances.get(&instance).and_then(|instance| instance.array), Some(array));
     let flat = db.flatten(top_view)?;
     assert_eq!(flat.len(), 6);
     let last = flat.iter().find(|f| f.path.first().is_some_and(|s| s.column == 2 && s.row == 1));
     assert_eq!(last.map(|f| f.shape.geometry.clone()), Some(rect(80, 40, 100, 50)));
     assert_eq!(db.bounding_box(top_view)?, bounds(-20, 0, 100, 50));
+    Ok(())
+}
+
+#[test]
+fn array_placement_refusals_leave_identifiers_and_revision_intact() -> Result<()> {
+    let mut db = Database::new()?;
+    let lib = db.create_library("lib")?;
+    let (parent, parent_view) = layout_cell(&mut db, lib, "parent")?;
+    let (master, master_view) = layout_cell(&mut db, lib, "master")?;
+    let array = ArraySpec { columns: 2, rows: 3, column_pitch: Point { x: -10, y: 0 }, row_pitch: Point { x: 0, y: 20 } };
+    let transform = Transform::default();
+    db.place_array_instance(parent_view, master, "arr", transform, array)?;
+    let before = db.clone();
+    for invalid in [
+        db.place_array_instance(parent_view, master, "empty", transform, ArraySpec { columns: 0, ..array }),
+        db.place_array_instance(parent_view, master, "arr", transform, array),
+        db.place_array_instance(master_view, parent, "cycle", transform, array),
+        db.place_array_instance(parent_view, CellId(u64::MAX), "missing", transform, array),
+    ] {
+        assert!(matches!(invalid, Err(Refusal::Invalid { .. })));
+    }
+    assert_eq!(db, before);
+    db.set_read_only(lib, true)?;
+    let before = db.clone();
+    assert!(matches!(db.place_array_instance(parent_view, master, "locked", transform, array), Err(Refusal::Invalid { .. })));
+    assert_eq!(db, before);
     Ok(())
 }
 

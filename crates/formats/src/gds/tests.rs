@@ -1,6 +1,6 @@
 use std::io;
 
-use siliconcraft_database::ViewId;
+use siliconcraft_database::{ArraySpec, ViewId};
 use siliconcraft_geometry::{Path, PathEnd, Rect, Transform};
 use siliconcraft_pdk::{GdsLayer, LayerId};
 
@@ -192,19 +192,162 @@ fn refuses_malformed_or_unsupported_shapes_without_partial_output() -> Result<()
 }
 
 #[test]
-fn refuses_nonflat_layouts_and_native_connectivity() -> Result<()> {
+fn refuses_missing_layouts_and_native_connectivity() -> Result<()> {
     let (database, mut options, view) = layout("top")?;
     let library = database.cell(options.top_cells[0])?.library;
     let mut hierarchy = database.clone();
     let master = hierarchy.create_cell(library, "master")?;
     hierarchy.place_instance(view, master, "i0", Transform::default())?;
-    assert_refused(&hierarchy, &options, "contains instances");
+    assert_refused(&hierarchy, &options, "has no layout view");
     options.top_cells = vec![master];
     assert_refused(&hierarchy, &options, "has no layout view");
 
     let (mut database, options, view) = layout("top")?;
     database.create_net(view, "gnd")?;
     assert_refused(&database, &options, "contains nets or ports");
+    Ok(())
+}
+
+#[test]
+fn exports_only_reachable_structures_and_round_trips_hierarchy_and_placements() -> Result<()> {
+    let (mut database, mut options, top_view) = layout("TOP")?;
+    let library = database.cell(options.top_cells[0])?.library;
+    let masters = database.create_library("masters")?;
+    let leaf = database.create_cell(masters, "LEAF")?;
+    let mid = database.create_cell(library, "MID")?;
+    let leaf_view = database.add_view(leaf, ViewKind::Layout)?;
+    let mid_view = database.add_view(mid, ViewKind::Layout)?;
+    database.create_cell(library, "UNREACHABLE")?;
+    database.insert_shape(leaf_view, PIN, polygon(&[(0, 0), (3, 0), (3, 2), (0, 2)]))?;
+
+    let array = ArraySpec { columns: 3, rows: 2, column_pitch: Point { x: 0, y: 5 }, row_pitch: Point { x: -8, y: 0 } };
+    let array_transform = Transform { mirror_x: true, rotation: Rotation::R90, offset: Point { x: -7, y: 13 } };
+    database.place_array_instance(mid_view, leaf, "array", array_transform, array)?;
+    let nested = Transform { mirror_x: false, rotation: Rotation::R270, offset: Point { x: 31, y: -21 } };
+    database.place_instance(top_view, mid, "nested", nested)?;
+    let mut transforms = Vec::new();
+    for mirror_x in [false, true] {
+        for turns in 0..4 {
+            let transform = Transform { mirror_x, rotation: Rotation::from_quarter_turns(turns), offset: Point { x: 19, y: i64::from(turns) * 7 } };
+            transforms.push(transform);
+            database.place_instance(top_view, leaf, &format!("direct_{mirror_x}_{turns}"), transform)?;
+        }
+    }
+    let bytes = encode_gds(&database, &options)?;
+    let elements = records(&bytes);
+    let names: Vec<_> = elements.iter().filter(|&&(code, _)| code == 0x0606).map(|&(_, name)| name).collect();
+    assert_eq!(names, [b"LEAF".as_slice(), b"MID\0", b"TOP\0"]);
+    assert_eq!(elements.iter().filter(|&&(code, _)| code == 0x0a00).count(), 9);
+    let array_position = elements.iter().position(|&(code, _)| code == 0x0b00).ok_or_else(|| Refusal::invalid("test", "missing AREF"))?;
+    let expected_xy = xy(&[(-7, 13), (-7, 28), (-23, 13)]);
+    assert_eq!(
+        &elements[array_position..array_position + 7],
+        &[
+            (0x0b00, &[][..]),
+            (0x1206, b"LEAF"),
+            (0x1a01, &[0x80, 0]),
+            (0x1c05, &[0x42, 0x5a, 0, 0, 0, 0, 0, 0]),
+            (0x1302, &[0, 3, 0, 2]),
+            (0x1003, &expected_xy),
+            (0x1100, &[]),
+        ]
+    );
+
+    let mut imported = Database::new()?;
+    let destination = imported.create_library("imported")?;
+    let layers = options.layer_map.iter().map(|(&native, &gds)| (gds, native)).collect();
+    let report = read_gds(bytes.as_slice(), &mut imported, destination, &layers)?;
+    assert_eq!(report.cells.len(), 3);
+    let imported_top = imported.find_cell(destination, "TOP")?;
+    let imported_mid = imported.find_cell(destination, "MID")?;
+    let imported_leaf = imported.find_cell(destination, "LEAF")?;
+    let view = super::layout(&imported, imported_top)?;
+    let placements: Vec<_> = view.instances.values().collect();
+    assert_eq!((placements[0].master, placements[0].transform), (imported_mid, nested));
+    assert_eq!(
+        placements[1..].iter().map(|p| (p.master, p.transform)).collect::<Vec<_>>(),
+        transforms.into_iter().map(|t| (imported_leaf, t)).collect::<Vec<_>>()
+    );
+    let mid = super::layout(&imported, imported_mid)?;
+    let placement = mid.instances.values().next().ok_or_else(|| Refusal::invalid("test", "missing imported array"))?;
+    assert_eq!((placement.master, placement.array, placement.transform), (imported_leaf, Some(array), array_transform));
+    let flattened = |db: &Database, view| -> Result<Vec<_>> {
+        Ok(db.flatten(view)?.into_iter().map(|placed| (placed.shape.layer, placed.shape.geometry)).collect())
+    };
+    assert_eq!(flattened(&database, top_view)?, flattened(&imported, view.id)?);
+    assert_eq!(database.bounding_box(top_view)?, imported.bounding_box(view.id)?);
+    options.top_cells = vec![imported_top];
+    assert_eq!(encode_gds(&imported, &options)?, bytes);
+    Ok(())
+}
+
+#[test]
+fn refuses_invalid_descendant_data_and_placement_fields_before_writing() -> Result<()> {
+    let (mut database, options, top_view) = layout("TOP")?;
+    let library = database.cell(options.top_cells[0])?.library;
+    let leaf = database.create_cell(library, "LEAF")?;
+    let leaf_view = database.add_view(leaf, ViewKind::Layout)?;
+    let layer = LayerId(100);
+    database.insert_shape(leaf_view, layer, rect(0, 0, 1, 1))?;
+    let mut with_unmapped_layer = database.clone();
+    with_unmapped_layer.place_instance(top_view, leaf, "leaf", Transform::default())?;
+    assert_refused(&with_unmapped_layer, &options, "uses unmapped layer LayerId(100)");
+    let mut options = options;
+    options.layer_map.insert(layer, GdsLayer { layer: 8, datatype: 0 });
+
+    let mut with_duplicate_name = database.clone();
+    let other_library = with_duplicate_name.create_library("other")?;
+    let other_leaf = with_duplicate_name.create_cell(other_library, "LEAF")?;
+    with_duplicate_name.add_view(other_leaf, ViewKind::Layout)?;
+    with_duplicate_name.place_instance(top_view, leaf, "first", Transform::default())?;
+    with_duplicate_name.place_instance(top_view, other_leaf, "second", Transform::default())?;
+    assert_refused(&with_duplicate_name, &options, "share the GDSII structure name");
+
+    let mut with_parameters = database.clone();
+    let reference = with_parameters.place_instance(top_view, leaf, "leaf", Transform::default())?;
+    with_parameters.set_parameter(top_view, reference, "width", "2")?;
+    assert_refused(&with_parameters, &options, "has parameters");
+
+    let mut with_large_origin = database.clone();
+    let transform = Transform { offset: Point { x: i64::MAX, y: 0 }, ..Transform::default() };
+    with_large_origin.place_instance(top_view, leaf, "large", transform)?;
+    assert_refused(&with_large_origin, &options, "outside the signed 32-bit GDSII range");
+
+    let valid = ArraySpec { columns: 2, rows: 3, column_pitch: Point { x: 3, y: 0 }, row_pitch: Point { x: 0, y: 3 } };
+    for (array, reason) in [
+        (ArraySpec { columns: 32768, ..valid }, "column count 32768"),
+        (ArraySpec { column_pitch: Point { x: i64::from(i32::MAX), y: 0 }, ..valid }, "array endpoint"),
+        (ArraySpec { row_pitch: Point { x: 1, y: 3 }, ..valid }, "nonorthogonal array lattice"),
+    ] {
+        let mut edited = database.clone();
+        edited.place_array_instance(top_view, leaf, "invalid", Transform::default(), array)?;
+        assert_refused(&edited, &options, reason);
+    }
+    Ok(())
+}
+
+#[test]
+fn preserves_signed_endpoint_and_count_limits_of_aref() -> Result<()> {
+    let (mut database, options, top) = layout("TOP")?;
+    let library = database.cell(options.top_cells[0])?.library;
+    let leaf = database.create_cell(library, "LEAF")?;
+    database.add_view(leaf, ViewKind::Layout)?;
+    let (lo, hi) = (i32::MIN, i32::MAX);
+    let transform = Transform { offset: Point { x: lo.into(), y: hi.into() }, ..Transform::default() };
+    let array =
+        ArraySpec { columns: 1, rows: 32767, column_pitch: Point { x: i64::from(hi) - i64::from(lo), y: 0 }, row_pitch: Point { x: 0, y: -1 } };
+    database.place_array_instance(top, leaf, "large", transform, array)?;
+    let bytes = encode_gds(&database, &options)?;
+    let elements = records(&bytes);
+    let array_position = elements.iter().position(|&(code, _)| code == 0x0b00).ok_or_else(|| Refusal::invalid("test", "missing AREF"))?;
+    let expected_xy = xy(&[(lo, hi), (hi, hi), (lo, hi - 32767)]);
+    assert_eq!(elements[array_position + 2], (0x1302, &[0, 1, 0x7f, 0xff][..]));
+    assert_eq!(elements[array_position + 3], (0x1003, expected_xy.as_slice()));
+    let destination = database.create_library("round_trip")?;
+    read_gds(bytes.as_slice(), &mut database, destination, &BTreeMap::new())?;
+    let top = database.find_cell(destination, "TOP")?;
+    let placement = super::layout(&database, top)?.instances.values().next().ok_or_else(|| Refusal::invalid("test", "missing imported array"))?;
+    assert_eq!((placement.array, placement.transform), (Some(array), transform));
     Ok(())
 }
 

@@ -4,7 +4,7 @@
 //! - Milestone: M1
 //! - Reuse: Write from the published format specifications only; never read KLayout's readers (GPL, AGENTS.md).
 //!
-//! **Status:** flat GDSII import and export are implemented. The other format operations are planned.
+//! **Status:** GDSII boundary, reference and array import and export are implemented. Other format operations are planned.
 #![allow(unused_variables)] // Stub parameters. Remove once this crate's functions are implemented.
 
 use std::collections::BTreeMap;
@@ -39,11 +39,11 @@ pub struct ImportReport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GdsOptions {
     pub library_name: String,
-    /// The layout cell to export. Flat GDSII export requires exactly one cell.
+    /// The top layout cell to export. Exactly one is required. Reachable masters are included.
     pub top_cells: Vec<CellId>,
     /// The writer supports 1000 database units per micrometre user unit on the native 1 nm grid.
     pub db_units_per_user_unit: u32,
-    /// GDSII layer and datatype pairs for the native layers used by the exported cell.
+    /// GDSII layer and datatype pairs for the native layers used by the exported hierarchy.
     /// Used layers must map to distinct pairs, each with a layer and datatype in `0..=63`.
     pub layer_map: BTreeMap<LayerId, GdsLayer>,
 }
