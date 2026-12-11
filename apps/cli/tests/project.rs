@@ -318,6 +318,35 @@ fn protects_an_addressed_project_with_a_symlinked_document_directory() {
     assert_eq!(siliconcraft_storage::load(&receiver).unwrap(), native);
 }
 
+#[cfg(unix)]
+#[test]
+fn protects_document_aliases_in_the_resolved_destination_project() {
+    use std::os::unix::fs::symlink;
+
+    let sandbox = Sandbox::new();
+    project_with_flat_layouts(&sandbox);
+    stdout(&sandbox.cli().args(["new", "receiver"]).output().unwrap());
+    let receiver = sandbox.0.join("receiver");
+    let effective = receiver.join("effective");
+    fs::create_dir(&effective).unwrap();
+    symlink("effective", receiver.join("layouts")).unwrap();
+    symlink(&effective, sandbox.0.join("shortcut")).unwrap();
+    let native = siliconcraft_storage::load(&receiver).unwrap();
+
+    for destination in [effective.canonicalize().unwrap().join("V999.json"), sandbox.0.join("shortcut/V999.json")] {
+        let output = sandbox
+            .cli()
+            .args(["export-gds", "amplifier", "AMP"])
+            .arg(destination)
+            .args(["--library", "digital", "--layer-map", "31=5/0"])
+            .output()
+            .unwrap();
+        assert!(stderr(&output).contains("managed project path"), "{}", stderr(&output));
+    }
+    assert!(!effective.join("V999.json").exists());
+    assert_eq!(siliconcraft_storage::load(&receiver).unwrap(), native);
+}
+
 #[test]
 fn exports_a_library_name_starting_with_hyphens() {
     let sandbox = Sandbox::new();

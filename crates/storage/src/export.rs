@@ -47,10 +47,7 @@ fn export_location<'a>(project: &Path, destination: &'a Path) -> Result<(PathBuf
     let managed_name = folded_name.as_str();
     #[cfg(windows)]
     let managed_name = managed_name.split(':').next().unwrap_or_default().trim_end_matches([' ', '.']);
-    if is_managed_source_path(&project, &parent, managed_name)?
-        || is_managed_by_ancestor(&parent, managed_name)?
-        || is_managed_by_addressed_project(addressed, &parent, managed_name)?
-    {
+    if is_managed_source_path(&project, &parent, managed_name)? || is_managed_by_destination_project(addressed, &parent, managed_name)? {
         return Err(Refusal::invalid(WHAT, format!("{} is a managed project path", destination.display())));
     }
     Ok((parent, name))
@@ -79,27 +76,14 @@ fn is_managed_document_alias(project: &Path, parent: &Path, name: &str) -> Resul
     Ok(false)
 }
 
-fn is_managed_by_addressed_project(addressed: &Path, parent: &Path, name: &str) -> Result<bool> {
-    if addressed == parent || !(name.ends_with(folder::TEMP_SUFFIX) || folder::DOCUMENT_DIRS.iter().any(|dir| is_numbered_document(dir, name))) {
-        return Ok(false);
-    }
-    // Resolving a document-directory symlink can drop a project from the parent chain. Find
-    // those projects by spelling, then compare the effective parent to their actual document
-    // directories so a path that backs out of a directory is free to address another location.
-    for ancestor in addressed.ancestors() {
-        if has_project_manifest(ancestor)? && is_managed_document_alias(ancestor, parent, name)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-fn is_managed_by_ancestor(parent: &Path, name: &str) -> Result<bool> {
-    for ancestor in parent.ancestors() {
-        if let Ok(relative) = parent.strip_prefix(ancestor)
-            && is_managed_relative_path(relative.components(), name)
-            && has_project_manifest(ancestor)?
-        {
+fn is_managed_by_destination_project(addressed: &Path, parent: &Path, name: &str) -> Result<bool> {
+    let check_alias = name.ends_with(folder::TEMP_SUFFIX) || folder::DOCUMENT_DIRS.iter().any(|dir| is_numbered_document(dir, name));
+    // A project may contain the output's effective path or appear only in the addressed
+    // path through an outbound symlink. Compare both chains against the effective location.
+    let addressed_ancestors = addressed.ancestors().filter(|_| check_alias && addressed != parent);
+    for ancestor in parent.ancestors().chain(addressed_ancestors) {
+        let direct = parent.strip_prefix(ancestor).is_ok_and(|relative| is_managed_relative_path(relative.components(), name));
+        if (direct || check_alias) && has_project_manifest(ancestor)? && (direct || is_managed_document_alias(ancestor, parent, name)?) {
             return Ok(true);
         }
     }
