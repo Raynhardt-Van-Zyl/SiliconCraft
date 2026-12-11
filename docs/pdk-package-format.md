@@ -34,6 +34,42 @@ is one of `drawing`, `pin`, `label`, `blockage`, `fill` or `marker`. Layer looku
 or GDS pair. The list retains the authored order.
 The current GDSII codec supports layer and datatype numbers from 0 through 63.
 
+## Native rules and vias
+
+Set `rules_file = "rules.toml"` and `vias_file = "vias.toml"` in `pdk.toml` to load the
+corresponding declarations. Both settings are optional. Use the native layer IDs from `layers.toml`.
+
+```toml
+[[rules]]
+id = "M1.width"
+kind = "min_width"
+layer = 11
+width_nm = 30
+
+[[vias]]
+name = "via12"
+bottom = 11
+cut = 12
+top = 13
+cut_size_nm = 20
+cut_spacing_nm = 10
+```
+
+| Rule kind | Fields after `id` and `kind` |
+| --- | --- |
+| `min_width` | `layer`, `width_nm` |
+| `min_spacing` | `layer`, optional `other`, `spacing_nm` |
+| `min_enclosure` | `inner`, `outer`, `enclosure_nm` |
+| `min_extension` | `layer`, `over`, `extension_nm` |
+| `min_area` | `layer`, `area_nm2` as a TOML integer or decimal string |
+| `density` | `layer`, `min_percent`, `max_percent`, `window_nm` |
+| `unsupported` | `description` |
+
+Rule IDs and via names are unique within the package. A via connects two distinct conducting
+layers through a third declared cut layer. Width, area, density window and via cut size are positive.
+Spacing, enclosure and extension may be zero. Density limits are ordered integers from 0 to 100.
+Use `Technology::rules_for` for the rules associated with a layer and `via_between` for a bottom-to-top pair.
+
 ## Package identity
 
 The lock records the name, version and SHA-256 digest. The digest includes every regular file in
