@@ -18,8 +18,8 @@ use siliconcraft_database::{CellId, Database, Geometry, Revision, SCHEMA_VERSION
 use siliconcraft_formats::{GdsOptions, encode_gds, read_gds};
 use siliconcraft_layout::boolean_layers;
 pub use siliconcraft_layout::{BooleanOp, HierarchySpatialIndex, PlacedShapeBounds, ViewSpatialIndex};
+use siliconcraft_pdk::{self as pdk, PdkLock, Technology};
 pub use siliconcraft_pdk::{GdsLayer, LayerId};
-use siliconcraft_pdk::{PdkLock, Technology};
 pub use siliconcraft_refusal::{Refusal, Result};
 use siliconcraft_storage::{self as storage, ProjectIdentity, ProjectManifest};
 
@@ -65,6 +65,7 @@ pub struct Session {
     dir: PathBuf,
     project: ProjectIdentity,
     technology_lock: Option<PdkLock>,
+    technology: Option<Technology>,
     database: Database,
     saved_database: Database,
     history: History,
@@ -72,19 +73,25 @@ pub struct Session {
 }
 
 impl Session {
-    /// Create a project in a new or empty folder. Installed PDK loading is unavailable at M0.
-    pub fn create(dir: &Path, name: &str, pdk: Option<&Path>) -> Result<Session> {
-        if pdk.is_some() {
-            return Err(Refusal::unsupported("engine::Session::create", "loading an installed PDK is not available yet"));
-        }
+    /// Create a project in a new or empty folder and bind an installed PDK when supplied.
+    pub fn create(dir: &Path, name: &str, package: Option<&Path>) -> Result<Session> {
+        let technology = package.map(pdk::load).transpose()?;
         let dir = absolute_dir("engine::Session::create", dir)?;
         let manifest = ProjectManifest {
             name: name.to_owned(),
             schema_version: SCHEMA_VERSION,
             created_with: format!("SiliconCraft {}", env!("CARGO_PKG_VERSION")),
         };
-        storage::create(&dir, &manifest)?;
-        Self::open_project(dir)
+        match technology {
+            Some(technology) => {
+                storage::create_with_technology(&dir, &manifest, &technology.lock)?;
+                Self::open_project(dir)?.with_technology(technology)
+            }
+            None => {
+                storage::create(&dir, &manifest)?;
+                Self::open_project(dir)
+            }
+        }
     }
 
     /// Open and validate a project folder. Any saved PDK lock is available in [`Self::summary`].
@@ -92,9 +99,40 @@ impl Session {
         Self::open_project(absolute_dir("engine::Session::open", dir)?)
     }
 
+    /// Open the project and load the supplied package if it matches the recorded lock.
+    pub fn open_with_pdk(dir: &Path, package: &Path) -> Result<Session> {
+        Self::open(dir)?.with_technology(pdk::load(package)?)
+    }
+
+    fn with_technology(mut self, technology: Technology) -> Result<Self> {
+        const WHAT: &str = "engine::Session::with_technology";
+        let expected = self.technology_lock.as_ref().ok_or_else(|| Refusal::unsupported(WHAT, "the project has no technology lock"))?;
+        let actual = &technology.lock;
+        if expected.name != actual.name || expected.version != actual.version || !expected.sha256.eq_ignore_ascii_case(&actual.sha256) {
+            return Err(Refusal::conflict(
+                WHAT,
+                format!(
+                    "expected locked PDK {}/{} (SHA-256 {}), found {}/{} (SHA-256 {})",
+                    expected.name, expected.version, expected.sha256, actual.name, actual.version, actual.sha256
+                ),
+            ));
+        }
+        self.technology = Some(technology);
+        Ok(self)
+    }
+
     fn open_project(dir: PathBuf) -> Result<Session> {
         let (project, database, technology_lock) = storage::load_with_technology(&dir)?;
-        Ok(Self { dir, project, technology_lock, saved_database: database.clone(), database, history: History::default(), subscribers: Vec::new() })
+        Ok(Self {
+            dir,
+            project,
+            technology_lock,
+            technology: None,
+            saved_database: database.clone(),
+            database,
+            history: History::default(),
+            subscribers: Vec::new(),
+        })
     }
 
     /// Commit a transaction through the shared command path.
@@ -179,12 +217,16 @@ impl Session {
         HierarchySpatialIndex::build(&self.database, view)
     }
 
-    /// Refuses until the project's installed PDK can be loaded. Lock metadata is available in
-    /// [`Self::summary`].
+    /// The loaded and verified technology. Lock metadata is available in [`Self::summary`].
     pub fn technology(&self) -> Result<&Technology> {
-        let reason =
-            if self.technology_lock.is_some() { "loading an installed PDK is not available yet" } else { "the project has no technology lock" };
-        Err(Refusal::unsupported("engine::Session::technology", reason))
+        self.technology.as_ref().ok_or_else(|| {
+            let reason = if self.technology_lock.is_some() {
+                "open the project with its installed PDK to load the technology"
+            } else {
+                "the project has no technology lock"
+            };
+            Refusal::unsupported("engine::Session::technology", reason)
+        })
     }
 
     /// Summarise the current design and its recorded technology lock.

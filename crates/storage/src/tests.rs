@@ -37,6 +37,10 @@ fn manifest() -> ProjectManifest {
     ProjectManifest { name: "amplifier".into(), schema_version: SCHEMA_VERSION, created_with: "siliconcraft test".into() }
 }
 
+fn technology() -> PdkLock {
+    PdkLock { name: "sky130".into(), version: "2026.1".into(), sha256: "ab".repeat(32) }
+}
+
 fn rect(x1: i64, y1: i64) -> Geometry {
     Geometry::Rect(Rect { min: Point { x: 0, y: 0 }, max: Point { x: x1, y: y1 } })
 }
@@ -100,7 +104,81 @@ fn creating_in_a_nonempty_folder_preserves_its_contents() -> Result<()> {
     write(&dir.path().join("README.md"), "existing notes")?;
     let original = snapshot(dir.path());
     assert!(matches!(create(dir.path(), &manifest()), Err(Refusal::Invalid { .. })));
+    assert!(matches!(create_with_technology(dir.path(), &manifest(), &technology()), Err(Refusal::Invalid { .. })));
     assert_eq!(snapshot(dir.path()), original);
+    Ok(())
+}
+
+#[test]
+fn a_new_bound_project_opens_and_saves_with_its_lock() -> Result<()> {
+    let dir = Scratch::new();
+    let technology = technology();
+    create_with_technology(dir.path(), &manifest(), &technology)?;
+    let (identity, base, opened) = load_with_technology(dir.path())?;
+    assert_eq!(identity.manifest(), &manifest());
+    assert_eq!(opened.as_ref(), Some(&technology));
+    assert_eq!(base, Database::new()?);
+    assert_eq!(read_lock(dir.path())?, technology);
+
+    let next = design()?;
+    assert_eq!(save_checked(dir.path(), &identity, &base, &next)?, next.revision()?);
+    assert_eq!(load(dir.path())?.1, next);
+    assert_eq!(read_lock(dir.path())?, technology);
+
+    let original = snapshot(dir.path());
+    let replacement = PdkLock { sha256: "cd".repeat(32), ..technology };
+    assert!(matches!(create_with_technology(dir.path(), &manifest(), &replacement), Err(Refusal::Invalid { .. })));
+    assert_eq!(snapshot(dir.path()), original);
+    Ok(())
+}
+
+#[test]
+fn a_checked_save_refuses_a_changed_added_or_removed_lock() -> Result<()> {
+    let first = technology();
+    let second = PdkLock { sha256: "cd".repeat(32), ..first.clone() };
+    for (before, after) in [(Some(&first), Some(&second)), (None, Some(&first)), (Some(&first), None)] {
+        let dir = Scratch::new();
+        if let Some(lock) = before {
+            create_with_technology(dir.path(), &manifest(), lock)?;
+        } else {
+            create(dir.path(), &manifest())?;
+        }
+        let (identity, base, opened) = load_with_technology(dir.path())?;
+        assert_eq!(opened.as_ref(), before);
+        if let Some(lock) = after {
+            write_lock(dir.path(), lock)?;
+        } else {
+            let path = dir.path().join(TECHNOLOGY_LOCK);
+            fs::remove_file(&path).map_err(|e| folder::io_error("test", &path, e))?;
+        }
+
+        let next = design()?;
+        let snapshot_after_lock_change = snapshot(dir.path());
+        for requested in [&next, &base] {
+            let result = save_checked(dir.path(), &identity, &base, requested);
+            assert!(matches!(result, Err(Refusal::Conflict { reason, .. }) if reason.contains(TECHNOLOGY_LOCK)));
+        }
+        assert_eq!(snapshot(dir.path()), snapshot_after_lock_change);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_checked_save_refuses_a_malformed_lock_while_direct_save_preserves_it() -> Result<()> {
+    let dir = Scratch::new();
+    create_with_technology(dir.path(), &manifest(), &technology())?;
+    let (identity, base, _) = load_with_technology(dir.path())?;
+    let path = dir.path().join(TECHNOLOGY_LOCK);
+    let invalid = "{ not TOML";
+    write(&path, invalid)?;
+    let next = design()?;
+    let result = save_checked(dir.path(), &identity, &base, &next);
+    assert!(matches!(result, Err(Refusal::Invalid { what: "storage::save_checked", reason }) if reason.contains(TECHNOLOGY_LOCK)));
+    assert_eq!(load(dir.path())?.1, base);
+
+    assert_eq!(save(dir.path(), &next)?, next.revision()?);
+    assert_eq!(load(dir.path())?.1, next);
+    assert_eq!(fs::read(&path).map_err(|e| folder::io_error("test", &path, e))?, invalid.as_bytes());
     Ok(())
 }
 
@@ -375,7 +453,7 @@ fn the_technology_lock_round_trips() -> Result<()> {
     create(dir.path(), &manifest())?;
     assert_eq!(read_optional_lock(dir.path())?, None);
     assert!(matches!(read_lock(dir.path()), Err(Refusal::Io { .. })));
-    let lock = PdkLock { name: "sky130".into(), version: "2026.1".into(), sha256: "ab".repeat(32) };
+    let lock = technology();
     write_lock(dir.path(), &lock)?;
     assert_eq!(read_lock(dir.path())?, lock);
     assert_eq!(read_optional_lock(dir.path())?, Some(lock));

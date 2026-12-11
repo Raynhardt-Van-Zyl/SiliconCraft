@@ -62,10 +62,11 @@ pub struct ProjectManifest {
     pub created_with: String,
 }
 
-/// The manifest and filesystem identity captured when opening a project for checked saves.
+/// The manifest, filesystem identity and technology lock captured when opening a project for checked saves.
 #[derive(Debug)]
 pub struct ProjectIdentity {
     manifest: ProjectManifest,
+    technology: Option<PdkLock>,
     // Keep the inode allocated even if the manifest is unlinked. An unlocked file handle
     // does not prevent renaming or unlinking on Unix.
     #[cfg(unix)]
@@ -81,16 +82,16 @@ impl ProjectIdentity {
         &self.manifest
     }
 
-    fn from_locked_file(manifest: ProjectManifest, file: File) -> std::io::Result<Self> {
+    fn from_locked_file(manifest: ProjectManifest, technology: Option<PdkLock>, file: File) -> std::io::Result<Self> {
         #[cfg(unix)]
         {
             file.unlock()?;
-            Ok(Self { manifest, file })
+            Ok(Self { manifest, technology, file })
         }
         #[cfg(windows)]
         {
             let file_id = WindowsFileId::read(&file)?;
-            Ok(Self { manifest, file_id })
+            Ok(Self { manifest, technology, file_id })
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -197,37 +198,50 @@ fn lock_project(what: &'static str, dir: &Path, mode: ProjectLock) -> Result<(Fi
 /// manifest is published, it can leave temporary files or an empty design. Retry in a new or empty
 /// folder.
 pub fn create(dir: &Path, manifest: &ProjectManifest) -> Result<()> {
-    const WHAT: &str = "storage::create";
+    create_project("storage::create", dir, manifest, None)
+}
+
+/// Create a project with an empty design and a pinned technology in a new or empty folder. The
+/// manifest is published after the design and lock are durable.
+pub fn create_with_technology(dir: &Path, manifest: &ProjectManifest, lock: &PdkLock) -> Result<()> {
+    create_project("storage::create_with_technology", dir, manifest, Some(lock))
+}
+
+fn create_project(what: &'static str, dir: &Path, manifest: &ProjectManifest, technology: Option<&PdkLock>) -> Result<()> {
     if manifest.name.trim().is_empty() {
-        return Err(Refusal::invalid(WHAT, "the project needs a name"));
+        return Err(Refusal::invalid(what, "the project needs a name"));
     }
     if manifest.schema_version != SCHEMA_VERSION {
-        return Err(Refusal::invalid(WHAT, format!("new projects use schema {SCHEMA_VERSION}, not {}", manifest.schema_version)));
+        return Err(Refusal::invalid(what, format!("new projects use schema {SCHEMA_VERSION}, not {}", manifest.schema_version)));
     }
-    let text = toml::to_string(manifest).map_err(|e| Refusal::invalid(WHAT, e.to_string()))?;
-    fs::create_dir_all(dir).map_err(|e| folder::io_error(WHAT, dir, e))?;
-    let nonempty = || Refusal::invalid(WHAT, format!("{} is not empty; choose a new or empty folder", dir.display()));
+    let text = toml::to_string(manifest).map_err(|e| Refusal::invalid(what, e.to_string()))?;
+    fs::create_dir_all(dir).map_err(|e| folder::io_error(what, dir, e))?;
+    let nonempty = || Refusal::invalid(what, format!("{} is not empty; choose a new or empty folder", dir.display()));
     let pending = dir.join(CREATE_FILE);
     let mut file = OpenOptions::new().write(true).create_new(true).open(&pending).map_err(|e| match e.kind() {
         ErrorKind::AlreadyExists => nonempty(),
-        _ => folder::io_error(WHAT, &pending, e),
+        _ => folder::io_error(what, &pending, e),
     })?;
     let result = (|| {
-        for entry in fs::read_dir(dir).map_err(|e| folder::io_error(WHAT, dir, e))? {
-            if entry.map_err(|e| folder::io_error(WHAT, dir, e))?.file_name() != CREATE_FILE {
+        for entry in fs::read_dir(dir).map_err(|e| folder::io_error(what, dir, e))? {
+            if entry.map_err(|e| folder::io_error(what, dir, e))?.file_name() != CREATE_FILE {
                 return Err(nonempty());
             }
         }
-        file.write_all(text.as_bytes()).and_then(|()| file.sync_all()).map_err(|e| folder::io_error(WHAT, &pending, e))?;
-        folder::save(dir, &folder::Documents::new(), &documents::to_documents(&Database::new()?)?, &mut |_| Ok(()))
+        file.write_all(text.as_bytes()).and_then(|()| file.sync_all()).map_err(|e| folder::io_error(what, &pending, e))?;
+        folder::save(dir, &folder::Documents::new(), &documents::to_documents(&Database::new()?)?, &mut |_| Ok(()))?;
+        if let Some(technology) = technology {
+            write_technology_lock(what, dir, technology)?;
+        }
+        Ok(())
     })();
     drop(file);
     if let Err(err) = result {
         let _ = fs::remove_file(&pending);
         return Err(err);
     }
-    // Other operations can only open the project after its design is ready.
-    folder::publish_file(WHAT, &pending, &dir.join(PROJECT_FILE))
+    // Other operations can only open the project after its design and optional lock are ready.
+    folder::publish_file(what, &pending, &dir.join(PROJECT_FILE))
 }
 
 /// Load a project, first completing any save that was interrupted. Refuses a newer schema, an older
@@ -242,7 +256,8 @@ pub fn load(dir: &Path) -> Result<(ProjectManifest, Database)> {
 pub fn load_with_technology(dir: &Path) -> Result<(ProjectIdentity, Database, Option<PdkLock>)> {
     let (lock, manifest, database) = load_project(dir)?;
     let technology = read_optional_lock(dir)?;
-    let project = ProjectIdentity::from_locked_file(manifest, lock).map_err(|e| folder::io_error("storage::load", &dir.join(PROJECT_FILE), e))?;
+    let project = ProjectIdentity::from_locked_file(manifest, technology.clone(), lock)
+        .map_err(|e| folder::io_error("storage::load", &dir.join(PROJECT_FILE), e))?;
     Ok((project, database, technology))
 }
 
@@ -267,9 +282,9 @@ pub fn save(dir: &Path, database: &Database) -> Result<Revision> {
     save_with(dir, None, database, &mut |_| Ok(()))
 }
 
-/// Save only if the current manifest file and contents match the opened project and the design
-/// matches `base`. A retry succeeds if the manifest still matches and the requested design is
-/// already on disk.
+/// Save only if the manifest's identity and contents and the technology lock match the opened project
+/// and the design matches `base`. A retry succeeds if the project still matches and the requested
+/// design is already on disk.
 pub fn save_checked(dir: &Path, project: &ProjectIdentity, base: &Database, database: &Database) -> Result<Revision> {
     save_with(dir, Some((project, base)), database, &mut |_| Ok(()))
 }
@@ -282,6 +297,10 @@ fn save_with(dir: &Path, base: Option<(&ProjectIdentity, &Database)>, database: 
         let same_file = project.matches_file(&lock).map_err(|e| folder::io_error(what, &path, e))?;
         if !same_file || manifest != *project.manifest() {
             return Err(Refusal::conflict(what, format!("the project manifest at {} changed or was replaced since opening", path.display())));
+        }
+        if read_technology_lock(what, dir)? != project.technology {
+            let path = dir.join(TECHNOLOGY_LOCK);
+            return Err(Refusal::conflict(what, format!("the technology lock at {} changed since opening", path.display())));
         }
     }
     folder::recover(dir, &mut |_| Ok(()))?;
@@ -310,8 +329,12 @@ fn save_with(dir: &Path, base: Option<(&ProjectIdentity, &Database)>, database: 
 pub fn write_lock(dir: &Path, lock: &PdkLock) -> Result<()> {
     const WHAT: &str = "storage::write_lock";
     let (_lock, _) = lock_project(WHAT, dir, ProjectLock::Exclusive)?;
-    let text = toml::to_string(lock).map_err(|e| Refusal::invalid(WHAT, e.to_string()))?;
-    folder::write_atomic(WHAT, &dir.join(TECHNOLOGY_LOCK), text.as_bytes())
+    write_technology_lock(WHAT, dir, lock)
+}
+
+fn write_technology_lock(what: &'static str, dir: &Path, lock: &PdkLock) -> Result<()> {
+    let text = toml::to_string(lock).map_err(|e| Refusal::invalid(what, e.to_string()))?;
+    folder::write_atomic(what, &dir.join(TECHNOLOGY_LOCK), text.as_bytes())
 }
 
 /// Read `technology.lock`.
@@ -323,19 +346,22 @@ pub fn read_lock(dir: &Path) -> Result<PdkLock> {
 
 /// Read `technology.lock`, distinguishing an absent lock from an unreadable or malformed one.
 pub fn read_optional_lock(dir: &Path) -> Result<Option<PdkLock>> {
-    const WHAT: &str = "storage::read_lock";
+    read_technology_lock("storage::read_lock", dir)
+}
+
+fn read_technology_lock(what: &'static str, dir: &Path) -> Result<Option<PdkLock>> {
     let path = dir.join(TECHNOLOGY_LOCK);
     let metadata = match fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(folder::io_error(WHAT, &path, e)),
+        Err(e) => return Err(folder::io_error(what, &path, e)),
     };
-    let metadata = if metadata.is_symlink() { fs::metadata(&path).map_err(|e| folder::io_error(WHAT, &path, e))? } else { metadata };
+    let metadata = if metadata.is_symlink() { fs::metadata(&path).map_err(|e| folder::io_error(what, &path, e))? } else { metadata };
     if !metadata.is_file() {
-        return Err(folder::io_error(WHAT, &path, "not a regular file"));
+        return Err(folder::io_error(what, &path, "not a regular file"));
     }
-    let text = fs::read_to_string(&path).map_err(|e| folder::io_error(WHAT, &path, e))?;
-    parse_toml(WHAT, &path, &text).map(Some)
+    let text = fs::read_to_string(&path).map_err(|e| folder::io_error(what, &path, e))?;
+    parse_toml(what, &path, &text).map(Some)
 }
 
 /// TODO(M0): Autosaves newer than the last save.

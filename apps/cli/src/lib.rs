@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 const HELP: &str = "\
 Usage
   siliconcraft-cli new <dir> [--name <name>] [--pdk <dir>] [--json]
-  siliconcraft-cli info <dir> [--json]
+  siliconcraft-cli info <dir> [--pdk <dir>] [--json]
   siliconcraft-cli add-library <dir> <name> [--json]
   siliconcraft-cli import-gds <dir> <file> --library <name>
       [--layer-map <native-id>=<layer>/<datatype>]... [--json]
@@ -25,7 +25,7 @@ Usage
   siliconcraft-cli --help
 
 The directory name is used as the project name unless --name is supplied.
-Loading an installed PDK is planned.
+Use new --pdk to bind an installed package and info --pdk to verify its lock.
 GDSII import requires an existing destination library and a mapping for every GDSII pair in use.
 GDSII export requires a new output file and a mapping for every native layer in use.
 The GDSII library name defaults to the selected native library name.
@@ -43,6 +43,11 @@ pub enum CliCommand {
     },
     Info {
         dir: PathBuf,
+        json: bool,
+    },
+    InfoWithPdk {
+        dir: PathBuf,
+        pdk: PathBuf,
         json: bool,
     },
     AddLibrary {
@@ -133,7 +138,9 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
             Some("--help" | "-h") => return Ok(CliCommand::Help),
             Some("--json") => json = true,
             Some("--name") if subcommand == Subcommand::New && name.is_none() => name = Some(text_option(&mut args, "--name")?.to_owned()),
-            Some("--pdk") if subcommand == Subcommand::New && pdk.is_none() => pdk = Some(PathBuf::from(option_value(&mut args, "--pdk")?)),
+            Some("--pdk") if matches!(subcommand, Subcommand::New | Subcommand::Info) && pdk.is_none() => {
+                pdk = Some(PathBuf::from(option_value(&mut args, "--pdk")?));
+            }
             Some("--library") if is_gds && library.is_none() => {
                 library = Some(text_option(&mut args, "--library")?.to_owned());
             }
@@ -167,7 +174,10 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
     let dir = dir.ok_or_else(|| Refusal::invalid(WHAT, "a project folder is required. Use --help for usage."))?;
     match subcommand {
         Subcommand::New => Ok(CliCommand::New { dir, name, pdk, json }),
-        Subcommand::Info => Ok(CliCommand::Info { dir, json }),
+        Subcommand::Info => match pdk {
+            Some(pdk) => Ok(CliCommand::InfoWithPdk { dir, pdk, json }),
+            None => Ok(CliCommand::Info { dir, json }),
+        },
         Subcommand::AddLibrary => {
             let name = name.ok_or_else(|| Refusal::invalid(WHAT, "a library name is required. Use --help for usage."))?;
             Ok(CliCommand::AddLibrary { dir, name, json })
@@ -253,6 +263,10 @@ pub fn execute(command: &CliCommand) -> Result<()> {
         }
         CliCommand::Info { dir, json } => {
             let summary = Session::open(dir)?.summary()?;
+            if *json { summary_json(&summary) } else { summary_text(&summary) }
+        }
+        CliCommand::InfoWithPdk { dir, pdk, json } => {
+            let summary = Session::open_with_pdk(dir, pdk)?.summary()?;
             if *json { summary_json(&summary) } else { summary_text(&summary) }
         }
         CliCommand::AddLibrary { dir, name, json } => {

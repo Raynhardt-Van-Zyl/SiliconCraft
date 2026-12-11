@@ -143,10 +143,10 @@ fn a_stale_session_cannot_save_to_a_replacement_project() -> std::result::Result
 }
 
 #[test]
-fn technology_locks_are_visible_and_loading_a_pdk_is_refused() -> std::result::Result<(), Box<dyn std::error::Error>> {
+fn technology_locks_remain_visible_without_an_installed_package() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let scratch = Scratch::new()?;
     let dir = scratch.0.join("amplifier");
-    assert!(matches!(Session::create(&dir, "Amplifier", Some(&scratch.0)), Err(Refusal::Unsupported { .. })));
+    assert!(matches!(Session::create(&dir, "Amplifier", Some(&scratch.0)), Err(Refusal::Invalid { reason, .. }) if reason.contains("pdk.toml")));
     assert!(!dir.exists());
     Session::create(&dir, "Amplifier", None)?;
 
@@ -159,6 +159,48 @@ fn technology_locks_are_visible_and_loading_a_pdk_is_refused() -> std::result::R
     fs::write(dir.join(storage::TECHNOLOGY_LOCK), "invalid TOML")?;
     assert!(matches!(Session::open(&dir), Err(Refusal::Invalid { .. })));
     assert_eq!(storage::load(&dir)?.1.revision()?, Revision(0));
+    Ok(())
+}
+
+fn write_installed_pdk(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir(dir)?;
+    fs::write(dir.join("pdk.toml"), "schema = 1\nname = 'example'\nversion = '1'\nprocess = 'Test process'\ngrid_nm = 5\n")?;
+    fs::write(
+        dir.join("layers.toml"),
+        "[[layers]]\nid = 11\nname = 'metal1'\ngds_layer = 5\ngds_datatype = 0\npurpose = 'drawing'\nconducting = true\n",
+    )?;
+    fs::write(dir.join("models.spice"), "synthetic test model\n")
+}
+
+#[test]
+fn create_binds_the_package_and_reopening_verifies_its_contents() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let scratch = Scratch::new()?;
+    let package = scratch.0.join("package");
+    let relocated = scratch.0.join("relocated");
+    write_installed_pdk(&package)?;
+    write_installed_pdk(&relocated)?;
+    let project = scratch.0.join("amplifier");
+    let mut created = Session::create(&project, "Amplifier", Some(&package))?;
+    let technology = created.technology()?.clone();
+    assert_eq!(technology.grid, 5);
+    assert_eq!(technology.layer("metal1")?.gds, GdsLayer { layer: 5, datatype: 0 });
+    assert_eq!(storage::read_lock(&project)?, technology.lock);
+    assert_eq!(Session::open(&project)?.summary()?.technology, Some(technology.lock.clone()));
+    assert_eq!(Session::open_with_pdk(&project, &relocated)?.technology()?, &technology);
+
+    fs::write(relocated.join("models.spice"), "modified test model\n")?;
+    assert!(matches!(Session::open_with_pdk(&project, &relocated), Err(Refusal::Conflict { .. })));
+    let unbound = scratch.0.join("unbound");
+    Session::create(&unbound, "Unbound", None)?;
+    assert!(matches!(Session::open_with_pdk(&unbound, &package), Err(Refusal::Unsupported { .. })));
+
+    created.execute(transaction(Revision(0), vec![create_library("analog")]))?;
+    let replacement = PdkLock { version: "2".to_owned(), ..technology.lock };
+    storage::write_lock(&project, &replacement)?;
+    assert!(matches!(created.save(), Err(Refusal::Conflict { .. })));
+    let disk = Session::open(&project)?.summary()?;
+    assert_eq!(disk.technology, Some(replacement));
+    assert_eq!(disk.revision, Revision(0));
     Ok(())
 }
 

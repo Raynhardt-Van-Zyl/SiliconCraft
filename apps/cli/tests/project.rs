@@ -580,8 +580,40 @@ fn refuses_to_overwrite_a_project_or_create_one_with_an_unavailable_pdk() {
     assert_eq!(fs::read(manifest).unwrap(), before);
 
     let unavailable = sandbox.cli().args(["new", "other", "--pdk", "process"]).output().unwrap();
-    assert!(stderr(&unavailable).contains("loading an installed PDK is not available yet"));
+    assert!(stderr(&unavailable).contains("process"));
     assert!(!sandbox.0.join("other").exists());
+}
+
+#[test]
+fn binds_and_verifies_an_installed_package_from_the_cli() {
+    let sandbox = Sandbox::new();
+    let package = sandbox.0.join("example-process");
+    fs::create_dir(&package).unwrap();
+    fs::write(package.join("pdk.toml"), "schema = 1\nname = 'example'\nversion = '1.0'\nprocess = 'Test process'\ngrid_nm = 5\n").unwrap();
+    fs::write(
+        package.join("layers.toml"),
+        "[[layers]]\nid = 11\nname = 'metal1'\ngds_layer = 5\ngds_datatype = 0\npurpose = 'drawing'\nconducting = true\n",
+    )
+    .unwrap();
+    let input = package.join("models.spice");
+    fs::write(&input, "synthetic test model\n").unwrap();
+
+    let created = sandbox.cli().args(["new", "bound", "--pdk", "example-process", "--json"]).output().unwrap();
+    let opened = summary(&created);
+    assert_eq!(opened["technology"]["name"], "example");
+    assert_eq!(opened["technology"]["version"], "1.0");
+    assert_eq!(opened["technology"]["sha256"].as_str().unwrap().len(), 64);
+    let verified = sandbox.cli().args(["info", "bound", "--pdk", "example-process", "--json"]).output().unwrap();
+    assert_eq!(summary(&verified), opened);
+    let lock = sandbox.0.join("bound/technology.lock");
+    let locked_bytes = fs::read(&lock).unwrap();
+
+    fs::write(input, "modified test model\n").unwrap();
+    let mismatch = sandbox.cli().args(["info", "bound", "--pdk", "example-process"]).output().unwrap();
+    assert!(stderr(&mismatch).contains("expected locked PDK example/1.0"));
+    assert_eq!(fs::read(lock).unwrap(), locked_bytes);
+    let info = sandbox.cli().args(["info", "bound", "--json"]).output().unwrap();
+    assert_eq!(summary(&info), opened);
 }
 
 #[test]
