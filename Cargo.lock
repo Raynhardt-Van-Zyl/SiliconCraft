@@ -245,9 +245,11 @@ version = "0.0.1"
 dependencies = [
  "serde_json",
  "siliconcraft-adapters",
+ "siliconcraft-database",
  "siliconcraft-drc",
  "siliconcraft-engine",
  "siliconcraft-formats",
+ "siliconcraft-geometry",
  "siliconcraft-lvs",
  "siliconcraft-refusal",
  "siliconcraft-storage",

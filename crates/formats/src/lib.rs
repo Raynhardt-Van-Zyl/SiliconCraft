@@ -4,7 +4,7 @@
 //! - Milestone: M1
 //! - Reuse: Write from the published format specifications only; never read KLayout's readers (GPL, AGENTS.md).
 //!
-//! **Status:** flat GDSII export is implemented. The other format operations are planned.
+//! **Status:** flat GDSII import and export are implemented. The other format operations are planned.
 #![allow(unused_variables)] // Stub parameters. Remove once this crate's functions are implemented.
 
 use std::collections::BTreeMap;
@@ -16,7 +16,7 @@ pub use siliconcraft_refusal::{Refusal, Result};
 
 mod gds;
 
-pub use gds::write_gds;
+pub use gds::{encode_gds, read_gds, write_gds};
 
 /// A record an importer could not represent. Nothing is dropped silently (DESIGN_SPEC.md §12.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,11 +46,6 @@ pub struct GdsOptions {
     /// GDSII layer and datatype pairs for the native layers used by the exported cell.
     /// Used layers must map to distinct pairs, each with a layer and datatype in `0..=63`.
     pub layer_map: BTreeMap<LayerId, GdsLayer>,
-}
-
-/// TODO(M1): Read a GDSII stream into a library.
-pub fn read_gds<R: Read>(input: R, database: &mut Database, library: LibraryId) -> Result<ImportReport> {
-    Err(Refusal::not_implemented("formats::read_gds", "§12.1"))
 }
 
 /// TODO(M1): Read an OASIS file.

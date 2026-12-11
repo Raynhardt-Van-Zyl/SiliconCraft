@@ -9,10 +9,17 @@ use siliconcraft_geometry::{AngleClass, Point, Polygon};
 
 use crate::{GdsOptions, Refusal, Result};
 
+mod read;
+
+pub use read::read_gds;
+
 const WHAT: &str = "formats::write_gds";
 const MAX_VERTICES: usize = 199; // XY allows 200 pairs, including the closing point.
 const MAX_LAYER_VALUE: u16 = 63;
 const MAX_NAME_BYTES: usize = 32;
+const RELEASE_6: i16 = 600;
+const LIBRARY_PUNCTUATION: &[u8] = b"_";
+const STRUCTURE_PUNCTUATION: &[u8] = b"_$?";
 
 // Each record code is the record type followed by its payload type.
 const HEADER: u16 = 0x0002;
@@ -34,23 +41,31 @@ const DATES: [u8; 24] = [0, 100, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 100, 0, 1, 0, 
 // Nearest GDSII base-16 Real8 encodings of 0.001 micrometres and 1e-9 metres per DBU.
 const ONE_NM_UNITS: [u8; 16] = [0x3e, 0x41, 0x89, 0x37, 0x4b, 0xc6, 0xa7, 0xf0, 0x39, 0x44, 0xb8, 0x2f, 0xa0, 0x9b, 0x5a, 0x53];
 
-/// Export a single flat layout cell as a Release 6 GDSII library.
+/// Write a single flat layout cell as a Release 6 GDSII library.
+///
+/// [`encode_gds`] validates the entire stream before the first write. An I/O error can leave a
+/// partial stream in `output`.
+pub fn write_gds<W: Write>(database: &Database, options: &GdsOptions, mut output: W) -> Result<()> {
+    let bytes = encode_gds(database, options)?;
+    output.write_all(&bytes).map_err(|error| Refusal::io(WHAT, error.to_string()))
+}
+
+/// Encode a single flat layout cell as a Release 6 GDSII library.
 ///
 /// Rectangles and simple Manhattan polygons are written as `BOUNDARY` elements, in shape ID order.
 /// The layout must be free of instances, nets and ports. Library names use ASCII letters, digits
 /// and underscores. Structure names also permit `$` and `?`. Both are limited to 32 bytes.
-/// Identical input produces identical bytes (DB-009). Validation completes before the first write.
-/// A write error can leave a partial stream in `output`.
-pub fn write_gds<W: Write>(database: &Database, options: &GdsOptions, mut output: W) -> Result<()> {
+/// Identical input produces identical bytes (DB-009).
+pub fn encode_gds(database: &Database, options: &GdsOptions) -> Result<Vec<u8>> {
     let [cell_id] = options.top_cells.as_slice() else {
         return Err(Refusal::unsupported(WHAT, "select exactly one layout cell for flat GDSII export"));
     };
     if options.db_units_per_user_unit != 1000 {
         return Err(Refusal::unsupported(WHAT, "GDSII export requires 1000 database units per micrometre user unit"));
     }
-    let library_name = encode_name(&options.library_name, "library", b"_")?;
+    let library_name = encode_name(&options.library_name, "library", LIBRARY_PUNCTUATION)?;
     let cell = database.cell(*cell_id)?;
-    let structure_name = encode_name(&cell.name, "structure", b"_$?")?;
+    let structure_name = encode_name(&cell.name, "structure", STRUCTURE_PUNCTUATION)?;
     let view_id =
         database.find_view(*cell_id, ViewKind::Layout)?.ok_or_else(|| Refusal::invalid(WHAT, format!("cell {:?} has no layout view", cell.name)))?;
     let view = database.view(view_id)?;
@@ -62,7 +77,7 @@ pub fn write_gds<W: Write>(database: &Database, options: &GdsOptions, mut output
     }
 
     let mut bytes = Vec::new();
-    record(&mut bytes, HEADER, &600u16.to_be_bytes())?;
+    record(&mut bytes, HEADER, &RELEASE_6.to_be_bytes())?;
     record(&mut bytes, BGNLIB, &DATES)?;
     record(&mut bytes, LIBNAME, &library_name)?;
     record(&mut bytes, UNITS, &ONE_NM_UNITS)?;
@@ -97,11 +112,11 @@ pub fn write_gds<W: Write>(database: &Database, options: &GdsOptions, mut output
     record(&mut bytes, ENDSTR, &[])?;
     record(&mut bytes, ENDLIB, &[])?;
 
-    output.write_all(&bytes).map_err(|error| Refusal::io(WHAT, error.to_string()))
+    Ok(bytes)
 }
 
 fn encode_name(name: &str, kind: &str, punctuation: &[u8]) -> Result<Vec<u8>> {
-    if name.is_empty() || name.len() > MAX_NAME_BYTES || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || punctuation.contains(&byte)) {
+    if !valid_name(name.as_bytes(), punctuation) {
         return Err(Refusal::invalid(
             WHAT,
             format!("{kind} name {name:?} must have 1 to {MAX_NAME_BYTES} ASCII letters, digits, or {}", punctuation.escape_ascii()),
@@ -112,6 +127,10 @@ fn encode_name(name: &str, kind: &str, punctuation: &[u8]) -> Result<Vec<u8>> {
         payload.push(0);
     }
     Ok(payload)
+}
+
+fn valid_name(name: &[u8], punctuation: &[u8]) -> bool {
+    (1..=MAX_NAME_BYTES).contains(&name.len()) && name.iter().all(|byte| byte.is_ascii_alphanumeric() || punctuation.contains(byte))
 }
 
 fn boundary_xy(shape: &Shape) -> Result<Vec<u8>> {

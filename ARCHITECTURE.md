@@ -48,7 +48,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `commands` | §14.2 | M0 | done | database, geometry, pdk | Commands, transactions, undo, redo, audit |
 | `storage` | §12.3 | M0 | 4 | database, pdk | Project folders, deterministic saves, recovery, archives |
 | `engine` | §5 | M0-M1 | done | everything below the apps | Project sessions, commands, events and transactional layer Boolean edits. |
-| `formats` | §12.1 | M1 | 7 | database, geometry, pdk | Flat GDSII boundary export. GDSII import, OASIS, LEF and DEF are planned. |
+| `formats` | §12.1 | M1 | 6 | database, geometry, pdk | Flat GDSII boundary import and export. OASIS, LEF and DEF are planned. |
 | `layout` | §4.2 | M1 | 7 | database, geometry, pdk | Hierarchical layer queries and booleans, with alignment, grids, vias and matching planned |
 | `rendering` | §13 | M1 | 7 | database, geometry, pdk | Layer styles, level of detail, tessellation, picking |
 | `netlist` | §12.2 | M2 | 5 | | SPICE and CDL netlists, SPICE numbers |
@@ -68,12 +68,12 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `routing` | §11.1 | M2-M6 | 4 | geometry, pdk, database, synthesis, placement, floorplan | Analog routes, global and detailed routing |
 | `timing` | §11.1 | M6 | 3 | synthesis, pex | Static timing analysis |
 | `plugins` | §14.2 | M7 | 3 | | Plugin manifests and permissions |
-| `apps/cli` | §19 | M0 | done | engine, storage, formats, drc, lvs, adapters | `siliconcraft-cli new`, `add-library` and `info`. Other engineering commands are planned. |
+| `apps/cli` | §19 | M0-M1 | done | engine, storage, formats, drc, lvs, adapters | Project creation, library creation, inspection and flat GDSII export. |
 | `apps/mcp` | §14 | M2 | 4 | engine, commands | `siliconcraft-mcp` |
 | `apps/desktop` | §13 | M1 | 1 | engine, rendering | `siliconcraft` |
 | `apps/web` | §13.3 | M1 | 1 | engine, rendering | Browser build |
 
-145 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
+144 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
 dependency graph above is declared before code uses it; set it back to `warn` once the crates are
 implemented.
 

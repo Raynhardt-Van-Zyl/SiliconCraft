@@ -24,7 +24,9 @@ pub(crate) type Documents = BTreeMap<String, Vec<u8>>;
 /// A save's journal, present only while a save is being published.
 pub(crate) const JOURNAL_DIR: &str = ".siliconcraft-save";
 pub(crate) const RETIRED_PREFIX: &str = ".siliconcraft-save-retired-";
-const STAGE_PREFIX: &str = ".siliconcraft-stage-";
+pub(crate) const STAGE_PREFIX: &str = ".siliconcraft-stage-";
+pub(crate) const TEMP_SUFFIX: &str = ".siliconcraft-tmp";
+pub(crate) const DOCUMENT_DIRS: [&str; 4] = ["libraries", "layouts", "schematics", "views"];
 const WHAT: &str = "storage::save";
 const RECOVER: &str = "storage::recover";
 
@@ -80,7 +82,7 @@ pub(crate) fn read_documents(root: &Path) -> Result<Documents> {
     if let Some(bytes) = existing(&root.join("design.json"))? {
         documents.insert("design.json".to_string(), bytes);
     }
-    for dir in ["libraries", "layouts", "schematics", "views"] {
+    for dir in DOCUMENT_DIRS {
         let folder = root.join(dir);
         let entries = match fs::read_dir(&folder) {
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
@@ -104,9 +106,9 @@ pub(crate) fn read_documents(root: &Path) -> Result<Documents> {
 }
 
 /// Write a new file and flush it to disk.
-fn write_synced(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut file = OpenOptions::new().write(true).create_new(true).open(path).map_err(|e| io_error(WHAT, path, e))?;
-    file.write_all(bytes).and_then(|()| file.sync_all()).map_err(|e| io_error(WHAT, path, e))
+pub(crate) fn write_synced(what: &'static str, path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path).map_err(|e| io_error(what, path, e))?;
+    file.write_all(bytes).and_then(|()| file.sync_all()).map_err(|e| io_error(what, path, e))
 }
 
 /// Make directory entry changes durable where the platform allows it.
@@ -121,13 +123,10 @@ fn sync_dir(path: &Path) -> Result<()> {
 /// Replace one file atomically: write a sibling, then rename it over the target.
 pub(crate) fn write_atomic(what: &'static str, path: &Path, bytes: &[u8]) -> Result<()> {
     let mut temporary = path.as_os_str().to_owned();
-    temporary.push(".siliconcraft-tmp");
+    temporary.push(TEMP_SUFFIX);
     let temporary = PathBuf::from(temporary);
     let _ = fs::remove_file(&temporary);
-    write_synced(&temporary, bytes).map_err(|e| match e {
-        Refusal::Io { reason, .. } => Refusal::io(what, reason),
-        other => other,
-    })?;
+    write_synced(what, &temporary, bytes)?;
     publish_file(what, &temporary, path)
 }
 
@@ -145,7 +144,7 @@ fn relative_path(root: &Path, relative: &str) -> PathBuf {
 }
 
 /// Reserve a fresh directory without moving or deleting any existing project entries.
-fn reserve_dir(what: &'static str, root: &Path, prefix: &str) -> Result<PathBuf> {
+pub(crate) fn reserve_dir(what: &'static str, root: &Path, prefix: &str) -> Result<PathBuf> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     loop {
         let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -191,16 +190,16 @@ fn stage_documents(stage: &Path, baseline: &Documents, documents: &Documents, ch
         }
         let index = changes.len();
         if let Some(bytes) = before {
-            write_synced(&stage.join(format!("{index}.old")), bytes)?;
+            write_synced(WHAT, &stage.join(format!("{index}.old")), bytes)?;
         }
         if let Some(bytes) = after {
-            write_synced(&stage.join(format!("{index}.new")), bytes)?;
+            write_synced(WHAT, &stage.join(format!("{index}.new")), bytes)?;
         }
         checkpoint("payload")?;
         changes.push(Change { path: path.clone(), before: before.is_some(), after: after.is_some() });
     }
     let journal = serde_json::to_vec(&Journal { version: 1, changes }).map_err(|e| Refusal::invalid(WHAT, e.to_string()))?;
-    write_synced(&stage.join("journal.json"), &journal)?;
+    write_synced(WHAT, &stage.join("journal.json"), &journal)?;
     sync_dir(stage)?;
     checkpoint("staged")
 }

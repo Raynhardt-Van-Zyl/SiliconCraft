@@ -7,15 +7,18 @@
 //! Sessions open native project folders and route all changes through the shared command history.
 //! Undo, redo and audit history last for the lifetime of an open session.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use siliconcraft_commands::{AuditEntry, ChangeSet, History, Preview};
 pub use siliconcraft_commands::{Command, Origin, Transaction};
 use siliconcraft_database::{CellId, Database, Geometry, Revision, SCHEMA_VERSION, ViewId};
+use siliconcraft_formats::{GdsOptions, encode_gds};
 pub use siliconcraft_layout::BooleanOp;
 use siliconcraft_layout::boolean_layers;
-use siliconcraft_pdk::{LayerId, PdkLock, Technology};
+pub use siliconcraft_pdk::{GdsLayer, LayerId};
+use siliconcraft_pdk::{PdkLock, Technology};
 pub use siliconcraft_refusal::{Refusal, Result};
 use siliconcraft_storage::{self as storage, ProjectIdentity, ProjectManifest};
 
@@ -179,6 +182,36 @@ impl Session {
             technology: self.technology_lock.clone(),
             libraries: self.database.libraries().map(|library| library.name.clone()).collect(),
         })
+    }
+
+    /// Encode one flat layout cell on the native 1 nm grid with explicit GDSII layer mappings.
+    /// The library and cell names select an exact cell in this session's design.
+    pub fn export_gds(&self, library: &str, cell: &str, gds_library: &str, layer_map: BTreeMap<LayerId, GdsLayer>) -> Result<Vec<u8>> {
+        let library = self
+            .database
+            .libraries()
+            .find(|candidate| candidate.name == library)
+            .ok_or_else(|| Refusal::invalid("engine::Session::export_gds", format!("no library named {library:?}")))?;
+        let cell = self.database.find_cell(library.id, cell)?;
+        encode_gds(
+            &self.database,
+            &GdsOptions { library_name: gds_library.to_owned(), top_cells: vec![cell], db_units_per_user_unit: 1000, layer_map },
+        )
+    }
+
+    /// Publish a validated flat GDSII export to a new file without changing the native project.
+    /// Returns the number of bytes published.
+    pub fn export_gds_file(
+        &self,
+        library: &str,
+        cell: &str,
+        gds_library: &str,
+        layer_map: BTreeMap<LayerId, GdsLayer>,
+        destination: &Path,
+    ) -> Result<usize> {
+        let bytes = self.export_gds(library, cell, gds_library, layer_map)?;
+        storage::publish_export(&self.dir, destination, &bytes)?;
+        Ok(bytes.len())
     }
 
     /// Save the current design. Refuses if the saved project differs from the one opened.
