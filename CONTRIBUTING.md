@@ -13,9 +13,8 @@ Thank you for helping. SiliconCraft is at the very start: the architecture is in
 
 ## Finding work
 
-SiliconCraft is an architectural skeleton: every crate exists, and 172 functions return
-`Refusal::NotImplemented` until someone writes them. [ARCHITECTURE.md](ARCHITECTURE.md) maps the
-crates, their milestones and their stub counts.
+Every planned crate exists. Functions awaiting implementation return `Refusal::NotImplemented`.
+[ARCHITECTURE.md](ARCHITECTURE.md) maps the crates, their milestones and their stub counts.
 
 ```sh
 # Every stub, with the spec section it implements:

@@ -1,12 +1,14 @@
 use std::path::{Path, PathBuf};
+use std::sync::Barrier;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 use siliconcraft_database::{DatabaseParts, Geometry, ViewKind};
 use siliconcraft_geometry::{Point, Rect, Rotation, Transform};
 use siliconcraft_pdk::LayerId;
 
 use super::*;
-use crate::folder::JOURNAL_DIR;
+use crate::folder::{JOURNAL_DIR, RETIRED_PREFIX};
 
 /// A fresh, empty scratch folder, removed when dropped.
 struct Scratch(PathBuf);
@@ -92,6 +94,17 @@ fn a_new_project_loads_empty() -> Result<()> {
 }
 
 #[test]
+fn creating_in_a_nonempty_folder_preserves_its_contents() -> Result<()> {
+    let dir = Scratch::new();
+    fs::create_dir(dir.path()).map_err(|e| folder::io_error("test", dir.path(), e))?;
+    write(&dir.path().join("README.md"), "existing notes")?;
+    let original = snapshot(dir.path());
+    assert!(matches!(create(dir.path(), &manifest()), Err(Refusal::Invalid { .. })));
+    assert_eq!(snapshot(dir.path()), original);
+    Ok(())
+}
+
+#[test]
 fn a_saved_design_reopens_identical() -> Result<()> {
     let dir = Scratch::new();
     create(dir.path(), &manifest())?;
@@ -99,6 +112,111 @@ fn a_saved_design_reopens_identical() -> Result<()> {
     assert_eq!(save(dir.path(), &db)?, db.revision()?);
     let (_, loaded) = load(dir.path())?;
     assert_eq!(loaded, db);
+    Ok(())
+}
+
+#[test]
+fn competing_checked_saves_preserve_the_winning_design() -> Result<()> {
+    let dir = Scratch::new();
+    create(dir.path(), &manifest())?;
+    let (identity, base, _) = load_with_technology(dir.path())?;
+    let mut first = base.clone();
+    first.create_library("first")?;
+    let mut second = base.clone();
+    second.create_library("second")?;
+    let both_ready = Barrier::new(2);
+    let (first_save, second_save) = thread::scope(|scope| {
+        let first_save = scope.spawn(|| {
+            both_ready.wait();
+            save_checked(dir.path(), &identity, &base, &first)
+        });
+        let second_save = scope.spawn(|| {
+            both_ready.wait();
+            save_checked(dir.path(), &identity, &base, &second)
+        });
+        (first_save.join(), second_save.join())
+    });
+    let first_save = first_save.map_err(|_| Refusal::io("test", "the first save thread panicked"))?;
+    let second_save = second_save.map_err(|_| Refusal::io("test", "the second save thread panicked"))?;
+    let (winner, loser) = if first_save.is_ok() {
+        assert!(matches!(second_save, Err(Refusal::Conflict { .. })), "{second_save:?}");
+        (first, second)
+    } else {
+        assert!(matches!(first_save, Err(Refusal::Conflict { .. })), "{first_save:?}");
+        second_save?;
+        (second, first)
+    };
+    assert_eq!(load(dir.path())?.1, winner);
+    assert_eq!(winner.revision()?, loser.revision()?);
+    assert!(
+        matches!(save_checked(dir.path(), &identity, &loser, &base), Err(Refusal::Conflict { .. })),
+        "equal revisions can hold different designs"
+    );
+    assert_eq!(load(dir.path())?.1, winner);
+    Ok(())
+}
+
+#[test]
+fn a_checked_save_can_retry_an_interrupted_commit() -> Result<()> {
+    for step in ["journal", "retirement-renamed", "retirement-synced"] {
+        let dir = Scratch::new();
+        create(dir.path(), &manifest())?;
+        let (identity, base, _) = load_with_technology(dir.path())?;
+        let mut next = base.clone();
+        next.create_library("extra")?;
+        let mut crash = |at: &str| if at == step { Err(Refusal::io("test", "simulated crash")) } else { Ok(()) };
+        assert!(save_with(dir.path(), Some((&identity, &base)), &next, &mut crash).is_err());
+        let entries = fs::read_dir(dir.path()).map_err(|e| folder::io_error("test", dir.path(), e))?;
+        let retired = entries.flatten().find(|entry| entry.file_name().to_string_lossy().starts_with(RETIRED_PREFIX));
+        if step == "retirement-synced" {
+            let entry = retired.as_ref().ok_or_else(|| Refusal::invalid("test", "missing retired journal"))?;
+            let index = entry.path().join(JOURNAL_DIR).join("journal.json");
+            // Simulate an interruption halfway through deleting the durable retired journal.
+            fs::remove_file(&index).map_err(|e| folder::io_error("test", &index, e))?;
+        }
+        assert_eq!(save_checked(dir.path(), &identity, &base, &next)?, next.revision()?);
+        assert_eq!(load(dir.path())?.1, next);
+        assert!(!dir.path().join(JOURNAL_DIR).exists());
+        if step == "retirement-renamed" {
+            let entry = retired.ok_or_else(|| Refusal::invalid("test", "missing retired journal"))?;
+            assert!(entry.path().join(JOURNAL_DIR).join("journal.json").is_file());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn saving_keeps_user_files_at_preexisting_retirement_paths() -> Result<()> {
+    let dir = Scratch::new();
+    create(dir.path(), &manifest())?;
+    let (identity, base, _) = load_with_technology(dir.path())?;
+    let user_folder = dir.path().join(".siliconcraft-save-retired");
+    fs::create_dir(&user_folder).map_err(|e| folder::io_error("test", &user_folder, e))?;
+    let notes = user_folder.join("notes.txt");
+    write(&notes, "keep this folder")?;
+
+    save_checked(dir.path(), &identity, &base, &base)?;
+    let mut next = base.clone();
+    next.create_library("extra")?;
+    save_checked(dir.path(), &identity, &base, &next)?;
+    assert_eq!(load(dir.path())?.1, next);
+    assert_eq!(fs::read(&notes).map_err(|e| folder::io_error("test", &notes, e))?, b"keep this folder");
+    Ok(())
+}
+
+#[test]
+fn a_save_error_before_publication_cleans_up_its_staging_data() -> Result<()> {
+    let dir = Scratch::new();
+    create(dir.path(), &manifest())?;
+    let before = snapshot(dir.path());
+    let next = design()?;
+
+    for step in ["payload", "staged"] {
+        let mut fail = |at: &str| if at == step { Err(Refusal::io("test", "simulated write error")) } else { Ok(()) };
+        assert!(save_with(dir.path(), None, &next, &mut fail).is_err());
+        assert_eq!(snapshot(dir.path()), before);
+    }
+    assert_eq!(save(dir.path(), &next)?, next.revision()?);
     Ok(())
 }
 
@@ -174,7 +292,7 @@ fn an_interrupted_save_leaves_the_old_or_the_new_design() -> Result<()> {
             calls += 1;
             if calls > crash_at { Err(Refusal::io("test", "simulated crash")) } else { Ok(()) }
         };
-        let finished = save_with(dir.path(), &new, &mut crash).is_ok();
+        let finished = save_with(dir.path(), None, &new, &mut crash).is_ok();
         let (_, loaded) = load(dir.path())?;
         assert!(loaded == old || loaded == new, "crash after {crash_at} steps left a mixed design");
         assert!(!dir.path().join(JOURNAL_DIR).exists(), "loading completed or discarded the journal");
@@ -200,7 +318,7 @@ fn recovery_stops_when_another_program_changed_a_file() -> Result<()> {
     let mut new = old.clone();
     new.create_library("extra")?;
     let mut crash = |step: &str| if step == "journal" { Err(Refusal::io("test", "simulated crash")) } else { Ok(()) };
-    assert!(save_with(dir.path(), &new, &mut crash).is_err());
+    assert!(save_with(dir.path(), None, &new, &mut crash).is_err());
     write(&dir.path().join("design.json"), "{}")?;
     assert!(matches!(load(dir.path()), Err(Refusal::Conflict { .. })));
     assert!(dir.path().join(JOURNAL_DIR).exists(), "the journal is kept for a person to look at");
@@ -236,9 +354,25 @@ fn schemas_and_damage_are_refused() -> Result<()> {
 fn the_technology_lock_round_trips() -> Result<()> {
     let dir = Scratch::new();
     create(dir.path(), &manifest())?;
+    assert_eq!(read_optional_lock(dir.path())?, None);
+    assert!(matches!(read_lock(dir.path()), Err(Refusal::Io { .. })));
     let lock = PdkLock { name: "sky130".into(), version: "2026.1".into(), sha256: "ab".repeat(32) };
     write_lock(dir.path(), &lock)?;
     assert_eq!(read_lock(dir.path())?, lock);
+    assert_eq!(read_optional_lock(dir.path())?, Some(lock));
+    write(&dir.path().join(TECHNOLOGY_LOCK), "{ not TOML")?;
+    assert!(matches!(read_optional_lock(dir.path()), Err(Refusal::Invalid { .. })));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dangling_technology_lock_is_unreadable() -> Result<()> {
+    let dir = Scratch::new();
+    create(dir.path(), &manifest())?;
+    let path = dir.path().join(TECHNOLOGY_LOCK);
+    std::os::unix::fs::symlink("missing-lock.toml", &path).map_err(|e| folder::io_error("test", &path, e))?;
+    assert!(matches!(read_optional_lock(dir.path()), Err(Refusal::Io { .. })));
     Ok(())
 }
 

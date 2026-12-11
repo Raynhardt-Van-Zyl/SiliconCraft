@@ -3,16 +3,12 @@
 The design is in [DESIGN_SPEC.md](DESIGN_SPEC.md). This page maps it onto the code: which crate owns
 what, what it depends on, and how much of it is still a stub.
 
-## Status: architectural skeleton
+## Status
 
-Every crate in DESIGN_SPEC.md §5.2 exists. Its types are the proposed design, and every function
-returns `Refusal::NotImplemented` (crate `siliconcraft-refusal`) naming itself and its spec section,
-so nothing panics and nothing pretends to work. Working code so far: `units`, `refusal`, the
-`geometry` primitives (points, rectangles, transforms, polygon measurements and predicates) and
-the `database` (representation in [ADR 0001](docs/adr/0001-design-database-representation.md)),
-`commands` (transactions, undo, redo and the audit log) and `storage` (project folders in
-[ADR 0002](docs/adr/0002-project-folder-format.md); autosave recovery and archives are still stubs).
-A stub is not a capability ([CAPABILITIES.md](CAPABILITIES.md)).
+Every crate in DESIGN_SPEC.md §5.2 exists. Functions awaiting implementation return
+`Refusal::NotImplemented` and name their section in the design spec. The shared engine now connects
+the design database, transaction history and project folders, and the CLI can create and inspect
+projects through that engine. The implemented features are listed in [CAPABILITIES.md](CAPABILITIES.md).
 
 The types are a starting point, not a contract. Change them in the PR that implements them, and say
 why in the PR.
@@ -51,7 +47,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `database` | §6 | M0 | done | geometry, pdk | Libraries, cells, views, instances, shapes, nets, revisions |
 | `commands` | §14.2 | M0 | done | database, geometry, pdk | Commands, transactions, undo, redo, audit |
 | `storage` | §12.3 | M0 | 4 | database, pdk | Project folders, deterministic saves, recovery, archives |
-| `engine` | §5 | M0 | 10 | everything below the apps | Sessions every interface drives |
+| `engine` | §5 | M0 | done | everything below the apps | Project sessions, commands and events. Installed PDK loading awaits M2. |
 | `formats` | §12.1 | M1 | 8 | database, geometry, pdk | GDSII, OASIS, LEF, DEF |
 | `layout` | §4.2 | M1 | 10 | database, geometry, pdk | Layer queries, booleans, alignment, grids, vias, matching |
 | `rendering` | §13 | M1 | 7 | database, geometry, pdk | Layer styles, level of detail, tessellation, picking |
@@ -72,12 +68,12 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `routing` | §11.1 | M2-M6 | 4 | geometry, pdk, database, synthesis, placement, floorplan | Analog routes, global and detailed routing |
 | `timing` | §11.1 | M6 | 3 | synthesis, pex | Static timing analysis |
 | `plugins` | §14.2 | M7 | 3 | | Plugin manifests and permissions |
-| `apps/cli` | §19 | M0 | 3 | engine, storage, formats, drc, lvs, adapters | `siliconcraft-cli` |
+| `apps/cli` | §19 | M0 | done | engine, storage, formats, drc, lvs, adapters | `siliconcraft-cli new` and `info`. Engineering commands are planned. |
 | `apps/mcp` | §14 | M2 | 4 | engine, commands | `siliconcraft-mcp` |
 | `apps/desktop` | §13 | M1 | 1 | engine, rendering | `siliconcraft` |
 | `apps/web` | §13.3 | M1 | 1 | engine, rendering | Browser build |
 
-172 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
+159 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
 dependency graph above is declared before code uses it; set it back to `warn` once the crates are
 implemented.
 

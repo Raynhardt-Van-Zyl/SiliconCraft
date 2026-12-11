@@ -4,24 +4,33 @@
 //! - Milestone: M0
 //! - Reuse: Follow PCBCraft's `pcbcraft-engine` Session (tangency-labs/pcbcraft crates/engine): one session type that the app, CLI and MCP server share.
 //!
-//! **Status: architectural skeleton.** The types below are the proposed design. Every function
-//! returns [`Refusal::NotImplemented`] until someone implements it: pick one, read its spec
-//! section, and send a PR with tests (CONTRIBUTING.md, "Finding work").
-#![allow(unused_variables)] // Stub parameters. Remove once this crate's functions are implemented.
+//! Sessions open native project folders and route all changes through the shared command history.
+//! Undo, redo and audit history last for the lifetime of an open session.
 
-use siliconcraft_commands::{ChangeSet, Transaction};
-use siliconcraft_database::{CellId, Database, Revision};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+
+use siliconcraft_commands::{AuditEntry, ChangeSet, History, Origin, Preview, Transaction};
+use siliconcraft_database::{CellId, Database, Revision, SCHEMA_VERSION};
 use siliconcraft_pdk::{PdkLock, Technology};
 pub use siliconcraft_refusal::{Refusal, Result};
-use std::path::Path;
-use std::sync::mpsc::Receiver;
+use siliconcraft_storage::{self as storage, ProjectIdentity, ProjectManifest};
+
+#[cfg(test)]
+mod tests;
 
 /// Something that happened in a session, for the UI, the MCP server and result invalidation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     Changed(ChangeSet),
-    Saved { revision: Revision },
-    ResultsStale { cells: Vec<CellId> },
+    Saved {
+        revision: Revision,
+    },
+    /// Cells directly touched by a change. Consumers can also use the revision in [`Event::Changed`]
+    /// to invalidate results that depend on other cells in the design.
+    ResultsStale {
+        cells: Vec<CellId>,
+    },
 }
 
 /// A one-screen summary of an open project.
@@ -33,60 +42,132 @@ pub struct ProjectSummary {
     pub libraries: Vec<String>,
 }
 
-/// An open project: database, technology, history and subscribers.
-#[derive(Debug, Default)]
+/// An open project with a validated design and a session-local command history.
+#[derive(Debug)]
 pub struct Session {
-    _todo: (),
+    dir: PathBuf,
+    project: ProjectIdentity,
+    technology_lock: Option<PdkLock>,
+    database: Database,
+    saved_database: Database,
+    history: History,
+    subscribers: Vec<Sender<Event>>,
 }
 
 impl Session {
-    /// TODO(M0): Create a project in an empty folder, optionally bound to an installed PDK.
+    /// Create a project in a new or empty folder. Installed PDK loading is unavailable at M0.
     pub fn create(dir: &Path, name: &str, pdk: Option<&Path>) -> Result<Session> {
-        Err(Refusal::not_implemented("engine::Session::create", "§5"))
+        if pdk.is_some() {
+            return Err(Refusal::unsupported("engine::Session::create", "loading an installed PDK is not available yet"));
+        }
+        let dir = absolute_dir("engine::Session::create", dir)?;
+        let manifest = ProjectManifest {
+            name: name.to_owned(),
+            schema_version: SCHEMA_VERSION,
+            created_with: format!("SiliconCraft {}", env!("CARGO_PKG_VERSION")),
+        };
+        storage::create(&dir, &manifest)?;
+        Self::open_project(dir)
     }
 
-    /// TODO(M0): Open a project folder.
+    /// Open and validate a project folder. Any saved PDK lock is available in [`Self::summary`].
     pub fn open(dir: &Path) -> Result<Session> {
-        Err(Refusal::not_implemented("engine::Session::open", "§5"))
+        Self::open_project(absolute_dir("engine::Session::open", dir)?)
     }
 
-    /// TODO(M0): Commit a transaction through the shared command path.
+    fn open_project(dir: PathBuf) -> Result<Session> {
+        let (project, database, technology_lock) = storage::load_with_technology(&dir)?;
+        Ok(Self { dir, project, technology_lock, saved_database: database.clone(), database, history: History::default(), subscribers: Vec::new() })
+    }
+
+    /// Commit a transaction through the shared command path.
     pub fn execute(&mut self, transaction: Transaction) -> Result<ChangeSet> {
-        Err(Refusal::not_implemented("engine::Session::execute", "§5"))
+        let has_commands = !transaction.commands.is_empty();
+        let changes = self.history.commit(&mut self.database, transaction)?;
+        if has_commands {
+            self.publish_changes(&changes);
+        }
+        Ok(changes)
     }
 
-    /// TODO(M0): Undo the last transaction.
+    /// Validate a proposed transaction and report what it would change.
+    pub fn preview(&self, transaction: &Transaction) -> Result<Preview> {
+        self.history.preview(&self.database, transaction)
+    }
+
+    /// Undo the last transaction as a user action.
     pub fn undo(&mut self) -> Result<Option<ChangeSet>> {
-        Err(Refusal::not_implemented("engine::Session::undo", "§5"))
+        let changes = self.history.undo(&mut self.database, Origin::Person)?;
+        if let Some(changes) = &changes {
+            self.publish_changes(changes);
+        }
+        Ok(changes)
     }
 
-    /// TODO(M0): Redo.
+    /// Redo the last undone transaction as a user action.
     pub fn redo(&mut self) -> Result<Option<ChangeSet>> {
-        Err(Refusal::not_implemented("engine::Session::redo", "§5"))
+        let changes = self.history.redo(&mut self.database, Origin::Person)?;
+        if let Some(changes) = &changes {
+            self.publish_changes(changes);
+        }
+        Ok(changes)
     }
 
-    /// TODO(M0): Read-only access to the design.
+    /// Every commit, undo and redo since opening the project, oldest first.
+    pub fn audit_log(&self) -> Result<Vec<AuditEntry>> {
+        self.history.audit_log()
+    }
+
+    /// Read-only access to the current design, including unsaved edits.
     pub fn database(&self) -> Result<&Database> {
-        Err(Refusal::not_implemented("engine::Session::database", "§5"))
+        Ok(&self.database)
     }
 
-    /// TODO(M0): The project's technology.
+    /// Refuses until the project's installed PDK can be loaded. Lock metadata is available in
+    /// [`Self::summary`].
     pub fn technology(&self) -> Result<&Technology> {
-        Err(Refusal::not_implemented("engine::Session::technology", "§5"))
+        let reason =
+            if self.technology_lock.is_some() { "loading an installed PDK is not available yet" } else { "the project has no technology lock" };
+        Err(Refusal::unsupported("engine::Session::technology", reason))
     }
 
-    /// TODO(M0): A summary for `project.inspect`.
+    /// Summarise the current design and its recorded technology lock.
     pub fn summary(&self) -> Result<ProjectSummary> {
-        Err(Refusal::not_implemented("engine::Session::summary", "§5"))
+        Ok(ProjectSummary {
+            name: self.project.manifest().name.clone(),
+            revision: self.database.revision()?,
+            technology: self.technology_lock.clone(),
+            libraries: self.database.libraries().map(|library| library.name.clone()).collect(),
+        })
     }
 
-    /// TODO(M0): Save the project.
+    /// Save the current design. Refuses if the saved project differs from the one opened.
     pub fn save(&mut self) -> Result<Revision> {
-        Err(Refusal::not_implemented("engine::Session::save", "§5"))
+        let revision = storage::save_checked(&self.dir, &self.project, &self.saved_database, &self.database)?;
+        self.saved_database.clone_from(&self.database);
+        self.publish(Event::Saved { revision });
+        Ok(revision)
     }
 
-    /// TODO(M0): Receive events from now on.
+    /// Receive subsequent successful changes and saves in order.
     pub fn subscribe(&mut self) -> Result<Receiver<Event>> {
-        Err(Refusal::not_implemented("engine::Session::subscribe", "§5"))
+        let (sender, receiver) = mpsc::channel();
+        self.subscribers.push(sender);
+        Ok(receiver)
     }
+
+    fn publish_changes(&mut self, changes: &ChangeSet) {
+        self.publish(Event::Changed(changes.clone()));
+        if !changes.cells.is_empty() {
+            self.publish(Event::ResultsStale { cells: changes.cells.clone() });
+        }
+    }
+
+    fn publish(&mut self, event: Event) {
+        self.subscribers.retain(|sender| sender.send(event.clone()).is_ok());
+    }
+}
+
+fn absolute_dir(what: &'static str, dir: &Path) -> Result<PathBuf> {
+    std::path::absolute(dir).map_err(|error| Refusal::io(what, format!("{}: {error}", dir.display())))
 }

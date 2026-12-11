@@ -6,13 +6,14 @@
 //! completed by the next save or load, so the folder ends up wholly old or wholly new. A file changed by
 //! something else in the meantime stops recovery rather than being overwritten.
 //!
-//! Simplified from PCBCraft: payloads are compared byte for byte instead of by SHA-256, there is no
-//! folder lock and no handle-bound directory traversal. ATTRIBUTION.md records the differences.
+//! Payloads are compared byte for byte. Callers hold the project manifest lock throughout the
+//! operation.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde::{Deserialize, Serialize};
 use siliconcraft_refusal::{Refusal, Result};
@@ -22,8 +23,10 @@ pub(crate) type Documents = BTreeMap<String, Vec<u8>>;
 
 /// A save's journal, present only while a save is being published.
 pub(crate) const JOURNAL_DIR: &str = ".siliconcraft-save";
+pub(crate) const RETIRED_PREFIX: &str = ".siliconcraft-save-retired-";
 const STAGE_PREFIX: &str = ".siliconcraft-stage-";
 const WHAT: &str = "storage::save";
+const RECOVER: &str = "storage::recover";
 
 /// A hook called at each step of a save; returning an error simulates a crash there (tests).
 pub(crate) type Checkpoint<'a> = &'a mut dyn FnMut(&str) -> Result<()>;
@@ -125,7 +128,12 @@ pub(crate) fn write_atomic(what: &'static str, path: &Path, bytes: &[u8]) -> Res
         Refusal::Io { reason, .. } => Refusal::io(what, reason),
         other => other,
     })?;
-    fs::rename(&temporary, path).map_err(|e| io_error(what, path, e))?;
+    publish_file(what, &temporary, path)
+}
+
+/// Publish a synced sibling file and flush its parent directory.
+pub(crate) fn publish_file(what: &'static str, from: &Path, path: &Path) -> Result<()> {
+    fs::rename(from, path).map_err(|e| io_error(what, path, e))?;
     if let Some(parent) = path.parent() {
         sync_dir(parent)?;
     }
@@ -136,22 +144,44 @@ fn relative_path(root: &Path, relative: &str) -> PathBuf {
     relative.split('/').fold(root.to_path_buf(), |path, piece| path.join(piece))
 }
 
+/// Reserve a fresh directory without moving or deleting any existing project entries.
+fn reserve_dir(what: &'static str, root: &Path, prefix: &str) -> Result<PathBuf> {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    loop {
+        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = root.join(format!("{prefix}{}-{sequence}", std::process::id()));
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(io_error(what, &path, error)),
+        }
+    }
+}
+
 /// Publish `documents` as the folder's complete set of documents: changed ones are written, missing
 /// ones removed, files that are not documents left alone.
-pub(crate) fn save(root: &Path, documents: &Documents, checkpoint: Checkpoint<'_>) -> Result<()> {
+pub(crate) fn save(root: &Path, baseline: &Documents, documents: &Documents, checkpoint: Checkpoint<'_>) -> Result<()> {
     if let Some(path) = documents.keys().find(|p| !is_document_path(p)) {
         return Err(Refusal::invalid(WHAT, format!("{path:?} is not a project document path")));
     }
-    recover(root, &mut |_| Ok(()))?;
-    let baseline = read_documents(root)?;
-    if &baseline == documents {
+    if baseline == documents {
         return Ok(());
     }
-    let stage = root.join(format!("{STAGE_PREFIX}{}", std::process::id()));
-    if stage.exists() {
-        fs::remove_dir_all(&stage).map_err(|e| io_error(WHAT, &stage, e))?;
+    let stage = reserve_dir(WHAT, root, STAGE_PREFIX)?;
+    let journal_dir = root.join(JOURNAL_DIR);
+    let publication = stage_documents(&stage, baseline, documents, checkpoint)
+        .and_then(|()| fs::rename(&stage, &journal_dir).map_err(|e| io_error(WHAT, &journal_dir, e)));
+    if let Err(error) = publication {
+        let _ = fs::remove_dir_all(&stage);
+        return Err(error);
     }
-    fs::create_dir(&stage).map_err(|e| io_error(WHAT, &stage, e))?;
+    // Renaming the staging folder into place is the commit point.
+    sync_dir(root)?;
+    checkpoint("journal")?;
+    recover(root, checkpoint)
+}
+
+fn stage_documents(stage: &Path, baseline: &Documents, documents: &Documents, checkpoint: Checkpoint<'_>) -> Result<()> {
     let mut changes = Vec::new();
     let paths: BTreeSet<&String> = baseline.keys().chain(documents.keys()).collect();
     for path in paths {
@@ -171,23 +201,17 @@ pub(crate) fn save(root: &Path, documents: &Documents, checkpoint: Checkpoint<'_
     }
     let journal = serde_json::to_vec(&Journal { version: 1, changes }).map_err(|e| Refusal::invalid(WHAT, e.to_string()))?;
     write_synced(&stage.join("journal.json"), &journal)?;
-    sync_dir(&stage)?;
-    checkpoint("staged")?;
-    // Renaming the staging folder into place is the commit point.
-    let journal_dir = root.join(JOURNAL_DIR);
-    fs::rename(&stage, &journal_dir).map_err(|e| io_error(WHAT, &journal_dir, e))?;
-    sync_dir(root)?;
-    checkpoint("journal")?;
-    recover(root, checkpoint)
+    sync_dir(stage)?;
+    checkpoint("staged")
 }
 
 /// Complete an interrupted save, if there is one. Every document named in the journal must still
 /// hold its old or its new bytes; anything else means another program changed it, and recovery
 /// stops without writing.
 pub(crate) fn recover(root: &Path, checkpoint: Checkpoint<'_>) -> Result<()> {
-    const WHAT: &str = "storage::recover";
+    const WHAT: &str = RECOVER;
     let journal_dir = root.join(JOURNAL_DIR);
-    if !journal_dir.exists() {
+    if !has_journal(root)? {
         return Ok(());
     }
     let journal_path = journal_dir.join("journal.json");
@@ -218,22 +242,42 @@ pub(crate) fn recover(root: &Path, checkpoint: Checkpoint<'_>) -> Result<()> {
         plan.push((target, current, after));
     }
     for (target, current, after) in plan {
+        let parent = target.parent().ok_or_else(|| Refusal::invalid(WHAT, "a project document has no parent directory"))?;
+        let mut sync_parent = true;
         if current != after {
             match after {
                 Some(bytes) => {
-                    if let Some(parent) = target.parent() {
-                        fs::create_dir_all(parent).map_err(|e| io_error(WHAT, parent, e))?;
-                    }
+                    fs::create_dir_all(parent).map_err(|e| io_error(WHAT, parent, e))?;
                     write_atomic(WHAT, &target, &bytes)?;
+                    sync_parent = false;
                 }
                 None => fs::remove_file(&target).map_err(|e| io_error(WHAT, &target, e))?,
             }
         }
+        // A previous replay may have updated a file without flushing its directory.
+        if sync_parent && parent.try_exists().map_err(|e| io_error(WHAT, parent, e))? {
+            sync_dir(parent)?;
+        }
         checkpoint("published")?;
     }
-    fs::remove_dir_all(&journal_dir).map_err(|e| io_error(WHAT, &journal_dir, e))?;
+    // Persist any newly created document directories before the old journal can disappear.
     sync_dir(root)?;
+    let retired = reserve_dir(WHAT, root, RETIRED_PREFIX)?;
+    let retired_journal = retired.join(JOURNAL_DIR);
+    fs::rename(&journal_dir, &retired_journal).map_err(|e| io_error(WHAT, &retired_journal, e))?;
+    checkpoint("retirement-renamed")?;
+    // A later operation leaves this directory alone, so a crash before the rename is durable
+    // cannot leave a replayable journal with its payloads removed.
+    sync_dir(&retired)?;
+    sync_dir(root)?;
+    checkpoint("retirement-synced")?;
+    let _ = fs::remove_dir_all(&retired);
     checkpoint("completed")
+}
+
+pub(crate) fn has_journal(root: &Path) -> Result<bool> {
+    let path = root.join(JOURNAL_DIR);
+    path.try_exists().map_err(|e| io_error(RECOVER, &path, e))
 }
 
 #[cfg(test)]
