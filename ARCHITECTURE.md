@@ -47,7 +47,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `database` | §6 | M0 | done | geometry, pdk | Libraries, cells, views, instances, shapes, nets, revisions |
 | `commands` | §14.2 | M0 | done | database, geometry, pdk | Commands, transactions, undo, redo, audit |
 | `storage` | §12.3 | M0 | 4 | database, pdk | Project folders, deterministic saves, recovery, archives |
-| `engine` | §5 | M0-M1 | done | everything below the apps | Project sessions, commands, events, transactional layer Boolean edits and layout snapshots |
+| `engine` | §5 | M0-M2 | done | everything below the apps | Project sessions, commands, events, transactional layer Boolean edits, layout snapshots and verified PDK binding |
 | `formats` | §12.1 | M1 | 6 | database, geometry, pdk | GDSII boundary and hierarchy import and export. OASIS, LEF and DEF are planned. |
 | `layout` | §4.2 | M1 | 7 | database, geometry, pdk, spatial | Hierarchical layer queries and booleans, plus spatial snapshots of individual layout views |
 | `rendering` | §13 | M1 | 7 | database, geometry, pdk | Layer styles, level of detail, tessellation, picking |
