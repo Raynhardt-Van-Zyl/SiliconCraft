@@ -59,6 +59,11 @@ contributors.
 `siliconcraft-storage` uses `winapi-util` 0.1.11 (Unlicense OR MIT) to read the file identity of an
 open project manifest on Windows. [Crates.io](https://crates.io/crates/winapi-util/0.1.11)
 
+## Geometry tests
+
+`siliconcraft-geometry` uses `proptest` 1.12.0 (MIT OR Apache-2.0) to check geometric invariants across
+generated inputs. [Crates.io](https://crates.io/crates/proptest/1.12.0)
+
 ## Workspace conventions
 
 Adapted from PCBCraft at revision `94de587cd2fd09d391d1f5565225e5022cc6e6a4`, MIT OR Apache-2.0:

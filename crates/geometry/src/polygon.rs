@@ -32,6 +32,12 @@ fn edges(points: &[Point]) -> impl Iterator<Item = (Point, Point)> + '_ {
     points.iter().enumerate().map(|(i, &start)| (start, points[(i + 1) % points.len()]))
 }
 
+/// Start a polygon at its lowest, then leftmost vertex.
+pub(crate) fn rotate_to_lowest_vertex(points: &mut [Point]) {
+    let start = points.iter().enumerate().min_by_key(|(_, p)| (p.y, p.x)).map_or(0, |(i, _)| i);
+    points.rotate_left(start);
+}
+
 fn at_least_three(what: &'static str, polygon: &Polygon) -> Result<()> {
     if polygon.points.len() < 3 {
         return Err(Refusal::invalid(what, format!("a polygon needs at least three points, not {}", polygon.points.len())));
@@ -169,8 +175,7 @@ impl Polygon {
         if (Polygon { points: points.clone() }).signed_area2()? < 0 {
             points.reverse();
         }
-        let start = points.iter().enumerate().min_by_key(|(_, p)| (p.y, p.x)).map_or(0, |(i, _)| i);
-        points.rotate_left(start);
+        rotate_to_lowest_vertex(&mut points);
         Ok(Polygon { points })
     }
 
