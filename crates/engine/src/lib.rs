@@ -10,7 +10,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use siliconcraft_commands::{AuditEntry, ChangeSet, History, Origin, Preview, Transaction};
+use siliconcraft_commands::{AuditEntry, ChangeSet, History, Preview};
+pub use siliconcraft_commands::{Command, Origin, Transaction};
 use siliconcraft_database::{CellId, Database, Revision, SCHEMA_VERSION};
 use siliconcraft_pdk::{PdkLock, Technology};
 pub use siliconcraft_refusal::{Refusal, Result};
