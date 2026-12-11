@@ -184,7 +184,7 @@ impl Session {
         })
     }
 
-    /// Encode one flat layout cell on the native 1 nm grid with explicit GDSII layer mappings.
+    /// Encode one layout cell and its reachable masters on the native 1 nm GDSII grid.
     /// The library and cell names select an exact cell in this session's design.
     pub fn export_gds(&self, library: &str, cell: &str, gds_library: &str, layer_map: BTreeMap<LayerId, GdsLayer>) -> Result<Vec<u8>> {
         let library = self
@@ -199,7 +199,7 @@ impl Session {
         )
     }
 
-    /// Publish a validated flat GDSII export to a new file without changing the native project.
+    /// Publish a validated GDSII export to a new file without changing the native project.
     /// Returns the number of bytes published.
     pub fn export_gds_file(
         &self,

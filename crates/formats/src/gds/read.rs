@@ -2,13 +2,14 @@ use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::io::{ErrorKind, Read};
 
-use siliconcraft_database::{Database, Geometry, LibraryId, ViewKind};
-use siliconcraft_geometry::{AngleClass, Point, Polygon};
+use siliconcraft_database::{ArraySpec, Database, Geometry, LibraryId, ViewId, ViewKind};
+use siliconcraft_geometry::{AngleClass, Point, Polygon, Rotation, Transform};
 use siliconcraft_pdk::{GdsLayer, LayerId};
 
 use super::{
-    BGNLIB, BGNSTR, BOUNDARY, DATATYPE, DATES, ENDEL, ENDLIB, ENDSTR, HEADER, LAYER, LIBNAME, MAX_LAYER_VALUE, MAX_NAME_BYTES, MAX_VERTICES,
-    ONE_NM_UNITS, RELEASE_6, STRNAME, STRUCTURE_PUNCTUATION, UNITS, XY, valid_name,
+    ABSOLUTE_TRANSFORM, ANGLE, AREF, BGNLIB, BGNSTR, BOUNDARY, COLROW, DATATYPE, DATES, ENDEL, ENDLIB, ENDSTR, HEADER, LAYER, LIBNAME, MAG,
+    MAX_LAYER_VALUE, MAX_NAME_BYTES, MAX_VERTICES, ONE_NM_UNITS, REFLECT_X, RELEASE_6, SNAME, SREF, STRANS, STRNAME, STRUCTURE_PUNCTUATION,
+    UNIT_MAGNIFICATION, UNITS, XY, orthogonal_pitches, valid_name,
 };
 use crate::{ImportReport, Refusal, Result};
 
@@ -23,58 +24,99 @@ const RECORD_NAMES: &[(u16, &str)] = &[
     (STRNAME, "STRNAME"),
     (ENDSTR, "ENDSTR"),
     (BOUNDARY, "BOUNDARY"),
+    (SREF, "SREF"),
+    (AREF, "AREF"),
     (LAYER, "LAYER"),
     (DATATYPE, "DATATYPE"),
     (XY, "XY"),
     (ENDEL, "ENDEL"),
+    (SNAME, "SNAME"),
+    (COLROW, "COLROW"),
+    (STRANS, "STRANS"),
+    (MAG, "MAG"),
+    (ANGLE, "ANGLE"),
 ];
 
-/// Import one flat Release 6 GDSII structure into the destination library as a new layout cell.
+/// Import named Release 6 GDSII structures as editable layout cells in the destination library.
 ///
-/// Supports simple Manhattan boundaries with up to 199 vertices and signed 32-bit coordinates.
-/// Requires the conventional 1 nm database grid and micrometre user units. The supplied layer
-/// map must map every used GDSII pair to a distinct native layer. Source library names and dates
-/// are stream metadata. The stream must end immediately after `ENDLIB`.
+/// Supports simple Manhattan boundaries and `SREF`/`AREF` elements with unit magnification,
+/// quarter-turn rotations, reflection and integer, orthogonal array pitches. References must name
+/// a structure in this stream and may point forward. Requires the conventional 1 nm database grid
+/// with micrometre user units and distinct native layers for every used GDSII pair. The stream must
+/// end immediately after `ENDLIB`. Reported cells follow stream order.
 ///
 /// Any refusal leaves the destination database intact.
 pub fn read_gds<R: Read>(input: R, database: &mut Database, library: LibraryId, layer_map: &BTreeMap<GdsLayer, LayerId>) -> Result<ImportReport> {
     let mut stream = Stream { input, offset: 0 };
-    let name = read_structure_start(&mut stream)?;
+    read_library_header(&mut stream)?;
     let mut staged = database.clone();
-    let cell = staged.create_cell(library, &name)?;
-    let view = staged.add_view(cell, ViewKind::Layout)?;
+    let mut structures = BTreeMap::new();
+    let mut cells = Vec::new();
+    let mut references = Vec::new();
     let mut used_layers = BTreeMap::new();
     loop {
-        let element = stream.record()?;
-        if element.code == ENDSTR {
-            element.fixed::<0>()?;
+        let begin = stream.record()?;
+        if begin.code == ENDLIB {
+            begin.fixed::<0>()?;
+            if cells.is_empty() {
+                return Err(begin.unsupported("a library without a structure"));
+            }
             break;
         }
-        element.expect(BOUNDARY)?.fixed::<0>()?;
-        let pair = GdsLayer { layer: layer_value(&stream.expect(LAYER)?)?, datatype: layer_value(&stream.expect(DATATYPE)?)? };
-        let layer = layer_map.get(&pair).copied().ok_or_else(|| element.invalid(format_args!("unmapped GDSII pair {pair:?}")))?;
-        if let Some(previous) = used_layers.insert(layer, pair)
-            && previous != pair
-        {
-            return Err(element.invalid(format_args!("GDSII pairs {previous:?} and {pair:?} both map to {layer:?}")));
+        begin.expect(BGNSTR)?.fixed::<{ DATES.len() }>()?;
+        let source_name = stream.expect(STRNAME)?;
+        let cell_name = name(&source_name, "structure", STRUCTURE_PUNCTUATION)?;
+        if structures.contains_key(&cell_name) {
+            return Err(source_name.invalid(format_args!("duplicate structure name {cell_name:?}")));
         }
-        let polygon = polygon(&stream.expect(XY)?)?;
-        stream.expect(ENDEL)?.fixed::<0>()?;
-        staged.insert_shape(view, layer, Geometry::Polygon(polygon))?;
+        let cell = staged.create_cell(library, &cell_name).map_err(|error| with_offset(source_name.offset, error))?;
+        let view = staged.add_view(cell, ViewKind::Layout)?;
+        cells.push(cell);
+        structures.insert(cell_name, cell);
+
+        let first_reference = references.len();
+        loop {
+            let element = stream.record()?;
+            match element.code {
+                ENDSTR => {
+                    element.fixed::<0>()?;
+                    break;
+                }
+                SREF | AREF => references.push(read_reference(&mut stream, &element, view, references.len() - first_reference + 1)?),
+                _ => {
+                    let (layer, polygon) = read_boundary(&mut stream, &element, layer_map, &mut used_layers)?;
+                    staged.insert_shape(view, layer, Geometry::Polygon(polygon))?;
+                }
+            }
+        }
     }
-    let end = stream.record()?;
-    if end.code == BGNSTR {
-        end.fixed::<{ DATES.len() }>()?;
-        return Err(end.unsupported("multiple structures"));
-    }
-    end.expect(ENDLIB)?.fixed::<0>()?;
     stream.finish()?;
 
+    for reference in references {
+        let master = structures
+            .get(&reference.master)
+            .copied()
+            .ok_or_else(|| Refusal::invalid(WHAT, format!("at byte {}, unknown referenced structure {:?}", reference.offset, reference.master)))?;
+        let name = format!("reference_{}", reference.index);
+        let placed = match reference.array {
+            Some(array) => staged.place_array_instance(reference.parent, master, &name, reference.transform, array),
+            None => staged.place_instance(reference.parent, master, &name, reference.transform),
+        };
+        placed.map_err(|error| with_offset(reference.offset, error))?;
+    }
+
     *database = staged;
-    Ok(ImportReport { cells: vec![cell], ..ImportReport::default() })
+    Ok(ImportReport { cells, ..ImportReport::default() })
 }
 
-fn read_structure_start<R: Read>(stream: &mut Stream<R>) -> Result<String> {
+fn with_offset(offset: u64, error: Refusal) -> Refusal {
+    match error {
+        Refusal::Invalid { reason, .. } => Refusal::invalid(WHAT, format!("at byte {offset}, {reason}")),
+        other => other,
+    }
+}
+
+fn read_library_header<R: Read>(stream: &mut Stream<R>) -> Result<()> {
     let header = stream.expect(HEADER)?;
     let version = i16::from_be_bytes(header.fixed::<2>()?);
     if version != RELEASE_6 {
@@ -83,14 +125,131 @@ fn read_structure_start<R: Read>(stream: &mut Stream<R>) -> Result<String> {
     stream.expect(BGNLIB)?.fixed::<{ DATES.len() }>()?;
     // Release 6 source library names may include a file extension such as `.DB`.
     name(&stream.expect(LIBNAME)?, "library", b"_.")?;
-    check_units(&stream.expect(UNITS)?)?;
-    let structure = stream.record()?;
-    if structure.code == ENDLIB {
-        structure.fixed::<0>()?;
-        return Err(structure.unsupported("a library without a structure"));
+    check_units(&stream.expect(UNITS)?)
+}
+
+fn read_boundary<R: Read>(
+    stream: &mut Stream<R>,
+    element: &Record,
+    layer_map: &BTreeMap<GdsLayer, LayerId>,
+    used_layers: &mut BTreeMap<LayerId, GdsLayer>,
+) -> Result<(LayerId, Polygon)> {
+    element.expect(BOUNDARY)?.fixed::<0>()?;
+    let pair = GdsLayer { layer: layer_value(&stream.expect(LAYER)?)?, datatype: layer_value(&stream.expect(DATATYPE)?)? };
+    let layer = layer_map.get(&pair).copied().ok_or_else(|| element.invalid(format_args!("unmapped GDSII pair {pair:?}")))?;
+    if let Some(previous) = used_layers.insert(layer, pair)
+        && previous != pair
+    {
+        return Err(element.invalid(format_args!("GDSII pairs {previous:?} and {pair:?} both map to {layer:?}")));
     }
-    structure.expect(BGNSTR)?.fixed::<{ DATES.len() }>()?;
-    name(&stream.expect(STRNAME)?, "structure", STRUCTURE_PUNCTUATION)
+    let polygon = polygon(&stream.expect(XY)?)?;
+    stream.expect(ENDEL)?.fixed::<0>()?;
+    Ok((layer, polygon))
+}
+
+struct PendingReference {
+    parent: ViewId,
+    index: usize,
+    offset: u64,
+    master: String,
+    transform: Transform,
+    array: Option<ArraySpec>,
+}
+
+fn read_reference<R: Read>(stream: &mut Stream<R>, element: &Record, parent: ViewId, index: usize) -> Result<PendingReference> {
+    element.fixed::<0>()?;
+    let master = name(&stream.expect(SNAME)?, "structure reference", STRUCTURE_PUNCTUATION)?;
+    let mut record = stream.record()?;
+    let mut transform = Transform::default();
+    if record.code == STRANS {
+        let flags = u16::from_be_bytes(record.fixed::<2>()?);
+        if flags & !(REFLECT_X | ABSOLUTE_TRANSFORM) != 0 {
+            return Err(record.invalid("STRANS contains reserved bits"));
+        }
+        if flags & ABSOLUTE_TRANSFORM != 0 {
+            return Err(record.unsupported("absolute STRANS magnification or rotation"));
+        }
+        transform.mirror_x = flags & REFLECT_X != 0;
+        record = stream.record()?;
+        if record.code == MAG {
+            if record.real8()? != UNIT_MAGNIFICATION {
+                return Err(record.unsupported("reference magnification other than 1"));
+            }
+            record = stream.record()?;
+        }
+        if record.code == ANGLE {
+            transform.rotation = rotation(&record)?;
+            record = stream.record()?;
+        }
+    }
+    let array = if element.code == AREF {
+        let [a, b, c, d] = record.expect(COLROW)?.fixed::<4>()?;
+        let count = |bytes, axis| {
+            let value = i16::from_be_bytes(bytes);
+            u32::try_from(value)
+                .ok()
+                .filter(|&count| count > 0)
+                .ok_or_else(|| record.invalid(format_args!("AREF {axis} count {value} must be positive")))
+        };
+        let (columns, rows) = (count([a, b], "column")?, count([c, d], "row")?);
+        let xy = stream.expect(XY)?;
+        let (points, remainder) = xy.payload.as_chunks::<8>();
+        let [origin, column, row] = points else {
+            return Err(xy.invalid("AREF XY needs exactly three coordinate pairs"));
+        };
+        if !remainder.is_empty() {
+            return Err(xy.invalid("AREF XY needs exactly three coordinate pairs"));
+        }
+        transform.offset = point(*origin);
+        let column_pitch = pitch(&xy, transform.offset, point(*column), columns)?;
+        let row_pitch = pitch(&xy, transform.offset, point(*row), rows)?;
+        if !orthogonal_pitches(column_pitch, row_pitch) {
+            return Err(xy.unsupported("a nonorthogonal AREF lattice"));
+        }
+        Some(ArraySpec { columns, rows, column_pitch, row_pitch })
+    } else {
+        transform.offset = point(record.expect(XY)?.fixed::<8>()?);
+        None
+    };
+    stream.expect(ENDEL)?.fixed::<0>()?;
+    Ok(PendingReference { parent, index, offset: element.offset, master, transform, array })
+}
+
+fn pitch(record: &Record, origin: Point, endpoint: Point, count: u32) -> Result<Point> {
+    // XY encodes a full count of pitches in the parent coordinate system.
+    let count = i64::from(count);
+    let (x, y) = (endpoint.x - origin.x, endpoint.y - origin.y);
+    if x % count != 0 || y % count != 0 {
+        return Err(record.unsupported("an AREF pitch that is not an integer number of nanometres"));
+    }
+    Ok(Point { x: x / count, y: y / count })
+}
+
+fn rotation(record: &Record) -> Result<Rotation> {
+    let bytes = record.real8()?;
+    if bytes == [0; 8] {
+        return Ok(Rotation::R0);
+    }
+    // Real8 = signed mantissa * 2^(4 * (exponent - 64) - 56). Reduce exact integer degrees
+    // modulo 360 without overflowing or rounding a fractional value to a quarter turn.
+    let mantissa = u64::from_be_bytes(bytes) & 0x00ff_ffff_ffff_ffff;
+    let shift = 4 * (i16::from(bytes[0] & 0x7f) - 64) - 56;
+    let unsupported = || record.unsupported("a reference ANGLE that is not an exact quarter turn");
+    let degrees = if shift < 0 {
+        let bits = u32::from(shift.unsigned_abs());
+        let whole = mantissa.checked_shr(bits).filter(|&whole| whole << bits == mantissa).ok_or_else(unsupported)?;
+        whole % 360
+    } else {
+        (0..shift).fold(mantissa % 360, |degrees, _| (2 * degrees) % 360)
+    };
+    let degrees = if bytes[0] & 0x80 == 0 { degrees } else { (360 - degrees) % 360 };
+    match degrees {
+        0 => Ok(Rotation::R0),
+        90 => Ok(Rotation::R90),
+        180 => Ok(Rotation::R180),
+        270 => Ok(Rotation::R270),
+        _ => Err(unsupported()),
+    }
 }
 
 fn name(record: &Record, kind: &str, punctuation: &[u8]) -> Result<String> {
@@ -128,6 +287,10 @@ fn layer_value(record: &Record) -> Result<u16> {
         .ok_or_else(|| record.invalid(format_args!("layer and datatype numbers must be in 0..={MAX_LAYER_VALUE}, found {value}")))
 }
 
+fn point([a, b, c, d, e, f, g, h]: [u8; 8]) -> Point {
+    Point { x: i32::from_be_bytes([a, b, c, d]).into(), y: i32::from_be_bytes([e, f, g, h]).into() }
+}
+
 fn polygon(record: &Record) -> Result<Polygon> {
     let (pairs, remainder) = record.payload.as_chunks::<8>();
     if !remainder.is_empty() || pairs.len() < 4 {
@@ -136,10 +299,7 @@ fn polygon(record: &Record) -> Result<Polygon> {
     if pairs.len() > MAX_VERTICES + 1 {
         return Err(record.unsupported(format_args!("a BOUNDARY supports at most {MAX_VERTICES} vertices")));
     }
-    let mut points: Vec<_> = pairs
-        .iter()
-        .map(|&[a, b, c, d, e, f, g, h]| Point { x: i32::from_be_bytes([a, b, c, d]).into(), y: i32::from_be_bytes([e, f, g, h]).into() })
-        .collect();
+    let mut points: Vec<_> = pairs.iter().copied().map(point).collect();
     if points.first() != points.last() {
         return Err(record.invalid("BOUNDARY is missing its closing coordinate"));
     }
@@ -232,8 +392,6 @@ impl Record {
             None => {
                 let name = match found_type {
                     0x09 => "PATH",
-                    0x0a => "SREF",
-                    0x0b => "AREF",
                     0x0c => "TEXT",
                     0x15 => "NODE",
                     0x26 => "ELFLAGS",
@@ -253,6 +411,14 @@ impl Record {
             .as_slice()
             .try_into()
             .map_err(|_| self.invalid(format_args!("record {:#06x} needs a {SIZE}-byte payload, found {}", self.code, self.payload.len())))
+    }
+
+    fn real8(&self) -> Result<[u8; 8]> {
+        let bytes = self.fixed::<8>()?;
+        if bytes != [0; 8] && bytes[1] & 0xf0 == 0 {
+            return Err(self.invalid("Real8 must use a normalized mantissa"));
+        }
+        Ok(bytes)
     }
 
     fn invalid(&self, message: impl Display) -> Refusal {

@@ -6,9 +6,9 @@ use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
-use siliconcraft_database::{Database, Geometry, ViewKind};
+use siliconcraft_database::{ArraySpec, Database, Geometry, ViewKind};
 use siliconcraft_engine::LayerId;
-use siliconcraft_geometry::{Point, Rect};
+use siliconcraft_geometry::{Point, Rect, Rotation, Transform};
 
 struct Sandbox(PathBuf);
 
@@ -68,6 +68,38 @@ fn project_with_flat_layouts(sandbox: &Sandbox) -> Database {
     }
     siliconcraft_storage::save(&project, &database).unwrap();
     database
+}
+
+#[test]
+fn exports_an_editable_hierarchy_from_the_project_folder() {
+    let sandbox = Sandbox::new();
+    let mut database = project_with_flat_layouts(&sandbox);
+    let library = database.libraries().find(|library| library.name == "digital").unwrap().id;
+    let top = database.find_cell(library, "AMP").unwrap();
+    let top_view = database.find_view(top, ViewKind::Layout).unwrap().unwrap();
+    let leaf = database.create_cell(library, "LEAF").unwrap();
+    let leaf_view = database.add_view(leaf, ViewKind::Layout).unwrap();
+    let shape = Geometry::Rect(Rect { min: Point { x: 0, y: 0 }, max: Point { x: 3, y: 2 } });
+    database.insert_shape(leaf_view, LayerId(11), shape).unwrap();
+    let transform = Transform { mirror_x: true, rotation: Rotation::R90, offset: Point { x: -7, y: 13 } };
+    let array = ArraySpec { columns: 3, rows: 2, column_pitch: Point { x: 0, y: 5 }, row_pitch: Point { x: -8, y: 0 } };
+    database.place_array_instance(top_view, leaf, "array", transform, array).unwrap();
+    let dir = sandbox.0.join("amplifier");
+    siliconcraft_storage::save(&dir, &database).unwrap();
+
+    let exported = sandbox
+        .cli()
+        .args(["export-gds", "amplifier", "AMP", "array.gds", "--library", "digital", "--layer-map", "11=5/0", "--layer-map", "31=6/0"])
+        .output()
+        .unwrap();
+    stdout(&exported);
+    let bytes = fs::read(sandbox.0.join("array.gds")).unwrap();
+    let records = gds_records(&bytes);
+    let names: Vec<_> = records.iter().filter(|&&(code, _)| code == 0x0606).map(|&(_, name)| name).collect();
+    assert_eq!(names, [b"LEAF", b"AMP\0"]);
+    assert!(records.contains(&(0x0b00, &[][..])));
+    assert!(records.contains(&(0x1302, &[0, 3, 0, 2][..])));
+    assert_eq!(siliconcraft_storage::load(&dir).unwrap().1, database);
 }
 
 fn gds_records(mut bytes: &[u8]) -> Vec<(u16, &[u8])> {

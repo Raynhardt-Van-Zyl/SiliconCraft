@@ -34,15 +34,36 @@ fn append_record(stream: &mut Vec<u8>, code: [u8; 2], payload: &[u8]) {
 }
 
 fn header(units: &[u8; 16]) -> Vec<u8> {
+    let mut stream = library_header(units);
+    begin_structure(&mut stream, b"BOX$?\0");
+    stream
+}
+
+const FIXTURE_DATES: [u8; 24] = [0, 125, 0, 5, 0, 8, 0, 12, 0, 1, 0, 2, 0, 125, 0, 5, 0, 8, 0, 12, 0, 1, 0, 2];
+
+fn library_header(units: &[u8; 16]) -> Vec<u8> {
     let mut stream = Vec::new();
-    let dates = [0, 125, 0, 5, 0, 8, 0, 12, 0, 1, 0, 2, 0, 125, 0, 5, 0, 8, 0, 12, 0, 1, 0, 2];
     append_record(&mut stream, [0x00, 0x02], &[0x02, 0x58]);
-    append_record(&mut stream, [0x01, 0x02], &dates);
+    append_record(&mut stream, [0x01, 0x02], &FIXTURE_DATES);
     append_record(&mut stream, [0x02, 0x06], b"LAB.DB");
     append_record(&mut stream, [0x03, 0x05], units);
-    append_record(&mut stream, [0x05, 0x02], &dates);
-    append_record(&mut stream, [0x06, 0x06], b"BOX$?\0");
     stream
+}
+
+fn begin_structure(stream: &mut Vec<u8>, structure_name: &[u8]) {
+    append_record(stream, [0x05, 0x02], &FIXTURE_DATES);
+    append_record(stream, [0x06, 0x06], structure_name);
+}
+
+fn begin_reference(stream: &mut Vec<u8>, kind: u8, master: &[u8]) {
+    append_record(stream, [kind, 0x00], &[]);
+    append_record(stream, [0x12, 0x06], master);
+}
+
+fn append_sref(stream: &mut Vec<u8>, master: &[u8], origin: (i32, i32)) {
+    begin_reference(stream, 0x0a, master);
+    append_xy(stream, &[origin]);
+    append_record(stream, [0x11, 0x00], &[]);
 }
 
 fn begin_boundary(stream: &mut Vec<u8>, pair: GdsLayer) {
@@ -306,13 +327,120 @@ fn late_unsupported_records_truncation_and_trailing_data_are_atomic() -> Result<
     let mut multiple = stream.clone();
     append_record(&mut multiple, [0x07, 0x00], &[]);
     append_record(&mut multiple, [0x05, 0x02], &[0; 24]);
-    unsupported(&multiple, "multiple structures")?;
+    invalid(&multiple, "truncated record header")?;
     let mut truncated = stream;
     truncated.extend_from_slice(&[0, 6, 0x05, 0x02, 0]);
     invalid(&truncated, "truncated record payload")?;
     let mut padded = one_boundary();
     padded.extend_from_slice(&[0, 0]);
     invalid(&padded, "trailing data after ENDLIB")?;
+    Ok(())
+}
+
+#[test]
+fn reads_a_forward_reflected_rotated_array_using_parent_pitch() -> Result<()> {
+    let mut stream = library_header(&CONVENTIONAL_UNITS);
+    begin_structure(&mut stream, b"TOP\0");
+    // Placement records from a GDSTK 1.0.0 reference with local spacing (5,-8) nm,
+    // reflection, a positive quarter turn, and an origin at (-7,13) nm.
+    begin_reference(&mut stream, 0x0b, b"LEAF");
+    append_record(&mut stream, [0x1a, 0x01], &[0x80, 0]);
+    append_record(&mut stream, [0x1c, 0x05], &[0x42, 0x5a, 0, 0, 0, 0, 0, 0]);
+    append_record(&mut stream, [0x13, 0x02], &[0, 3, 0, 2]);
+    append_xy(&mut stream, &[(-7, 13), (-7, 28), (-23, 13)]);
+    append_record(&mut stream, [0x11, 0x00], &[]);
+    append_record(&mut stream, [0x07, 0x00], &[]);
+    begin_structure(&mut stream, b"LEAF");
+    append_boundary(&mut stream, METAL_PAIR, &[(0, 0), (3, 0), (3, 2), (0, 2), (0, 0)]);
+
+    let (mut database, library) = destination()?;
+    let report = read_gds(complete(stream).as_slice(), &mut database, library, &mapping())?;
+    let [top, leaf] = report.cells.as_slice() else {
+        return Err(Refusal::invalid("test", "expected TOP followed by LEAF"));
+    };
+    assert_eq!(database.cell(*top)?.name, "TOP");
+    assert_eq!(database.cell(*leaf)?.name, "LEAF");
+    let top = layout(&database, *top)?;
+    let placed: Vec<_> = top.instances.values().collect();
+    assert_eq!(placed.len(), 1);
+    assert_eq!(placed[0].name, "reference_1");
+    assert_eq!(placed[0].master, *leaf);
+    assert_eq!(placed[0].transform, Transform { mirror_x: true, rotation: Rotation::R90, offset: Point { x: -7, y: 13 } });
+    assert_eq!(placed[0].array, Some(ArraySpec { columns: 3, rows: 2, column_pitch: Point { x: 0, y: 5 }, row_pitch: Point { x: -8, y: 0 } }));
+    let mut corners = Vec::new();
+    for placed in database.flatten(top.id)? {
+        let Geometry::Polygon(polygon) = placed.shape.geometry else {
+            return Err(Refusal::invalid("test", "expected a placed boundary"));
+        };
+        let corner = polygon.bounding_box()?.min;
+        corners.push((corner.x, corner.y));
+    }
+    corners.sort_unstable();
+    assert_eq!(corners, [(-15, 13), (-15, 18), (-15, 23), (-7, 13), (-7, 18), (-7, 23)]);
+    Ok(())
+}
+
+#[test]
+fn missing_duplicate_and_cyclic_structure_references_are_atomic() -> Result<()> {
+    let mut unknown = header(&CONVENTIONAL_UNITS);
+    append_sref(&mut unknown, b"existing", (0, 0));
+    invalid(&complete(unknown), "unknown referenced structure \"existing\"")?;
+
+    let mut duplicate = header(&CONVENTIONAL_UNITS);
+    append_record(&mut duplicate, [0x07, 0x00], &[]);
+    begin_structure(&mut duplicate, b"BOX$?\0");
+    invalid(&complete(duplicate), "duplicate structure name")?;
+
+    let mut cycle = header(&CONVENTIONAL_UNITS);
+    append_sref(&mut cycle, b"LEAF", (0, 0));
+    append_record(&mut cycle, [0x07, 0x00], &[]);
+    begin_structure(&mut cycle, b"LEAF");
+    append_sref(&mut cycle, b"BOX$?\0", (0, 0));
+    invalid(&complete(cycle), "would make the hierarchy cyclic")?;
+    Ok(())
+}
+
+#[test]
+fn reference_field_refusals_keep_the_entire_database_unchanged() -> Result<()> {
+    let with_sref = |flags: [u8; 2], record_type, payload: &[u8]| {
+        let mut stream = header(&CONVENTIONAL_UNITS);
+        append_boundary(&mut stream, METAL_PAIR, &RECT);
+        begin_reference(&mut stream, 0x0a, b"LEAF");
+        append_record(&mut stream, [0x1a, 0x01], &flags);
+        append_record(&mut stream, record_type, payload);
+        complete(stream)
+    };
+    unsupported(&with_sref([0, 0x02], [0x10, 0x03], &[0; 8]), "absolute STRANS")?;
+    invalid(&with_sref([0, 0x01], [0x10, 0x03], &[0; 8]), "STRANS contains reserved bits")?;
+    unsupported(&with_sref([0; 2], [0x1b, 0x05], &[0x41, 0x20, 0, 0, 0, 0, 0, 0]), "magnification other than 1")?;
+    unsupported(&with_sref([0; 2], [0x1c, 0x05], &[0x42, 0x5a, 0, 0, 0, 0, 0, 1]), "ANGLE that is not an exact quarter turn")?;
+    invalid(&with_sref([0; 2], [0x10, 0x03], &[0; 16]), "needs a 8-byte payload")?;
+
+    let with_aref = |count: [u8; 4], positions: &[(i32, i32)]| {
+        let mut stream = header(&CONVENTIONAL_UNITS);
+        append_boundary(&mut stream, METAL_PAIR, &RECT);
+        begin_reference(&mut stream, 0x0b, b"LEAF");
+        append_record(&mut stream, [0x13, 0x02], &count);
+        append_xy(&mut stream, positions);
+        complete(stream)
+    };
+    let lattice = [(0, 0), (6, 0), (0, 4)];
+    invalid(&with_aref([0, 0, 0, 2], &lattice), "column count 0")?;
+    invalid(&with_aref([0, 3, 0x80, 0], &lattice), "row count -32768")?;
+    invalid(&with_aref([0, 3, 0, 2], &lattice[..2]), "exactly three coordinate pairs")?;
+    unsupported(&with_aref([0, 3, 0, 2], &[(0, 0), (7, 0), (0, 4)]), "not an integer number of nanometres")?;
+    unsupported(&with_aref([0, 3, 0, 2], &[(0, 0), (6, 0), (2, 4)]), "nonorthogonal AREF lattice")?;
+    Ok(())
+}
+
+#[test]
+fn exact_signed_and_large_angles_reduce_to_quarter_turns() -> Result<()> {
+    let angle = |data: [u8; 8]| rotation(&Record { offset: 12, code: 0x1c05, payload: data.to_vec() });
+    assert_eq!(angle([0xc2, 0x5a, 0, 0, 0, 0, 0, 0])?, Rotation::R270); // -90
+    assert_eq!(angle([0x43, 0x1c, 0x20, 0, 0, 0, 0, 0])?, Rotation::R90); // 450
+    assert_eq!(angle([0x7f, 0x5a, 0, 0, 0, 0, 0, 0])?, Rotation::R0); // 90 * 16^61
+    assert!(matches!(angle([0x01, 0xf0, 0, 0, 0, 0, 0, 0]), Err(Refusal::Unsupported { .. })));
+    assert!(matches!(angle([0x42, 0x00, 1, 0, 0, 0, 0, 0]), Err(Refusal::Invalid { .. })));
     Ok(())
 }
 

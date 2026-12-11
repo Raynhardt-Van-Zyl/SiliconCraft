@@ -7,8 +7,8 @@ use siliconcraft_geometry::Transform;
 use siliconcraft_pdk::LayerId;
 
 use crate::{
-    Cell, CellId, CellView, Database, Geometry, Instance, InstanceId, Library, LibraryId, Net, NetId, Refusal, Result, Revision, Shape, ShapeId,
-    ViewId, ViewKind,
+    ArraySpec, Cell, CellId, CellView, Database, Geometry, Instance, InstanceId, Library, LibraryId, Net, NetId, Refusal, Result, Revision, Shape,
+    ShapeId, ViewId, ViewKind,
 };
 
 /// Names must be non-empty and free of surrounding whitespace, so they round-trip through every format.
@@ -197,19 +197,40 @@ impl Database {
     /// Place an instance of a cell. Instance names are unique per view. A placement that would make
     /// the hierarchy cyclic (a cell containing itself, directly or not) is refused.
     pub fn place_instance(&mut self, view: ViewId, master: CellId, name: &str, transform: Transform) -> Result<InstanceId> {
-        const WHAT: &str = "database::Database::place_instance";
-        check_name(WHAT, name)?;
+        self.place("database::Database::place_instance", view, master, name, transform, None)
+    }
+
+    /// Place an array of instances with positive row and column counts. Pitches are expressed in
+    /// the parent view's coordinates. The array occupies one instance ID and revision.
+    pub fn place_array_instance(&mut self, view: ViewId, master: CellId, name: &str, transform: Transform, array: ArraySpec) -> Result<InstanceId> {
+        const WHAT: &str = "database::Database::place_array_instance";
+        if array.columns == 0 || array.rows == 0 {
+            return Err(Refusal::invalid(WHAT, "an instance array needs positive row and column counts"));
+        }
+        self.place(WHAT, view, master, name, transform, Some(array))
+    }
+
+    fn place(
+        &mut self,
+        what: &'static str,
+        view: ViewId,
+        master: CellId,
+        name: &str,
+        transform: Transform,
+        array: Option<ArraySpec>,
+    ) -> Result<InstanceId> {
+        check_name(what, name)?;
         self.cell(master)?;
         let parent = self.view(view)?.cell;
         if self.reaches(master, parent) {
-            return Err(Refusal::invalid(WHAT, format!("placing {master:?} in {parent:?} would make the hierarchy cyclic")));
+            return Err(Refusal::invalid(what, format!("placing {master:?} in {parent:?} would make the hierarchy cyclic")));
         }
-        if self.editable_view(WHAT, view)?.instances.values().any(|i| i.name == name) {
-            return Err(Refusal::invalid(WHAT, format!("an instance named {name:?} already exists in this view")));
+        if self.editable_view(what, view)?.instances.values().any(|i| i.name == name) {
+            return Err(Refusal::invalid(what, format!("an instance named {name:?} already exists in this view")));
         }
-        let id = InstanceId(self.allocate(WHAT)?);
-        let instance = Instance { id, name: name.to_string(), master, transform, array: None, parameters: Vec::new() };
-        self.editable_view(WHAT, view)?.instances.insert(id, instance);
+        let id = InstanceId(self.allocate(what)?);
+        let instance = Instance { id, name: name.to_string(), master, transform, array, parameters: Vec::new() };
+        self.editable_view(what, view)?.instances.insert(id, instance);
         Ok(id)
     }
 

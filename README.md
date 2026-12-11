@@ -52,10 +52,10 @@ empty library to an existing project. All three commands accept `--json`, which 
 project name, design revision, technology lock and library names.
 New projects have no PDK binding while installed PDK loading is in development.
 
-## Exporting a flat layout cell
+## Exporting a layout hierarchy
 
-For an existing layout cell `Amp` in the `analog` library, export to a new GDSII file with explicit
-layer mappings:
+For an existing layout cell `Amp` in the `analog` library, export it and its reachable masters to a
+new GDSII file with explicit layer mappings:
 
 ```sh
 cargo run -p siliconcraft-cli -- export-gds ./amplifier Amp ./amplifier.gds \
@@ -63,7 +63,7 @@ cargo run -p siliconcraft-cli -- export-gds ./amplifier Amp ./amplifier.gds \
 ```
 
 The example maps native layer 11 to GDSII layer 5 and datatype 0. Repeat `--layer-map` for every
-native layer used in the cell. `--gds-library` sets the name written to the stream when the native
+native layer used in the hierarchy. `--gds-library` sets the name written to the stream when the native
 library name is unsuitable as a GDSII identifier. Use `--library=<name>` for native names that
 start with `--`. The destination directory must support hard links so the CLI can publish the
 completed file atomically.
