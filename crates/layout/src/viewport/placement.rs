@@ -5,6 +5,9 @@ use siliconcraft_geometry::{Coord, Point, Rect, Rotation, Transform};
 
 use super::{Refusal, Result, WHAT};
 
+mod lattice;
+use lattice::{CollinearWindow, ceil_div};
+
 pub(super) type WidePoint = [i128; 2];
 
 fn overflow() -> Refusal {
@@ -159,8 +162,7 @@ impl IndexRange {
     }
 
     fn restrict(self, [min, max]: [i128; 2], denominator: i128) -> Option<Self> {
-        // The denominator is positive. ceil(n / d) is floor(n / d) plus one for a remainder.
-        let lower = min.div_euclid(denominator) + i128::from(min.rem_euclid(denominator) != 0);
+        let lower = ceil_div(min, denominator);
         let upper = max.div_euclid(denominator);
         let first = lower.max(i128::from(self.first));
         let last = upper.min(i128::from(self.last));
@@ -186,6 +188,21 @@ pub(super) struct IndexBlock {
     rows: IndexRange,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) enum ArrayWindow {
+    Bounds(WideRect),
+    Collinear(CollinearWindow),
+}
+
+impl ArrayWindow {
+    pub(super) fn intersects(self, block: IndexBlock, array: ArraySpec) -> bool {
+        match self {
+            Self::Bounds(bounds) => block.envelope(array).intersection(bounds).is_some(),
+            Self::Collinear(collinear) => collinear.intersects(block),
+        }
+    }
+}
+
 impl IndexBlock {
     pub(super) fn all(array: ArraySpec) -> Option<Self> {
         Some(Self {
@@ -202,10 +219,18 @@ impl IndexBlock {
         add(scaled_pitch(array.column_pitch, self.columns.first), scaled_pitch(array.row_pitch, self.rows.first))
     }
 
-    pub(super) fn envelope(self, array: ArraySpec) -> Result<WideRect> {
+    pub(super) fn envelope(self, array: ArraySpec) -> WideRect {
         let columns = self.columns.offsets(array.column_pitch);
         let rows = self.rows.offsets(array.row_pitch);
-        Ok(WideRect { min: add(columns.min, rows.min)?, max: add(columns.max, rows.max)? })
+        // Each pitch displacement uses at most 95 bits in magnitude, so their sum fits.
+        WideRect {
+            min: [columns.min[0] + rows.min[0], columns.min[1] + rows.min[1]],
+            max: [columns.max[0] + rows.max[0], columns.max[1] + rows.max[1]],
+        }
+    }
+
+    pub(super) fn coincident(self, array: ArraySpec) -> bool {
+        self.columns.displacement(array.column_pitch) == 0 && self.rows.displacement(array.row_pitch) == 0
     }
 
     pub(super) fn split(self, array: ArraySpec) -> Option<[Self; 2]> {
@@ -227,10 +252,10 @@ impl IndexBlock {
         }
     }
 
-    /// Bound integer indices by projecting the allowed offset box onto normals to each pitch.
-    /// The other pitch drops out of each projection, even when the two nearly cancel in world
-    /// coordinates. A projection that does not fit falls back to block-envelope pruning.
-    pub(super) fn restrict(mut self, array: ArraySpec, window: WideRect) -> Option<Self> {
+    /// For independent pitches, bound each index by projecting the offset box onto the normal
+    /// to the other pitch. An oversized projection falls back to coordinate-box pruning.
+    /// Parallel pitches reduce the offset box to an exact interval along their common line.
+    pub(super) fn restrict(mut self, array: ArraySpec, bounds: WideRect) -> Option<(Self, ArrayWindow)> {
         let p = widen(array.column_pitch);
         let q = widen(array.row_pitch);
         let mut column_axis = [q[1], -q[0]];
@@ -238,23 +263,24 @@ impl IndexBlock {
         // The difference of two i64 products fits i128, including pitches of i64::MIN.
         let determinant = p[0] * q[1] - p[1] * q[0];
         if determinant == 0 {
-            // All translations of a parallel lattice project to zero along these axes.
-            if [column_axis, row_axis].into_iter().any(|axis| window.project(axis).is_some_and(|[min, max]| min > 0 || max < 0)) {
-                return None;
-            }
-            return Some(self);
+            // Clipping to attainable endpoint bounds also keeps subsequent signed division
+            // away from i128 limits, even when the original window spans the full range.
+            let bounds = bounds.intersection(self.envelope(array))?;
+            let window =
+                if p == [0; 2] && q == [0; 2] { ArrayWindow::Bounds(bounds) } else { ArrayWindow::Collinear(CollinearWindow::new(p, q, bounds)?) };
+            return Some((self, window));
         }
         if determinant < 0 {
             column_axis = column_axis.map(|value| -value);
             row_axis = row_axis.map(|value| -value);
         }
         let denominator = determinant.abs();
-        if let Some(projection) = window.project(column_axis) {
+        if let Some(projection) = bounds.project(column_axis) {
             self.columns = self.columns.restrict(projection, denominator)?;
         }
-        if let Some(projection) = window.project(row_axis) {
+        if let Some(projection) = bounds.project(row_axis) {
             self.rows = self.rows.restrict(projection, denominator)?;
         }
-        Some(self)
+        Some((self, ArrayWindow::Bounds(bounds)))
     }
 }

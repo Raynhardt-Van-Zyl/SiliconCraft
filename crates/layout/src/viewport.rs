@@ -10,7 +10,7 @@ use siliconcraft_spatial::RTree;
 
 use crate::spatial::authored_bounds;
 use crate::{Refusal, Result, layout_view};
-use placement::{IndexBlock, WideRect, WideTransform};
+use placement::{ArrayWindow, IndexBlock, WideRect, WideTransform};
 
 mod placement;
 #[cfg(test)]
@@ -31,8 +31,9 @@ pub struct PlacedShapeBounds {
 }
 
 /// An owned snapshot of the reachable layout definitions and placements at one design revision.
-/// Its spatial trees index each definition once. Query traversal refines only array blocks whose
-/// envelopes intersect the window. The snapshot remains usable after the source design changes.
+/// Its spatial trees index each definition once. Query traversal prunes array blocks by their
+/// envelopes and tests parallel pitches against the finite array lattice. The snapshot remains
+/// usable after the source design changes.
 #[derive(Debug, Clone)]
 pub struct HierarchySpatialIndex {
     view: ViewId,
@@ -97,7 +98,7 @@ impl HierarchySpatialIndex {
                 };
                 let transform = WideTransform::from(instance.transform);
                 let placed = transform.place_rect(inner)?;
-                let offsets = block.envelope(array)?;
+                let offsets = block.envelope(array);
                 bounds = merge(bounds, placed.displaced(offsets)?);
                 placements.push(IndexedPlacement { id: instance.id, master: instance.master, transform, bounds: placed, array, block });
             }
@@ -138,6 +139,7 @@ impl HierarchySpatialIndex {
         }
         let area = WideRect::from(*area);
         let mut path = Vec::new();
+        let mut produced_hit = false;
         let mut pending = vec![Task::Layout { cell: self.root, to_top: WideTransform::default() }];
         while let Some(task) = pending.pop() {
             match task {
@@ -165,6 +167,7 @@ impl HierarchySpatialIndex {
                                 path: path.clone(),
                                 clipped_bounds: to_top.place_rect(clipped)?.narrow()?,
                             };
+                            produced_hit = true;
                             if let ControlFlow::Break(value) = visitor(hit) {
                                 return Ok(ControlFlow::Break(value));
                             }
@@ -172,18 +175,27 @@ impl HierarchySpatialIndex {
                     }
                     for placement in layout.placements.iter().rev() {
                         let window = local_area.offset_window(placement.bounds)?;
-                        if let Some(block) = placement.block.restrict(placement.array, window) {
-                            pending.push(Task::Array { placement, to_top, window, block });
+                        if let Some((block, window)) = placement.block.restrict(placement.array, window) {
+                            pending.push(Task::Array(ArrayTask { placement, to_top, window, block }));
                         }
                     }
                 }
-                Task::Array { placement, to_top, window, block } => {
-                    if block.envelope(placement.array)?.intersection(window).is_none() {
+                Task::Array(task) => {
+                    let ArrayTask { placement, to_top, window, block } = task;
+                    if !window.intersects(block, placement.array) {
                         continue;
                     }
                     if let Some([first, second]) = block.split(placement.array) {
-                        pending.push(Task::Array { placement, to_top, window, block: second });
-                        pending.push(Task::Array { placement, to_top, window, block: first });
+                        let second = ArrayTask { block: second, ..task };
+                        if block.coincident(placement.array) {
+                            // Both halves place the same master at the same coordinates. If the
+                            // first subtree emits nothing, every occurrence in the second is empty too.
+                            let earlier_hit = std::mem::take(&mut produced_hit);
+                            pending.push(Task::RepeatIfHit { second, earlier_hit });
+                        } else {
+                            pending.push(Task::Array(second));
+                        }
+                        pending.push(Task::Array(ArrayTask { block: first, ..task }));
                     } else {
                         let (column, row) = block.first();
                         let transform = placement.transform.translated(block.offset(placement.array)?)?.compose(to_top)?;
@@ -191,6 +203,12 @@ impl HierarchySpatialIndex {
                         pending.push(Task::Leave);
                         pending.push(Task::Layout { cell: placement.master, to_top: transform });
                     }
+                }
+                Task::RepeatIfHit { second, earlier_hit } => {
+                    if produced_hit {
+                        pending.push(Task::Array(second));
+                    }
+                    produced_hit |= earlier_hit;
                 }
                 Task::Leave => {
                     path.pop();
@@ -207,6 +225,15 @@ fn merge(bounds: Option<WideRect>, next: WideRect) -> Option<WideRect> {
 
 enum Task<'a> {
     Layout { cell: CellId, to_top: WideTransform },
-    Array { placement: &'a IndexedPlacement, to_top: WideTransform, window: WideRect, block: IndexBlock },
+    Array(ArrayTask<'a>),
+    RepeatIfHit { second: ArrayTask<'a>, earlier_hit: bool },
     Leave,
+}
+
+#[derive(Clone, Copy)]
+struct ArrayTask<'a> {
+    placement: &'a IndexedPlacement,
+    to_top: WideTransform,
+    window: ArrayWindow,
+    block: IndexBlock,
 }

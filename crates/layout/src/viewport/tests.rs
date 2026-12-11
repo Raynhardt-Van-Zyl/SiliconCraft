@@ -114,6 +114,55 @@ fn near_parallel_diagonal_pitches_prune_a_giant_canceling_array() -> Result<()> 
 }
 
 #[test]
+fn giant_parallel_arrays_prune_unattainable_offsets() -> Result<()> {
+    let step = Coord::from(u32::MAX) + 1;
+    for (column_pitch, row_pitch) in [(2, -2), (step, -step - 1)] {
+        let mut database = Database::new()?;
+        let library = database.create_library("native")?;
+        let (_, top) = add_layout(&mut database, library, "top")?;
+        let (leaf, view) = add_layout(&mut database, library, "leaf")?;
+        database.insert_shape(view, METAL, Geometry::Label { at: p(0, 0), text: "pin".into() })?;
+        let array = ArraySpec { columns: u32::MAX, rows: u32::MAX, column_pitch: p(column_pitch, 0), row_pitch: p(row_pitch, 0) };
+        let instance = database.place_array_instance(top, leaf, "parallel", Transform::default(), array)?;
+        let snapshot = HierarchySpatialIndex::build(&database, top)?;
+        // The second pair of pitches is coprime, but column*step - row*(step+1) = 1
+        // requires row >= step-1, beyond the array's last row.
+        assert!(snapshot.query(&rect(1, 0, 1, 0))?.is_empty());
+        let hit = snapshot.visit(&rect(0, 0, 0, 0), |hit| ControlFlow::Break(hit.path))?;
+        assert_eq!(hit, ControlFlow::Break(vec![PathStep { instance, column: 0, row: 0 }]));
+    }
+    Ok(())
+}
+
+#[test]
+fn parallel_pruning_handles_a_reflected_extreme_signed_pitch() -> Result<()> {
+    let mut database = Database::new()?;
+    let library = database.create_library("native")?;
+    let (_, top) = add_layout(&mut database, library, "top")?;
+    let (middle_cell, middle) = add_layout(&mut database, library, "middle")?;
+    let (leaf, view) = add_layout(&mut database, library, "leaf")?;
+    let shape = database.insert_shape(view, METAL, Geometry::Label { at: p(0, 0), text: "pin".into() })?;
+    let positive = -(Coord::MIN / 2);
+    let array = ArraySpec { columns: u32::MAX, rows: 2, column_pitch: p(Coord::MIN, Coord::MIN), row_pitch: p(positive, positive) };
+    let outer = database.place_instance(top, middle_cell, "reflected", Transform { mirror_x: true, ..Transform::default() })?;
+    let inner = database.place_array_instance(middle, leaf, "parallel", Transform::default(), array)?;
+    let snapshot = HierarchySpatialIndex::build(&database, top)?;
+    let area = rect(positive, -positive, positive, -positive);
+    assert_eq!(
+        snapshot.query(&area)?,
+        [PlacedShapeBounds {
+            view,
+            shape,
+            layer: METAL,
+            path: vec![PathStep { instance: outer, column: 0, row: 0 }, PathStep { instance: inner, column: 0, row: 1 }],
+            clipped_bounds: area,
+        }]
+    );
+    assert!(snapshot.query(&rect(positive, -positive + 1, positive, -positive + 1))?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn unrepresentable_projections_fall_back_to_exact_closed_box_checks() -> Result<()> {
     let mut database = Database::new()?;
     let library = database.create_library("native")?;
@@ -162,6 +211,27 @@ fn visitor_can_stop_without_collecting_coincident_array_hits() -> Result<()> {
     let area = rect(1, 1, 3, 2);
     let first = PlacedShapeBounds { view, shape, layer: METAL, path: vec![PathStep { instance, column: 0, row: 0 }], clipped_bounds: area };
     assert_eq!(snapshot.visit(&area, ControlFlow::Break)?, ControlFlow::Break(first));
+    Ok(())
+}
+
+#[test]
+fn giant_coincident_blocks_skip_empty_master_bounds() -> Result<()> {
+    let mut database = Database::new()?;
+    let library = database.create_library("native")?;
+    let (_, top) = add_layout(&mut database, library, "top")?;
+    let (leaf, view) = add_layout(&mut database, library, "leaf")?;
+    for x in [0, 2] {
+        database.insert_shape(view, METAL, Geometry::Label { at: p(x, 0), text: "pin".into() })?;
+    }
+    let shape = database.insert_shape(top, METAL, Geometry::Label { at: p(1, 0), text: "top pin".into() })?;
+    for (name, row_pitch) in [("coincident", p(0, 0)), ("repeated rows", p(0, 3))] {
+        let array = ArraySpec { columns: u32::MAX, rows: u32::MAX, column_pitch: p(0, 0), row_pitch };
+        database.place_array_instance(top, leaf, name, Transform::default(), array)?;
+    }
+    let area = rect(1, 0, 1, 0);
+    let snapshot = HierarchySpatialIndex::build(&database, top)?;
+    // An earlier hit at the top must not count as a hit in either array.
+    assert_eq!(snapshot.query(&area)?, [PlacedShapeBounds { view: top, shape, layer: METAL, path: vec![], clipped_bounds: area }]);
     Ok(())
 }
 
@@ -223,12 +293,14 @@ fn placements() -> impl Strategy<Value = (Transform, Option<ArraySpec>)> {
         rotation: Rotation::from_quarter_turns(turn),
         offset: p(x, y),
     });
-    let arrays = (1u32..=4, 1u32..=4, -8i64..=8, -8i64..=8, -8i64..=8, -8i64..=8).prop_map(|(columns, rows, cx, cy, rx, ry)| ArraySpec {
-        columns,
-        rows,
-        column_pitch: p(cx, cy),
-        row_pitch: p(rx, ry),
-    });
+    let pitches = prop_oneof![
+        3 => (-8i64..=8, -8i64..=8, -8i64..=8, -8i64..=8).prop_map(|(cx, cy, rx, ry)| (p(cx, cy), p(rx, ry))),
+        2 => (-3i64..=3, -3i64..=3, -3i64..=3, -3i64..=3)
+            .prop_map(|(x, y, column, row)| (p(x * column, y * column), p(x * row, y * row))),
+        1 => Just((p(0, 0), p(0, 0))),
+    ];
+    let arrays =
+        (1u32..=4, 1u32..=4, pitches).prop_map(|(columns, rows, (column_pitch, row_pitch))| ArraySpec { columns, rows, column_pitch, row_pitch });
     (orientation, prop::option::of(arrays))
 }
 
