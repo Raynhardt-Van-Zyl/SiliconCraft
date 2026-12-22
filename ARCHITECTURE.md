@@ -50,7 +50,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `engine` | §5 | M0-M2 | done | everything below the apps | Project sessions, commands, events, transactional layer Boolean edits, layout snapshots and verified PDK binding |
 | `formats` | §12.1 | M1 | 6 | database, geometry, pdk | GDSII boundary and hierarchy import and export. OASIS, LEF and DEF are planned. |
 | `layout` | §4.2, §7.3 | M1 | 7 | database, geometry, pdk, spatial | Hierarchical layer queries and booleans, plus authored and placed spatial snapshots |
-| `rendering` | §13 | M1 | 7 | database, geometry, pdk | Layer styles, level of detail, tessellation, picking |
+| `rendering` | §13 | M1 | 1 | database, geometry, layout, pdk | Display camera, default layer styles, exact Manhattan triangles and picking. Level of detail is planned. |
 | `netlist` | §12.2 | M2 | 5 | | SPICE and CDL netlists, SPICE numbers |
 | `schematic` | §4.1 | M2 | 7 | database, geometry, netlist | Symbols, wires, nets, ERC, netlisting |
 | `connectivity` | §6.2 | M2 | 5 | database, geometry, pdk, spatial | Extracted connectivity, shorts, opens |
@@ -82,8 +82,8 @@ implemented.
 Each crate's header names what it reuses. In short (DESIGN_SPEC.md §5.4):
 
 - **Ported from PCBCraft, with attribution:** `units` (done); the designs of `commands` and the
-  `storage` crash-safe save (done, no code copied); planned for `engine`, `schematic` and the canvas
-  camera in `rendering`.
+  `storage` crash-safe save (done, no code copied); planned for `engine` and `schematic`. The camera
+  in `rendering` is SiliconCraft's own.
 - **Git dependencies on SolidCraft's shared crates:** UI kit, theme, text and viewport crates for
   `apps/desktop` and `apps/web`; `solidcraft-mcp-server` and `solidcraft-control` for `apps/mcp`;
   `craft-script` for scripted PCells; `craft-plugin` for `plugins`.
