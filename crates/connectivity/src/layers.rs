@@ -41,8 +41,14 @@ pub(crate) fn read_layers(what: &'static str, technology: &Technology) -> Result
             return Err(Refusal::invalid(what, format!("the technology declares layer {} twice", layer.id.0)));
         }
     }
-    if !layers.values().any(|layer| layer.conducting) {
-        return Err(Refusal::invalid(what, format!("technology {:?} declares no conducting layer", technology.name)));
+    match layers.values().filter(|layer| layer.conducting).count() {
+        0 => return Err(Refusal::invalid(what, format!("technology {:?} declares no conducting layer", technology.name))),
+        // A package may leave out its via file. Every contact would then be passed over in silence.
+        count @ 2.. if technology.vias.is_empty() => {
+            let reason = format!("technology {:?} declares {count} conducting layers and no via that could join them", technology.name);
+            return Err(Refusal::invalid(what, reason));
+        }
+        _ => {}
     }
     for via in &technology.vias {
         let conducts = |layer| layers.get(&layer).is_some_and(|layer: &Layer| layer.conducting);

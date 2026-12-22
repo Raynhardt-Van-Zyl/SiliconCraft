@@ -25,7 +25,9 @@
 //!   [`DanglingCut`]. Each cut shape stands alone, so two abutting cuts that each cover one layer
 //!   are two dangling cuts.
 //! - Layers are taken as declared. Pin and drawing layers are separate conductors even when they
-//!   share a GDS layer number, and only a via definition joins two layers.
+//!   share a GDS layer number, and only a via definition joins two layers. A shape on a layer that
+//!   neither conducts nor is the cut of a declared via is not read or reported, so a via missing
+//!   from the technology shows up as opens.
 //! - The intended net recorded on an authored shape is not used (DESIGN_SPEC.md §6.2).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -283,11 +285,15 @@ impl ExtractedNet {
 /// - a polygon or path without a supported exact Manhattan outline on a conducting or cut layer.
 ///   The refusal names the shape. Such geometry on other layers is not read;
 /// - a shape on a layer the technology does not declare;
+/// - a technology without a conducting layer, or with several and no via;
 /// - a placed cell without a layout, or one whose origin or geometry is placed outside the
 ///   coordinate range;
 /// - a hierarchy that places more than 2^21 rectangles and labels, or whose placement paths have
 ///   more than 2^24 steps in all. A polygon counts as the rectangles it divides into, and a cut's
-///   rectangle once for each layer its vias could join. The count runs before anything is placed.
+///   rectangle once for each layer its vias could join, and once more if its own layer conducts.
+///   The count runs before anything is placed.
+///
+/// Checking the outline of a polygon or path takes time quadratic in its number of points.
 pub fn extract(database: &Database, view: ViewId, technology: &Technology) -> Result<Connectivity> {
     const WHAT: &str = "connectivity::extract";
     let top = database.view(view)?;

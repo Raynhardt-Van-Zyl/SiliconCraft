@@ -11,8 +11,9 @@ use siliconcraft_pdk::LayerId;
 use crate::layers::Layer;
 use crate::{PlacedLabel, PlacedShape, Refusal, Result};
 
-/// The most rectangles and labels one extraction places, which keeps its memory near 1 GiB. A
-/// cut's rectangle counts once for each layer it can land on.
+/// The most rectangles and labels one extraction places. Adding up its allocations gives about
+/// 1.2 GB at this limit, which has not been measured. A cut's rectangle counts once for each layer
+/// it can land on, and once more if its own layer conducts.
 pub(crate) const MAX_PLACED: u128 = 1 << 21;
 /// The most path steps they may have together. A deep hierarchy has long paths.
 pub(crate) const MAX_PATH_STEPS: u128 = 1 << 24;
@@ -166,7 +167,13 @@ pub(crate) fn expand(what: &'static str, database: &Database, top: &CellView, la
         definitions.insert(cell, Definition { shapes, placements });
     }
     if placed > MAX_PLACED {
-        return Err(Refusal::unsupported(what, format!("the hierarchy places {placed} rectangles and labels, more than the limit of {MAX_PLACED}")));
+        return Err(Refusal::unsupported(
+            what,
+            format!(
+                "the hierarchy places {placed} rectangles and labels, counting a cut once for each layer it could join, \
+                 more than the limit of {MAX_PLACED}"
+            ),
+        ));
     }
     if steps > MAX_PATH_STEPS {
         return Err(Refusal::unsupported(

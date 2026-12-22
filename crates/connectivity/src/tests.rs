@@ -113,7 +113,8 @@ fn nets(connectivity: &Connectivity) -> Vec<Vec<ShapeId>> {
 fn refused(result: Result<Connectivity>, expected: &[&str]) {
     let text = match &result {
         Err(refusal @ (Refusal::Invalid { .. } | Refusal::Unsupported { .. })) => refusal.to_string(),
-        other => panic!("expected a refusal naming {expected:?}, got {other:?}"),
+        // A result that should have been refused for its size is too large to print.
+        other => panic!("expected a refusal naming {expected:?}, got {:?}", other.as_ref().map(|found| found.nets().len())),
     };
     assert!(text.starts_with("connectivity::extract") && expected.iter().all(|&part| text.contains(part)), "{expected:?} is not all in {text:?}");
 }
@@ -471,6 +472,7 @@ fn the_result_is_a_snapshot_with_its_revision_and_pdk() -> Result<()> {
     assert_eq!(extracted.provenance().revision, revision);
     assert_ne!(revision, Revision(0));
     assert_eq!(extracted.provenance().pdk, design.technology.lock);
+    assert_eq!(extracted.provenance().tool_version, env!("CARGO_PKG_VERSION"));
     assert!(design.extract(view)?.nets().is_empty());
     Ok(())
 }
@@ -545,6 +547,17 @@ fn inputs_that_could_hide_a_connection_are_refused() -> Result<()> {
 }
 
 #[test]
+fn a_technology_without_vias_is_refused_unless_it_has_one_conducting_layer() -> Result<()> {
+    // Its package may have no via file. The contact would otherwise be passed over in silence.
+    let (mut design, view, _) = flat([(METAL1, rect(0, 0, 4, 4)), (VIA1, rect(1, 1, 2, 2)), (METAL2, rect(0, 0, 4, 4))])?;
+    design.technology.vias.clear();
+    refused(design.extract(view), &["\"synthetic\" declares 4 conducting layers and no via"]);
+    design.technology.layers.iter_mut().for_each(|layer| layer.conducting = layer.id == METAL1);
+    assert_eq!(design.extract(view)?.nets().len(), 1);
+    Ok(())
+}
+
+#[test]
 fn oversized_hierarchies_are_refused_before_they_are_expanded() -> Result<()> {
     let everywhere = ArraySpec { columns: u32::MAX, rows: u32::MAX, column_pitch: p(1, 0), row_pitch: p(0, 1) };
     for (layer, refuses) in [(METAL1, true), (VIA1, true), (TEXT, false)] {
@@ -571,6 +584,24 @@ fn oversized_hierarchies_are_refused_before_they_are_expanded() -> Result<()> {
     design.add(leaf_view, CONTACT, rect(0, 0, 2, 2))?;
     let (_, view) = design.cell("top")?;
     design.database.place_array_instance(view, leaf, "cuts", Transform::default(), ArraySpec { columns: 700, rows: 1000, ..everywhere })?;
+    refused(
+        design.extract(view),
+        &["places 2100000 rectangles and labels, counting a cut once for each layer it could join, more than the limit of 2097152"],
+    );
+    // A cut that conducts is a conductor on its own layer too.
+    let mut design = Design::new()?;
+    design.technology.layers[4].conducting = true;
+    let (leaf, leaf_view) = design.cell("leaf")?;
+    design.add(leaf_view, VIA1, rect(0, 0, 2, 2))?;
+    let (_, view) = design.cell("top")?;
+    design.database.place_array_instance(view, leaf, "cuts", Transform::default(), ArraySpec { columns: 700, rows: 1000, ..everywhere })?;
+    refused(design.extract(view), &["places 2100000 rectangles and labels"]);
+    // Rectangles without area are listed one by one.
+    let mut design = Design::new()?;
+    let (leaf, leaf_view) = design.cell("leaf")?;
+    design.add(leaf_view, METAL1, rect(0, 0, 2, 0))?;
+    let (_, view) = design.cell("top")?;
+    design.database.place_array_instance(view, leaf, "lines", Transform::default(), ArraySpec { columns: 2100, rows: 1000, ..everywhere })?;
     refused(design.extract(view), &["places 2100000 rectangles and labels"]);
 
     // Project files may hold an array without elements. It places nothing, and its cell is not read.
@@ -589,14 +620,15 @@ fn oversized_hierarchies_are_refused_before_they_are_expanded() -> Result<()> {
     Ok(())
 }
 
-/// Nest a cell of one square `depth` levels deep, below which it is placed `count` times.
-fn nested(depth: u32, count: u32) -> Result<(Design, ViewId)> {
+/// Nest a cell of one square `depth` levels deep. The cell at `repeated` places the next one
+/// `count` times, where 1 is the lowest level.
+fn nested(depth: u32, repeated: u32, count: u32) -> Result<(Design, ViewId)> {
     let mut design = Design::new()?;
     let (mut child, mut view) = design.cell("leaf")?;
     design.add(view, METAL1, rect(0, 0, 2, 1))?;
     for level in 1..=depth {
         let (cell, here) = design.cell(&format!("level {level}"))?;
-        let rows = if level == 1 { count } else { 1 };
+        let rows = if level == repeated { count } else { 1 };
         let array = ArraySpec { columns: 1, rows, column_pitch: p(0, 0), row_pitch: p(0, 1) };
         design.database.place_array_instance(here, child, "child", at(1, 0), array)?;
         (child, view) = (cell, here);
@@ -606,14 +638,16 @@ fn nested(depth: u32, count: u32) -> Result<(Design, ViewId)> {
 
 #[test]
 fn deep_hierarchies_are_walked_without_recursion_and_their_paths_are_limited() -> Result<()> {
-    let (design, view) = nested(5_000, 1)?;
+    let (design, view) = nested(5_000, 1, 1)?;
     let deep = design.extract(view)?;
     assert_eq!(deep.nets()[0].shapes[0].path.len(), 5_000);
     assert_eq!(deep.net_at(METAL1, p(5_001, 0))?, Some(0));
 
     // Few cells and shapes, but every one of the shapes would carry a long path.
-    let (design, view) = nested(1_025, 1 << 14)?;
-    refused(design.extract(view), &["16793600 steps", "limit of 16777216"]);
+    for repeated in [1, 1_025] {
+        let (design, view) = nested(1_025, repeated, 1 << 14)?;
+        refused(design.extract(view), &["16793600 steps", "limit of 16777216"]);
+    }
     Ok(())
 }
 
