@@ -127,7 +127,7 @@ fn covered(area: &Area, pieces: &[Piece]) -> bool {
     pieces.iter().map(|piece| size(common(piece.area.x, x), common(piece.area.y, y))).sum::<u128>() == size(x, y)
 }
 
-/// Check a finished cell. Refuses it at the first rule it breaks, in package order, and then at the first thing the
+/// Check a finished cell. Refuses it with every rule it breaks, in package order, and then at the first thing the
 /// declared rules can't show.
 pub(crate) fn measure(
     rules: &Rules,
@@ -138,6 +138,7 @@ pub(crate) fn measure(
 ) -> Result<RuleReport> {
     let layers = Layers::new(shapes)?;
     let mut report = RuleReport { measured: Vec::new(), not_drawn: Vec::new(), unchecked: Vec::new() };
+    let mut broken = Vec::new();
     for rule in &rules.technology.rules {
         let named = || named_layers(&rule.rule).into_iter().flatten();
         let name = format!("rule {:?}", rule.id);
@@ -147,15 +148,18 @@ pub(crate) fn measure(
             Outcome::Met => report.not_drawn.push(rule.id.clone()),
             Outcome::Broken(breach) => {
                 let names: Vec<_> = named().map(|layer| rules.name(layer)).collect();
-                let mut reason = format!("the cell would break {name} on {}{breach}", names.join(" and "));
+                let mut reason = format!("{name} on {}{breach}", names.join(" and "));
                 if let Some((field, permitting)) = permitting(&rule.rule)
                     && layers.check(rules, &name, &permitting)? == Outcome::Met
                 {
-                    reason += &format!(". Only {field} = \"allowed\" in that rule lets this cell pass");
+                    reason += &format!(". Only {field} = \"allowed\" in that rule lets this cell pass it");
                 }
-                return Err(Refusal::unsupported(rules.what, reason));
+                broken.push(reason);
             }
         }
+    }
+    if !broken.is_empty() {
+        return Err(Refusal::unsupported(rules.what, format!("the cell would break {}", broken.join(". It would also break "))));
     }
     check_structure(rules, &layers, shapes, pins, islands, channels)?;
     Ok(report)

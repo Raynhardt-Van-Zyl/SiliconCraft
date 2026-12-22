@@ -292,6 +292,22 @@ fn a_finished_cell_says_which_permission_would_let_it_pass() {
     assert!(reason.contains("rule \"M1.in_active\"") && !reason.contains("lets this cell pass"), "{reason}");
 }
 
+/// One refusal of a finished cell is enough to correct the package: it names every rule that the cell breaks, and the
+/// cell is drawn once each of them has its field.
+#[test]
+fn a_finished_cell_names_every_rule_that_it_breaks() -> TestResult {
+    let (silent, ids) = silenced(|_| true);
+    let array = |technology: &Technology| via_array(technology, "active_contact", rect(0, 0, 1000, 600));
+    let reason = unsupported(array(&silent));
+    let named = |id: &str| reason.contains(&format!("rule {id:?}"));
+    let expected = ["contact.active_space", "contact.in_gate", "nplus.of_active", "pplus.of_active", "nwell.of_active", "low_vt.of_active"];
+    assert_eq!(ids.iter().filter(|id| named(id)).collect::<Vec<_>>(), expected, "{reason}");
+    assert_eq!(reason.matches(" = \"allowed\" in that rule lets this cell pass it").count(), expected.len(), "{reason}");
+    let (corrected, _) = silenced(|id| !named(id));
+    assert_eq!(array(&corrected)?.shapes, array(&page_deck())?.shapes);
+    Ok(())
+}
+
 #[test]
 fn devices_and_contacts_the_generator_cannot_draw_are_refused_by_name() {
     let technology = page_deck();

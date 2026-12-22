@@ -722,7 +722,8 @@ A cell that a generator returns therefore passes DRC on its own, except for `den
 lists as unchecked.
 
 This last check also sees rules that the generator didn't ask about, such as a silent `min_spacing` of `implant` to
-`gate`. The refusal says what is wrong and whether a permission alone would let the cell pass. One case is easy to miss:
+`gate`. The refusal names every rule that the cell breaks, says what is wrong, and gives the field if a permission alone
+would let the cell pass that rule. One case is easy to miss:
 without `inner_beside_outer = "allowed"`, a `min_enclosure` fails if a cell draws the inner layer and not the outer one.
 An array of the active contact has no implant or well, an `nmos` in the substrate has no n-well, and a guard ring has
 none of the device's markers. This is why `nwell.of_active` and `low_vt.of_active` have the field.
