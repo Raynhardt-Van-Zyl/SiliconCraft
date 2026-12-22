@@ -87,8 +87,9 @@ pub(crate) fn snap(dir: &Path, library: &str, cell: &str, pdk: &Path, selected: 
     session.snap_shapes(id, &selected, base, Origin::Script { name: "siliconcraft-cli".to_owned() })?;
     let revision = session.save()?.0;
 
-    let shapes = &session.database()?.view(id)?.shapes;
-    let snapped: Vec<_> = before.iter().filter_map(|old| shapes.get(&old.id).filter(|&shape| shape != old)).collect();
+    let view = session.database()?.view(id)?;
+    let placed = view.instances.len();
+    let snapped: Vec<_> = before.iter().filter_map(|old| view.shapes.get(&old.id).filter(|&shape| shape != old)).collect();
     let technology = session.technology()?;
     let grid = technology.grid;
     if json {
@@ -97,6 +98,7 @@ pub(crate) fn snap(dir: &Path, library: &str, cell: &str, pdk: &Path, selected: 
             "cell": cell,
             "grid_nm": grid,
             "snapped": snapped.into_iter().map(shape_json).collect::<Vec<_>>(),
+            "placed_instances": placed,
             "revision": revision,
             "technology": technology.lock,
         })
@@ -105,6 +107,9 @@ pub(crate) fn snap(dir: &Path, library: &str, cell: &str, pdk: &Path, selected: 
     let mut lines =
         vec![format!("Snapped {} shape(s) in cell {cell:?} of library {library:?} to the {grid} nm grid at revision {revision}", snapped.len())];
     lines.extend(snapped.into_iter().map(shape_text));
+    if placed > 0 {
+        lines.push(format!("Shapes inside the {placed} placed instance(s) are not snapped"));
+    }
     Ok(lines.join("\n"))
 }
 

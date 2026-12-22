@@ -9,6 +9,7 @@ use siliconcraft_geometry::Rotation;
 use super::*;
 
 const MISSING: u64 = u64::MAX;
+const TURNED: Transform = Transform { rotation: Rotation::R90, mirror_x: true, offset: Point { x: -3, y: 4 } };
 
 /// A layout `top` with two shapes, the first on a net, a placed `leaf`, and a port.
 struct Design {
@@ -50,16 +51,40 @@ fn content(database: &Database) -> DatabaseParts {
 /// Every new command as a real change of `design`, with its tool name.
 fn changes_of(design: &Design) -> [(&'static str, Command); 7] {
     let &Design { view, leaf, shapes: [shape, _], nets: [_, net], instance, port, .. } = design;
-    let turned = Transform { rotation: Rotation::R90, mirror_x: true, offset: Point { x: -3, y: 4 } };
     [
         ("layout.set_shape_geometry", Command::SetShapeGeometry { view, shape, geometry: rect(9, 9) }),
         ("layout.set_shape_layer", Command::SetShapeLayer { view, shape, layer: LayerId(2) }),
-        ("cell.place_array", Command::PlaceArray { view, master: leaf, name: "a0".into(), transform: turned, array: array(3, 2) }),
-        ("cell.move_instance", Command::MoveInstance { view, instance, transform: turned }),
+        ("cell.place_array", Command::PlaceArray { view, master: leaf, name: "a0".into(), transform: TURNED, array: array(3, 2) }),
+        ("cell.move_instance", Command::MoveInstance { view, instance, transform: TURNED }),
         ("cell.remove_instance", Command::RemoveInstance { view, instance }),
         ("port.create", Command::CreatePort { view, name: "p1".into(), net, direction: PortDirection::Output }),
         ("port.remove", Command::RemovePort { view, port }),
     ]
+}
+
+/// The edited view after the named command of [`changes_of`], with every value it was given.
+fn view_after(design: &Design, name: &str) -> Result<CellView> {
+    let &Design { leaf, shapes: [shape, _], nets: [_, net], instance, port, .. } = design;
+    let new_id = design.database.to_parts().next_id;
+    let mut view = design.database.view(design.view)?.clone();
+    match name {
+        "layout.set_shape_geometry" => view.shapes.values_mut().filter(|entry| entry.id == shape).for_each(|entry| entry.geometry = rect(9, 9)),
+        "layout.set_shape_layer" => view.shapes.values_mut().filter(|entry| entry.id == shape).for_each(|entry| entry.layer = LayerId(2)),
+        "cell.place_array" => {
+            let id = InstanceId(new_id);
+            let placed = Instance { id, name: "a0".into(), master: leaf, transform: TURNED, array: Some(array(3, 2)), parameters: vec![] };
+            view.instances.insert(id, placed);
+        }
+        "cell.move_instance" => view.instances.values_mut().filter(|entry| entry.id == instance).for_each(|entry| entry.transform = TURNED),
+        "cell.remove_instance" => view.instances.retain(|&id, _| id != instance),
+        "port.create" => {
+            let id = PortId(new_id);
+            view.ports.insert(id, Port { id, name: "p1".into(), net, direction: PortDirection::Output });
+        }
+        "port.remove" => view.ports.retain(|&id, _| id != port),
+        other => return Err(Refusal::invalid("test", format!("no expected view for {other}"))),
+    }
+    Ok(view)
 }
 
 #[test]
@@ -81,6 +106,7 @@ fn each_edit_is_one_named_undoable_step_that_marks_its_cell_stale() -> Result<()
         assert_eq!(changes, preview.changes);
         assert_eq!((&changes.cells[..], &changes.views[..]), (&[design.top][..], &[design.view][..]), "{name}");
         assert_eq!(changes.revision, Revision(design.database.revision()?.0 + 1));
+        assert_eq!(database.view(design.view)?, &view_after(&design, name)?, "{name}");
         assert_ne!(content(&database), content(&design.database), "{name}");
         assert_eq!(Database::from_parts(database.to_parts())?, database, "{name}: the result can be loaded");
 
@@ -158,8 +184,10 @@ fn a_refused_edit_undoes_the_ones_before_it() -> Result<()> {
 
 #[test]
 fn a_transaction_that_changes_nothing_is_not_recorded_and_keeps_redo() -> Result<()> {
-    let design = design()?;
-    let Design { view, shapes: [shape, other], nets: [net, _], instance, .. } = design;
+    let mut design = design()?;
+    let Design { top, view, leaf, shapes: [shape, other], nets: [net, _], instance, .. } = design;
+    let leaf_view = design.database.find_view(leaf, ViewKind::Layout)?.ok_or_else(|| Refusal::invalid("test", "the leaf has no layout"))?;
+    let elsewhere = design.database.insert_shape(leaf_view, METAL1, rect(1, 1))?;
     let (mut history, mut database) = (History::new()?, design.database.clone());
     history.commit(&mut database, transaction(&design.database, "layer", vec![Command::SetShapeLayer { view, shape, layer: LayerId(2) }])?)?;
     history.undo(&mut database, Origin::Person)?;
@@ -169,6 +197,7 @@ fn a_transaction_that_changes_nothing_is_not_recorded_and_keeps_redo() -> Result
         Command::SetShapeLayer { view, shape, layer: METAL1 },
         Command::MoveInstance { view, instance, transform: Transform::default() },
         Command::AssignNet { view, shape, net: Some(net) },
+        Command::SetShapeLayer { view: leaf_view, shape: elsewhere, layer: METAL1 },
     ];
     let nothing = transaction(&database, "the same again", same.clone())?;
     let preview = history.preview(&database, &nothing)?;
@@ -180,11 +209,11 @@ fn a_transaction_that_changes_nothing_is_not_recorded_and_keeps_redo() -> Result
     assert_eq!(history.audit_log()?, audit);
     assert!(history.can_redo() && !history.can_undo());
 
-    // Next to a real change, only the real change counts.
+    // Next to a real change, only the real change counts: the leaf's results stay valid.
     let mixed = same.into_iter().chain([Command::SetShapeGeometry { view, shape: other, geometry: rect(3, 3) }]).collect();
     let changes = history.commit(&mut database, transaction(&before, "one real change", mixed)?)?;
     assert_eq!(changes.revision, Revision(before.revision()?.0 + 1));
-    assert_eq!(changes.views, [view]);
+    assert_eq!((&changes.cells[..], &changes.views[..]), (&[top][..], &[view][..]));
     assert!(history.can_undo() && !history.can_redo());
     Ok(())
 }

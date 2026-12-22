@@ -61,8 +61,8 @@ ids!(
 /// The current native schema version (DB-008).
 pub const SCHEMA_VERSION: u32 = 1;
 
-/// A committed revision. Every transaction makes a new one, and derived results name the revision
-/// they were made from (DB-010).
+/// A committed revision. Every transaction that changes the design makes a new one, and derived
+/// results name the revision they were made from (DB-010).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Revision(pub u64);

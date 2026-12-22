@@ -126,7 +126,9 @@ the command names it and changes nothing.
 
 These commands cover the cell's own shapes. Run them on the cells placed in it too: the shapes and
 positions of placed cells are not checked, and neither are labels. `off-grid` exits with 0 when no
-shape is off the grid, 2 when one is, and 1 when the check could not run. `--json` works for all three.
+shape is off the grid, 2 when one is, and 1 when the check could not run. A path whose outline is
+unsupported, for example one with round ends, can stop `off-grid` and a `snap` without `--shape`. The
+error names it, and the other shapes can still be snapped with `--shape`. `--json` works for all three.
 
 Undo lasts as long as an open session, so a finished CLI command can't be undone. Keep the project
 folder in Git to go back.

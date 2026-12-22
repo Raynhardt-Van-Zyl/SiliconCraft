@@ -832,6 +832,7 @@ fn snap_moves_the_shapes_that_off_grid_reports_and_saves_the_project() {
         "cell": "AMP",
         "grid_nm": 5,
         "snapped": [entry(0, "rect", json!([[0, 60], [50, 100]])), entry(2, "path", json!([[0, 0], [10, 50]]))],
+        "placed_instances": 1,
         "revision": revision + 2,
         "technology": technology,
     });
@@ -892,11 +893,20 @@ fn snap_moves_only_the_given_shapes_and_all_or_none_of_them() {
     assert_eq!(siliconcraft_storage::load(&project).unwrap().1, before);
     assert_eq!(fs::read(project.join("design.json")).unwrap(), design_files);
 
-    let text = on_cell(&sandbox, "snap", "AMP", &[&PDK[..], &["--shape", &id(3), "--shape", &id(0)]].concat());
+    let snap_two = || on_cell(&sandbox, "snap", "AMP", &[&PDK[..], &["--shape", &id(3), "--shape", &id(0)]].concat());
+    let not_covered = "Shapes inside the 1 placed instance(s) are not snapped".to_owned();
+    let text = snap_two();
     let lines: Vec<_> = stdout(&text).lines().skip(1).collect();
-    let expected =
-        [format!("  ID {}: layer 11, rect, (0, 60) to (50, 100) nm", id(0)), format!("  ID {}: layer 14, label, (5, -10) to (5, -10) nm", id(3))];
+    let expected = [
+        format!("  ID {}: layer 11, rect, (0, 60) to (50, 100) nm", id(0)),
+        format!("  ID {}: layer 14, label, (5, -10) to (5, -10) nm", id(3)),
+        not_covered.clone(),
+    ];
     assert_eq!(lines, expected);
+    let again = snap_two();
+    let lines: Vec<_> = stdout(&again).lines().collect();
+    assert!(lines[0].starts_with("Snapped 0 shape(s) in cell \"AMP\""), "{lines:?}");
+    assert_eq!(lines[1..], [not_covered], "a selected shape that was already on the grid is not listed");
     let remaining = on_cell(&sandbox, "off-grid", "AMP", &[&PDK[..], &["--json"]].concat());
     let remaining: Value = serde_json::from_slice(&remaining.stdout).unwrap();
     assert_eq!(remaining["off_grid"].as_array().unwrap().iter().map(|shape| shape["id"].as_u64().unwrap()).collect::<Vec<_>>(), [ids[1].0, ids[2].0]);
