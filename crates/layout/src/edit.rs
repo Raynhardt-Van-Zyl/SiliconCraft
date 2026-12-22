@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use siliconcraft_database::{Database, Geometry, ShapeId, ViewId};
-use siliconcraft_geometry::{AngleClass, Coord, Path, Point, Polygon, Rect, is_on_grid, snap_to_grid};
+use siliconcraft_geometry::{AngleClass, Coord, Path, PathEnd, Point, Polygon, Rect, is_on_grid, snap_to_grid};
 use siliconcraft_pdk::Technology;
 
 use crate::{AlignEdge, Refusal, Result, ShapeEdit, layout_view};
@@ -68,15 +68,19 @@ pub fn align(database: &Database, view: ViewId, shapes: &[ShapeId], edge: AlignE
 }
 
 /// Move every vertex to the nearest point of the manufacturing grid, with ties away from zero, as
-/// [`snap_to_grid`] does. Valid geometry already on the grid comes back unchanged.
+/// [`snap_to_grid`] does. Valid geometry already on the grid comes back unchanged. If any vertex of
+/// a polygon or path moves, consecutive vertices on the same grid point are merged, so details
+/// smaller than the grid can disappear.
 ///
 /// - A rectangle must keep a positive width and height.
 /// - A polygon must be simple before and after, and keep its winding. A Manhattan polygon stays
-///   Manhattan, and a 45-degree polygon may not become any-angle. If any vertex moves, repeated
-///   vertices are merged. The checks take quadratic time in the number of vertices.
+///   Manhattan, and a 45-degree polygon may not become any-angle. The checks take quadratic time in
+///   the number of vertices.
 /// - A path's centreline vertices move. Its width and end extensions never change, so the call is
 ///   refused if they leave an outline corner off the grid: the width has to be an even multiple of
-///   the grid. The snapped path also needs a supported outline ([`Path::to_polygon`]).
+///   the grid. The snapped path also needs a supported outline ([`Path::to_polygon`]). An end
+///   extension longer than half the width is refused if its leg changes direction, for example
+///   because the leg collapses: the extension would turn with it.
 /// - A label's anchor moves.
 pub fn snap(geometry: &Geometry, grid: Coord) -> Result<Geometry> {
     const WHAT: &str = "layout::snap";
@@ -91,8 +95,12 @@ pub fn snap(geometry: &Geometry, grid: Coord) -> Result<Geometry> {
         Geometry::Polygon(polygon) => Ok(Geometry::Polygon(snap_polygon(WHAT, polygon, grid)?)),
         Geometry::Path(path) => {
             let snapped = Path { points: snap_points(&path.points, grid)?, ..path.clone() };
-            if !path_on_grid(WHAT, &snapped, grid).map_err(|refusal| in_context(WHAT, "the snapped path".into(), refusal))? {
+            if !path_on_grid(&snapped, grid).map_err(|refusal| in_context(WHAT, "the snapped path".into(), refusal))? {
                 let reason = format!("width {} and {:?} ends leave the path's outline off the {grid} nm grid", path.width, path.end);
+                return Err(Refusal::unsupported(WHAT, reason));
+            }
+            if turns_an_extension(path, &snapped) {
+                let reason = format!("an end leg of the path changes direction on the {grid} nm grid and would turn its extension");
                 return Err(Refusal::unsupported(WHAT, reason));
             }
             Ok(Geometry::Path(snapped))
@@ -105,11 +113,12 @@ pub fn snap(geometry: &Geometry, grid: Coord) -> Result<Geometry> {
 /// order.
 ///
 /// A path is listed if a centreline vertex or an outline corner is off the grid, so its width and
-/// end extensions count. An odd width is always off the grid. Labels are never listed, because an
-/// anchor is not manufactured. Placed instances are not checked.
+/// end extensions count. An odd width is always off the grid, even where the wire touches itself.
+/// Labels are never listed, because an anchor is not manufactured. Placed instances are not checked.
 ///
-/// If the centreline is on the grid but the outline is unsupported ([`Path::to_polygon`]), the
-/// corners are unknown, so the whole call is refused and names the shape.
+/// If the centreline is on the grid but the outline is otherwise unsupported
+/// ([`Path::to_polygon`]), the corners are unknown, so the whole call is refused. The refusal names
+/// the shape, unless the outline leaves the coordinate range.
 pub fn off_grid(database: &Database, view: ViewId, technology: &Technology) -> Result<Vec<ShapeId>> {
     const WHAT: &str = "layout::off_grid";
     let layout = layout_view(database, view, WHAT)?;
@@ -122,7 +131,7 @@ pub fn off_grid(database: &Database, view: ViewId, technology: &Technology) -> R
         let on_grid = match &shape.geometry {
             Geometry::Rect(rect) => all_on_grid(&[rect.min, rect.max], grid)?,
             Geometry::Polygon(polygon) => all_on_grid(&polygon.points, grid)?,
-            Geometry::Path(path) => path_on_grid(WHAT, path, grid).map_err(|refusal| in_context(WHAT, format!("{:?}", shape.id), refusal))?,
+            Geometry::Path(path) => path_on_grid(path, grid).map_err(|refusal| in_context(WHAT, format!("{:?}", shape.id), refusal))?,
             Geometry::Label { .. } => true,
         };
         if !on_grid {
@@ -213,17 +222,31 @@ fn all_on_grid(points: &[Point], grid: Coord) -> Result<bool> {
     Ok(true)
 }
 
+/// Whether an end extension that reaches past the wire's half width would point another way.
+/// A shorter one stays within the square of the wire's width around the end point.
+fn turns_an_extension(before: &Path, after: &Path) -> bool {
+    let PathEnd::Extended { begin, end } = before.end else {
+        return false;
+    };
+    let drawn = |leg: &&[Point]| leg[0] != leg[1];
+    let heading = |leg: &[Point]| (leg[1].x.cmp(&leg[0].x), leg[1].y.cmp(&leg[0].y));
+    let first = |path: &Path| path.points.windows(2).find(drawn).map(heading);
+    let last = |path: &Path| path.points.windows(2).rfind(drawn).map(heading);
+    let reaches_out = |extension: Coord| extension > before.width / 2;
+    (reaches_out(begin) && first(before) != first(after)) || (reaches_out(end) && last(before) != last(after))
+}
+
 /// Whether a path's centreline vertices and outline corners are all on the grid.
-fn path_on_grid(what: &'static str, path: &Path, grid: Coord) -> Result<bool> {
+fn path_on_grid(path: &Path, grid: Coord) -> Result<bool> {
     if !all_on_grid(&path.points, grid)? {
         return Ok(false);
     }
-    // The sides of an odd-width wire run half a nanometre off every whole coordinate. The kernel
-    // has no outline for one, so the next even width shows whether the wire is otherwise supported.
-    let odd = path.width % 2;
-    let width = path.width.checked_add(odd).ok_or(Refusal::overflow(what))?;
-    let outline = Path { width, ..path.clone() }.to_polygon()?;
-    Ok(odd == 0 && all_on_grid(&outline.points, grid)?)
+    // The sides of an odd-width wire run half a nanometre off every whole coordinate, so corners are
+    // off the grid even if its legs overlap. The kernel has no outline for one. The narrowest wire it
+    // does outline shows whether the centreline and ends are supported.
+    let odd = path.width > 0 && path.width % 2 != 0;
+    let outline = Path { width: if odd { 2 } else { path.width }, ..path.clone() }.to_polygon()?;
+    Ok(!odd && all_on_grid(&outline.points, grid)?)
 }
 
 #[cfg(test)]

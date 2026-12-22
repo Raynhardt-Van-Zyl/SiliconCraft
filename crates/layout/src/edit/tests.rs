@@ -171,6 +171,7 @@ fn snap_merges_vertices_only_when_something_moves() -> Result<()> {
 fn snap_refuses_a_result_that_is_degenerate_or_changes_shape() {
     let cases = [
         (Geometry::Rect(rect(1, 0, 4, 50)), "no positive width"),
+        (Geometry::Rect(rect(0, 1, 50, 4)), "no positive width"),
         (Geometry::Rect(rect(0, 0, 0, 50)), "no positive width"),
         (Geometry::Rect(rect(50, 0, 0, 50)), "no positive width"),
         (polygon(&[]), "degenerate or self-intersecting"),
@@ -188,6 +189,7 @@ fn snap_refuses_a_result_that_is_degenerate_or_changes_shape() {
         (wire(&[(0, 0), (50, 50)], 20, PathEnd::Flush), "non-Manhattan"),
         (wire(&[(0, 0), (50, 0)], 20, PathEnd::Round), "round ends"),
         (wire(&[(0, 0), (50, 0)], 0, PathEnd::Flush), "zero-width"),
+        (wire(&[(0, 0), (50, 0)], -15, PathEnd::Flush), "cannot be negative"),
     ];
     for (geometry, expected) in cases {
         let refusal = snap(&geometry, 10).map_err(reason);
@@ -210,6 +212,28 @@ fn snap_refuses_a_path_whose_width_or_ends_keep_its_outline_off_the_grid() {
     }
     // The outline of this path starts on the grid. Its centreline does not, and cannot join it.
     assert!(snap(&wire(&[(0, 5), (50, 5)], 10, PathEnd::Flush), 10).is_err());
+}
+
+#[test]
+fn snap_refuses_to_turn_an_end_extension() -> Result<()> {
+    // The 4 nm end leg collapses, so a 40 nm extension along it would swing round to the next leg.
+    let (begin_leg, end_leg) = ([(0, 0), (4, 0), (4, 50)], [(4, 50), (4, 0), (0, 0)]);
+    let cap = |begin, end| PathEnd::Extended { begin, end };
+    for path in [wire(&begin_leg, 20, cap(40, 0)), wire(&end_leg, 20, cap(0, 40))] {
+        assert_eq!(path.bounding_box()?, rect(-40, -10, 14, 50));
+        let refusal = snap(&path, 10).map_err(reason);
+        assert!(refusal.as_ref().is_err_and(|reason| reason.contains("changes direction")), "{path:?}: {refusal:?}");
+    }
+    // The extension at the other end keeps its leg, and a square cap is the same either way.
+    for end in [cap(0, 40), cap(10, 40), PathEnd::HalfWidth] {
+        assert_eq!(snap(&wire(&begin_leg, 20, end), 10)?, wire(&[(0, 0), (0, 50)], 20, end));
+    }
+    // A leg that collapses into one running the same way leaves the extension where it was.
+    let jogged = wire(&[(0, 0), (4, 0), (4, 3), (90, 3)], 2, cap(40, 40));
+    assert_eq!(snap(&jogged, 1)?, jogged);
+    let jogged = wire(&[(0, 0), (4, 0), (4, 3), (90, 3)], 20, cap(40, 40));
+    assert_eq!(snap(&jogged, 10)?, wire(&[(0, 0), (90, 0)], 20, cap(40, 40)));
+    Ok(())
 }
 
 #[test]
@@ -249,6 +273,7 @@ fn off_grid_lists_shapes_with_a_vertex_or_outline_corner_off_the_grid() -> Resul
         wire(&[(0, 1), (50, 1)], 10, PathEnd::Flush),
         wire(&line, 6, PathEnd::Flush),
         wire(&line, 5, PathEnd::Flush),
+        wire(&line, Coord::MAX, PathEnd::Flush),
         wire(&line, 10, PathEnd::Extended { begin: 5, end: 7 }),
         // A straight subdivision is a stored vertex too.
         wire(&[(0, 0), (7, 0), (50, 0)], 10, PathEnd::Flush),
@@ -257,12 +282,24 @@ fn off_grid_lists_shapes_with_a_vertex_or_outline_corner_off_the_grid() -> Resul
     ];
     let shapes: Vec<_> = on.iter().chain(&off).cloned().collect();
     assert_eq!(off_grid_of(&shapes, 5)?, (on.len()..shapes.len()).collect::<Vec<_>>());
-    // Every whole coordinate is on a 1 nm grid, so only the odd width is left.
-    assert_eq!(off_grid_of(&shapes[..shapes.len() - 1], 1)?, [on.len() + 5]);
+    // Every whole coordinate is on a 1 nm grid, so only the odd widths are left.
+    assert_eq!(off_grid_of(&shapes[..shapes.len() - 1], 1)?, [on.len() + 5, on.len() + 6]);
 
     let (database, view, _) = layout_of(shapes)?;
     let found = off_grid(&database, view, &technology(5))?;
     assert!(found.is_sorted());
+    Ok(())
+}
+
+#[test]
+fn off_grid_lists_an_odd_width_wire_whose_legs_nearly_meet() -> Result<()> {
+    // Legs 10 nm apart leave a 1 nm gap at width 9 and would touch at width 10. At any odd width
+    // the sides are off the grid, whether or not the legs overlap.
+    let hairpin = |width| wire(&[(0, 0), (50, 0), (50, 10), (0, 10)], width, PathEnd::Flush);
+    for width in [9, 11, 21] {
+        assert_eq!(off_grid_of(&[hairpin(width)], 5)?, [0], "{width}");
+    }
+    assert!(matches!(off_grid_of(&[hairpin(10)], 5), Err(Refusal::Unsupported { .. })));
     Ok(())
 }
 
@@ -280,8 +317,9 @@ fn off_grid_refuses_what_it_cannot_check() -> Result<()> {
         let refusal = off_grid(&database, view, &technology(5)).map_err(reason);
         assert!(refusal.is_err_and(|reason| reason.contains(expected) && reason.contains(&format!("{:?}", ids[1]))), "{expected}");
     }
-    let widest = wire(&[(0, 0), (50, 0)], Coord::MAX, PathEnd::Flush);
-    assert!(matches!(off_grid_of(&[widest], 5), Err(Refusal::Overflow { .. })));
+    // MAX - 2 is a multiple of 5, but the side of the wire lies beyond the range.
+    let edge = wire(&[(0, Coord::MAX - 2), (50, Coord::MAX - 2)], 10, PathEnd::Flush);
+    assert!(matches!(off_grid_of(&[edge], 5), Err(Refusal::Overflow { .. })));
 
     let (mut database, view, _) = layout_of([])?;
     for grid in [0, -5] {
@@ -486,6 +524,29 @@ proptest! {
             prop_assert!(off_grid_of(&[expected], grid)?.is_empty());
         } else {
             prop_assert!(result.is_err(), "{:?}", result);
+        }
+    }
+
+    #[test]
+    fn snapping_a_wire_moves_its_bounds_by_at_most_one_grid_step(
+        grid in 2i64..=8,
+        steps in prop::collection::vec((any::<bool>(), -8i64..30), 1..6),
+        half_width in 1i64..=3,
+        ends in (0i64..6, 0i64..6),
+    ) {
+        // Short legs, so that some of them collapse.
+        let mut points = vec![(1, 1)];
+        for (index, &(horizontal, step)) in steps.iter().enumerate() {
+            let (x, y) = points[index];
+            points.push(if horizontal { (x + step, y) } else { (x, y + step) });
+        }
+        let end = PathEnd::Extended { begin: grid * ends.0, end: grid * ends.1 };
+        let path = wire(&points, 2 * grid * half_width, end);
+        if let (Ok(before), Ok(after)) = (path.bounding_box(), snap(&path, grid)) {
+            let after = after.bounding_box()?;
+            for (from, to) in [(before.min, after.min), (before.max, after.max)] {
+                prop_assert!((to.x - from.x).abs() <= grid && (to.y - from.y).abs() <= grid, "{path:?}: {before:?} to {after:?}");
+            }
         }
     }
 
