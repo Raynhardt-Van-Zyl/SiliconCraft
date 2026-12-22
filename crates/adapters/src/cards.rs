@@ -2,7 +2,8 @@
 //!
 //! ngspice does more with a circuit file than simulate it. `.control` blocks and `*#` lines hold
 //! commands of its control language, which has `shell` and `write`. `.include` reads any file.
-//! Code models (`A` devices) can start a program, load a library and read files. A circuit from
+//! Code models (`A` devices) can start a program, load a library and read files. Numerical models
+//! (`numd`, `nbjt` and `numos`) write files wherever their `output` statement says. A circuit from
 //! somebody else may not do any of that on this computer.
 //!
 //! The check is a list of what may stand in the text, not of what may not: a card that this file
@@ -27,8 +28,8 @@ const ELEMENTS: &[u8] = b"bcdefghijklmoqrstvwxz";
 /// Cards that need no check of their own.
 const CARDS: [&str; 12] = [".else", ".elseif", ".endif", ".ends", ".func", ".global", ".ic", ".if", ".nodeset", ".param", ".subckt", ".temp"];
 
-/// The model types of the elements above that are built into ngspice. Code models have types of
-/// their own, such as `d_process`.
+/// The model types of the elements above that are built into ngspice and only calculate. Code models
+/// have types of their own, such as `d_process`, and so have numerical models.
 const MODEL_TYPES: [&str; 17] = ["c", "csw", "d", "l", "ltra", "njf", "nmf", "nmos", "npn", "pjf", "pmf", "pmos", "pnp", "r", "res", "sw", "vdmos"];
 
 /// Simulator options that set a tolerance, a limit, a method or a default. Not here: options that
@@ -81,13 +82,21 @@ const OPTIONS: [&str; 45] = [
     "xmu",
 ];
 
-/// Check every card of `text` and return the names of its `.lib` sections, in lower case. `place`
+/// The words that an option may have for its value: methods of integration, and a random seed.
+const OPTION_VALUES: [&str; 4] = ["gear", "random", "trap", "trapezoidal"];
+
+/// What ends a field of a card besides a blank, by the manual of ngspice.
+const SEPARATORS: [char; 4] = [',', '=', '(', ')'];
+
+/// Check every card of `text` and return the names in it, in lower case: those of the `.lib` sections
+/// in a file of models, and those of the signals that the `.save` cards of a circuit ask for. `place`
 /// names the text in refusals.
 pub(crate) fn check(text: &[u8], role: Role, place: &str) -> Result<Vec<String>> {
-    let mut sections = Vec::new();
+    let mut names = Vec::new();
     // The card being read and the line it starts on.
     let mut card: Option<(usize, String)> = None;
-    let mut after_blank = false;
+    // Whether a line that starts with + could belong to a blank line or a *# line before it.
+    let mut loose = false;
     let locate = |line: usize, reason: String| Refusal::unsupported(WHAT, format!("line {line} of {place}: {reason}"));
     for (number, line) in (1..).zip(text.split(|&byte| byte == b'\n')) {
         let refuse = |reason: &str| Err(locate(number, reason.to_owned()));
@@ -104,6 +113,7 @@ pub(crate) fn check(text: &[u8], role: Role, place: &str) -> Result<Vec<String>>
             if comment.to_ascii_lowercase().starts_with(b"ng_script") {
                 return refuse("*ng_script turns the file into commands, which could run any program");
             }
+            loose |= comment.starts_with(b"#");
             continue;
         }
         if !line.is_ascii() {
@@ -116,13 +126,13 @@ pub(crate) fn check(text: &[u8], role: Role, place: &str) -> Result<Vec<String>>
         if line.ends_with('\\') {
             return refuse("it ends with a backslash, which not every simulator reads as a continued line; start the next line with +");
         }
-        let after_blank = std::mem::replace(&mut after_blank, line.is_empty());
+        let loose = std::mem::replace(&mut loose, line.is_empty());
         if line.is_empty() {
             continue;
         }
         if let Some(rest) = line.strip_prefix('+') {
             // A reader that joins it to the line above would see a card or a command of its own.
-            if after_blank || rest.trim_start().starts_with('#') {
+            if loose || rest.trim_start().starts_with('#') {
                 return refuse("it continues a blank line or a comment");
             }
             let Some((_, card)) = &mut card else {
@@ -133,31 +143,34 @@ pub(crate) fn check(text: &[u8], role: Role, place: &str) -> Result<Vec<String>>
             continue;
         }
         if let Some((start, card)) = card.replace((number, line.into_owned())) {
-            sections.extend(check_card(&card, role).map_err(|reason| locate(start, reason))?);
+            names.extend(check_card(&card, role).map_err(|reason| locate(start, reason))?);
         }
     }
     if let Some((start, card)) = card {
-        sections.extend(check_card(&card, role).map_err(|reason| locate(start, reason))?);
+        names.extend(check_card(&card, role).map_err(|reason| locate(start, reason))?);
     }
-    Ok(sections)
+    Ok(names)
 }
 
-/// Check one card with its continuation lines joined. Returns the section it starts, if any.
-fn check_card(card: &str, role: Role) -> std::result::Result<Option<String>, String> {
+/// Check one card with its continuation lines joined. Returns its names, as [`check`] does.
+fn check_card(card: &str, role: Role) -> std::result::Result<Vec<String>, String> {
     let card = card.to_ascii_lowercase();
     let mut words = card.split_ascii_whitespace();
     let head = words.next().unwrap_or_default();
     if !head.starts_with('.') {
         return match head.bytes().next() {
-            Some(element) if ELEMENTS.contains(&element) => Ok(None),
+            Some(element) if ELEMENTS.contains(&element) => Ok(Vec::new()),
             Some(b'a') => Err(format!("{head:?} is a code model, which can run programs and read files")),
             _ => Err(format!("{head:?} is not an element that this adapter passes on")),
         };
     }
     match (head, role) {
         (".model", _) => {
-            let kind = words.nth(1).unwrap_or_default();
-            let kind = kind.split('(').next().unwrap_or_default();
+            let name = words.next().unwrap_or_default();
+            if !is_plain(name) {
+                return Err(format!("the model name {name:?} has characters that could hide the type of the model"));
+            }
+            let kind = words.flat_map(|word| word.split(SEPARATORS)).find(|field| !field.is_empty()).unwrap_or_default();
             if !MODEL_TYPES.contains(&kind) {
                 return Err(format!("the model type {kind:?} is not one that this adapter passes on"));
             }
@@ -167,10 +180,11 @@ fn check_card(card: &str, role: Role) -> std::result::Result<Option<String>, Str
             if card.contains(['<', '>', '|', '&', ';', '$']) {
                 return Err("a .save card takes only names of signals".to_owned());
             }
+            return Ok(saved(&card[head.len()..]));
         }
         (".lib", Role::Models) => {
             return match (words.next(), words.next()) {
-                (Some(section), None) => Ok(Some(section.to_owned())),
+                (Some(section), None) if is_plain(section) => Ok(vec![section.to_owned()]),
                 _ => Err("it reads another file; pass every file of models by itself".to_owned()),
             };
         }
@@ -186,19 +200,54 @@ fn check_card(card: &str, role: Role) -> std::result::Result<Option<String>, Str
         (card, _) if CARDS.contains(&card) => {}
         _ => return Err(format!("{head} is not a card that this adapter passes on")),
     }
-    Ok(None)
+    Ok(Vec::new())
+}
+
+/// The signals that a `.save` card asks for, as ngspice names them in a raw file: `v(node)`,
+/// `i(source)`, or the word as it stands. The current of a source can also be written `source#branch`.
+fn saved(text: &str) -> Vec<String> {
+    let text = text.replace(['"', ','], " ").replace('(', " ( ").replace(')', " ) ");
+    let mut names: Vec<String> = Vec::new();
+    let mut function = None;
+    for word in text.split_ascii_whitespace() {
+        match (word, &function, word.strip_suffix("#branch")) {
+            ("(", _, _) => function = names.pop(),
+            (")", _, _) => function = None,
+            (_, _, Some(source)) => names.push(format!("i({source})")),
+            (_, Some(function), None) => names.push(format!("{function}({word})")),
+            (_, None, None) => names.push(word.to_owned()),
+        }
+    }
+    names
+}
+
+/// Whether a word is a name that every reader takes for one field. Quotes, braces, separators and the
+/// characters that start a comment at the end of a line would let another reader see less of the word,
+/// or more than one field.
+fn is_plain(word: &str) -> bool {
+    !word.is_empty() && word.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_.-+:#".contains(&byte))
 }
 
 /// Check the names in an `.options` card: words, or `name=value`.
 fn check_options(text: &str) -> std::result::Result<(), String> {
-    let text = text.replace('=', " = ");
+    // The equal sign stays, as a field of its own.
+    let text = text.replace([',', '(', ')'], " ").replace('=', " = ");
     let mut words = text.split_ascii_whitespace().peekable();
     while let Some(name) = words.next() {
         if !OPTIONS.contains(&name) {
             return Err(format!("the option {name:?} is not one that this adapter passes on"));
         }
         if words.next_if_eq(&"=").is_some() {
-            words.next();
+            let value = words.next().unwrap_or_default();
+            let number = value.starts_with(|c: char| c.is_ascii_digit() || "+-.".contains(c))
+                && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"+-.".contains(&byte));
+            let expression = [('{', '}'), ('\'', '\'')].iter().any(|&(open, close)| {
+                value.strip_prefix(open).and_then(|rest| rest.strip_suffix(close)).is_some_and(|inside| !inside.contains([open, close]))
+            });
+            // ngspice reads the word after an option without a value as another option.
+            if !number && !expression && !OPTION_VALUES.contains(&value) {
+                return Err(format!("the value {value:?} of the option {name:?} is neither a number nor an expression that this adapter passes on"));
+            }
         }
     }
     Ok(())

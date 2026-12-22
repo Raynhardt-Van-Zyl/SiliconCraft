@@ -10,11 +10,11 @@ fn refusal(text: impl AsRef<[u8]>, role: Role) -> String {
 #[test]
 fn accepts_a_testbench() -> Result<()> {
     let testbench = "* sources\nVdd vdd 0 1.8\nVin in 0 PULSE(0 1.8 0 10p\n+ 10p 1n 2n)\r\n\n  Cload out 0 {cl} ; the load\nB1 x 0 V=v(out)*2\n\
-        E1 y 0 out 0 2\n.param cl=1f vt='26m*2'\n.options reltol=1e-4 METHOD = gear savecurrents\n.option temp=27\n.ic v(out)=0\n\
+        E1 y 0 out 0 2\n.param cl=1f vt='26m*2'\n.options reltol=1e-4 METHOD = gear savecurrents\n.option temp=27 scale=1.0u, gmin=1e-20 reltol='1m*2' vntol={vt}\n.ic v(out)=0\n\
         .save v(out) i(Vdd) @m1[id]\n.temp 27\n.global vdd\n.func f(x) {x*2}\n*#### banner ####\n* note";
     // The banner has no letters after its *#.
     assert!(refusal(testbench, Role::Circuit).contains("line 17"), "a word after *# makes a command");
-    assert_eq!(check(testbench.replace(" banner ", "").as_bytes(), Role::Circuit, "the testbench")?, [] as [&str; 0]);
+    assert_eq!(check(testbench.replace(" banner ", "").as_bytes(), Role::Circuit, "the testbench")?, ["v(out)", "i(vdd)", "@m1[id]"]);
     Ok(())
 }
 
@@ -34,7 +34,7 @@ fn accepts_models_with_sections_and_foreign_comments() -> Result<()> {
 /// Every way we know to make ngspice start a program or touch a file.
 #[test]
 fn refuses_whatever_could_run_or_read_something() {
-    let cases: [(&str, &str); 27] = [
+    let cases: [(&str, &str); 38] = [
         (".control\nshell calc\n.endc", "line 1 of the text: a control block"),
         ("r1 1 0 1k\n  .CONTROL", "line 2 of the text: a control block"),
         (".endc", "control block"),
@@ -53,6 +53,17 @@ fn refuses_whatever_could_run_or_read_something() {
         (".model prog\n+ D_COSIM (simulation=\"x.so\")", "model type \"d_cosim\""),
         (".model src filesource(file=\"x\")", "model type \"filesource\""),
         (".model m", "model type \"\""),
+        // Fields also end at a comma, an equal sign or a parenthesis. `numd` models can write files.
+        (".model m,numd d(level=1)", "model name \"m,numd\""),
+        (".model m=filesource nmos", "model name"),
+        (".model m(d_process nmos", "model name"),
+        (".model \"m\"numd nmos", "model name"),
+        (".model m numd,d", "model type \"numd\""),
+        // Without the comments the type is on the second line.
+        (".model m; nmos\n+ numd", "model name"),
+        (".model m// nmos\n+ numd", "model name"),
+        (".model m$ nmos\n+ numd", "model name"),
+        (".model {m} nmos", "model name"),
         (".param x=`calc`", "backquote"),
         (".csparam x=1", "not a card"),
         (".hdl x.va", "not a card"),
@@ -60,6 +71,8 @@ fn refuses_whatever_could_run_or_read_something() {
         ("+ .control", "none before it"),
         ("r1 1 0 1k\n\n+a1 1 2 m", "continues a blank line"),
         ("r1 1 0 1k\n*\n+#shell calc", "continues a blank line or a comment"),
+        ("r1 1 0 1k\n*#\n+shell calc", "continues a blank line or a comment"),
+        ("r1 1 0 1k\n*##\n*\n+shell calc", "continues a blank line or a comment"),
         ("\"r1\" 1 0 1k", "not an element"),
         (".", "not a card"),
     ];
@@ -69,7 +82,7 @@ fn refuses_whatever_could_run_or_read_something() {
             assert!(refusal.contains(expected), "{text:?}: {refusal}");
         }
     }
-    for file in [".lib models.lib tt", ".lib \"a b\" tt"] {
+    for file in [".lib models.lib tt", ".lib \"a b\" tt", ".lib \"/etc/passwd\"tt", ".lib 'x'tt", ".lib x,tt", ".lib x=tt", ".lib {x}", ".lib"] {
         assert!(refusal(file, Role::Models).contains("reads another file"), "{file:?}");
     }
     assert!(refusal(".lib tt", Role::Circuit).contains("reads another file"));
@@ -99,6 +112,21 @@ fn refuses_what_would_change_which_result_comes_back() {
     for (card, option) in [(".options reltol=1e-3 autostop", "autostop"), (".option keepopinfo", "keepopinfo"), (".options method = gear x=1", "x")] {
         assert!(refusal(card, Role::Circuit).contains(&format!("the option {option:?}")), "{card:?}");
     }
+    for card in [".options reltol=1e-3,autostop", ".options reltol=(1) (autostop)", ".options savecurrents,keepopinfo"] {
+        assert!(refusal(card, Role::Circuit).contains("is not one that this adapter passes on"), "{card:?}");
+    }
+    // An option that takes no value leaves the next word to be an option of its own.
+    for card in [".options klu=autostop", ".options reltol=", ".options reltol==1", ".options reltol=1;autostop", ".options temp='1'autostop"] {
+        assert!(refusal(card, Role::Circuit).contains("is neither a number"), "{card:?}");
+    }
+}
+
+#[test]
+fn lists_the_signals_that_a_circuit_saves() -> Result<()> {
+    let circuit = "r1 1 0 1k\n.save V(Out) i( V1 ),x1.n2\n+ v(a[3], b) @m1[gm]\n.param x=1\n.SAVE \"v(c)\" V1#branch v(v2#branch) all";
+    let expected = ["v(out)", "i(v1)", "x1.n2", "v(a[3])", "v(b)", "@m1[gm]", "v(c)", "i(v1)", "i(v2)", "all"];
+    assert_eq!(check(circuit.as_bytes(), Role::Circuit, "the text")?, expected);
+    Ok(())
 }
 
 /// Whether a line would do more than describe a circuit. This is written without the code under
@@ -129,6 +157,64 @@ proptest! {
             for joint in ["", " "] {
                 for line in text.replace("\r\n", "\n").replace("\n+", joint).split('\n') {
                     prop_assert!(!dangerous(line), "{text:?} joins to {line:?}");
+                }
+            }
+        }
+    }
+}
+
+/// The fields of a line for a reader that knows some of the ways to write them. Text in quotes is
+/// one field, and is marked.
+fn fields(line: &str, separators: &[char], quotes: bool) -> Vec<(bool, String)> {
+    let mut fields = Vec::new();
+    let mut rest = line;
+    while let Some(first) = rest.chars().next() {
+        if separators.contains(&first) {
+            rest = &rest[1..];
+        } else if quotes && matches!(first, '"' | '\'') {
+            let (field, tail) = rest[1..].split_once(first).unwrap_or((&rest[1..], ""));
+            fields.push((true, field.to_ascii_lowercase()));
+            rest = tail;
+        } else {
+            let end = rest.find(|c: char| separators.contains(&c) || quotes && matches!(c, '"' | '\'')).unwrap_or(rest.len());
+            fields.push((false, rest[..end].to_ascii_lowercase()));
+            rest = &rest[end..];
+        }
+    }
+    fields
+}
+
+/// A line without the comment at its end.
+fn uncommented(line: &str) -> &str {
+    let ends = [line.find(';'), line.find("//"), line.find("$ "), line.ends_with('$').then(|| line.len() - 1)];
+    &line[..ends.into_iter().flatten().min().unwrap_or(line.len())]
+}
+
+proptest! {
+    /// Readers differ in what ends a field, in quotes and in comments at the end of a line. None of
+    /// them finds a type of model, an option or a file in an accepted card that is not allowed.
+    #[test]
+    fn accepted_cards_mean_the_same_to_every_reader(
+        head in prop::sample::select(vec![".model ", ".model ", ".options ", ".lib "]),
+        pieces in prop::collection::vec(prop::sample::select(vec![
+            "m", "tt", "nmos", "numd", "reltol", "klu", "autostop", "gear", "1", " ", " ", " ", ",", "=", "(", ")", "\"", "'", ";", "//", "$", "{", "}", "\n+",
+        ]), 0..8),
+    ) {
+        let text = [head, &pieces.concat()].concat();
+        if check(text.as_bytes(), Role::Models, "the text").is_ok() {
+            let joined = text.replace("\n+", " ");
+            let stripped = text.split("\n+").map(uncommented).collect::<Vec<_>>().join(" ");
+            for card in [joined, stripped] {
+                for separators in [&[' '][..], &[' ', '='], &[' ', ',', '=', '(', ')']] {
+                    for quotes in [false, true] {
+                        let fields = fields(&card, separators, quotes);
+                        let harmful = match head {
+                            ".model " => fields.get(2).is_some_and(|(_, kind)| kind.starts_with("numd")),
+                            ".lib " => fields.len() > 2,
+                            _ => fields.contains(&(false, "autostop".to_owned())),
+                        };
+                        prop_assert!(!harmful, "{text:?} reads as {fields:?}");
+                    }
                 }
             }
         }

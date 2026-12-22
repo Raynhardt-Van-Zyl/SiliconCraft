@@ -161,7 +161,14 @@ pub(crate) fn run(program: &Program, options: &RunOptions) -> Result<(End, Log)>
         pause = (pause * 2).min(LONGEST_PAUSE);
     };
     let end = match ended {
-        Ok(status) if reader.wait(GRACE) => End::Exited(status.into()),
+        // It may have ended by itself just when it was cancelled.
+        Ok(status) if reader.wait(GRACE) => {
+            if options.cancel.is_cancelled() {
+                End::Stopped("was cancelled".to_owned())
+            } else {
+                End::Exited(status.into())
+            }
+        }
         ended => {
             let mut reason = ended.err().unwrap_or_else(|| "exited, but left a process running that still had its output open".to_owned());
             let dead = kill_tree(&mut child);

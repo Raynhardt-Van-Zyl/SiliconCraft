@@ -319,6 +319,22 @@ fn a_run_that_went_wrong_is_never_a_result() {
     }
 }
 
+#[test]
+fn a_saved_signal_that_ngspice_leaves_out_is_missed() -> Result<()> {
+    let bench = Bench::ngspice("copy result.raw");
+    let (tool, netlist) = (bench.detect(Tool::Ngspice)?, divider());
+    let simulate = |testbench: &str| {
+        let job = NgspiceJob { netlist: &netlist, testbench, models: &[], analysis: &transient() };
+        let result = run_ngspice(&tool, &job, &bench.workdir(), &seconds(60));
+        fs::remove_dir_all(bench.workdir()).expect("the run's folder");
+        result
+    };
+    simulate("V1 in 0 1\n.save v(OUT)")?;
+    let refused = simulate("V1 in 0 1\n.save v(out) v(ouT2)");
+    assert!(matches!(&refused, Err(Refusal::Tool { reason, .. }) if reason.contains("lacks \"v(out2)\"")), "{refused:?}");
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn a_crash_names_its_signal() {
@@ -361,6 +377,24 @@ fn a_cancelled_run_stops_soon_and_says_so() {
     let job = NgspiceJob { netlist: &netlist, testbench: "", models: &[], analysis: &transient() };
     let refused = run_ngspice(&tool, &job, &again.workdir(), &options);
     assert!(matches!(refused, Err(Refusal::Tool { reason, .. }) if reason.contains("cancelled before it started")));
+}
+
+#[test]
+fn a_run_cancelled_while_its_last_output_arrives_is_no_result() {
+    // The tool is done, but the process it started still has its output open.
+    let bench = Bench::ngspice("copy result.raw\nspawn child.txt");
+    let options = seconds(60);
+    let child = bench.workdir().join("child.txt");
+    let result = thread::scope(|scope| {
+        scope.spawn(|| {
+            grows(&child, SOON);
+            thread::sleep(Duration::from_millis(500));
+            options.cancel.cancel();
+            fs::write(bench.workdir().join("stop"), "").expect("the sign to stop");
+        });
+        bench.simulate(&options)
+    });
+    assert!(matches!(&result, Err(Refusal::Tool { reason, .. }) if reason.contains("ngspice was cancelled")), "{result:?}");
 }
 
 #[test]

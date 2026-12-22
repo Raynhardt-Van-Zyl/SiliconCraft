@@ -8,10 +8,11 @@
 //! [`run_ngspice`] and [`run_klayout_drc`]. The other functions return [`Refusal::NotImplemented`]:
 //! send a PR with tests (CONTRIBUTING.md, "Finding work").
 //!
-//! **Not yet tried with the real programs.** The command lines, version texts and log messages are
-//! those that ngspice and KLayout publish for their users. No installed program has confirmed them:
-//! the tests use a stand-in. A program that prints its version in another form is refused by
-//! [`detect`](fn@detect).
+//! **Tried with one real program: ngspice 42 on Linux** (`tests/installed_ngspice.rs`, which runs only
+//! on request). Other versions of ngspice, ngspice on Windows and macOS, and every version of KLayout
+//! have not been tried. Their command lines, version texts and log messages are those published for
+//! their users, and the tests use a stand-in. A program that prints its version in another form is
+//! refused by [`detect`](fn@detect).
 //!
 //! # How a tool is run
 //!

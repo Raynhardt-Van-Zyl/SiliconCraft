@@ -1,5 +1,6 @@
 //! Simulation with ngspice in batch mode.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use siliconcraft_netlist::{Dialect, Netlist, parse_spice_number, write};
@@ -23,14 +24,15 @@ const MODELS_LIMIT: u64 = 256 << 20;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Analysis {
     OperatingPoint,
-    /// Step a voltage or current source of the circuit from `start` up to `stop`.
+    /// Step a voltage or current source of the circuit from `start` up to `stop`. The last point is
+    /// the last whole step that is not above `stop`.
     DcSweep {
         source: String,
         start: String,
         stop: String,
         step: String,
     },
-    /// Small-signal analysis over logarithmically spaced frequencies.
+    /// Small-signal analysis over logarithmically spaced frequencies, at least one step apart.
     Ac {
         points_per_decade: u32,
         start_hz: String,
@@ -59,7 +61,8 @@ pub struct NgspiceJob<'a> {
     /// The circuit. It may not have includes. Decide which of those files the design may read, and
     /// pass them as `models`.
     pub netlist: &'a Netlist,
-    /// Cards that a [`Netlist`] has no place for: sources, `.ic`, `.options`, `.save` and so on.
+    /// Cards that a [`Netlist`] has no place for: sources, `.ic`, `.options`, `.save` and so on. An AC
+    /// analysis has no currents for `savecurrents`, so it is refused with that option.
     pub testbench: &'a str,
     pub models: &'a [ModelFile],
     pub analysis: &'a Analysis,
@@ -79,8 +82,8 @@ pub struct NgspiceJob<'a> {
 /// them can make ngspice start a program, write outside `workdir` or read a file that is not in
 /// `models`. Every line is checked against a list of the cards that may stand there, and ngspice
 /// gets a copy of exactly the bytes that were checked. Control blocks, `*#` commands, `.include`,
-/// code models, compiled Verilog-A and any card not on the list are refused with their line number.
-/// So are files of models that name further files.
+/// code models, numerical models, compiled Verilog-A and any card not on the list are refused with
+/// their line number. So are files of models that name further files.
 ///
 /// This is not a sandbox. ngspice itself, the start-up file of its installation, `tool` and
 /// [`RunOptions::environment`] are trusted, and so is the caller's choice of `models`.
@@ -94,7 +97,9 @@ pub struct NgspiceJob<'a> {
 ///   tries the next. Warnings are in [`ToolRun::warnings`];
 /// - writes no raw file, or one that is cut off or has more than one plot;
 /// - writes a plot of another kind than the analysis asked for, one that does not cover the sweep
-///   from start to stop, or one with a value that is not a finite number.
+///   from its first to its last point, or one with a value that is not a finite number;
+/// - has no value for a signal that a `.save` card names. ngspice leaves it out without a word, or
+///   writes zeros for a device that does not exist.
 pub fn run_ngspice(tool: &ToolVersion, job: &NgspiceJob, workdir: &Path, options: &RunOptions) -> Result<(WaveformSet, ToolRun)> {
     tool.check(WHAT, Tool::Ngspice)?;
     record::check_options(WHAT, options)?;
@@ -109,7 +114,7 @@ pub fn run_ngspice(tool: &ToolVersion, job: &NgspiceJob, workdir: &Path, options
         lines.push_str(&include(model, &bytes, &name)?);
         models.push((name, FileRecord { path: files::absolute(WHAT, &model.path)?.0, sha256: files::sha256(&bytes) }, bytes));
     }
-    let circuit = circuit(job, &lines, &plan.card)?;
+    let (circuit, saved) = circuit(job, &lines, &plan.card)?;
     let title = &job.netlist.title;
 
     let workdir = Workdir::claim(WHAT, workdir)?;
@@ -132,6 +137,9 @@ pub fn run_ngspice(tool: &ToolVersion, job: &NgspiceJob, workdir: &Path, options
         return Err(refuse(format!("has {count} plots instead of one")));
     };
     plan.check(&waveforms).map_err(refuse)?;
+    if let Some(name) = missing_signal(&saved, &waveforms) {
+        return Err(refuse(format!("lacks {name:?}, which a .save card asks for")));
+    }
     waveforms.title.clone_from(title);
     run.outputs.push(FileRecord { path: raw, sha256: files::sha256(&bytes) });
     Ok((waveforms, run))
@@ -149,8 +157,8 @@ fn include(model: &ModelFile, bytes: &[u8], name: &str) -> Result<String> {
     }
 }
 
-/// The text of the circuit file.
-fn circuit(job: &NgspiceJob, models: &str, analysis: &str) -> Result<String> {
+/// The text of the circuit file, and the signals that it asks for by name.
+fn circuit(job: &NgspiceJob, models: &str, analysis: &str) -> Result<(String, Vec<String>)> {
     if let Some(path) = job.netlist.includes.first() {
         let reason = format!("the netlist includes {path:?}; pass the file in `models` instead, once you know that the design may read it");
         return Err(Refusal::unsupported(WHAT, reason));
@@ -160,8 +168,24 @@ fn circuit(job: &NgspiceJob, models: &str, analysis: &str) -> Result<String> {
     let netlist = netlist.split_once('\n').map_or("", |(_, cards)| cards);
     let netlist = netlist.strip_suffix(".end\n").unwrap_or(netlist);
     cards::check(netlist.as_bytes(), Role::Circuit, "the netlist")?;
-    cards::check(job.testbench.as_bytes(), Role::Circuit, "the testbench")?;
-    Ok(format!("{TITLE}\n{models}{netlist}{}\n{analysis}\n.end\n", job.testbench))
+    let saved = cards::check(job.testbench.as_bytes(), Role::Circuit, "the testbench")?;
+    Ok((format!("{TITLE}\n{models}{netlist}{}\n{analysis}\n.end\n", job.testbench), saved))
+}
+
+/// The first of the saved signals that a plot does not have. A name without a function, such as
+/// `out`, is found as `v(out)`.
+fn missing_signal<'a>(saved: &'a [String], plot: &WaveformSet) -> Option<&'a str> {
+    // Ground has no signal, since it is 0 V. The others stand for more than one signal, or the sweep.
+    const NOT_SIGNALS: [&str; 8] = ["0", "gnd", "v(0)", "v(gnd)", "all", "allv", "time", "frequency"];
+    let mut names = HashSet::new();
+    for signal in &plot.signals {
+        let name = signal.name.to_ascii_lowercase();
+        // The current of a source is not found by the name of the source: that may be a node as well.
+        let inner = name.strip_prefix("v(").or_else(|| name.strip_prefix("i(").filter(|name| name.starts_with('@')));
+        names.extend(inner.and_then(|name| name.strip_suffix(')')).map(str::to_owned));
+        names.insert(name);
+    }
+    saved.iter().map(String::as_str).find(|name| !NOT_SIGNALS.contains(name) && !names.contains(*name))
 }
 
 /// The version in the banner that `ngspice --version` prints, such as
@@ -191,10 +215,11 @@ fn classify(line: &str) -> Notice {
     {
         return Notice::Nothing;
     }
-    const PROBLEMS: [&str; 13] = [
+    const PROBLEMS: [&str; 14] = [
         "aborted",
         "converge",
-        "could not find",
+        // Find a model, or set the temperature: it goes on with another one.
+        "could not",
         "fatal",
         "interrupted",
         "iteration limit",
@@ -205,14 +230,17 @@ fn classify(line: &str) -> Notice {
         "unknown device",
         "unknown model",
         "unknown subckt",
+        // A device or parameter to save that does not exist. Its values are written as zeros.
+        "unrecognized variable",
     ];
-    const WARNINGS: [&str; 6] = ["gmin step", "ignored", "source step", "unknown", "unrecognized", "warning"];
+    const WARNINGS: [&str; 4] = ["ignored", "unknown", "unrecognized", "warning"];
     let contains = |phrases: &[&str]| phrases.iter().any(|phrase| line.contains(phrase));
-    // "Gmin stepping failed" is one method out of several.
-    let failed = line.contains("failed") && !line.contains("step");
+    // "Gmin stepping failed" is one method out of several. "Failed at time step 5" is the end.
+    let one_method = contains(&["gmin step", "source step", "stepping"]);
+    let failed = line.contains("failed") && !one_method;
     if failed || has_word(&line, "error") || contains(&PROBLEMS) {
         Notice::Problem
-    } else if line.contains("failed") || contains(&WARNINGS) {
+    } else if one_method || contains(&WARNINGS) {
         Notice::Warning
     } else {
         Notice::Nothing
@@ -239,13 +267,16 @@ struct Plan {
     kind: Kind,
     /// The lowest and the highest value that the sweep may start with.
     first: (f64, f64),
-    /// The same for its end.
-    last: (f64, f64),
+    /// The same for its end, for each of the ways it can end.
+    last: Vec<(f64, f64)>,
 }
 
 /// How far apart two numbers may be that went through a raw file or a simulator's arithmetic,
 /// relative to the size of a step.
 const ROUNDING: f64 = 1e-6;
+/// How far the number of steps in a sweep may be off, relative to its size, because it is calculated
+/// from rounded numbers.
+const COUNTING: f64 = 1e-12;
 /// How far before its stop time a transient may end, relative to the stop time. SPICE does not take
 /// a last step that is a tiny part of the longest step.
 const TRANSIENT_END: f64 = 1e-4;
@@ -259,29 +290,42 @@ impl Plan {
             Ok((exact, value))
         };
         match analysis {
-            Analysis::OperatingPoint => Ok(Self { card: ".op".to_owned(), kind: Kind::OperatingPoint, first: (0.0, 0.0), last: (0.0, 0.0) }),
+            Analysis::OperatingPoint => Ok(Self { card: ".op".to_owned(), kind: Kind::OperatingPoint, first: (0.0, 0.0), last: Vec::new() }),
             Analysis::DcSweep { source, start, stop, step } => {
                 let name = source.strip_prefix(['V', 'v', 'I', 'i']);
                 if !name.is_some_and(|name| !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')) {
                     return Err(invalid("the source is not the name of a V or I element"));
                 }
-                let ((start, low), (stop, high), (step, by)) = (number(start)?, number(stop)?, number(step)?);
+                let ((start, low), (_, high), (step, by)) = (number(start)?, number(stop)?, number(step)?);
                 if low >= high || by <= 0.0 {
                     return Err(invalid("it needs a start below its stop, and a positive step"));
                 }
-                // The last point is on the grid of steps, not always on the stop value.
-                let slack = by * (1.0 + ROUNDING);
+                // The last point is on the grid of steps, not always on the stop value. Half a step
+                // tells it from the one before, however rounding adds up on the way.
+                let end = low + by * ((high - low) / by * (1.0 + COUNTING)).floor();
                 let first = (low - by * ROUNDING, low + by * ROUNDING);
-                Ok(Self { card: format!(".dc {source} {start} {stop} {step}"), kind: Kind::Dc, first, last: (high - slack, high + slack) })
+                let last = vec![(end - by / 2.0, end + by / 2.0)];
+                // For the same reason the card ends between two points. With an end at the last one,
+                // ngspice leaves it out when its sum of steps comes out a little above it.
+                Ok(Self { card: format!(".dc {source} {start} {} {step}", end + by / 2.0), kind: Kind::Dc, first, last })
             }
             Analysis::Ac { points_per_decade, start_hz, stop_hz } => {
                 let ((start, low), (stop, high)) = (number(start_hz)?, number(stop_hz)?);
                 if *points_per_decade == 0 || low <= 0.0 || low >= high {
                     return Err(invalid("it needs a start above 0 and below its stop, and at least one point per decade"));
                 }
-                let slack = 10_f64.powf(1.0 / f64::from(*points_per_decade)) * (1.0 + ROUNDING);
+                // The last point is on the grid of steps, or at the stop frequency if the simulator
+                // spreads the points to reach it. It can be a little above it, but not half a step.
+                let density = f64::from(*points_per_decade);
+                let steps = (high / low).log10() * density;
+                if steps < 1.0 {
+                    // ngspice would divide by the number of steps, 0, and never come to an end.
+                    return Err(invalid("its stop is less than one step above its start"));
+                }
+                let end = low * 10_f64.powf((steps * (1.0 + COUNTING)).floor() / density);
                 let first = (low * (1.0 - ROUNDING), low * (1.0 + ROUNDING));
-                Ok(Self { card: format!(".ac dec {points_per_decade} {start} {stop}"), kind: Kind::Ac, first, last: (high / slack, high * slack) })
+                let last = vec![(end * (1.0 - ROUNDING), end * (1.0 + ROUNDING)), (high * (1.0 - ROUNDING), high * 10_f64.powf(0.5 / density))];
+                Ok(Self { card: format!(".ac dec {points_per_decade} {start} {stop}"), kind: Kind::Ac, first, last })
             }
             Analysis::Transient { step, stop, max_step } => {
                 let ((step, by), (stop, high)) = (number(step)?, number(stop)?);
@@ -290,8 +334,8 @@ impl Plan {
                     return Err(invalid("it needs a positive step that is not above its stop, and a positive longest step"));
                 }
                 let max_step = max_step.map(|(text, _)| format!(" 0 {text}")).unwrap_or_default();
-                let last = (high * (1.0 - TRANSIENT_END), high * (1.0 + TRANSIENT_END));
-                Ok(Self { card: format!(".tran {step} {stop}{max_step}"), kind: Kind::Transient, first: (0.0, by), last })
+                let last = vec![(high * (1.0 - TRANSIENT_END), high * (1.0 + TRANSIENT_END))];
+                Ok(Self { card: format!(".tran {step} {stop}{max_step}"), kind: Kind::Transient, first: (0.0, by * ROUNDING), last })
             }
         }
     }
@@ -313,8 +357,12 @@ impl Plan {
                 return Err("holds no points".to_owned());
             };
             let within = |value: f64, (low, high): (f64, f64)| low <= value && value <= high;
-            if !within(first, self.first) || !within(last, self.last) || sweep.values.iter().any(|value| !value.is_finite()) {
+            let ends = self.last.iter().any(|&range| within(last, range));
+            if !within(first, self.first) || !ends || sweep.values.iter().any(|value| !value.is_finite()) {
                 return Err(format!("covers {first:e} to {last:e}, which is not all of {:?}", self.card));
+            }
+            if !sweep.values.is_sorted() {
+                return Err(format!("has a sweep that goes back, which {:?} does not", self.card));
             }
         }
         if plot.signals.is_empty() {

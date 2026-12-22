@@ -1,0 +1,155 @@
+//! Simulations with an installed ngspice, which the build servers do not have. Run them with
+//! `cargo test -p siliconcraft-adapters --test installed_ngspice -- --ignored`.
+#![allow(clippy::expect_used, clippy::panic)] // The helpers are test code, but Clippy only sees that in a #[test].
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use siliconcraft_adapters::{Analysis, ModelFile, NgspiceJob, Refusal, Result, RunOptions, Tool, detect, run_ngspice};
+use siliconcraft_netlist::{Dialect, Netlist, parse};
+use siliconcraft_waveform::{Values, WaveformSet};
+
+/// Simulate the main circuit `netlist` with the given testbench and models.
+fn simulate_with(netlist: &str, testbench: &str, models: &[ModelFile], analysis: &Analysis) -> Result<WaveformSet> {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let number = NEXT.fetch_add(1, Ordering::Relaxed);
+    let workdir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("ngspice {} {number} \u{b5}", std::process::id()));
+    let netlist: Netlist = parse(&format!("title\n{netlist}\n"), Dialect::Ngspice).expect("a netlist");
+    let tool = detect(Tool::Ngspice, None, &RunOptions::default()).expect("an installed ngspice");
+    // A run that never ends writes without a limit until it is stopped, so keep that small.
+    let options = RunOptions { max_output_bytes: 32 << 20, ..RunOptions::default() };
+    let result = run_ngspice(&tool, &NgspiceJob { netlist: &netlist, testbench, models, analysis }, &workdir, &options);
+    let _ = fs::remove_dir_all(workdir);
+    result.map(|(waveforms, _)| waveforms)
+}
+
+fn simulate(netlist: &str, testbench: &str, analysis: &Analysis) -> Result<WaveformSet> {
+    simulate_with(netlist, testbench, &[], analysis)
+}
+
+fn dc(start: &str, stop: &str, step: &str) -> Analysis {
+    Analysis::DcSweep { source: "V1".into(), start: start.into(), stop: stop.into(), step: step.into() }
+}
+
+fn ac(points_per_decade: u32, start: &str, stop: &str) -> Analysis {
+    Analysis::Ac { points_per_decade, start_hz: start.into(), stop_hz: stop.into() }
+}
+
+fn transient(step: &str, stop: &str, max_step: Option<&str>) -> Analysis {
+    Analysis::Transient { step: step.into(), stop: stop.into(), max_step: max_step.map(str::to_owned) }
+}
+
+fn sweep(set: &WaveformSet) -> &[f64] {
+    &set.sweep.as_ref().expect("a sweep").values
+}
+
+fn real<'a>(set: &'a WaveformSet, name: &str) -> &'a [f64] {
+    match &set.signals.iter().find(|signal| signal.name == name).expect("the signal").values {
+        Values::Real(values) => values,
+        Values::Complex(_) => panic!("{name} is complex"),
+    }
+}
+
+const DIVIDER: &str = "R1 in out 1k\nR2 out 0 1k";
+const LOW_PASS: &str = "R1 in out 1k\nC1 out 0 1n";
+
+#[test]
+#[ignore = "needs an installed ngspice"]
+fn every_analysis_gives_the_calculated_values() -> Result<()> {
+    let within = |value: f64, expected: f64, error: f64| assert!((value - expected).abs() <= error, "{value} is not {expected}");
+    let close = |value: f64, expected: f64| within(value, expected, 1e-3);
+    let point = simulate(DIVIDER, "V1 in 0 1.8", &Analysis::OperatingPoint)?;
+    close(real(&point, "v(out)")[0], 0.9);
+
+    // The number of points and the last one, also where the sum of the steps is off by rounding.
+    for (start, stop, step, points, last) in [("0", "1", "0.3", 4, 0.9), ("-1", "1", "10m", 201, 1.0), ("0", "3", "0.3m", 10001, 3.0)] {
+        let set = simulate(DIVIDER, "V1 in 0 0", &dc(start, stop, step))?;
+        assert_eq!(sweep(&set).len(), points, "{start} {stop} {step}");
+        close(sweep(&set)[points - 1], last);
+        sweep(&set).iter().zip(real(&set, "v(out)")).for_each(|(input, output)| close(*output, input / 2.0));
+    }
+
+    for (points_per_decade, start, stop) in [(1, "1", "500"), (10, "1", "1g"), (3, "1", "1k"), (3, "1", "999"), (7, "3", "12345"), (20, "1", "1.13")]
+    {
+        let set = simulate(LOW_PASS, "V1 in 0 0 AC 1", &ac(points_per_decade, start, stop))?;
+        let Values::Complex(output) = &set.signals.iter().find(|signal| signal.name == "v(out)").expect("the output").values else {
+            panic!("an AC analysis is complex");
+        };
+        for (frequency, output) in sweep(&set).iter().zip(output) {
+            let ratio = std::f64::consts::TAU * frequency * 1e-6;
+            close(output.re, 1.0 / (1.0 + ratio * ratio));
+            close(output.im, -ratio / (1.0 + ratio * ratio));
+        }
+    }
+
+    for (step, stop, max_step) in [("10n", "5u", None), ("10n", "5u", Some("20n")), ("5u", "5u", None), ("1n", "5u", Some("1m"))] {
+        let set = simulate(LOW_PASS, "V1 in 0 PULSE(0 1 0 1p 1p 1 2)", &transient(step, stop, max_step))?;
+        // ngspice takes large steps where little changes.
+        within(real(&set, "v(out)").last().copied().expect("a last point"), 1.0 - (-5.0_f64).exp(), 1e-2);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs an installed ngspice"]
+fn a_section_of_a_file_of_models_is_used() -> Result<()> {
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("corners {}.lib", std::process::id()));
+    fs::write(&path, "* corners\n.lib tt\n.model rx r(rsh=100)\n.endl tt\n.lib ss\n.model rx r(rsh=300)\n.endl ss\n").expect("a file");
+    for (section, expected) in [("tt", 0.5), ("SS", 0.25)] {
+        let models = [ModelFile { path: path.clone(), section: Some(section.into()) }];
+        let set = simulate_with("R1 in out rx l=1u w=1u\nR2 out 0 100", "V1 in 0 1", &models, &Analysis::OperatingPoint)?;
+        assert!((real(&set, "v(out)")[0] - expected).abs() < 1e-6, "{section}: {:?}", real(&set, "v(out)"));
+    }
+    fs::remove_file(path).expect("the file is removed");
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs an installed ngspice"]
+fn saved_signals_are_there_or_the_run_is_refused() -> Result<()> {
+    let circuit = "R1 in a[3] 1k\nX1 a[3] cell\n";
+    let with = |saved: &str, analysis: &Analysis| {
+        let text = format!("V1 in 0 1 AC 1\n{saved}\n.subckt cell p\nR1 p mid 1k\nV2 mid 0 0\n.ends");
+        // The cell has a source, which a netlist has no place for.
+        let testbench = format!("{circuit}{text}");
+        simulate("R9 in 0 1k", &testbench, analysis)
+    };
+    let op = Analysis::OperatingPoint;
+    let names = "V(IN) a[3], i( V1 ) v(x1.mid,in) i(v.x1.v2) V1#branch @r1[i] v(0)";
+    with(&format!(".save {names}"), &op)?;
+    with(".save all @r1[i]\n.options savecurrents", &op)?;
+    with(".save v(in) time", &transient("1n", "10n", None))?;
+    for missing in ["v(in) v(nope)", "in nope", "v(in) i(r1)", "v(in) vdb(a[3])", "v(in) @r7[i]", "v(in) @r1[nope]"] {
+        let refused = with(&format!(".save {missing}"), &op);
+        assert!(matches!(&refused, Err(Refusal::Tool { .. })), "{missing:?}: {refused:?}");
+    }
+    // The currents of an AC analysis would all be 0.
+    let refused = with(".options savecurrents", &ac(1, "1", "100"));
+    assert!(matches!(&refused, Err(Refusal::Tool { reason, .. }) if reason.contains("unrecognized variable - @r1[i]")), "{refused:?}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs an installed ngspice"]
+fn a_circuit_that_cannot_be_simulated_is_refused() {
+    let op = Analysis::OperatingPoint;
+    let cases = [
+        ("M1 a a 0 0 nch w=1u l=1u", "V1 a 0 1", &op, "could not find a valid modelname"),
+        ("X1 a nosuch", "V1 a 0 1", &op, "unknown subckt"),
+        ("R1 a 0 {nope}", "V1 a 0 1", &op, "fatal error"),
+        ("R1 a 0 1k", "V1 a 0 1\nV2 a 0 2", &op, "singular matrix"),
+        ("R1 x 0 1e12", "B1 x 0 I=v(x)*v(x)+1", &op, "aborted"),
+        ("C1 x 0 1p", "B1 x 0 I=-v(x)*v(x)-1\n.ic v(x)=0", &transient("1n", "1u", None), "aborted"),
+        ("R1 a 0 1k", "I1 a 0 1", &dc("0", "1", "0.1"), "is not in the circuit"),
+        ("R1 a 0 1k", "V1 a 0 1\n.temp 27 100", &op, "Could not set temperature"),
+        ("R1 a 0 1k", "V1 a 0 1\n.if (0)", &op, "Mismatch of .if"),
+        ("R1 a 0 1k", "V1 a 0 1\n.subckt x a", &op, "Mismatch of .subckt"),
+    ];
+    for (netlist, testbench, analysis, expected) in cases {
+        match simulate(netlist, testbench, analysis) {
+            Err(Refusal::Tool { reason, .. }) => assert!(reason.contains(expected), "{netlist:?}: {reason}"),
+            other => panic!("{netlist:?} gave {other:?}"),
+        }
+    }
+}
