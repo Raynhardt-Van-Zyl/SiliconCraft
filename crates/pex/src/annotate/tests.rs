@@ -179,7 +179,7 @@ fn coupling_to_an_ideal_net_goes_to_the_net() -> Result<()> {
 #[test]
 fn what_has_no_counterpart_is_refused_by_name() {
     type Change = fn(&str) -> String;
-    let changes: [(Change, &str); 25] = [
+    let changes: [(Change, &str); 27] = [
         (|s| s.replace("*D_NET out", "*D_NET nout").replace("out:", "nout:"), "the SPEF net \"nout\" is not in the subcircuit \"buf\""),
         (|s| s.replace("MP2", "MP3"), "the SPEF instance \"MP3\" is not in the subcircuit \"buf\""),
         (|s| s.replace("MP2:D O", "MP2:Z O"), "net \"out\" is annotated, but its *CONN section lacks the pin D of \"MP2\""),
@@ -203,6 +203,8 @@ fn what_has_no_counterpart_is_refused_by_name() {
         (|s| s.replace("vdd:3", "vcc:3"), "the SPEF node \"vcc:3\" is not in the subcircuit \"buf\""),
         (|s| s.replace("vdd:3", "OUT:3"), "\"OUT:3\" is on net \"out\" in the netlist, which is not the SPEF net"),
         (|s| format!("{s}*D_NET OUT 0\n*END"), "the SPEF nets \"out\" and \"OUT\" are both the net \"out\""),
+        (|s| format!("*PORTS\nIN I\nclk I\n{s}"), "the SPEF port \"clk\" is not in the subcircuit \"buf\""),
+        (|s| format!("*PORTS\nmid I\n{s}"), "the SPEF port \"mid\" is not in the subcircuit \"buf\""),
         // Coupling that the two nets do not agree on.
         (|s| s.replace("2 out:9 mid:1 0.00025\n", ""), "net \"mid\", capacitor 3: the net at the other end does not list"),
         (|s| s.replace("2 out:9 mid:1 0.00025", "2 out:9 mid:1 0.00026"), "net \"mid\", capacitor 3: the net at the other end does not list"),
@@ -259,6 +261,55 @@ fn circuits_that_cannot_take_the_parasitics_are_refused() -> Result<()> {
     unreadable.nets[0].resistors[0].value = "1k".into();
     let refusal = back_annotate(&netlist(&top("")), "top", &unreadable, "0").expect_err("not a decimal").to_string();
     assert!(refusal.starts_with("pex::back_annotate ") && refusal.contains("net \"n\", resistor 1: \"1k\" is not a canonical decimal"), "{refusal}");
+    Ok(())
+}
+
+/// Splitting a net takes its name away, and tools connect these names to nets elsewhere by name.
+#[test]
+fn a_global_net_is_only_split_at_a_port() -> Result<()> {
+    for net in ["gnd", "GND", "vdd!"] {
+        let circuit = |ports: &str| netlist(&format!("g\n.subckt t a {ports}\nR1 a {net} 1\nR2 a {net} 1\n.ends"));
+        let resistors = format!("*D_NET {net} 0\n*CONN\n*I R1:2 B\n*I R2:2 B\n*CAP\n1 R1:2 0.001\n*RES\n1 R1:2 R2:2 1\n*END");
+        let refusal = back_annotate(&circuit(""), "t", &read_spef(&spef(&resistors))?, "0").expect_err(net);
+        assert!(
+            matches!(&refusal, Refusal::Unsupported { reason, .. } if reason.contains(&format!("{net:?}")) && reason.contains("global")),
+            "{refusal}"
+        );
+
+        // The port keeps the name, and so does a net that stays in one piece.
+        let with_port = resistors.replace("*CONN", &format!("*CONN\n*P {net} B")).replace("*RES", &format!("*RES\n0 {net} R1:2 1"));
+        assert!(back_annotate(&circuit(net), "t", &read_spef(&spef(&with_port))?, "0").is_ok());
+        let whole = resistors.replace("*RES\n1 R1:2 R2:2 1\n", "");
+        assert!(back_annotate(&circuit(""), "t", &read_spef(&spef(&whole))?, "0").is_ok());
+    }
+    Ok(())
+}
+
+/// `r1:2` could be node 2 of the ideal net `r1`, or the pin of `R1` on the ideal net `b`.
+#[test]
+fn a_place_on_an_ideal_net_that_could_be_a_pin_is_refused() -> Result<()> {
+    let circuit = netlist("c\n.subckt t a b r1\nR1 a b 1\nR2 a r1 1\n.ends");
+    let annotate = |place: &str| {
+        let body = format!("*D_NET a 0\n*CONN\n*P a I\n*I R1:1 B\n*I R2:1 B\n*CAP\n1 a {place} 0.001\n2 a R1:3 0.001\n*END");
+        back_annotate(&circuit, "t", &read_spef(&spef(&body))?, "0")
+    };
+    let refusal = annotate("r1:2").expect_err("two meanings").to_string();
+    assert!(refusal.contains("\"r1:2\" could be a node of the net \"r1\" or a pin of \"R1\""), "{refusal}");
+    assert_eq!(cards(&annotate("r1:3")?, "t")[3..], ["C.a.1 a r1 1f", "C.a.2 a r1 1f"]);
+    Ok(())
+}
+
+/// The pins of many instances can share one long name in the file.
+#[test]
+fn the_names_of_pins_count_towards_the_limit() -> Result<()> {
+    let name = "p".repeat(4000);
+    let count = 5000;
+    let instances: String = (0..count).map(|at| format!("X{at} n s\n")).collect();
+    let pins: String = (0..count).map(|at| format!("*I X{at}:*1 I\n")).collect();
+    let circuit = netlist(&format!("t\n.subckt top\n{instances}.ends\n.subckt s p\nR1 p 0 1\n.ends"));
+    let parasitics = read_spef(&spef(&format!("*NAME_MAP\n*1 {name}\n*D_NET n 0\n*CONN\n{pins}*END")))?;
+    let limited = annotate_within(&circuit, "top", &parasitics, "0", 10_000_000);
+    assert!(matches!(&limited, Err(Refusal::Unsupported { reason, .. }) if reason.contains("1 GiB")), "{:?}", limited.map(|_| ()));
     Ok(())
 }
 

@@ -48,6 +48,17 @@ fn what_is_not_a_number_is_invalid_and_what_does_not_fit_is_unsupported() {
     assert_eq!(ohm.apply("0e-2147483648").as_deref(), Ok("0"));
 }
 
+/// Only the digits that say something count, wherever the zeros at the end stand.
+#[test]
+fn a_round_number_can_be_longer_than_its_digits() -> Result<()> {
+    let small = scale("0.000000000000000001", Unit::Ohm);
+    let text = small.remove("5000000000000000000000")?;
+    assert_eq!(text, format!("5{}", "0".repeat(39)));
+    assert_eq!(small.apply(&text)?, "5000000000000000000000");
+    assert_eq!(scale("1", Unit::Ohm).apply(&format!("-12{}e-50", "0".repeat(50)))?, "-12");
+    Ok(())
+}
+
 #[test]
 fn unit_multipliers_are_positive_canonical_decimals() {
     for multiplier in ["0", "-1", "1.0", "01", "", "x", "1e3"] {
@@ -103,12 +114,14 @@ proptest! {
     }
 
     #[test]
-    fn a_written_number_reads_back(digits in any::<u128>(), places in 0_usize..=18, negative: bool, multiplier in 1_u32..1000, pico: bool) {
+    fn a_written_number_reads_back(
+        digits in any::<u128>(), places in 0_usize..=18, negative: bool, multiplier in 1_i64..1000, shift in 0_usize..=18, pico: bool
+    ) {
         let digits = digits % 10_u128.pow(36);
         let value = Decimal::new(negative, digits, -(places as i64)).stored();
         prop_assume!(value.is_some());
         let value = value.unwrap_or_default();
-        let unit = scale(&multiplier.to_string(), if pico { Unit::Picofarad } else { Unit::Femtofarad });
+        let unit = scale(&trimmed(&fixed(multiplier, shift)), if pico { Unit::Picofarad } else { Unit::Femtofarad });
         match unit.remove(&value) {
             Ok(text) => prop_assert_eq!(unit.apply(&text)?, value),
             Err(refusal) => prop_assert!(multiplier > 1 && matches!(refusal, Refusal::Unsupported { .. }), "{refusal}"),

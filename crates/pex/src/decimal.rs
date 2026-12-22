@@ -47,9 +47,12 @@ impl Decimal {
         }
 
         let fraction = fraction.trim_end_matches('0');
+        // The zeros at the end go into the power, because a small unit makes a value of 36 digits longer.
+        let significant = if fraction.is_empty() { whole.trim_end_matches('0') } else { whole };
         let digits =
-            whole.bytes().chain(fraction.bytes()).try_fold(0_u128, |digits, byte| digits.checked_mul(10)?.checked_add(u128::from(byte - b'0')));
-        let power = exponent.parse::<i32>().ok().map(i64::from).zip(i64::try_from(fraction.len()).ok()).map(|(exponent, places)| exponent - places);
+            significant.bytes().chain(fraction.bytes()).try_fold(0_u128, |digits, byte| digits.checked_mul(10)?.checked_add(u128::from(byte - b'0')));
+        let shift = i64::try_from(whole.len() - significant.len()).ok().zip(i64::try_from(fraction.len()).ok()).map(|(zeros, places)| zeros - places);
+        let power = exponent.parse::<i32>().ok().zip(shift).and_then(|(exponent, shift)| shift.checked_add(exponent.into()));
         match digits.zip(power) {
             Some((digits, power)) => Ok(Self::new(mantissa.starts_with('-'), digits, power)),
             None => Err(Refusal::unsupported(WHAT, format!("{text:?} has too many digits, or its exponent is too large"))),

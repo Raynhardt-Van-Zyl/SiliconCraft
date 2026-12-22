@@ -221,6 +221,9 @@ fn broken_files_are_refused_with_their_line() {
         ("*CAP".into(), 15, "not in the section it belongs to"),
         ("*I a:Z O".into(), 15, "not in the section it belongs to"),
         ("/* open\n*D_NET n 1\n*END".into(), 15, "no */"),
+        // Some programs end a line there, and then the comment does not cover the capacitor.
+        (net("*CAP\n1 n:1 1 // a\r2 n:1 1"), 17, "a carriage return in the middle of a line"),
+        (net("*CAP\n1 n:1\r1"), 17, "a carriage return in the middle of a line"),
         (net("*CAP\n*CAP"), 17, "repeated or late"),
         (net("*RES\n*CAP"), 17, "repeated or late"),
         (net("*CAP\n*CONN"), 17, "repeated or late"),

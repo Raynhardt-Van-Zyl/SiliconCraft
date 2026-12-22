@@ -12,7 +12,7 @@ use crate::{
 
 const WHAT: &str = "pex::read_spef";
 
-const BLANKS: [char; 3] = [' ', '\t', '\r'];
+const BLANKS: [char; 2] = [' ', '\t'];
 
 /// The statements of the header, in their order.
 const HEADER: [&str; 14] = [
@@ -48,14 +48,15 @@ const THROUGH_DESIGN_FLOW: usize = 7;
 ///   whose `*CONN` section lists it, and one that is listed twice is refused.
 /// - The far end of a coupling capacitor may be on a net without a `*D_NET` section.
 /// - `*PORTS` is not compared with the ports in the `*CONN` sections.
-/// - `//` or `/*` inside a word is refused, because reading it as a comment could hide data.
+/// - `//` or `/*` inside a word is refused, because reading it as a comment could hide data. So is a carriage
+///   return that is not at the end of a line.
 pub fn read_spef(text: &str) -> Result<Parasitics> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut reader = Reader::new();
     let mut words = Vec::new();
     let mut comment = None;
     for (number, line) in (1..).zip(text.split('\n')) {
-        let read = split_words(line, number, &mut comment, &mut words).and_then(|()| reader.line(number, &words));
+        let read = split_words(line.trim_end_matches('\r'), number, &mut comment, &mut words).and_then(|()| reader.line(number, &words));
         read.map_err(|refusal| locate(refusal, WHAT, &format!("line {number}")))?;
     }
     match comment {
@@ -98,6 +99,9 @@ impl<'a> Word<'a> {
 /// Split a line into words and drop comments. `comment` is the line on which an open comment started.
 fn split_words<'a>(line: &'a str, number: usize, comment: &mut Option<usize>, words: &mut Vec<Word<'a>>) -> Result<()> {
     words.clear();
+    if line.contains('\r') {
+        return Err(Refusal::invalid(WHAT, "a carriage return in the middle of a line"));
+    }
     let mut rest = line;
     loop {
         if comment.is_some() {
