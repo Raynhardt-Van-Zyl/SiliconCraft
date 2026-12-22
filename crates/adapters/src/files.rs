@@ -3,6 +3,7 @@
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{self, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
@@ -145,8 +146,11 @@ pub(crate) struct Scratch(pub(crate) PathBuf);
 
 impl Scratch {
     pub(crate) fn new(what: &'static str) -> Result<Self> {
+        // No number is used twice, so the path of a removed directory never turns into that of another.
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         let parent = std::env::temp_dir();
-        for number in 0_u32..10_000 {
+        for _ in 0..10_000 {
+            let number = NEXT.fetch_add(1, Ordering::Relaxed);
             let path = parent.join(format!("siliconcraft-{}-{number}", std::process::id()));
             match fs::create_dir(&path) {
                 Ok(()) => return Ok(Self(path)),
@@ -232,6 +236,7 @@ mod tests {
         fs::write(path.join("left"), b"").expect("a file");
         drop(scratch);
         assert!(!path.exists());
+        assert_ne!(Scratch::new(WHAT)?.0, path, "another directory could be taken for the removed one");
         Ok(())
     }
 
