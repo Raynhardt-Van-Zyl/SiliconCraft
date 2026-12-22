@@ -43,6 +43,7 @@ fn accepts_rounding_and_refuses_a_different_unit() -> Result<()> {
         NANO + (1 << 20),
         0x3944_b830_0000_0000, // 1e-9 rounded to single precision
         0x39ab_cc77_1184_61cf, // 2.5e-9
+        0x391b_7cdf_d9d7_bdbb, // 4e-10
         0x3424_075f_3dce_ac2b, // 5e-16
         0x4120_0000_0000_0000, // 2 metres
         0x0010_0000_0000_0000, // the smallest and the largest number

@@ -55,8 +55,9 @@ const TEXT_APPEARANCE: &[Optional] =
 ///   pitch is a whole number of nanometres. References must name a structure in this stream and may
 ///   point forward.
 ///
-/// Coordinates are scaled exactly when the database unit is a whole number of nanometres. With a finer
-/// unit, such as 1/10 nm, every coordinate must still be a whole number of nanometres.
+/// Coordinates are scaled exactly when the database unit is a whole number of nanometres. It can also be
+/// one nanometre divided by a whole number, such as 1/10 nm, when every coordinate is still a whole number
+/// of nanometres. Any other unit, such as 0.4 nm or 2.5 nm, is refused.
 ///
 /// [`ImportReport::unsupported`] counts each kind of optional record that was read but not kept, such as
 /// properties, `ELFLAGS`, `PLEX` and `PRESENTATION`. The library name and the dates that every stream
@@ -258,7 +259,9 @@ impl<R: Read> Elements<'_, R> {
         }
         let degenerate = || xy.invalid("BOUNDARY is a degenerate or non-simple polygon");
         let mut polygon = Polygon { points: ring };
-        let area = polygon.signed_area2()?;
+        // A simple boundary in the range of the format has twice an area below 2^126, so one that
+        // exceeds i128 winds around itself.
+        let area = polygon.signed_area2().map_err(|_| degenerate())?;
         if area == 0 {
             return Err(degenerate());
         }

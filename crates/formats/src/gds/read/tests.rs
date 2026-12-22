@@ -875,6 +875,29 @@ fn coarser_and_finer_database_units_scale_every_length_exactly() -> Result<()> {
 }
 
 #[test]
+fn a_boundary_with_an_area_beyond_i128_is_refused_where_it_occurs() -> Result<()> {
+    // The widest square with a database unit of one metre has twice an area of almost 2^125. Five
+    // turns around it exceed i128, which no simple boundary can.
+    let (low, high) = (i32::MIN, i32::MAX);
+    let square = [(low, low), (high, low), (high, high), (low, high)];
+    for (turns, slope) in [(1, false), (4, false), (5, false), (5, true)] {
+        let mut points = square.repeat(turns);
+        if slope {
+            points.push((0, 5));
+        }
+        points.push(square[0]);
+        let mut stream = header(&units("3e4189374bc6a7f0 4110000000000000"));
+        append_boundary(&mut stream, METAL_PAIR, &points);
+        if turns == 1 {
+            read_gds(complete(stream).as_slice(), &mut destination()?.0, LibraryId(1), &mapping())?;
+        } else {
+            invalid(&complete(stream), "at byte 118, BOUNDARY is a degenerate or non-simple polygon")?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_length_between_two_nanometres_is_refused_where_it_occurs() -> Result<()> {
     let refused = |element: Vec<u8>, text: &str| {
         let mut stream = header(&units(TENTH_NM));
