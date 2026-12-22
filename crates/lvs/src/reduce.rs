@@ -67,9 +67,9 @@ pub struct Merge {
 /// - parallel resistors and series capacitors, whose value need not be a finite decimal;
 /// - transistors in series, even with a common gate, because the net between them matters;
 /// - diodes, bipolar transistors and inductors;
-/// - devices with an expression as a value, widths and capacitances with an `m` that is not a positive
-///   whole number, and sums that [`parse_spice_number`](siliconcraft_netlist::parse_spice_number) could not
-///   read back.
+/// - devices with an expression as a value, widths that are not positive, widths and capacitances with an
+///   `m` that is not a positive whole number, and sums that
+///   [`parse_spice_number`](siliconcraft_netlist::parse_spice_number) could not read back.
 ///
 /// Refuses what [`flatten`](siliconcraft_netlist::flatten) refuses, and a netlist with `.include` files,
 /// because they are not read and could give a net inside the circuit another connection.

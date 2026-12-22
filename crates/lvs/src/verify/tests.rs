@@ -54,6 +54,9 @@ fn only_a_complete_and_consistent_mapping_passes() {
     ] {
         assert!(!holds(&layout, &schematic(&|cards| cards.replace(from, to)), &devices, &nets), "{to}");
     }
+    // A device that tells its ends apart is not turned around.
+    let (capacitor, turned) = (top("a b", "C1 a b 1 ic=1"), top("a b", "C1 b a 1 ic=1"));
+    assert!(holds(&capacitor, &capacitor, &[0], &[0, 1]) && !holds(&capacitor, &turned, &[0], &[0, 1]));
     // The same circuits with other names or roles of the ports.
     assert!(!holds(&layout, &top("b y vss", "D9 y vss dio\nM9 vss b n vss nch w=1u ad=2p as=1p\nR9 y n 1k"), &devices, &nets));
     assert!(!holds(&layout, &top("a y vss n", "D9 y vss dio\nM9 vss a n vss nch w=1u ad=2p as=1p\nR9 y n 1k"), &devices, &nets));

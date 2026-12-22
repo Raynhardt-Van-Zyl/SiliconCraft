@@ -21,7 +21,7 @@ fn values_are_exact_numbers_or_words() {
     number("1e-18", 1);
     number("-0", 0);
     number("100000000000000000000", ONE * 100_000_000_000_000_000_000);
-    for text in ["sat", "SAT", "nch.1", "10A", "1e-12F", "3x", "1e-19", "-5q", "vdd!"] {
+    for text in ["sat", "SAT", "nch.1", "10A", "1e-12F", "3x", "1e-19", "1e40", "-5q", "vdd!"] {
         assert_eq!(Value::read(text), Ok(Value::Text(text.to_ascii_lowercase())), "{text}");
     }
     for text in ["{w}", "'w'", "2*w", "w/2", "w+1", "-w", "10-5", "1e5-3", "w(1)", ""] {

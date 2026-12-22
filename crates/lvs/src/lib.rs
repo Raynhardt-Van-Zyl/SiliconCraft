@@ -37,7 +37,8 @@
 //!   when their exact decimals are, or within the tolerance of a [`ParameterRule`].
 //! - A word that is not a number, such as `region=sat` or `10A`, is compared as text, and
 //!   [`LvsReport::text_parameters`] lists it. So is a number with more than 18 decimal places, such as
-//!   `1.2345f`: it equals only the same spelling, and a tolerance does not apply to it.
+//!   `1.2345f`, or more than 36 digits, such as `1e40`: it equals only the same spelling, and a tolerance
+//!   does not apply to it.
 //! - A value given by position is the parameter `r`, `c` or `l` of an `R`, `C` or `L`, and `area` of a `Q`
 //!   or `D`.
 //! - `m` is 1 when it is not given, and so is the `area` of a `Q` or `D`. Any other parameter that only one

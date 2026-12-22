@@ -67,6 +67,8 @@ fn capacitors_add_and_resistor_chains_add() {
     let (after, merges) = reduced("a b", cards, &ALL_WIDTHS);
     assert_eq!(after, ["C1 a b 0.0000000000000055", "R1 a b 3000.5", "C3 a a 1p"]);
     assert_eq!(merges, ["C1: C1 C2", "R1: R1 R2 R3"]);
+    // Merges are listed in the order of the devices.
+    assert_eq!(reduced("a b", "R1 a x 1\nC1 a b 1\nR2 x b 1\nC2 a b 1", &ALL_WIDTHS).1, ["R1: R1 R2", "C1: C1 C2"]);
     // The first resistor keeps its direction.
     assert_eq!(reduced("a b", "R1 x a 1\nR2 x b 2", &ALL_WIDTHS).0, ["R1 b a 3"]);
     // A ring with one connection to the rest ends as one resistor on that net.
@@ -97,6 +99,11 @@ fn what_is_not_exact_or_needs_a_pdk_rule_stays() {
     unchanged("d g s b", "M1 d g s b nch w={w} l=1u\nM2 d g s b nch w={w} l=1u\nM3 d g s b nch w=3u l=1u m=1.5\nM4 d g s b nch w=3u l=1u m=0");
     // Sums beyond what can be read back.
     unchanged("a b", "C1 a b 100000000000000000000\nC2 a b 100000000000000000000\nR1 a x 999999999999999999.000000000000000001\nR2 x b 1");
+    unchanged("d g s b", "M1 d g s b nch w=1u nf=1\nM2 d g s b nch w=1u nf=1 m=999999999999999999.000000000000000001");
+    // Lengths that are not numbers, widths that are not positive, and areas that one of two transistors does not give.
+    unchanged("d g s b", "M1 d g s b nch w=1u l=short\nM2 d g s b nch w=1u l=long");
+    unchanged("d g s b", "M1 d g s b nch w=0 l=1u\nM2 d g s b nch w=1u l=1u\nM3 d g s b nch w=-1u l=1u");
+    unchanged("d g s b", "M1 d g s b nch w=1u l=1u ad=1p\nM2 d g s b nch w=1u l=1u\nM3 d g s b nch w=1u l=1u pd=1u");
     // Parameters whose meaning after a merge depends on the model keep widths apart.
     let fingers = "M1 d g s b nch w=1u l=1u nf=1\nM2 d g s b nch w=1u l=1u nf=1";
     assert_eq!(reduced("d g s b", fingers, &ALL_WIDTHS).1, Vec::<String>::new());

@@ -44,16 +44,21 @@ const MAX_MISMATCHES: usize = 100;
 /// The search stops after 2^26 followed connections, plus 64 for every terminal. The verdict is then
 /// [`Undecided`](Verdict::Undecided). That takes a circuit with much symmetry that the other side nearly
 /// shares. The verdict is also undecided if a tolerance links values that are not all within it of each
-/// other, such as 1.00k, 1.04k and 1.08k at 5 %, and the first pairing among them fails.
+/// other, such as 1.00k, 1.04k and 1.08k at 5 %, and the search finds no pairing of them that fits.
+///
+/// A match or a short report takes seconds for 100,000 devices. Describing two large circuits that have
+/// little in common takes far longer. `flatten` limits each side to 1 GiB of names and values. At that size, a
+/// comparison can need several GiB and some minutes.
 ///
 /// # Refusals
 ///
 /// - What [`flatten`](siliconcraft_netlist::flatten) refuses, which today includes every parameter on an
-///   instance and every default parameter of a subcircuit below the top.
+///   instance and every default parameter of a subcircuit below the top. So a device written as an `X` line
+///   that calls a model subcircuit, as some PDKs need, cannot be compared yet.
 /// - A netlist with `.include` files, because they are not read and could change the circuit.
 /// - An expression as the value of a parameter that is not ignored, and a name as a value if the top
 ///   circuit has parameters. Default parameters of the top are otherwise not compared: nothing uses them.
-/// - A number beyond 1.7e20 either way.
+/// - A number beyond 1.7e20 either way, unless it has more than 36 digits and is compared as text.
 /// - Two circuits without devices, because a match would say nothing.
 /// - Contradicting parameter rules, or a tolerance of 1,000,000 ppm or more.
 pub fn compare(layout: Source<'_>, schematic: Source<'_>, options: &CompareOptions) -> Result<LvsReport> {
@@ -108,7 +113,7 @@ fn decide(problem: &Problem<'_>, effort: Effort) -> Verdict {
             }
         }
         Outcome::Impossible { guessed: true } if same_ports && problem.loose => undecided(LOOSE),
-        Outcome::Stopped if same_ports => undecided(LIMIT),
+        Outcome::Stopped if same_ports => undecided(if problem.loose { LOOSE_LIMIT } else { LIMIT }),
         Outcome::Impossible { .. } | Outcome::Stopped => mismatched(explain(problem, effort)),
     }
 }
@@ -117,6 +122,8 @@ const LOOSE: &str = "a tolerance links values that are not all within it of each
                      a smaller tolerance avoids this";
 const LIMIT: &str = "the circuits have so much symmetry that the search for a mapping reached its limit; ports, or different models on \
                      symmetric parts, reduce the search";
+const LOOSE_LIMIT: &str = "the search for a mapping reached its limit, because a tolerance links values that are not all within it of each \
+                           other and the circuits have much symmetry; a smaller tolerance reduces the search";
 const DEFECT: &str = "the search ended without a mapping that passes the check and without a difference to show; please report this as a defect";
 
 fn mismatched(mut mismatches: Vec<Mismatch>) -> Verdict {

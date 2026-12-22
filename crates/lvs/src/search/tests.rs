@@ -57,6 +57,11 @@ fn wrong_choices_are_taken_back_ring_by_ring() {
     let mut other = lengths.clone();
     other.sort_unstable();
     assert!(matches!(outcome(240, &rings(&lengths), &rings(&other), NO_LIMIT), Outcome::Found { .. }));
+    // Whenever the limit comes, a search that did not finish says so.
+    for limit in (4..26).map(|power| 1 << power) {
+        let outcome = outcome(240, &rings(&lengths), &rings(&other), limit);
+        assert!(matches!(outcome, Outcome::Found { .. } | Outcome::Stopped), "{limit}: {outcome:?}");
+    }
     // Two rings of 4 against rings of 3 and 5.
     let last = other.len() - 1;
     (other[last], other[0]) = (4, 4);

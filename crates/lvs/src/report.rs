@@ -137,6 +137,8 @@ pub enum Mismatch {
     /// not give.
     Parameter {
         element: char,
+        /// The name in lower case. If the drain of one transistor corresponds to the source of the other, this
+        /// is the name on each side, such as `ad = as`.
         parameter: String,
         layout: Option<String>,
         schematic: Option<String>,

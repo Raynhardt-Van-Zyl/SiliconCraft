@@ -122,12 +122,14 @@ fn only_transistor_resistor_and_capacitor_ends_are_exchangeable() {
         ("C1 a b 1", "C1 b a 1", true),
         ("C1 a b 1 ic=1", "C1 b a 1 ic=1", false),
         ("C1 a b 1 ic=1", "C1 a b 1 ic=1", true),
+        ("R1 a b 1 vc1=1", "R1 b a 1 vc1=1", false),
         ("M1 a b c d nch geomod=1", "M1 c b a d nch geomod=1", false),
         ("L1 a b 1", "L1 b a 1", false),
         ("D1 a b dio", "D1 b a dio", false),
         ("Q1 a b c npn", "Q1 c b a npn", false),
         ("Q1 a b c d npn", "Q1 a b c d npn", true),
         ("Q1 a b c d npn", "Q1 a b c npn", false),
+        ("Q1 b c d a npn", "Q1 b c d npn", false),
         ("R1 a b 1", "C1 a b 1", false),
     ] {
         let report = report(&top(ports, card), &top(ports, other));
@@ -176,8 +178,12 @@ fn numbers_words_and_defaults() {
     assert!(words.matched());
     let text = |parameter: &str| TextParameter { element: 'M', parameter: parameter.into(), devices: 2 };
     assert_eq!(words.text_parameters, [text("region"), text("w")]);
+    // The count is of devices, and the name is that of the end.
+    let two = top(ports, "M1 a b c d nch as=10A\nM2 a b c d nch as=10A");
+    assert_eq!(report(&two, &two).text_parameters, [TextParameter { element: 'M', parameter: "as".into(), devices: 4 }]);
     // As numbers these could be equal: ten ampere, or ten atto.
     assert_eq!(differs(&device("w=10A"), &device("w=10")), ["w is 10A in the layout, 10 in the schematic (compared as text): M1 = M1"]);
+    assert_eq!(differs(&device("w=10"), &device("w=10A")), ["w is 10 in the layout, 10A in the schematic (compared as text): M1 = M1"]);
 }
 
 #[test]
@@ -195,6 +201,10 @@ fn what_cannot_be_compared_is_refused() {
     let named = |parameters: &str| top(&format!("a {parameters}"), "R1 a 0 1 w=wide");
     assert!(with(&named(""), &named(""), &options).unwrap().matched());
     refused(with(&named("wide=1u"), &named("wide=2u"), &options), "may be a parameter of the top circuit");
+    refused(with(&named(""), &named("wide=2u"), &options), "schematic: \"R1\": w: wide may be a parameter of the top circuit");
+    // A badly formed number is not a name.
+    let ambiguous = top("a wide=1u", "R1 a 0 1 w=10A");
+    assert!(with(&ambiguous, &ambiguous, &options).unwrap().matched());
 
     let mut included = plain.clone();
     included.includes.push("models.sp".into());
@@ -280,6 +290,41 @@ fn tolerances_that_chain_still_compare_every_pair() {
     let verdict = with(&series(["1.08k", "1.04k", "1k"]), &series(["1k", "1.04k", "1.08k"]), &five_percent).unwrap().verdict;
     let Verdict::Mismatched { mismatches, .. } = verdict else { panic!("{verdict:?}") };
     assert_eq!(mismatches.len(), 2, "{mismatches:?}");
+    // That is so whatever choices there are elsewhere.
+    let beside = |values: [&str; 3]| top("a d", &format!("R1 a b {}\nR2 b c {}\nR3 c d {}\nC1 a d 1\nC2 a d 1", values[0], values[1], values[2]));
+    let verdict = with(&beside(["1.08k", "1.04k", "1k"]), &beside(["1k", "1.04k", "1.08k"]), &five_percent).unwrap().verdict;
+    assert!(matches!(&verdict, Verdict::Mismatched { mismatches, .. } if mismatches.len() == 2), "{verdict:?}");
+}
+
+/// Pairing dividers in the order of one resistor can put the other out of tolerance. The search then tries others.
+#[test]
+fn a_first_pairing_out_of_tolerance_is_taken_back() {
+    let five_percent = rules(vec![rule('R', "r", Check::Within { ppm: 50_000 })]);
+    // The second group has the two values of each divider exchanged, so one of the groups fails whichever end comes first.
+    let dividers = |values: [(&str, &str); 2]| {
+        let divider = |(index, (first, second)): (usize, &(&str, &str))| {
+            format!("RA{index} a x{index} {first}\nRB{index} x{index} b {second}\nRC{index} c y{index} {second}\nRD{index} y{index} d {first}")
+        };
+        top("a b c d", &values.iter().enumerate().map(divider).collect::<Vec<_>>().join("\n"))
+    };
+    let (layout, schematic) = (dividers([("1k", "1.08k"), ("1.04k", "1k")]), dividers([("1k", "1k"), ("1.04k", "1.08k")]));
+    let Verdict::Matched(mapping) = with(&layout, &schematic, &five_percent).unwrap().verdict else { panic!("the other pairing fits") };
+    assert!(mapping.devices.iter().all(|pair| pair.layout[2..] != pair.schematic[2..]), "{mapping:?}");
+}
+
+/// Of equal devices, those with one name belong together, which keeps a mapping readable.
+#[test]
+fn equal_devices_are_paired_by_name() {
+    let capacitors = |order: [usize; 4]| top("a b", &order.map(|index| format!("C{index} a b 1")).join("\n"));
+    let mapping = matches(&capacitors([2, 0, 3, 1]), &capacitors([0, 1, 2, 3]));
+    assert!(mapping.devices.iter().all(|pair| pair.layout == pair.schematic), "{mapping:?}");
+}
+
+#[test]
+fn the_report_names_both_circuits() {
+    let netlist = parse("title\n.subckt Cell a\nR1 a 0 1\n.ends\n.subckt inv a\nR1 a 0 1\n.ends", Dialect::Ngspice).unwrap();
+    let report = compare(Source { netlist: &netlist, top: "CELL" }, Source { netlist: &netlist, top: "inv" }, &CompareOptions::default()).unwrap();
+    assert_eq!(report.tops, Pair { layout: "Cell".into(), schematic: "inv".into() });
 }
 
 #[test]
@@ -330,7 +375,7 @@ fn resistances_and_geometry_of_one_end_turn_with_the_transistor() {
     }
     // The names of the two ends do not sort alike.
     matches(&transistor("c b a", "rbdb=2 rbsb=1 rbpd=4 rbps=3"), &transistor("a b c", "rbdb=1 rbsb=2 rbpd=3 rbps=4"));
-    for polar in ["geo", "icvds", "icvgs", "icvbs"] {
+    for polar in ["geo", "rgeomod", "icvds", "icvgs", "icvbs"] {
         assert_eq!(differs(&transistor("c b a", &format!("{polar}=1")), &transistor("a b c", &format!("{polar}=1"))).len(), 2, "{polar}");
     }
 }
@@ -499,6 +544,30 @@ fn many_equal_devices_and_blocks_do_not_multiply_the_search() {
     // parts around them must not make it start over.
     let mismatches = differs(&circuit(two), &circuit(one));
     assert!(mismatches.len() <= 4, "{mismatches:#?}");
+}
+
+/// A tolerance that links a chain of values anywhere must not make equal parts elsewhere hard to pair.
+#[test]
+fn a_chained_tolerance_does_not_make_equal_parts_hard_to_pair() {
+    let five_percent = rules(vec![rule('R', "r", Check::Within { ppm: 50_000 })]);
+    let values = ["1k", "1.04k", "1.08k"];
+    let chained = values.iter().enumerate().map(|(index, value)| format!("R{index} vdd vss {value}"));
+    let capacitors = (0..2000).map(|index| format!("C{index} vdd vss 1p"));
+    let cards: Vec<_> = capacitors.chain(memory(16, 16)).chain(chained).collect();
+    let schematic = top("vdd vss", &cards.join("\n"));
+    let compared = |layout: &Netlist, effort: Effort| {
+        let [layout, schematic] = [layout, &schematic].map(|netlist| Source { netlist, top: "top" });
+        compare_within(layout, schematic, &five_percent, effort).unwrap().verdict
+    };
+    let little = Effort { fixed: 0, per_terminal: 64 };
+    let layout: Vec<_> = cards.iter().rev().map(|card| card.replace(" 1k", " 1.01k")).collect();
+    for cards in [&cards, &layout] {
+        let verdict = compared(&top("vdd vss", &cards.join("\n")), little);
+        assert!(matches!(verdict, Verdict::Matched(_)), "{verdict:?}");
+    }
+    // If the limit is reached, the tolerance is named as a reason.
+    let verdict = compared(&schematic, Effort { fixed: 100, per_terminal: 0 });
+    assert!(matches!(&verdict, Verdict::Undecided { reason } if reason.contains("a smaller tolerance")), "{verdict:?}");
 }
 
 /// Graphs whose vertices all look alike to refinement: nets joined by resistors, `a` to `a + step`.

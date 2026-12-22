@@ -45,8 +45,9 @@ struct Choice {
 /// Pair the vertices of a partition, following at most `limit` edges after the first refinement.
 ///
 /// If the circuits are equal, any choice usually works, as in a memory array where every cell can stand for
-/// every other. So the first candidate is taken each time, which costs little more than the refinement.
-/// Only if one of these choices fails does the search start again and look at components.
+/// every other. So the first candidate is taken each time, which costs little more than the refinement. With
+/// loose tolerances, that is the one next in the order of values. Only if one of these choices fails does the
+/// search start again and look at components.
 ///
 /// After refinement, all vertices of a cell have the same terminals into every cell of one vertex. The open
 /// vertices therefore fall into components that do not constrain each other, and each is solved for itself:
@@ -65,13 +66,11 @@ pub(crate) fn search(mut partition: Partition<'_>, guide: &Guide<'_>, limit: u64
         return Outcome::Impossible { guessed: false };
     }
     partition.limit = partition.work.saturating_add(limit);
-    if guide.loose.is_none() {
-        let mark = partition.mark();
-        match take_first_candidates(&mut partition, guide) {
-            Refined::Stable => return found(&partition, partition.mark() > mark),
-            Refined::Stopped => return Outcome::Stopped,
-            Refined::Unbalanced => partition.undo(mark),
-        }
+    let mark = partition.mark();
+    match take_first_candidates(&mut partition, guide) {
+        Refined::Stable => return found(&partition, partition.mark() > mark),
+        Refined::Stopped => return Outcome::Stopped,
+        Refined::Unbalanced => partition.undo(mark),
     }
 
     let mut all: Vec<u32> = (0..partition.vertices() as u32).collect();
@@ -113,20 +112,46 @@ fn take_first_candidates(partition: &mut Partition<'_>, guide: &Guide<'_>) -> Re
     // Cells that are split off later have higher numbers, so one pass meets them all.
     let mut cell = 0;
     while cell < partition.mark() as u32 {
-        if partition.size(cell) == 1 {
-            cell += 1;
-            continue;
+        let mut by_value = guide.loose.as_ref().filter(|_| partition.size(cell) > 1).map(|loose| members_by_value(partition, loose, cell));
+        while partition.size(cell) > 1 {
+            let (vertex, candidate) = match &mut by_value {
+                None => {
+                    let vertex = partition.members(0, cell)[0];
+                    (vertex, first_candidate(partition, guide, vertex))
+                }
+                Some([vertices, candidates]) => {
+                    // Refinement may have moved some to other cells. None comes back.
+                    let next = (
+                        vertices.find(|&vertex| partition.cell_of(0, vertex) == cell),
+                        candidates.find(|&other| partition.cell_of(1, other) == cell),
+                    );
+                    let (Some(vertex), Some(candidate)) = next else { return Refined::Unbalanced };
+                    (vertex, candidate)
+                }
+            };
+            partition.pair(vertex, candidate);
+            let refined = partition.refine();
+            if refined != Refined::Stable {
+                partition.settled.clear();
+                return refined;
+            }
+            if !settled_pairs_fit(partition, guide) {
+                return Refined::Unbalanced;
+            }
         }
-        let vertex = partition.members(0, cell)[0];
-        let candidate = first_candidate(partition, guide, vertex);
-        partition.pair(vertex, candidate);
-        partition.settled.clear();
-        let refined = partition.refine();
-        if refined != Refined::Stable {
-            return refined;
-        }
+        cell += 1;
     }
     Refined::Stable
+}
+
+/// The vertices of a cell on each side in the order of their values.
+fn members_by_value(partition: &mut Partition<'_>, loose: &Loose<'_>, cell: u32) -> [std::vec::IntoIter<u32>; 2] {
+    partition.work += 2 * u64::from(partition.size(cell));
+    [0, 1].map(|side| {
+        let mut members = partition.members(side, cell).to_vec();
+        members.sort_unstable_by_key(|&vertex| loose.value_order[side][vertex as usize]);
+        members.into_iter()
+    })
 }
 
 /// Give the last choice its next vertex that fits. When it has none left, the choice before it was wrong.
