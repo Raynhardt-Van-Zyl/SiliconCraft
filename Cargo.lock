@@ -293,6 +293,8 @@ dependencies = [
 name = "siliconcraft-adapters"
 version = "0.0.1"
 dependencies = [
+ "proptest",
+ "sha2",
  "siliconcraft-netlist",
  "siliconcraft-refusal",
  "siliconcraft-waveform",
