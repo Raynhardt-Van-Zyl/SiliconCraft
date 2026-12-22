@@ -122,6 +122,29 @@ fn skips_unrelated_subtrees_and_arrays_with_no_elements() -> Result<()> {
 }
 
 #[test]
+fn refuses_hierarchies_beyond_the_corner_limit_before_expanding_them() -> Result<()> {
+    let mut db = Database::new()?;
+    let library = db.create_library("lib")?;
+    let (leaf, leaf_view) = layout_cell(&mut db, library, "leaf")?;
+    db.insert_shape(leaf_view, METAL, Geometry::Rect(rect(0, 0, 1, 1)))?;
+    // Nesting multiplies past any machine word: (2^32 - 1)^2 leaves in each of (2^32 - 1)^2 rows.
+    let most = ArraySpec { columns: u32::MAX, rows: u32::MAX, column_pitch: point(0, 0), row_pitch: point(0, 0) };
+    let (mid, mid_view) = layout_cell(&mut db, library, "mid")?;
+    db.place_array_instance(mid_view, leaf, "leaves", Transform::default(), most)?;
+    let (outer, outer_view) = layout_cell(&mut db, library, "outer")?;
+    db.place_array_instance(outer_view, mid, "mids", Transform::default(), most)?;
+    let (_, top) = layout_cell(&mut db, library, "top")?;
+    db.place_array_instance(top, outer, "outers", Transform::default(), most)?;
+    let refused = |result: Result<Region>| matches!(result, Err(Refusal::Unsupported { reason, .. }) if reason.contains("limit of 16777216"));
+    assert!(refused(merged_layer(&db, top, METAL)));
+    assert!(refused(layer_region(&db, top, METAL, &rect(0, 0, 1, 1))));
+    assert!(refused(boolean_layers(&db, top, METAL, CUT, BooleanOp::Union)));
+    assert!(merged_layer(&db, top, CUT)?.is_empty(), "layers without placed geometry are unaffected");
+    assert_eq!(merged_layer(&db, leaf_view, METAL)?.area()?, 1);
+    Ok(())
+}
+
+#[test]
 fn refuses_unsupported_selected_geometry_and_missing_layouts() -> Result<()> {
     let mut db = Database::new()?;
     let library = db.create_library("lib")?;

@@ -15,4 +15,5 @@ workspace = true
 siliconcraft-refusal = { workspace = true }
 siliconcraft-database = { workspace = true }
 siliconcraft-geometry = { workspace = true }
+siliconcraft-layout = { workspace = true }
 siliconcraft-pdk = { workspace = true }

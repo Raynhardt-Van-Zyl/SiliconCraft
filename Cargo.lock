@@ -360,6 +360,7 @@ version = "0.0.1"
 dependencies = [
  "siliconcraft-database",
  "siliconcraft-geometry",
+ "siliconcraft-layout",
  "siliconcraft-pdk",
  "siliconcraft-refusal",
 ]
@@ -461,7 +462,9 @@ dependencies = [
 name = "siliconcraft-netlist"
 version = "0.0.1"
 dependencies = [
+ "proptest",
  "siliconcraft-refusal",
+ "siliconcraft-units",
 ]
 
 [[package]]
@@ -529,8 +532,10 @@ version = "0.0.1"
 name = "siliconcraft-rendering"
 version = "0.0.1"
 dependencies = [
+ "proptest",
  "siliconcraft-database",
  "siliconcraft-geometry",
+ "siliconcraft-layout",
  "siliconcraft-pdk",
  "siliconcraft-refusal",
 ]
