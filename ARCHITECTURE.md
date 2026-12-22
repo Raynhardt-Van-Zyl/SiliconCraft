@@ -53,7 +53,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `rendering` | §13 | M1 | 7 | database, geometry, pdk | Layer styles, level of detail, tessellation, picking |
 | `netlist` | §12.2 | M2 | 5 | | SPICE and CDL netlists, SPICE numbers |
 | `schematic` | §4.1 | M2 | 7 | database, geometry, netlist | Symbols, wires, nets, ERC, netlisting |
-| `connectivity` | §6.2 | M2 | 5 | database, geometry, pdk, spatial | Extracted connectivity, shorts, opens |
+| `connectivity` | §6.2 | M2 | 1 | database, geometry, pdk | Nets extracted through the placed hierarchy, with shorts and opens. Incremental updates are planned. |
 | `pcell` | §9 | M2 | 8 | database, geometry, pdk | Device generators, native and scripted |
 | `waveform` | §4.3 | M3 | 7 | | Simulator output, measurements, comparison |
 | `adapters` | §15 | M3 | 9 | netlist, waveform | ngspice, KLayout, Netgen, Magic, Yosys, OpenROAD, OpenSTA |

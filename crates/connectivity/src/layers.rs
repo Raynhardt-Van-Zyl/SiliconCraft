@@ -1,0 +1,63 @@
+//! What the technology says about layers: which conduct, and which cuts join them.
+
+use std::collections::BTreeMap;
+
+use siliconcraft_pdk::{LayerId, Technology};
+
+use crate::{Refusal, Result};
+
+/// The part a declared layer plays in connectivity. A layer can conduct and hold cuts as well.
+#[derive(Debug, Default)]
+pub(crate) struct Layer {
+    pub(crate) conducting: bool,
+    /// The bottom and top layer of every via definition whose cut is on this layer.
+    vias: Vec<[LayerId; 2]>,
+    /// The layers named in `vias`, in ID order.
+    pub(crate) lands_on: Vec<LayerId>,
+}
+
+impl Layer {
+    pub(crate) fn is_cut(&self) -> bool {
+        !self.vias.is_empty()
+    }
+
+    /// The layers joined by a cut that covers the `landed` layers: both layers of every via
+    /// definition that finds its bottom and its top among them.
+    pub(crate) fn joined(&self, landed: &[LayerId]) -> Vec<LayerId> {
+        let complete = self.vias.iter().filter(|via| via.iter().all(|layer| landed.contains(layer)));
+        let mut layers: Vec<_> = complete.flatten().copied().collect();
+        layers.sort_unstable();
+        layers.dedup();
+        layers
+    }
+}
+
+/// Read the declared layers and vias. [`Technology`] is a plain struct, so the promises package
+/// loading makes about it are checked again here.
+pub(crate) fn read_layers(what: &'static str, technology: &Technology) -> Result<BTreeMap<LayerId, Layer>> {
+    let mut layers = BTreeMap::new();
+    for layer in &technology.layers {
+        if layers.insert(layer.id, Layer { conducting: layer.conducting, ..Layer::default() }).is_some() {
+            return Err(Refusal::invalid(what, format!("the technology declares layer {} twice", layer.id.0)));
+        }
+    }
+    if !layers.values().any(|layer| layer.conducting) {
+        return Err(Refusal::invalid(what, format!("technology {:?} declares no conducting layer", technology.name)));
+    }
+    for via in &technology.vias {
+        let conducts = |layer| layers.get(&layer).is_some_and(|layer: &Layer| layer.conducting);
+        if !conducts(via.bottom) || !conducts(via.top) || via.bottom == via.top || [via.bottom, via.top].contains(&via.cut) {
+            return Err(Refusal::invalid(what, format!("via {:?} must join two different conducting layers through a third layer", via.name)));
+        }
+        let Some(cut) = layers.get_mut(&via.cut) else {
+            return Err(Refusal::invalid(what, format!("via {:?} has its cut on undeclared layer {}", via.name, via.cut.0)));
+        };
+        cut.vias.push([via.bottom, via.top]);
+        cut.lands_on.extend([via.bottom, via.top]);
+    }
+    for layer in layers.values_mut() {
+        layer.lands_on.sort_unstable();
+        layer.lands_on.dedup();
+    }
+    Ok(layers)
+}

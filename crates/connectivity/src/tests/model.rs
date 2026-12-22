@@ -1,0 +1,334 @@
+//! Compare extraction with a flood fill over unit squares, on small random hierarchies.
+//!
+//! The model shares no code with the implementation. `Database::flatten` places the shapes, and
+//! the model only sees which unit squares each one covers.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use proptest::prelude::*;
+use proptest::test_runner::TestCaseResult;
+use siliconcraft_database::FlatShape;
+
+use super::*;
+
+type Square = (Coord, Coord);
+/// A unit square of a conducting layer.
+type Site = (LayerId, Square);
+
+const CONDUCTORS: [LayerId; 4] = [POLY, DIFFUSION, METAL1, METAL2];
+
+/// The unit squares inside a Manhattan boundary: those with an odd number of upright edges to
+/// their left.
+fn squares(geometry: &Geometry) -> BTreeSet<Square> {
+    let points = match geometry {
+        Geometry::Rect(r) => vec![r.min, p(r.max.x, r.min.y), r.max, p(r.min.x, r.max.y)],
+        Geometry::Polygon(polygon) => polygon.points.clone(),
+        _ => Vec::new(),
+    };
+    let edges: Vec<_> = points.iter().zip(points.iter().cycle().skip(1)).filter(|(a, b)| a.x == b.x).collect();
+    let range = |of: fn(&Point) -> Coord| points.iter().map(of).min().unwrap_or(0)..points.iter().map(of).max().unwrap_or(0);
+    let mut inside = BTreeSet::new();
+    for x in range(|point| point.x) {
+        for y in range(|point| point.y) {
+            let left = edges.iter().filter(|(a, b)| a.x <= x && a.y.min(b.y) <= y && y < a.y.max(b.y));
+            if left.count() % 2 == 1 {
+                inside.insert((x, y));
+            }
+        }
+    }
+    inside
+}
+
+struct Shape {
+    placed: PlacedShape,
+    squares: BTreeSet<Square>,
+}
+
+struct Model {
+    /// Conductors and cuts with area, in path and shape order.
+    shapes: Vec<Shape>,
+    /// Labels: where, what and on which layer.
+    labels: Vec<(PlacedShape, Point, String)>,
+    /// For each shape, the layers it joins as a cut.
+    joins: Vec<BTreeSet<LayerId>>,
+    islands: BTreeMap<Site, usize>,
+}
+
+fn placed(flat: &FlatShape) -> PlacedShape {
+    PlacedShape { path: flat.path.clone(), shape: flat.shape.id, layer: flat.shape.layer }
+}
+
+fn beside((x, y): Square) -> [Square; 4] {
+    [(x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)]
+}
+
+impl Model {
+    fn new(design: &Design, view: ViewId) -> Result<Self> {
+        let mut flat = design.database.flatten(view)?;
+        flat.sort_by_key(placed);
+        let mut shapes = Vec::new();
+        let mut labels = Vec::new();
+        for shape in &flat {
+            if let Geometry::Label { at, text } = &shape.shape.geometry {
+                labels.push((placed(shape), *at, text.clone()));
+            } else {
+                shapes.push(Shape { placed: placed(shape), squares: squares(&shape.shape.geometry) });
+            }
+        }
+        let covered: BTreeSet<Site> = shapes.iter().flat_map(|shape| shape.squares.iter().map(|&square| (shape.placed.layer, square))).collect();
+        let sites: BTreeSet<Site> = covered.iter().copied().filter(|(layer, _)| CONDUCTORS.contains(layer)).collect();
+
+        // Join the squares under each cut, one via definition at a time.
+        let mut links: BTreeMap<Site, Vec<Site>> = BTreeMap::new();
+        let mut joins = Vec::new();
+        for shape in &shapes {
+            let mut joined = BTreeSet::new();
+            for via in design.technology.vias.iter().filter(|via| via.cut == shape.placed.layer) {
+                let under = |layer| shape.squares.iter().map(|&square| (layer, square)).filter(|site| sites.contains(site)).collect::<Vec<_>>();
+                let (bottom, top) = (under(via.bottom), under(via.top));
+                if let (Some(&hub), Some(_)) = (bottom.first(), top.first()) {
+                    joined.extend([via.bottom, via.top]);
+                    for site in bottom.into_iter().chain(top) {
+                        links.entry(hub).or_default().push(site);
+                        links.entry(site).or_default().push(hub);
+                    }
+                }
+            }
+            joins.push(joined);
+        }
+
+        let mut islands = BTreeMap::new();
+        for &first in &sites {
+            let number = islands.len();
+            let mut pending = vec![first];
+            while let Some(site) = pending.pop() {
+                if !sites.contains(&site) || islands.contains_key(&site) {
+                    continue;
+                }
+                islands.insert(site, number);
+                pending.extend(beside(site.1).map(|square| (site.0, square)));
+                pending.extend(links.get(&site).into_iter().flatten());
+            }
+        }
+        Ok(Self { shapes, labels, joins, islands })
+    }
+
+    /// The island of a shape. A cut has the island of what it joins.
+    fn island(&self, index: usize) -> Option<usize> {
+        let shape = &self.shapes[index];
+        let layer = self.joins[index].first().copied().unwrap_or(shape.placed.layer);
+        shape.squares.iter().find_map(|&square| self.islands.get(&(layer, square)).copied())
+    }
+
+    /// The islands around a grid point.
+    fn islands_at(&self, layer: LayerId, at: Point) -> BTreeSet<usize> {
+        let around = [(at.x, at.y), (at.x - 1, at.y), (at.x, at.y - 1), (at.x - 1, at.y - 1)];
+        around.iter().filter_map(|&square| self.islands.get(&(layer, square)).copied()).collect()
+    }
+
+    fn touching(&self, a: usize, b: usize) -> bool {
+        let (left, right) = (&self.shapes[a], &self.shapes[b]);
+        let (one, other) = (left.placed.layer, right.placed.layer);
+        if one == other {
+            return CONDUCTORS.contains(&one)
+                && left
+                    .squares
+                    .iter()
+                    .any(|&square| right.squares.contains(&square) || beside(square).iter().any(|next| right.squares.contains(next)));
+        }
+        (self.joins[a].contains(&other) || self.joins[b].contains(&one)) && !left.squares.is_disjoint(&right.squares)
+    }
+
+    fn under(&self, index: usize, at: Point) -> bool {
+        [(at.x, at.y), (at.x - 1, at.y), (at.x, at.y - 1), (at.x - 1, at.y - 1)].iter().any(|square| self.shapes[index].squares.contains(square))
+    }
+
+    /// The distance of every shape from the shapes in `from`, by brute force.
+    fn distances(&self, from: Vec<usize>) -> BTreeMap<usize, usize> {
+        let mut distances: BTreeMap<usize, usize> = from.iter().map(|&index| (index, 0)).collect();
+        let mut pending = VecDeque::from(from);
+        while let Some(index) = pending.pop_front() {
+            let next = distances[&index] + 1;
+            for other in 0..self.shapes.len() {
+                if !distances.contains_key(&other) && self.touching(index, other) {
+                    distances.insert(other, next);
+                    pending.push_back(other);
+                }
+            }
+        }
+        distances
+    }
+}
+
+fn check(design: &Design, view: ViewId) -> TestCaseResult {
+    let extracted = design.extract(view)?;
+    let model = Model::new(design, view)?;
+
+    // The same shapes in the same nets, numbered by first shape.
+    let mut numbers = BTreeMap::new();
+    let mut nets: Vec<Vec<PlacedShape>> = Vec::new();
+    for (index, shape) in model.shapes.iter().enumerate() {
+        if let Some(island) = model.island(index) {
+            let number = *numbers.entry(island).or_insert(nets.len());
+            nets.resize(nets.len().max(number + 1), Vec::new());
+            nets[number].push(shape.placed.clone());
+        }
+    }
+    prop_assert_eq!(extracted.nets().iter().map(|net| net.shapes.clone()).collect::<Vec<_>>(), nets);
+
+    // A cut is on a net or reported, with the layers it covers.
+    let mut dangling = Vec::new();
+    for (index, shape) in model.shapes.iter().enumerate() {
+        if !CONDUCTORS.contains(&shape.placed.layer) && model.joins[index].is_empty() {
+            let vias = design.technology.vias.iter().filter(|via| via.cut == shape.placed.layer);
+            let layers: BTreeSet<_> = vias.flat_map(|via| [via.bottom, via.top]).collect();
+            let covers = |layer: &LayerId| shape.squares.iter().any(|&square| model.islands.contains_key(&(*layer, square)));
+            dangling.push(DanglingCut { cut: shape.placed.clone(), lands_on: layers.into_iter().filter(covers).collect() });
+        }
+    }
+    prop_assert_eq!(extracted.dangling_cuts(), dangling);
+
+    // Every label is on its net or reported, and only labels of the top view name nets.
+    let mut labels = vec![Vec::new(); extracted.nets().len()];
+    let mut names = vec![BTreeSet::new(); extracted.nets().len()];
+    let mut unattached = Vec::new();
+    for (placed, at, text) in &model.labels {
+        let islands: Vec<_> = model.islands_at(placed.layer, *at).into_iter().map(|island| numbers[&island]).collect();
+        match islands[..] {
+            [net] => {
+                labels[net].push(placed);
+                if placed.path.is_empty() {
+                    names[net].insert(text.clone());
+                }
+            }
+            [a, b] => unattached.push((placed, UnattachedReason::BetweenNets([a.min(b), a.max(b)]))),
+            _ if CONDUCTORS.contains(&placed.layer) => unattached.push((placed, UnattachedReason::NoConductor)),
+            _ => unattached.push((placed, UnattachedReason::LayerNotConducting)),
+        }
+    }
+    for (net, (labels, names)) in extracted.nets().iter().zip(labels.iter().zip(&names)) {
+        prop_assert_eq!(&net.labels.iter().map(|label| &label.placed).collect::<Vec<_>>(), labels);
+        prop_assert_eq!(&net.names, &names.iter().cloned().collect::<Vec<_>>());
+    }
+    prop_assert_eq!(extracted.unattached_labels().iter().map(|label| (&label.label.placed, label.reason)).collect::<Vec<_>>(), unattached);
+
+    for layer in CONDUCTORS {
+        for (x, y) in (-14..=14).flat_map(|x| (-14..=14).map(move |y| (x, y))) {
+            let islands: Vec<_> = model.islands_at(layer, p(x, y)).into_iter().map(|island| numbers[&island]).collect();
+            match (extracted.net_at(layer, p(x, y)), &islands[..]) {
+                (found, []) => prop_assert_eq!(found, Ok(None)),
+                (found, [net]) => prop_assert_eq!(found, Ok(Some(*net))),
+                (found, _) => {
+                    let refused = matches!(found, Err(Refusal::Unsupported { .. }));
+                    prop_assert!(refused, "{:?}", found);
+                }
+            }
+        }
+    }
+
+    // Opens and shorts follow from the names. The chain is the shortest, with the lowest shapes
+    // from its end back to its start.
+    let mut opens = Vec::new();
+    for name in names.iter().flatten().collect::<BTreeSet<_>>() {
+        let nets: Vec<_> = (0..names.len()).filter(|&net| names[net].contains(name)).collect();
+        if nets.len() > 1 {
+            opens.push(Open { name: name.clone(), nets });
+        }
+    }
+    prop_assert_eq!(extracted.opens()?, opens);
+    let mut shorts = Vec::new();
+    for (number, names) in names.iter().enumerate().filter(|(_, names)| names.len() > 1) {
+        let on_net = |placed: &PlacedShape| extracted.nets()[number].labels.iter().any(|label| label.placed == *placed);
+        let naming: Vec<_> = model.labels.iter().filter(|(placed, ..)| placed.path.is_empty() && on_net(placed)).collect();
+        let first = names.first().cloned().unwrap_or_default();
+        // The name that a shape carries besides the first one.
+        let other = |index: usize| {
+            let on = |(placed, at, _): &&&(PlacedShape, Point, String)| placed.layer == model.shapes[index].placed.layer && model.under(index, *at);
+            naming.iter().filter(on).map(|(_, _, text)| text).filter(|text| **text != first).min()
+        };
+        let starts = |index: &usize| {
+            naming.iter().any(|(placed, at, text)| *text == first && placed.layer == model.shapes[*index].placed.layer && model.under(*index, *at))
+        };
+        let distances = model.distances((0..model.shapes.len()).filter(starts).collect());
+        let ends = distances.iter().filter(|&(&index, _)| other(index).is_some());
+        let Some((distance, mut index)) = ends.map(|(&index, &distance)| (distance, index)).min() else {
+            return Err(TestCaseError::fail("the model finds no chain between two names of a net"));
+        };
+        let between = [first.clone(), other(index).cloned().unwrap_or_default()];
+        let mut path = vec![model.shapes[index].placed.clone()];
+        for step in (0..distance).rev() {
+            let previous = (0..model.shapes.len()).find(|other| distances.get(other) == Some(&step) && model.touching(*other, index));
+            index = previous.ok_or_else(|| TestCaseError::fail("the model lost its chain"))?;
+            path.push(model.shapes[index].placed.clone());
+        }
+        path.reverse();
+        shorts.push(Short { net: number, names: names.iter().cloned().collect(), between, path });
+    }
+    prop_assert_eq!(extracted.shorts()?, shorts);
+    Ok(())
+}
+
+/// A rectangle or an L on the grid. Metal is more common, so that nets grow large enough to
+/// have long chains.
+fn area() -> impl Strategy<Value = (LayerId, Geometry)> {
+    let layer = prop::sample::select(vec![POLY, DIFFUSION, CONTACT, METAL1, METAL1, METAL1, METAL1, VIA1, METAL2, METAL2]);
+    (layer, 0i64..6, 0i64..6, 1i64..4, 1i64..4, any::<bool>()).prop_map(|(layer, x, y, width, height, notch)| {
+        let (right, top) = (x + width, y + height);
+        if notch && width > 1 && height > 1 {
+            let points = vec![p(x, y), p(right, y), p(right, y + 1), p(x + 1, y + 1), p(x + 1, top), p(x, top)];
+            (layer, Geometry::Polygon(Polygon { points }))
+        } else {
+            (layer, Geometry::Rect(rect(x, y, right, top)))
+        }
+    })
+}
+
+fn label() -> impl Strategy<Value = (LayerId, Geometry)> {
+    let layer = prop::sample::select(vec![METAL1, METAL1, METAL1, METAL2, METAL2, POLY, VIA1, TEXT]);
+    let text = prop::sample::select(vec!["a", "b", "c"]);
+    (layer, 0i64..8, 0i64..8, text).prop_map(|(layer, x, y, text)| (layer, Geometry::Label { at: p(x, y), text: text.into() }))
+}
+
+fn placement() -> impl Strategy<Value = (Transform, ArraySpec)> {
+    let transform = (any::<bool>(), 0u8..4, -2i64..6, -2i64..6).prop_map(|(mirror_x, turns, x, y)| Transform {
+        mirror_x,
+        rotation: Rotation::from_quarter_turns(turns),
+        offset: p(x, y),
+    });
+    let array = (1u32..4, 1u32..3, -3i64..4, -3i64..4, -3i64..4, -3i64..4).prop_map(|(columns, rows, a, b, c, d)| ArraySpec {
+        columns,
+        rows,
+        column_pitch: p(a, b),
+        row_pitch: p(c, d),
+    });
+    (transform, array)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(2000))]
+
+    #[test]
+    fn extraction_matches_a_flood_fill_over_unit_squares(
+        leaf in prop::collection::vec(prop_oneof![3 => area(), 1 => label()], 0..5),
+        middle in prop::collection::vec(prop_oneof![3 => area(), 1 => label()], 0..4),
+        top in prop::collection::vec(area(), 0..16),
+        labels in prop::collection::vec(label(), 0..9),
+        inner in placement(),
+        outer in prop::collection::vec((any::<bool>(), placement()), 0..3),
+    ) {
+        let mut design = Design::new()?;
+        let mut cells = Vec::new();
+        for (name, shapes) in [("leaf", leaf), ("middle", middle), ("top", top.into_iter().chain(labels).collect())] {
+            let (cell, view) = design.cell(name)?;
+            for (layer, geometry) in shapes {
+                design.database.insert_shape(view, layer, geometry)?;
+            }
+            cells.push((cell, view));
+        }
+        design.database.place_array_instance(cells[1].1, cells[0].0, "inner", inner.0, inner.1)?;
+        for (index, (deep, (transform, array))) in outer.into_iter().enumerate() {
+            design.database.place_array_instance(cells[2].1, cells[usize::from(deep)].0, &format!("outer{index}"), transform, array)?;
+        }
+        check(&design, cells[2].1)?;
+    }
+}
