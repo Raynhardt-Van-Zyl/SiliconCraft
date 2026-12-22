@@ -212,7 +212,8 @@ impl Process<'_> {
 
     /// A contact leads up from the layer it connects to one that has no role in the device. One that
     /// ended on another device layer would short two terminals, and an implant, well or marker drawn
-    /// on the contact's own layers would add cuts or metal.
+    /// on the contact's own layers would add cuts or metal. The contact itself is drawn, so its layers
+    /// have the drawing purpose.
     fn check_via(&self, device: &Device, role: &str, name: &str, bottom: LayerId, roles: &BTreeMap<LayerId, &str>) -> Result<()> {
         let via = self.vias.get(name).ok_or_else(|| device.invalid(format!("layout: {role} refers to unknown via {name:?}")))?;
         if via.bottom != bottom {
@@ -221,6 +222,13 @@ impl Process<'_> {
         for (part, id) in [("cut", via.cut), ("top", via.top)] {
             if let Some(other) = roles.get(&id) {
                 return Err(device.invalid(format!("layout: {role} {name:?} has the {part} layer ID {}, which {other} also names", id.0)));
+            }
+            if let Some(layer) = self.layers.get(&id)
+                && layer.purpose != LayerPurpose::Drawing
+            {
+                let reason =
+                    format!("layout: {role} {name:?} has the {part} layer {:?} (ID {}), which must have the purpose drawing", layer.name, id.0);
+                return Err(device.invalid(reason));
             }
         }
         Ok(())
@@ -305,9 +313,9 @@ fn check_model(device: &Device, model: &str, models: &mut BTreeMap<String, Model
     Ok(())
 }
 
-/// A drawn implant or well has one purpose and one doping type in the whole package. A layer used
-/// in two ways means that one device names the wrong layer: it would be drawn as the other kind, or
-/// with an implant in place of its well.
+/// A drawn implant or well has one purpose and one doping type in the whole package, and is never a
+/// marker. A layer used in two ways means that one device names the wrong layer: it would be drawn
+/// as the other kind, or with an implant in place of its well.
 fn check_doping(device: &Device, layout: &MosLayout, dopings: &mut BTreeMap<LayerId, (&'static str, String)>) -> Result<()> {
     let [source_drain, tap, well] = if device.kind == DeviceKind::Pmos {
         ["a p-type implant", "an n-type implant", "an n-type well"]
@@ -315,7 +323,9 @@ fn check_doping(device: &Device, layout: &MosLayout, dopings: &mut BTreeMap<Laye
         ["an n-type implant", "a p-type implant", "a p-type well"]
     };
     let tap_layer = layout.bulk_tap.as_ref().and_then(|tap| tap.implant);
-    for (role, layer, doping) in [("implant", layout.implant, source_drain), ("well", layout.well, well), ("bulk_tap.implant", tap_layer, tap)] {
+    let roles = [("implant", layout.implant, source_drain), ("well", layout.well, well), ("bulk_tap.implant", tap_layer, tap)];
+    let markers = layout.markers.iter().map(|&id| ("markers", Some(id), "a marker"));
+    for (role, layer, doping) in roles.into_iter().chain(markers) {
         let Some(layer) = layer else { continue };
         let (first, other) = dopings.entry(layer).or_insert_with(|| (doping, device.name.to_owned()));
         if *first != doping {

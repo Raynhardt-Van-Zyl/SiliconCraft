@@ -333,13 +333,26 @@ fn an_implant_or_well_keeps_its_role_and_doping_type_in_the_package() -> Result<
     for (text, role, layer) in [
         (pmos(3, 5), "implant uses layer ID 3 as a p-type implant", "an n-type implant"),
         (pmos(4, 15), "well uses layer ID 15 as an n-type well", "a p-type well"),
-        (pmos(6, 5) + &tap(4), "bulk_tap.implant uses layer ID 4 as an n-type implant", "a p-type implant"),
+        (pmos(10, 5) + &tap(4), "bulk_tap.implant uses layer ID 4 as an n-type implant", "a p-type implant"),
         // The doping type agrees, but a PMOS in the NMOS implant has no well.
         (pmos(4, 3), "well uses layer ID 3 as an n-type well", "an n-type implant"),
         (pmos(15, 5), "implant uses layer ID 15 as a p-type implant", "a p-type well"),
+        // Layers 6 and 7 are NMOS markers.
+        (pmos(6, 5), "implant uses layer ID 6 as a p-type implant", "a marker"),
+        (pmos(4, 7), "well uses layer ID 7 as an n-type well", "a marker"),
+        (pmos(4, 5) + &tap(6), "bulk_tap.implant uses layer ID 6 as an n-type implant", "a marker"),
     ] {
         assert_invalid(&format!("{NMOS}{text}"), &["\"pmos_core\"", role, "device \"nmos_thick\" uses it as", layer]);
     }
+    // An NMOS that calls the PMOS well or implant a marker would be drawn as a different device.
+    let nmos = |marker: u32| NMOS.replace("implant = 3\n", "").replace("implant = 4\n", "implant = 10\n").replace("[7, 6]", &format!("[{marker}]"));
+    for (marker, meaning) in [(4, "a p-type implant"), (5, "an n-type well"), (3, "an n-type implant")] {
+        let text = format!("{}{}{}", pmos(4, 5), tap(3), nmos(marker));
+        assert_invalid(&text, &["\"nmos_thick\"", &format!("markers uses layer ID {marker} as a marker"), "device \"pmos_core\"", meaning]);
+    }
+    assert_eq!(parse(&format!("{}{}{}", pmos(4, 5), tap(3), nmos(6)))?.len(), 2);
+    let shared_marker = pmos(4, 5).replace("well = 5", "well = 5\nmarkers = [6]");
+    assert_eq!(parse(&format!("{NMOS}{shared_marker}"))?.len(), 2);
     Ok(())
 }
 
@@ -386,6 +399,22 @@ fn contacts_do_not_pass_through_or_end_on_a_layer_with_a_role() {
             matches!(&result, Err(Refusal::Invalid { reason, .. }) if reason.starts_with("devices.toml: device \"nmos_thick\" layout: ") && reasons.iter().all(|part| reason.contains(part))),
             "{new}: expected {reasons:?}, got {result:?}"
         );
+    }
+}
+
+#[test]
+fn contacts_are_drawn_on_drawing_layers() {
+    for (id, part) in [(8, "cut layer \"contact\" (ID 8)"), (9, "top layer \"metal1\" (ID 9)")] {
+        for purpose in [LayerPurpose::Pin, LayerPurpose::Label, LayerPurpose::Blockage, LayerPurpose::Fill, LayerPurpose::Marker] {
+            let mut layers = layers();
+            layers.iter_mut().filter(|layer| layer.id == LayerId(id)).for_each(|layer| layer.purpose = purpose);
+            let result = parse_devices(WHAT, NMOS, 5, &layers, &vias());
+            assert!(
+                matches!(&result, Err(Refusal::Invalid { reason, .. })
+                    if ["\"nmos_thick\" layout: source_drain_via", part, "purpose drawing"].iter().all(|part| reason.contains(part))),
+                "{purpose:?}: {result:?}"
+            );
+        }
     }
 }
 
@@ -479,15 +508,17 @@ impl Drawn {
         self.layers[0] != 0 && self.layers[1] != 0 && (!self.pmos || self.layers[3] != 0) && known && tap_differs && contacts
     }
 
-    /// Implant and well layers with their meaning: an n-type or p-type implant or well.
-    fn doped(&self) -> Vec<(u32, bool, bool)> {
-        let doped = self.used().into_iter().filter_map(|(role, id)| match role {
-            2 => Some((id, false, !self.pmos)),
-            3 => Some((id, true, self.pmos)),
-            6 => Some((id, false, self.pmos)),
+    /// Implant, well and marker layers with their meaning: the letter of the role and whether it is
+    /// n-type.
+    fn meanings(&self) -> Vec<(u32, char, bool)> {
+        let meanings = self.used().into_iter().filter_map(|(role, id)| match role {
+            2 => Some((id, 'i', !self.pmos)),
+            3 => Some((id, 'w', self.pmos)),
+            4 => Some((id, 'm', false)),
+            6 => Some((id, 'i', self.pmos)),
             _ => None,
         });
-        doped.collect()
+        meanings.collect()
     }
 }
 
@@ -533,8 +564,8 @@ proptest! {
         let vias: Vec<_> = MODEL_VIAS.iter().enumerate().map(|(index, &[bottom, cut, top])| ViaDef {
             name: index.to_string(), bottom: LayerId(bottom), cut: LayerId(cut), top: LayerId(top), cut_size: 5, cut_spacing: 5,
         }).collect();
-        let doped: Vec<_> = drawn.iter().flat_map(Drawn::doped).collect();
-        let agree = doped.iter().all(|a| doped.iter().all(|b| a.0 != b.0 || a == b));
+        let meanings: Vec<_> = drawn.iter().flat_map(Drawn::meanings).collect();
+        let agree = meanings.iter().all(|a| meanings.iter().all(|b| a.0 != b.0 || a == b));
         let legal = agree && drawn.iter().all(Drawn::is_legal);
         let result = parse_devices(WHAT, &(drawn[0].text() + &drawn[1].text()), 5, &layers(), &vias);
         prop_assert_eq!(result.is_ok(), legal, "{:?}", result);

@@ -25,6 +25,11 @@ pub(super) const DEVICES: &str = "devices.toml";
 pub(super) const RULES: &str = "rules.toml";
 pub(super) const VIAS: &str = "vias.toml";
 
+/// Longest device or corner file that is parsed, in bytes. Parsed TOML can take several hundred
+/// times the memory of its text. The older declaration files have no limit, because packages that
+/// load today must keep loading.
+const MAX_PARSED_BYTES: u64 = 1024 * 1024;
+
 pub(super) struct HashedPackage {
     pub(super) manifest: Vec<u8>,
     pub(super) layer_map: Option<Vec<u8>>,
@@ -102,8 +107,15 @@ pub(super) fn read_package_with_declarations(dir: &Path, select: impl FnOnce(&[u
     };
     // Some declaration files sort before the manifest, so the selection needs a first read of it.
     // The digest covers a second read, which must give the same bytes.
-    let selecting = fs::read(&manifest_file.path).map_err(|error| io_error(&manifest_file.path, error))?;
+    let selecting = read_file(manifest_file)?;
     let selected = select(&selecting)?;
+    for file in &files {
+        let limited = [DEVICES, CORNERS].iter().any(|name| file.relative == **name && selected.contains(name));
+        if limited && file.stamp.size > MAX_PARSED_BYTES {
+            let reason = format!("{} has {} bytes, and at most {MAX_PARSED_BYTES} are supported", file.path.display(), file.stamp.size);
+            return Err(Refusal::unsupported(WHAT, reason));
+        }
+    }
 
     let mut digest = Sha256::new();
     digest.update(DOMAIN);
@@ -131,6 +143,13 @@ pub(super) fn read_package_with_declarations(dir: &Path, select: impl FnOnce(&[u
 /// Two lowercase hexadecimal digits for each byte.
 fn lower_hex(bytes: impl IntoIterator<Item = u8>) -> String {
     bytes.into_iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Contents of a listed file, with the same checks for a concurrent change as when it is hashed.
+fn read_file(file: &PackageFile) -> Result<Vec<u8>> {
+    let mut contents = Vec::new();
+    hash_file(file, &mut Sha256::new(), &mut [0; 8 * 1024], Some(&mut contents))?;
+    Ok(contents)
 }
 
 fn package_files(dir: &Path) -> Result<Vec<PackageFile>> {
@@ -378,6 +397,43 @@ mod tests {
             Ok(Vec::new())
         });
         assert!(matches!(result, Err(Refusal::Conflict { reason, .. }) if reason.contains(MANIFEST)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_manifest_edited_after_the_listing_is_a_conflict() -> TestResult {
+        let root = Scratch::new()?;
+        let manifest = root.0.join(MANIFEST);
+        fs::write(&manifest, b"schema = 1\n")?;
+        let listed = package_files(&root.0)?;
+        assert_eq!(read_file(&listed[0])?, b"schema = 1\n");
+        // An editor that is still saving leaves part of the text, which would read as a broken manifest.
+        fs::write(&manifest, b"sch")?;
+        assert!(matches!(read_file(&listed[0]), Err(Refusal::Conflict { reason, .. }) if reason.contains(MANIFEST)));
+        Ok(())
+    }
+
+    #[test]
+    fn long_device_and_corner_files_are_refused_unless_they_are_only_hashed() -> TestResult {
+        const LIMIT: u64 = 1024 * 1024;
+        for name in [DEVICES, CORNERS, RULES] {
+            let root = Scratch::new()?;
+            fs::write(root.0.join(MANIFEST), b"manifest")?;
+            let file = File::create(root.0.join(name))?;
+            file.set_len(LIMIT)?;
+            assert_eq!(read_package_with_declarations(&root.0, |_| Ok(vec![name]))?.declarations[name].len(), 1024 * 1024);
+            file.set_len(LIMIT + 1)?;
+            drop(file);
+            let loaded = read_package_with_declarations(&root.0, |_| Ok(vec![name]));
+            if name == RULES {
+                // Packages could have long rule files before this limit.
+                assert!(loaded.is_ok());
+            } else {
+                let refused = matches!(&loaded, Err(Refusal::Unsupported { reason, .. }) if [name, "1048577", "1048576"].iter().all(|part| reason.contains(part)));
+                assert!(refused, "{name}: {:?}", loaded.err());
+            }
+            assert!(read_package(&root.0)?.declarations.is_empty());
+        }
         Ok(())
     }
 

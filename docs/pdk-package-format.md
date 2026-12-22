@@ -26,7 +26,8 @@ Name and version are directory names. The manufacturing grid is a positive integ
 The loader marks this schema experimental.
 
 The four `_file` settings are optional and accept only the names shown. A package file that `pdk.toml`
-doesn't name is hashed but not interpreted.
+doesn't name is hashed but not interpreted. `devices.toml` and `corners.toml` may each have up to 1 MiB
+(1,048,576 bytes), because parsing takes far more memory than the text.
 
 ## Physical layers
 
@@ -184,7 +185,7 @@ kind = "nmos"
 spice_model = "nmos_core_model"
 spice_definition = "model"
 terminals = ["d", "g", "s", "b"]
-parameters = ["w", "l", "nf", "m"]
+parameters = ["w", "l", "m"]
 
 [devices.layout]
 active = 1
@@ -285,12 +286,12 @@ device. In that case at least one of the two implants must be declared. `active`
 `active` have the purpose `drawing`. The other roles may also use `marker` layers. Limits are positive
 multiples of the manufacturing grid.
 
-The cut and top layers of the contact vias have no role in the device. A contact that ends on `gate` or
-`active` would short two terminals, so it is refused.
+The cut and top layers of the contact vias have the purpose `drawing` and no role in the device. A contact
+that ends on `gate` or `active` would short two terminals, so it is refused.
 
-An implant or well layer has one meaning in the whole package: an implant or a well, n-type or p-type. The
-source and drain implant of `nmos` and the tap implant of `pmos` are n-type, and the other two implants are
-p-type. A layer that two devices use differently is refused.
+An implant, well or marker layer has one meaning in the whole package: an implant or a well, n-type or
+p-type, or a marker. The source and drain implant of `nmos` and the tap implant of `pmos` are n-type, and the
+other two implants are p-type. A layer that two devices use differently is refused.
 
 Two devices of one kind may have the same layers. Such devices look the same in a layout, so give each its
 own `markers` if they must be told apart there.
