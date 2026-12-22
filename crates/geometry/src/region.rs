@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::arith::add;
-use crate::decompose::RectangleSlabs;
+use crate::decompose::{MAX_RECTANGLES, RectangleSlabs};
 use crate::{Coord, Polygon, Rect, Refusal, Result, decompose_rectangles};
 
 mod size;
@@ -15,6 +15,9 @@ pub use size::size;
 /// A Manhattan region represented by canonical positive-area rectangles with disjoint interiors.
 /// The space between rectangles is uncovered and may form holes or gaps between components.
 /// Region booleans use positive-area coverage, so an edge or point alone creates no rectangle.
+///
+/// Merging and the booleans refuse a result of more than 2^23 rectangles. A few crossing arrays of
+/// wires can ask for more than any memory holds.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Region {
     rectangles: Vec<Rect>,
@@ -24,11 +27,12 @@ impl Region {
     /// Merge simple Manhattan polygons into a region. Each polygon contributes its filled interior
     /// independently of winding. Non-Manhattan edges and invalid boundaries are refused.
     pub fn from_polygons(polygons: Vec<Polygon>) -> Result<Self> {
+        const WHAT: &str = "geometry::Region::from_polygons";
         let mut rectangles = Vec::new();
         for polygon in polygons {
             rectangles.extend(decompose_rectangles(&polygon)?);
         }
-        Ok(sweep(&rectangles, &[], |covered, _| covered))
+        sweep(WHAT, MAX_RECTANGLES, &rectangles, &[], |covered, _| covered)
     }
 
     /// Merge rectangles into a region. Zero-area rectangles contribute no coverage. Inverted
@@ -39,7 +43,7 @@ impl Region {
             return Err(Refusal::invalid(WHAT, format!("inverted rectangle {rectangle:?}")));
         }
         rectangles.retain(|r| r.min.x < r.max.x && r.min.y < r.max.y);
-        Ok(sweep(&rectangles, &[], |covered, _| covered))
+        sweep(WHAT, MAX_RECTANGLES, &rectangles, &[], |covered, _| covered)
     }
 
     /// The region's positive-area pieces, ordered by increasing bottom coordinate, then left.
@@ -127,22 +131,22 @@ fn root(parents: &mut [usize], mut index: usize) -> usize {
 
 /// All positive-area coverage in either region.
 pub fn union(a: &Region, b: &Region) -> Result<Region> {
-    Ok(sweep(a.rectangles(), b.rectangles(), |left, right| left || right))
+    sweep("geometry::union", MAX_RECTANGLES, a.rectangles(), b.rectangles(), |left, right| left || right)
 }
 
 /// The positive-area coverage shared by both regions. Edge or point contact gives no overlap.
 pub fn intersection(a: &Region, b: &Region) -> Result<Region> {
-    Ok(sweep(a.rectangles(), b.rectangles(), |left, right| left && right))
+    sweep("geometry::intersection", MAX_RECTANGLES, a.rectangles(), b.rectangles(), |left, right| left && right)
 }
 
 /// The positive-area coverage in `a` left after removing the coverage in `b`.
 pub fn difference(a: &Region, b: &Region) -> Result<Region> {
-    Ok(sweep(a.rectangles(), b.rectangles(), |left, right| left && !right))
+    sweep("geometry::difference", MAX_RECTANGLES, a.rectangles(), b.rectangles(), |left, right| left && !right)
 }
 
 /// The positive-area coverage in exactly one of the regions.
 pub fn xor(a: &Region, b: &Region) -> Result<Region> {
-    Ok(sweep(a.rectangles(), b.rectangles(), |left, right| left ^ right))
+    sweep("geometry::xor", MAX_RECTANGLES, a.rectangles(), b.rectangles(), |left, right| left ^ right)
 }
 
 /// A horizontal interval that starts or ends at one sweep height.
@@ -155,8 +159,9 @@ struct IntervalChange {
 
 /// Sweep positive-area rectangles using counts of each operand's coverage. Only coordinate
 /// ordering is needed. Every y event and x crossing is grouped before making coverage decisions.
-/// The sweep visits every active x crossing in each slab.
-fn sweep(a: &[Rect], b: &[Rect], select: impl Fn(bool, bool) -> bool) -> Region {
+/// The sweep visits every active x crossing in each slab. It stops with a refusal when the result has
+/// more than `limit` rectangles.
+fn sweep(what: &'static str, limit: usize, a: &[Rect], b: &[Rect], select: impl Fn(bool, bool) -> bool) -> Result<Region> {
     let mut levels: BTreeMap<Coord, Vec<IntervalChange>> = BTreeMap::new();
     for (operand, rectangles) in [a, b].into_iter().enumerate() {
         for rect in rectangles {
@@ -169,7 +174,7 @@ fn sweep(a: &[Rect], b: &[Rect], select: impl Fn(bool, bool) -> bool) -> Region 
     // Each operand has at most isize::MAX rectangles. Its deltas and live counts fit in isize.
     let mut active: BTreeMap<Coord, [isize; 2]> = BTreeMap::new();
     let mut levels = levels.into_iter().peekable();
-    let mut slabs = RectangleSlabs::default();
+    let mut slabs = RectangleSlabs::new(what, limit);
     while let Some((bottom, changes)) = levels.next() {
         for change in changes {
             for (x, delta) in [(change.left, change.delta), (change.right, -change.delta)] {
@@ -196,7 +201,7 @@ fn sweep(a: &[Rect], b: &[Rect], select: impl Fn(bool, bool) -> bool) -> Region 
                 start.take().map(|left| (left, x))
             }
         });
-        slabs.push(bottom, top, spans);
+        slabs.push(bottom, top, spans)?;
     }
-    Region { rectangles: slabs.into_rectangles() }
+    Ok(Region { rectangles: slabs.into_rectangles() })
 }

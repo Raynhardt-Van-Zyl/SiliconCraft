@@ -177,7 +177,8 @@ fn each_command_tool_runs_the_command_of_its_name() {
         let listed: Vec<_> =
             answer["created"].as_array().unwrap().iter().map(|entry| (entry["kind"].as_str().unwrap(), entry["id"].as_u64().unwrap())).collect();
         assert_eq!(listed, objects);
-        for member in ["revision", "created", "created_count", "changed_cell_ids", "changed_view_ids"] {
+        assert_eq!((&preview["revision"], &preview["revision_after"]), (&json!(base), &answer["revision"]), "{name}");
+        for member in ["created", "created_count", "changed_cell_ids", "changed_view_ids"] {
             assert_eq!(preview[member], answer[member], "{name}: {member}");
         }
 
@@ -263,6 +264,33 @@ fn a_read_only_server_refuses_every_edit() {
     }
     let unlisted = Client::new(project);
     assert!(unlisted.refused("export.write_gds", json!({})).1.contains("--export-dir"));
+}
+
+/// The server tells agents to base an edit on the `revision` of the last answer. That holds after a
+/// preview too, so what it shows can be committed, and a preview never vouches for a design that
+/// another edit has changed since.
+#[test]
+fn an_edit_can_be_based_on_the_answer_to_a_preview() {
+    let (_scratch, sample, client) = sample_client(Permission::Edit);
+    let base = client.revision();
+    let shapes = |count: u64| {
+        let square = json!({"rect": {"min_nm": [0, 0], "max_nm": [9, 9]}});
+        let command = json!({"layout.create_shape": {"view_id": sample.view.0, "layer_id": 11, "geometry": square}});
+        json!({"label": "pads", "commands": vec![command; count as usize]})
+    };
+    let based_on = |mut arguments: Value, answer: &Value| {
+        arguments["base_revision"] = answer["revision"].clone();
+        arguments
+    };
+    let first = client.edit("transaction.preview", shapes(1));
+    assert_eq!((&first["revision"], &first["revision_after"]), (&json!(base), &json!(base + 1)));
+    // Another edit brings the design to the revision that the preview would have made.
+    client.edit("library.create", json!({"name": "other"}));
+    assert_eq!(client.refused("transaction.commit", based_on(shapes(1), &first)).0, "conflict");
+
+    let preview = client.edit("transaction.preview", shapes(3));
+    let committed = client.call("transaction.commit", based_on(shapes(3), &preview));
+    assert_eq!((&committed["revision"], &committed["created"]), (&preview["revision_after"], &preview["created"]));
 }
 
 /// Null is a value here, and not the same as leaving the net out.

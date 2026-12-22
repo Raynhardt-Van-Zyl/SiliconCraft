@@ -28,6 +28,10 @@ pub use siliconcraft_pdk::{GdsLayer, LayerId};
 pub use siliconcraft_refusal::{Refusal, Result};
 use siliconcraft_storage::{self as storage, ProjectIdentity, ProjectManifest};
 
+/// The most shapes one layer boolean adds. Each takes some hundreds of bytes in the design and again in
+/// every undo step, so this is far below the limit on the rectangles of a region.
+const MAX_BOOLEAN_SHAPES: usize = 1 << 20;
+
 mod shapes;
 #[cfg(test)]
 mod tests;
@@ -166,12 +170,22 @@ impl Session {
     ///
     /// Adds unassigned rectangles by increasing bottom coordinate, then left coordinate, in one
     /// undoable transaction. Either input layer may also be the output layer. An empty result
-    /// returns an empty change set at the current revision.
+    /// returns an empty change set at the current revision. A result of more than 2^20 rectangles is
+    /// refused: crossing wires can make far more rectangles than there are wires.
     pub fn apply_layer_boolean(&mut self, edit: LayerBooleanEdit, base: Revision, origin: Origin) -> Result<ChangeSet> {
-        self.check_base("engine::Session::apply_layer_boolean", "the layer boolean", base)?;
+        self.apply_layer_boolean_within(MAX_BOOLEAN_SHAPES, edit, base, origin)
+    }
+
+    fn apply_layer_boolean_within(&mut self, limit: usize, edit: LayerBooleanEdit, base: Revision, origin: Origin) -> Result<ChangeSet> {
+        const WHAT: &str = "engine::Session::apply_layer_boolean";
+        self.check_base(WHAT, "the layer boolean", base)?;
         let result = boolean_layers(&self.database, edit.view, edit.left, edit.right, edit.operation)?;
         if result.is_empty() {
             return Ok(ChangeSet { revision: base, ..ChangeSet::default() });
+        }
+        let count = result.rectangles().len();
+        if count > limit {
+            return Err(Refusal::unsupported(WHAT, format!("the result has {count} rectangles, more than the limit of {limit} new shapes")));
         }
         let commands = result
             .rectangles()

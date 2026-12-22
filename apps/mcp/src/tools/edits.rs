@@ -41,7 +41,8 @@ pub(super) static TOOLS: [Tool; 8] = [
     },
     Tool {
         name: "transaction.preview",
-        description: "What transaction.commit with the same arguments would change or why it would be refused. Changes nothing.",
+        description: "What transaction.commit with the same arguments would change or why it would be refused. Changes nothing: `revision` is \
+                      still the one to base an edit on, and `revision_after` is the one that the commit would make.",
         effect: Effect::ReadOnly,
         arguments: transaction_arguments,
         required: &["label", "commands"],
@@ -80,7 +81,7 @@ pub(super) static TOOLS: [Tool; 8] = [
     },
     Tool {
         name: "history.undo",
-        description: "Take back the last edit. Only edits since this server opened the project can be undone. The revision goes up.",
+        description: "Take back the last edit. The last 200 edits since this server opened the project can be undone. The revision goes up.",
         effect: Effect::Changes,
         arguments: || json!({}),
         required: &[],
@@ -131,7 +132,9 @@ fn commit(project: &mut Project, args: Args, base: Revision) -> Result<Reply> {
 
 fn preview(project: &mut Project, args: Args, base: Revision) -> Result<Reply> {
     let preview = project.session.preview(&transaction(project, args, base)?)?;
-    let mut reply = Reply::new();
+    // Callers base their next edit on the `revision` of an answer, and the design has not moved.
+    let mut reply = project.answer()?;
+    reply.set("revision_after", json!(preview.changes.revision.0));
     reply.set("preview", json!(true));
     reply.set("warnings", json!(preview.warnings));
     describe_changes(&mut reply, &preview.changes);

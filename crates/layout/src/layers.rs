@@ -27,9 +27,10 @@ pub fn shapes_on_layer(database: &Database, view: ViewId, layer: LayerId, hierar
 /// The merged geometry of a layer and its placed hierarchy in the top layout's coordinates.
 ///
 /// Materializes outlines for contributing placements and array elements, and refuses a hierarchy
-/// that places more than 2^24 outline corners on the layer. Labels and zero-area rectangles
-/// contribute no area. Paths must have supported exact outlines and polygons must be simple and
-/// Manhattan. Missing layouts and unsupported geometry on the queried layer are refused.
+/// that places more than 2^24 outline corners on the layer or merges into more than 2^23 rectangles
+/// ([`Region`]). Labels and zero-area rectangles contribute no area. Paths must have supported exact
+/// outlines and polygons must be simple and Manhattan. Missing layouts and unsupported geometry on the
+/// queried layer are refused.
 pub fn merged_layer(database: &Database, view: ViewId, layer: LayerId) -> Result<Region> {
     const WHAT: &str = "layout::merged_layer";
     let top = layout_view(database, view, WHAT)?;

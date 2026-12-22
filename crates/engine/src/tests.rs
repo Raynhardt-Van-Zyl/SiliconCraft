@@ -337,6 +337,21 @@ fn layer_boolean_appends_one_undoable_transaction_and_persists() -> std::result:
     Ok(())
 }
 
+/// A few crossing wires can make very many rectangles, and each would become a shape.
+#[test]
+fn a_layer_boolean_of_too_many_rectangles_adds_nothing() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let scratch = Scratch::new()?;
+    let (mut session, edit) = boolean_project(&scratch.0, false)?;
+    let before = session.database()?.clone();
+    let base = before.revision()?;
+    let refused = session.apply_layer_boolean_within(3, edit, base, Origin::Person);
+    assert!(matches!(&refused, Err(Refusal::Unsupported { reason, .. }) if reason.contains("4 rectangles, more than the limit of 3")), "{refused:?}");
+    assert_eq!(session.database()?, &before);
+    assert!(session.audit_log()?.is_empty());
+    assert_eq!(session.apply_layer_boolean_within(4, edit, base, Origin::Person)?.created.len(), 4);
+    Ok(())
+}
+
 #[test]
 fn layer_boolean_refusals_leave_the_session_intact() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let scratch = Scratch::new()?;

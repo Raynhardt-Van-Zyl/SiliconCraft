@@ -7,7 +7,7 @@ use proptest::sample::Index;
 use proptest::test_runner::{Config, TestRunner};
 
 use super::*;
-use crate::protocol::{Effect, GDS_FILE_PATTERN, MAX_EXACT, NAME_PATTERN, PATTERNS, check};
+use crate::protocol::{Effect, GDS_FILE_PATTERN, MAX_EXACT, NAME_PATTERN, PATTERNS, Tools, check};
 use crate::tools::args::READER;
 
 const READING: [&str; 16] = [
@@ -73,6 +73,17 @@ fn each_permission_lists_the_tools_that_work() {
     assert_eq!(names(&listed(&scratch.serve(Permission::ReadOnly))), [&READING[..], &["export.write_gds"]].concat());
     let session = Session::open(&scratch.0.join("project")).unwrap();
     assert_eq!(names(&listed(&Client::new(Project::new(session, Permission::ReadOnly, None).unwrap()))), READING);
+}
+
+/// A request that is too long is refused before its ID is read, so the client cannot match the reply. The
+/// agent has to know the limits before it meets them.
+#[test]
+fn the_instructions_name_the_limits() {
+    let (_scratch, _, client) = sample_client(Permission::Edit);
+    let instructions = client.0.borrow().tools().instructions();
+    for limit in ["at most 32768 bytes", "at most 1048576 bytes", "beyond 9007199254740991"] {
+        assert!(instructions.contains(limit), "{limit}: {instructions}");
+    }
 }
 
 /// Clients ask the person before a tool runs unless it only looks.
