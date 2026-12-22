@@ -298,6 +298,28 @@ fn sizes_beyond_the_range_stay_at_its_end() {
     assert_eq!(size.bytes(), u128::MAX);
 }
 
+/// The paths to 12,000 shapes take more than 1 GiB. A cell without a layout comes first on the way down,
+/// so without the limit this ends at once with another refusal, and never takes the memory.
+#[test]
+fn the_public_limit_on_the_result_is_one_gibibyte() -> Result<()> {
+    let mut db = Database::new()?;
+    let cells = cells(&mut db, 12_000)?;
+    let library = db.cell(cells[0].0)?.library;
+    let bare = db.create_cell(library, "without a layout")?;
+    db.place_instance(cells[0].1, bare, "first", at(0, 0))?;
+    for (index, &(_, view)) in cells.iter().enumerate() {
+        db.insert_shape(view, METAL, rect(0, 0, 1, 1))?;
+        if let Some(&(next, _)) = cells.get(index + 1) {
+            db.place_instance(view, next, "below", at(0, 0))?;
+        }
+    }
+    let refused = db.flatten(cells[0].1);
+    assert!(matches!(&refused, Err(Refusal::Unsupported { reason, .. }) if reason.contains("more than 1073741824 bytes")), "{refused:?}");
+    // Below the first cell nothing is without a layout, and the last 1,000 shapes fit.
+    assert_eq!(db.flatten(cells[11_000].1)?.len(), 1_000);
+    Ok(())
+}
+
 /// The largest array has more elements than a `u32` counts. Its corners are still found exactly.
 #[test]
 fn the_box_of_the_largest_array_comes_from_its_corners() -> Result<()> {

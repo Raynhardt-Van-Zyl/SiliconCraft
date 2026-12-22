@@ -43,7 +43,8 @@ instances, nets and ports, also as `BTreeMap`s keyed by id.
   Loading works it out again. It is not in `DatabaseParts`, so it is never saved, and it takes no part
   in comparing or printing a design.
 - **Copies:** copies of a database share their records, and an edit copies the ones it changes first.
-  An undo snapshot therefore takes a pointer for each cell and view, and a copy of what was edited.
+  An edit that is refused, or that sets a value that is there already, copies nothing. An undo snapshot
+  therefore takes a pointer for each cell and view, and a copy of what was changed.
 
 ## Alternatives considered
 
@@ -63,7 +64,8 @@ instances, nets and ports, also as `BTreeMap`s keyed by id.
   in any order, and a few steps each in the usual orders. Removing placements and making them again has
   no such bound: at worst each takes a walk over everything below its master, as before. The ignored
   tests in `crates/database/tests/scale.rs` and `crates/engine/tests/scale.rs` measure imports.
-- A view is the unit of sharing. A transaction that edits one shape in a view of a million shapes copies
-  the whole view, for the edit and for undo.
+- A view is the unit of sharing. A transaction that changes one shape in a view of a million rectangles
+  copies the whole view, which takes about 0.1 s and 180 MB. Undo keeps each copy for up to 200
+  transactions, so many edits of such a view can use up memory.
 - `siliconcraft-commands` needs methods that restore an object under its old id, for undo. They are
   added with the commands, not before.

@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::ops::ControlFlow;
 
 use crate::store::{check_geometry, check_name};
 use crate::tables::Tables;
@@ -89,8 +90,8 @@ impl Database {
         }
 
         let database = Database::unchecked(parts);
-        if let Some(first) = database.dangling_references()?.first() {
-            return Err(invalid(first.clone()));
+        if let ControlFlow::Break(first) = database.visit_dangling_references(ControlFlow::Break) {
+            return Err(invalid(first));
         }
         database.check_names(WHAT)?;
         if let Some(instance) = database.tables.cyclic_instance() {

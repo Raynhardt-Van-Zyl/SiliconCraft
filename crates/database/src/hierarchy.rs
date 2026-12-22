@@ -207,7 +207,6 @@ impl Database {
     /// How large the result of flattening a view is. A master without the view that it needs counts as
     /// empty: flattening refuses it when it gets there.
     fn flat_size(&self, top: &CellView) -> Result<FlatSize> {
-        const WHAT: &str = "database::Database::flatten";
         let mut sizes: BTreeMap<ViewId, FlatSize> = BTreeMap::new();
         let mut open = vec![(top, top.instances.values().peekable(), FlatSize::of_shapes(top))];
         while let Some((view, instances, size)) = open.last_mut() {
@@ -216,9 +215,9 @@ impl Database {
                 open.pop();
                 continue;
             };
-            let below = match self.master_view(WHAT, instance.master, view.kind) {
-                Err(_) => FlatSize::default(),
-                Ok(master) => match sizes.get(&master) {
+            let below = match self.find_view(instance.master, view.kind)? {
+                None => FlatSize::default(),
+                Some(master) => match sizes.get(&master) {
                     Some(&below) => below,
                     None => {
                         let master = self.view(master)?;

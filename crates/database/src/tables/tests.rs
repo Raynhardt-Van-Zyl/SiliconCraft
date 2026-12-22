@@ -370,6 +370,26 @@ fn a_design_prints_as_its_tables_and_counters() -> Result<()> {
     Ok(())
 }
 
+/// One differing record makes two designs differ, even when their identifiers and revisions are the same.
+#[test]
+fn designs_are_equal_only_when_every_record_is() -> Result<()> {
+    let build = |library: &str, cell: &str, layer: u32| -> Result<Database> {
+        let mut db = Database::new()?;
+        let library = db.create_library(library)?;
+        let cell = db.create_cell(library, cell)?;
+        let view = db.add_view(cell, ViewKind::Layout)?;
+        db.insert_shape(view, LayerId(layer), Geometry::Label { at: Point { x: 0, y: 0 }, text: "t".into() })?;
+        Ok(db)
+    };
+    let db = build("lib", "a", 1)?;
+    assert_eq!(db, build("lib", "a", 1)?);
+    for other in [build("other", "a", 1)?, build("lib", "b", 1)?, build("lib", "a", 2)?] {
+        assert_eq!((other.next_id, other.revision), (db.next_id, db.revision));
+        assert_ne!(db, other);
+    }
+    Ok(())
+}
+
 /// How many library, cell and view records two databases do not share.
 fn own_records(a: &Database, b: &Database) -> [usize; 3] {
     fn own<K: Ord, V>(a: &BTreeMap<K, Arc<V>>, b: &BTreeMap<K, Arc<V>>) -> usize {
@@ -410,5 +430,64 @@ fn an_edit_copies_only_the_records_it_changes() -> Result<()> {
     let before = db.clone();
     db.create_cell(library, "new")?;
     assert_eq!(own_records(&db, &before), [1, 1, 0]);
+    Ok(())
+}
+
+/// An edit that is refused, or that sets a value that is there already, leaves every record shared.
+#[test]
+fn an_edit_that_changes_nothing_copies_nothing() -> Result<()> {
+    let mut db = Database::new()?;
+    let library = db.create_library("lib")?;
+    let (cell, master) = (db.create_cell(library, "a")?, db.create_cell(library, "b")?);
+    let view = db.add_view(cell, ViewKind::Layout)?;
+    let square = |size| Geometry::Rect(Rect { min: Point { x: 0, y: 0 }, max: Point { x: size, y: size } });
+    let shape = db.insert_shape(view, LayerId(1), square(1))?;
+    let instance = db.place_instance(view, master, "i", Transform::default())?;
+    let net = db.create_net(view, "n")?;
+    db.assign_net(view, shape, Some(net))?;
+    db.set_parameter(view, instance, "w", "2u")?;
+    let before = db.clone();
+
+    assert_eq!(db.set_shape_geometry(view, shape, square(1))?, square(1));
+    assert_eq!(db.set_shape_layer(view, shape, LayerId(1))?, LayerId(1));
+    assert_eq!(db.assign_net(view, shape, Some(net))?, Some(net));
+    assert_eq!(db.move_instance(view, instance, Transform::default())?, Transform::default());
+    assert_eq!(db.set_parameter(view, instance, "w", "2u")?, Some("2u".into()));
+    db.set_read_only(library, false)?;
+    assert_eq!((own_records(&db, &before), &db), ([0, 0, 0], &before));
+
+    let (no_shape, no_instance) = (ShapeId(999), InstanceId(999));
+    let refused = |what: &str, result: Outcome| assert_eq!(result, Err(format!("no {what} in {view:?}")));
+    refused("shape ShapeId(999)", outcome(db.set_shape_geometry(view, no_shape, square(2))));
+    refused("shape ShapeId(999)", outcome(db.set_shape_layer(view, no_shape, LayerId(2))));
+    refused("shape ShapeId(999)", outcome(db.assign_net(view, no_shape, None)));
+    refused("net NetId(999)", outcome(db.assign_net(view, no_shape, Some(NetId(999)))));
+    refused("shape ShapeId(999)", outcome(db.remove_shape(view, no_shape)));
+    refused("instance InstanceId(999)", outcome(db.move_instance(view, no_instance, Transform::default())));
+    refused("instance InstanceId(999)", outcome(db.set_parameter(view, no_instance, "w", "3u")));
+    refused("instance InstanceId(999)", outcome(db.remove_instance(view, no_instance)));
+    assert_eq!((own_records(&db, &before), &db), ([0, 0, 0], &before));
+
+    // At the end of the revision counter every change is refused, and what is no change is not.
+    db.revision = Revision(u64::MAX);
+    let before = db.clone();
+    let full = |result: Outcome| assert!(result.as_ref().is_err_and(|reason| reason.contains("Overflow")), "{result:?}");
+    full(outcome(db.set_shape_geometry(view, shape, square(2))));
+    full(outcome(db.set_shape_layer(view, shape, LayerId(2))));
+    full(outcome(db.assign_net(view, shape, None)));
+    full(outcome(db.remove_shape(view, shape)));
+    full(outcome(db.move_instance(view, instance, Transform { offset: Point { x: 1, y: 0 }, ..Transform::default() })));
+    full(outcome(db.set_parameter(view, instance, "w", "3u")));
+    full(outcome(db.set_parameter(view, instance, "l", "1u")));
+    full(outcome(db.set_read_only(library, true)));
+    db.set_shape_layer(view, shape, LayerId(1))?;
+    db.set_read_only(library, false)?;
+    assert_eq!((own_records(&db, &before), &db), ([0, 0, 0], &before));
+
+    // The value of another parameter is a change.
+    db.revision = Revision(1);
+    assert_eq!(db.set_parameter(view, instance, "l", "2u")?, None);
+    assert_eq!(db.set_parameter(view, instance, "l", "2u")?, Some("2u".into()));
+    assert_eq!(db.revision, Revision(2));
     Ok(())
 }

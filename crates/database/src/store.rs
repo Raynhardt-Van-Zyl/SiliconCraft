@@ -1,10 +1,11 @@
 //! Creating, finding, changing and removing design objects (DESIGN_SPEC.md §6).
 //!
 //! Setting a value an object already has changes nothing, so the revision stays and results derived
-//! from the design stay valid. That holds for every method here that replaces a value.
+//! from the design stay valid. That holds for every method here that replaces a value. Neither such an
+//! edit nor a refused one takes a copy of what the database shares with others.
 
 use std::collections::BTreeSet;
-use std::collections::btree_map::Entry;
+use std::ops::ControlFlow;
 
 use siliconcraft_geometry::Transform;
 use siliconcraft_pdk::LayerId;
@@ -44,11 +45,12 @@ impl Revision {
     }
 }
 
-/// Put `value` in place of what is stored. Returns the old value and the revision afterwards, which
-/// is only a new one if the two differ.
-fn replace<T: PartialEq>(what: &'static str, revision: Revision, stored: &mut T, value: T) -> Result<(T, Revision)> {
-    let revision = if *stored == value { revision } else { revision.next(what)? };
-    Ok((std::mem::replace(stored, value), revision))
+fn shape_in<'a>(what: &'static str, view: &'a CellView, shape: ShapeId) -> Result<&'a Shape> {
+    view.shapes.get(&shape).ok_or_else(|| Refusal::invalid(what, format!("no shape {shape:?} in {:?}", view.id)))
+}
+
+fn instance_in<'a>(what: &'static str, view: &'a CellView, instance: InstanceId) -> Result<&'a Instance> {
+    view.instances.get(&instance).ok_or_else(|| Refusal::invalid(what, format!("no instance {instance:?} in {:?}", view.id)))
 }
 
 impl Database {
@@ -124,8 +126,13 @@ impl Database {
     /// Mark a library read-only (PDK and IP libraries) or editable again.
     pub fn set_read_only(&mut self, library: LibraryId, read_only: bool) -> Result<()> {
         const WHAT: &str = "database::Database::set_read_only";
-        let entry = self.tables.read_only_mut(library).ok_or_else(|| Refusal::invalid(WHAT, format!("no library {library:?}")))?;
-        self.revision = replace(WHAT, self.revision, entry, read_only)?.1;
+        let missing = || Refusal::invalid(WHAT, format!("no library {library:?}"));
+        if self.tables.libraries().get(&library).ok_or_else(missing)?.read_only == read_only {
+            return Ok(());
+        }
+        let revision = self.revision.next(WHAT)?;
+        *self.tables.read_only_mut(library).ok_or_else(missing)? = read_only;
+        self.revision = revision;
         Ok(())
     }
 
@@ -150,6 +157,26 @@ impl Database {
     fn view_to_edit(&mut self, what: &'static str, view: ViewId) -> Result<&mut ViewRecord> {
         self.editable_view(what, view)?;
         self.tables.view_mut(view).ok_or_else(|| Refusal::invalid(what, format!("no view {view:?}")))
+    }
+
+    /// Put `value` in place of one that the view holds, and return the old one. `stored` finds it or says
+    /// why not, and `to_change` finds it again once it is certain that there is something to change.
+    fn replace<T: PartialEq>(
+        &mut self,
+        what: &'static str,
+        view: ViewId,
+        value: T,
+        stored: impl FnOnce(&CellView) -> Result<&T>,
+        to_change: impl FnOnce(&mut ViewRecord) -> Option<&mut T>,
+    ) -> Result<T> {
+        if *stored(self.editable_view(what, view)?)? == value {
+            return Ok(value);
+        }
+        let revision = self.revision.next(what)?;
+        let entry = to_change(self.view_to_edit(what, view)?).ok_or_else(|| Refusal::invalid(what, format!("nothing to change in {view:?}")))?;
+        let old = std::mem::replace(entry, value);
+        self.revision = revision;
+        Ok(old)
     }
 
     /// Create a cell in a library. Names are unique per library.
@@ -194,36 +221,37 @@ impl Database {
     pub fn set_shape_geometry(&mut self, view: ViewId, shape: ShapeId, geometry: Geometry) -> Result<Geometry> {
         const WHAT: &str = "database::Database::set_shape_geometry";
         check_geometry(WHAT, &geometry)?;
-        let revision = self.revision;
-        let (old, revision) = replace(WHAT, revision, &mut self.editable_shape(WHAT, view, shape)?.geometry, geometry)?;
-        self.revision = revision;
-        Ok(old)
+        self.replace(
+            WHAT,
+            view,
+            geometry,
+            |here| Ok(&shape_in(WHAT, here, shape)?.geometry),
+            |here| here.shapes_mut().get_mut(&shape).map(|shape| &mut shape.geometry),
+        )
     }
 
     /// Move a shape to another layer, keeping its id, geometry and net. Returns the old layer.
     pub fn set_shape_layer(&mut self, view: ViewId, shape: ShapeId, layer: LayerId) -> Result<LayerId> {
         const WHAT: &str = "database::Database::set_shape_layer";
-        let revision = self.revision;
-        let (old, revision) = replace(WHAT, revision, &mut self.editable_shape(WHAT, view, shape)?.layer, layer)?;
-        self.revision = revision;
-        Ok(old)
-    }
-
-    fn editable_shape(&mut self, what: &'static str, view: ViewId, shape: ShapeId) -> Result<&mut Shape> {
-        let shapes = self.view_to_edit(what, view)?.shapes_mut();
-        shapes.get_mut(&shape).ok_or_else(|| Refusal::invalid(what, format!("no shape {shape:?} in {view:?}")))
+        self.replace(
+            WHAT,
+            view,
+            layer,
+            |here| Ok(&shape_in(WHAT, here, shape)?.layer),
+            |here| here.shapes_mut().get_mut(&shape).map(|shape| &mut shape.layer),
+        )
     }
 
     /// Remove a shape, returning it. The net it was on stays.
     pub fn remove_shape(&mut self, view: ViewId, shape: ShapeId) -> Result<Shape> {
         const WHAT: &str = "database::Database::remove_shape";
-        let revision = self.revision;
-        let Entry::Occupied(entry) = self.view_to_edit(WHAT, view)?.shapes_mut().entry(shape) else {
-            return Err(Refusal::invalid(WHAT, format!("no shape {shape:?} in {view:?}")));
-        };
-        let next_revision = revision.next(WHAT)?;
-        let removed = entry.remove();
-        self.revision = next_revision;
+        let missing = || Refusal::invalid(WHAT, format!("no shape {shape:?} in {view:?}"));
+        if !self.editable_view(WHAT, view)?.shapes.contains_key(&shape) {
+            return Err(missing());
+        }
+        let revision = self.revision.next(WHAT)?;
+        let removed = self.view_to_edit(WHAT, view)?.shapes_mut().remove(&shape).ok_or_else(missing)?;
+        self.revision = revision;
         Ok(removed)
     }
 
@@ -283,14 +311,7 @@ impl Database {
     /// Move an instance to a new placement, returning the old one.
     pub fn move_instance(&mut self, view: ViewId, instance: InstanceId, transform: Transform) -> Result<Transform> {
         const WHAT: &str = "database::Database::move_instance";
-        let revision = self.revision;
-        let entry = self
-            .view_to_edit(WHAT, view)?
-            .transform_mut(instance)
-            .ok_or_else(|| Refusal::invalid(WHAT, format!("no instance {instance:?} in {view:?}")))?;
-        let (old, revision) = replace(WHAT, revision, entry, transform)?;
-        self.revision = revision;
-        Ok(old)
+        self.replace(WHAT, view, transform, |here| Ok(&instance_in(WHAT, here, instance)?.transform), |here| here.transform_mut(instance))
     }
 
     /// Set an instance parameter, returning its previous value. Parameters keep the order they were
@@ -298,20 +319,20 @@ impl Database {
     pub fn set_parameter(&mut self, view: ViewId, instance: InstanceId, name: &str, value: &str) -> Result<Option<String>> {
         const WHAT: &str = "database::Database::set_parameter";
         check_name(WHAT, name)?;
-        let revision = self.revision;
+        let here = self.editable_view(WHAT, view)?;
+        if instance_in(WHAT, here, instance)?.parameters.iter().any(|(n, existing)| n == name && existing == value) {
+            return Ok(Some(value.to_string()));
+        }
+        let revision = self.revision.next(WHAT)?;
         let parameters = self
             .view_to_edit(WHAT, view)?
             .parameters_mut(instance)
             .ok_or_else(|| Refusal::invalid(WHAT, format!("no instance {instance:?} in {view:?}")))?;
-        let (old, revision) = match parameters.iter_mut().find(|(n, _)| n == name) {
-            Some((_, existing)) => {
-                let (old, revision) = replace(WHAT, revision, existing, value.to_string())?;
-                (Some(old), revision)
-            }
+        let old = match parameters.iter_mut().find(|(n, _)| n == name) {
+            Some((_, existing)) => Some(std::mem::replace(existing, value.to_string())),
             None => {
-                let revision = revision.next(WHAT)?;
                 parameters.push((name.to_string(), value.to_string()));
-                (None, revision)
+                None
             }
         };
         self.revision = revision;
@@ -321,15 +342,17 @@ impl Database {
     /// Tie a shape to one of its view's nets, or untie it with `None`. Returns the previous net.
     pub fn assign_net(&mut self, view: ViewId, shape: ShapeId, net: Option<NetId>) -> Result<Option<NetId>> {
         const WHAT: &str = "database::Database::assign_net";
-        let revision = self.revision;
-        let here = self.view_to_edit(WHAT, view)?;
+        let here = self.editable_view(WHAT, view)?;
         if let Some(net) = net.filter(|n| !here.nets.contains_key(n)) {
             return Err(Refusal::invalid(WHAT, format!("no net {net:?} in {view:?}")));
         }
-        let entry = here.shapes_mut().get_mut(&shape).ok_or_else(|| Refusal::invalid(WHAT, format!("no shape {shape:?} in {view:?}")))?;
-        let (old, revision) = replace(WHAT, revision, &mut entry.net, net)?;
-        self.revision = revision;
-        Ok(old)
+        self.replace(
+            WHAT,
+            view,
+            net,
+            |here| Ok(&shape_in(WHAT, here, shape)?.net),
+            |here| here.shapes_mut().get_mut(&shape).map(|shape| &mut shape.net),
+        )
     }
 
     /// Return to an earlier state of this database, for undo and redo. The identifier counter keeps its
@@ -386,43 +409,53 @@ impl Database {
     /// Every reference that points at nothing; empty when the database is consistent (DB-005).
     /// The editing methods cannot create one, so this guards data read from disk or another tool.
     pub fn dangling_references(&self) -> Result<Vec<String>> {
+        let mut found = Vec::new();
+        let _: ControlFlow<()> = self.visit_dangling_references(|problem| {
+            found.push(problem);
+            ControlFlow::Continue(())
+        });
+        Ok(found)
+    }
+
+    /// Describe one broken reference after another to `report`, until it breaks off. Their descriptions
+    /// repeat the names around them, so all of them together can be far larger than the design.
+    pub(crate) fn visit_dangling_references<B>(&self, mut report: impl FnMut(String) -> ControlFlow<B>) -> ControlFlow<B> {
         let (libraries, cells, views) = (self.tables.libraries(), self.tables.cells(), self.tables.views());
         let listed_cells: BTreeSet<_> = libraries.values().flat_map(|l| l.cells.iter().map(|&cell| (l.id, cell))).collect();
         let listed_views: BTreeSet<_> = cells.values().flat_map(|c| c.views.iter().map(|&view| (c.id, view))).collect();
-        let mut found = Vec::new();
         for library in libraries.values() {
             for cell in &library.cells {
                 if cells.get(cell).is_none_or(|c| c.library != library.id) {
-                    found.push(format!("library {:?} lists cell {cell:?}, which is not in it", library.name));
+                    report(format!("library {:?} lists cell {cell:?}, which is not in it", library.name))?;
                 }
             }
         }
         for cell in cells.values() {
             if !listed_cells.contains(&(cell.library, cell.id)) {
-                found.push(format!("cell {:?} names library {:?}, which does not list it", cell.name, cell.library));
+                report(format!("cell {:?} names library {:?}, which does not list it", cell.name, cell.library))?;
             }
             for view in &cell.views {
                 if views.get(view).is_none_or(|v| v.cell != cell.id) {
-                    found.push(format!("cell {:?} lists view {view:?}, which is not its own", cell.name));
+                    report(format!("cell {:?} lists view {view:?}, which is not its own", cell.name))?;
                 }
             }
         }
         for view in views.values() {
             if !listed_views.contains(&(view.cell, view.id)) {
-                found.push(format!("view {:?} names cell {:?}, which does not list it", view.id, view.cell));
+                report(format!("view {:?} names cell {:?}, which does not list it", view.id, view.cell))?;
             }
             for instance in view.instances.values() {
                 if !cells.contains_key(&instance.master) {
-                    found.push(format!("instance {:?} in view {:?} places missing cell {:?}", instance.name, view.id, instance.master));
+                    report(format!("instance {:?} in view {:?} places missing cell {:?}", instance.name, view.id, instance.master))?;
                 }
             }
             for shape in view.shapes.values() {
                 if let Some(net) = shape.net.filter(|n| !view.nets.contains_key(n)) {
-                    found.push(format!("shape {:?} in view {:?} is on missing net {net:?}", shape.id, view.id));
+                    report(format!("shape {:?} in view {:?} is on missing net {net:?}", shape.id, view.id))?;
                 }
             }
             for port in view.ports.values().filter(|p| !view.nets.contains_key(&p.net)) {
-                found.push(format!("port {:?} in view {:?} is on missing net {:?}", port.name, view.id, port.net));
+                report(format!("port {:?} in view {:?} is on missing net {:?}", port.name, view.id, port.net))?;
             }
         }
         let in_views = views.values().flat_map(|v| {
@@ -430,8 +463,8 @@ impl Database {
         });
         let highest = libraries.keys().map(|i| i.0).chain(cells.keys().map(|i| i.0)).chain(views.keys().map(|i| i.0)).chain(in_views).max();
         if highest.is_some_and(|h| h >= self.next_id) {
-            found.push(format!("the identifier counter {} is not above every identifier in use", self.next_id));
+            report(format!("the identifier counter {} is not above every identifier in use", self.next_id))?;
         }
-        Ok(found)
+        ControlFlow::Continue(())
     }
 }
