@@ -16,7 +16,7 @@ mod layers;
 mod spatial;
 mod viewport;
 
-pub use layers::{boolean_layers, layer_region, shapes_on_layer};
+pub use layers::{boolean_layers, layer_region, merged_layer, shapes_on_layer};
 pub use spatial::ViewSpatialIndex;
 pub use viewport::{HierarchySpatialIndex, PlacedShapeBounds};
 
