@@ -55,7 +55,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `schematic` | §4.1 | M2 | 7 | database, geometry, netlist | Symbols, wires, nets, ERC, netlisting |
 | `connectivity` | §6.2 | M2 | 5 | database, geometry, pdk, spatial | Extracted connectivity, shorts, opens |
 | `pcell` | §9 | M2 | 8 | database, geometry, pdk | Device generators, native and scripted |
-| `waveform` | §4.3 | M3 | 7 | | Simulator output, measurements, comparison |
+| `waveform` | §4.3 | M3 | 2 | | ngspice raw files, four-state VCD, measurements, run comparison and display decimation. FST and derived signals are planned. |
 | `adapters` | §15 | M3 | 9 | netlist, waveform | ngspice, KLayout, Netgen, Magic, Yosys, OpenROAD, OpenSTA |
 | `drc` | §4.4 | M3 | 7 | database, geometry, layout, pdk | Native minimum-area checks with rule coverage. Other rule kinds are planned. |
 | `lvs` | §4.4 | M3 | 3 | database, netlist, pdk, connectivity | Layout versus schematic |
@@ -73,7 +73,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `apps/desktop` | §13 | M1 | 1 | engine, rendering | `siliconcraft` |
 | `apps/web` | §13.3 | M1 | 1 | engine, rendering | Browser build |
 
-111 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
+106 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
 dependency graph above is declared before code uses it; set it back to `warn` once the crates are
 implemented.
 
