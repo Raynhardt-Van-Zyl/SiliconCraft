@@ -16,7 +16,7 @@ use siliconcraft_commands::{AuditEntry, ChangeSet, History, LayoutDefinition, La
 pub use siliconcraft_commands::{Command, Origin, Transaction};
 use siliconcraft_database::{CellId, Database, Geometry, Library, Revision, SCHEMA_VERSION, ViewId, ViewKind};
 use siliconcraft_drc as drc;
-pub use siliconcraft_drc::{DrcReport, Status as DrcStatus, Violation};
+pub use siliconcraft_drc::{DrcReport, RuleCoverage, Status as DrcStatus, UnsupportedRule, Violation};
 use siliconcraft_formats::{GdsOptions, encode_gds, read_gds};
 use siliconcraft_layout::boolean_layers;
 pub use siliconcraft_layout::{BooleanOp, HierarchySpatialIndex, PlacedShapeBounds, ViewSpatialIndex};

@@ -100,10 +100,16 @@ Check a layout cell and its placed hierarchy against the project's installed pac
 cargo run -p siliconcraft-cli -- drc ./amplifier Amp --library analog --pdk ./pdks/example/1.0.0 --json
 ```
 
-Only `min_area` rules are checked today. The report lists the checked rule IDs, the declared rules it
-could not check, and marker polygons in nanometres for every undersized island. A pass covers the
-checked rules only and is not a manufacturing signoff. Unsupported geometry on a checked layer, or
-more than 2^24 placed outline corners (about four million rectangles), stops the check with an error.
+Width, spacing, enclosure, extension and area rules are checked. [What each kind of rule
+means](docs/pdk-package-format.md#what-native-drc-checks) is part of the package format. Density, antenna and
+other rules are not. The report lists the checked rule IDs and the declared rules it could not check, with
+the reason. Every violation has marker polygons in nanometres and, for a distance, the measured value. A rule
+lists at most 10,000 markers, and the report says if it is broken in more places.
+
+A pass covers the checked rules only and is not a manufacturing signoff. The results have not been compared
+with a reference tool yet. The whole check stops with an error if a layer of a checked rule has a sloped edge
+or an unsupported path, has more than 2^24 placed outline corners (about four million rectangles), or is too
+large for a rule: more than 2^20 rectangles after merging, counting both layers of the rule.
 
 The exit code is 0 when every checked rule passes, 2 when a rule is broken or no rule could be
 checked, and 1 when the check could not run.

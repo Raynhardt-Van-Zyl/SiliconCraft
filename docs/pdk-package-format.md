@@ -175,6 +175,82 @@ Spacing, enclosure and extension may be zero. Density limits are ordered integer
 Use `Technology::rules_for` for the rules associated with a layer, `via_between` for a bottom-to-top pair
 and `via` for a via by its exact name.
 
+### What native DRC checks
+
+Declare a rule with one of the kinds below only if it means the same in the process. Otherwise declare it as
+`unsupported`. The report then names it as not checked, which is better than a pass that means something else.
+
+**Common to all kinds**
+
+- A rule reads each layer merged through the placed hierarchy. Seams between shapes, cell boundaries, nets
+  and labels play no part. A rule reads one layer ID: if the drawing, pin and fill shapes of a metal are
+  separate layers, the space between them is not checked.
+- Distances are Euclidean, and a distance equal to the limit passes. Squares whose corners are 80 nm apart in
+  both x and y are 113 nm apart, so they pass a limit of 100 nm. A process that compares the larger of the two
+  extents would fail them.
+- Parallel edges count where they stand opposite each other. Corners count if they stand diagonally opposite
+  and nothing else touches the box between them.
+- Only shapes with edges along x and y can be checked. Any other shape on a layer of a checked rule stops the
+  whole run with an error, and so does a layer above the size limits.
+
+In the examples, `[x0, y0, x1, y1]` is a rectangle in nanometres.
+
+**`min_width`**: how wide `layer` is, between parallel edges and also at a neck between two concave corners.
+Pieces that only touch at a point are 0 nm wide there.
+
+> `[0, 0, 10, 10]` with `[7, 6, 17, 16]` has a neck of 3 by 4 nm. It passes 5 nm and fails 6 nm.
+
+**`min_spacing`** without `other`: the space between separate shapes of `layer`, and also in notches, slots and
+holes of one shape. Shapes that touch at a point are 0 nm apart.
+
+> `[0, 0, 10, 10]` and `[13, 14, 20, 20]` are 5 nm apart. They pass 5 nm and fail 6 nm.
+
+**`min_spacing`** with `other`: the space between the two layers. Shared area is a violation at every limit, even
+0. Shapes that touch are 0 nm apart, so they pass 0 and fail 1 nm. Distances within one of the layers are not
+checked. With `other` equal to `layer`, the rule is the one without `other`.
+
+> `[0, 0, 10, 5]` on one layer and `[10, 0, 20, 5]` on the other pass 0 and fail 1 nm.
+
+**`min_enclosure`**: every point of `inner` is at least the limit away from area without `outer`, on all sides and
+diagonally. Area of `inner` without `outer` on it is a violation at every limit, even 0.
+
+> `inner` `[5, 5, 10, 10]` in `outer` `[0, 0, 15, 20]` passes 5 nm. It fails 6 nm on three sides.
+
+**`min_extension`**: how far `layer` goes on past `over` where it crosses it, such as a gate past active. It has two
+parts:
+
+- From each side of `over` that `layer` covers, `layer` goes on straight outwards for at least the limit. Another
+  `over` shape on the way changes nothing. From a corner of `over` that `layer` covers all around, the distance
+  to the nearest notch in `layer` counts in the same way.
+- `layer` crosses `over` completely. It is a violation at every limit, even 0, if `layer` ends on `over`, has a stub
+  on it or covers just one of its corners. Bends and steps on `over` pass if every arm leaves `over`. So does a
+  `layer` shape that covers one end of `over` or all of it.
+
+Nothing is checked where the two layers share no area. A gate that stops just before active is not reported.
+
+> `over` `[0, 0, 100, 60]` and `layer` `[40, -20, 50, 75]`: passes 15 nm and fails 16 nm at the top.
+> `over` `[0, 0, 20, 12]` and `layer` `[8, -4, 10, 6]`: always fails, because `layer` ends on `over`.
+
+This is not an enclosure. A contact that sticks out of one straight side of a metal passes `min_extension` of the
+metal over the contact.
+
+**`min_area`**: the area of each separate shape of `layer`. Pieces that share an edge are one shape, pieces that
+touch at a point are two, and holes don't count.
+
+**`density`**: not checked by a run yet. The rule declares a window, but neither the step between windows nor the
+area they must cover, so a report names it as not checked.
+
+Declare a rule as `unsupported` if
+
+- it measures corners by their larger extent, or only counts edges that face each other;
+- it keeps two layers apart that may also cross each other, such as gate and active;
+- `inner` needs `outer` only where the two meet, such as a contact that may be on active or on gate;
+- its limit depends on the width, the parallel length or the net of a shape, or is different for notches;
+- it asks for enclosure on two sides only, or reads a combination of layers;
+- it forbids bends of `layer` on `over`.
+
+Native DRC doesn't check the manufacturing grid or the sizes in `vias.toml`.
+
 ## Devices
 
 ```toml

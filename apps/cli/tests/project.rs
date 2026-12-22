@@ -648,10 +648,14 @@ fn drc(sandbox: &Sandbox, cell: &str, extra: &[&str]) -> Output {
     sandbox.cli().args(["drc", "amplifier", cell, "--library", "analog", "--pdk", "process"]).args(extra).output().unwrap()
 }
 
+/// A width rule that `AMP` passes, a density rule that no run can check, and an area rule.
 fn area_rules(area: u32) -> String {
-    let width = "[[rules]]\nid = 'M1.width'\nkind = 'min_width'\nlayer = 11\nwidth_nm = 30\n";
-    format!("{width}[[rules]]\nid = 'M1.area'\nkind = 'min_area'\nlayer = 11\narea_nm2 = {area}\n")
+    let width = "[[rules]]\nid = 'M1.width'\nkind = 'min_width'\nlayer = 11\nwidth_nm = 40\n";
+    let density = "[[rules]]\nid = 'M1.density'\nkind = 'density'\nlayer = 11\nmin_percent = 20\nmax_percent = 80\nwindow_nm = 100\n";
+    format!("{width}{density}[[rules]]\nid = 'M1.area'\nkind = 'min_area'\nlayer = 11\narea_nm2 = {area}\n")
 }
+
+const DENSITY_REASON: &str = "the rule declares a density window, but neither the step between windows nor the chip area they must cover";
 
 #[test]
 fn drc_reports_each_violation_with_markers_coverage_and_provenance() {
@@ -676,8 +680,10 @@ fn drc_reports_each_violation_with_markers_coverage_and_provenance() {
             "library": "analog",
             "cell": "AMP",
             "status": "failed",
-            "checked_rules": ["M1.area"],
-            "unsupported_rules": ["M1.width"],
+            "checked_rules": ["M1.width", "M1.area"],
+            "unsupported_rules": ["M1.density"],
+            "unsupported_reasons": {"M1.density": DENSITY_REASON},
+            "truncated_rules": [],
             "violations": [violation(0), violation(100)],
             "revision": info["revision"],
             "technology": info["technology"],
@@ -688,7 +694,8 @@ fn drc_reports_each_violation_with_markers_coverage_and_provenance() {
     let text = drc(&sandbox, "AMP", &[]);
     assert_eq!(text.status.code(), Some(2));
     let text = String::from_utf8(text.stdout).unwrap();
-    for expected in ["Failed: 2 violation(s)", "Unsupported rules M1.width", "marker (100, 0) (150, 0) (150, 40) (100, 40) nm"] {
+    let reason = format!("  M1.density: {DENSITY_REASON}");
+    for expected in ["Failed: 2 violation(s)", "Unsupported rules M1.density", &reason, "marker (100, 0) (150, 0) (150, 40) (100, 40) nm"] {
         assert!(text.contains(expected), "{text}");
     }
     assert_eq!(siliconcraft_storage::load(&sandbox.0.join("amplifier")).unwrap().1, before);
@@ -700,7 +707,8 @@ fn drc_passes_only_the_rules_it_checked() {
     project_with_rules(&sandbox, &area_rules(2000));
     let text = drc(&sandbox, "AMP", &[]);
     let text = stdout(&text);
-    assert!(text.contains("Passed the checked rules only") && text.contains("Unsupported rules M1.width"), "{text}");
+    assert!(text.contains("Passed the checked rules only") && text.contains("Unsupported rules M1.density"), "{text}");
+    assert!(!text.contains("Not all violations"), "{text}");
     assert_eq!(summary(&drc(&sandbox, "AMP", &["--json"]))["status"], "passed_covered_rules");
 
     let unchecked = Sandbox::new();
@@ -711,12 +719,40 @@ fn drc_passes_only_the_rules_it_checked() {
 }
 
 #[test]
+fn drc_measures_distances_and_says_when_it_lists_only_part_of_the_violations() {
+    let sandbox = Sandbox::new();
+    let space = "[[rules]]\nid = 'M1.space'\nkind = 'min_spacing'\nlayer = 11\nspacing_nm = 60\n";
+    let note = "[[rules]]\nid = 'M1.antenna'\nkind = 'unsupported'\ndescription = \"needs\\nthe nets\"\n";
+    project_with_rules(&sandbox, &format!("{space}{note}"));
+    let text = String::from_utf8(drc(&sandbox, "AMP", &[]).stdout).unwrap();
+    let expected = ["Failed: 1 violation(s)", "M1.space: spacing 50 nm is below the minimum 60 nm", "marker (50, 0) (100, 0) (100, 40) (50, 40) nm"];
+    assert!(expected.iter().all(|line| text.contains(line)) && text.contains("  M1.antenna: needs the nets\n"), "{text}");
+
+    // An array with more gaps than a rule lists.
+    let mut database = siliconcraft_storage::load(&sandbox.0.join("amplifier")).unwrap().1;
+    let library = database.libraries().next().unwrap().id;
+    let leaf = database.find_cell(library, "LEAF").unwrap();
+    let cell = database.create_cell(library, "ROWS").unwrap();
+    let view = database.add_view(cell, ViewKind::Layout).unwrap();
+    let array = ArraySpec { columns: 102, rows: 100, column_pitch: Point { x: 100, y: 0 }, row_pitch: Point { x: 0, y: 200 } };
+    database.place_array_instance(view, leaf, "rows", Transform::default(), array).unwrap();
+    siliconcraft_storage::save(&sandbox.0.join("amplifier"), &database).unwrap();
+    let text = String::from_utf8(drc(&sandbox, "ROWS", &[]).stdout).unwrap();
+    assert!(text.contains("Failed: at least 10000 violation(s)") && text.contains("Not all violations are listed for M1.space"));
+    let output = drc(&sandbox, "ROWS", &["--json"]);
+    assert_eq!(output.status.code(), Some(2));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["truncated_rules"], json!(["M1.space"]));
+    assert_eq!(report["violations"].as_array().unwrap().len(), 10_000);
+}
+
+#[test]
 fn drc_refusals_exit_with_an_error_instead_of_a_report() {
     let sandbox = Sandbox::new();
     project_with_rules(&sandbox, &area_rules(1));
     let slanted = drc(&sandbox, "SLANTED", &["--json"]);
     assert_eq!(slanted.status.code(), Some(1));
-    assert!(stderr(&slanted).contains("M1.area") && stderr(&slanted).contains("non-Manhattan"), "{}", stderr(&slanted));
+    assert!(stderr(&slanted).contains("M1.width") && stderr(&slanted).contains("non-Manhattan"), "{}", stderr(&slanted));
     assert!(stderr(&drc(&sandbox, "MISSING", &[])).contains("MISSING"));
     let no_pdk = sandbox.cli().args(["drc", "amplifier", "AMP", "--library", "analog"]).output().unwrap();
     assert!(stderr(&no_pdk).contains("--pdk is required"));
@@ -737,6 +773,7 @@ fn shows_help_and_refuses_invalid_usage() {
     assert!(stdout(&help).contains("siliconcraft-cli import-gds <dir> <file> --library <name>"));
     assert!(stdout(&help).contains("siliconcraft-cli export-gds <dir> <cell> <file> --library <name>"));
     assert!(stdout(&help).contains("siliconcraft-cli drc <dir> <cell> --library <name> --pdk <dir>"));
+    assert!(stdout(&help).contains("DRC checks width, spacing, enclosure, extension and area rules, and names every declared rule"));
 
     let missing_path = sandbox.cli().args(["info", "--json"]).output().unwrap();
     assert!(stderr(&missing_path).contains("a project folder is required"));

@@ -43,7 +43,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `units` | §7.1 | M0 | done | | Integer-nanometre lengths and SI quantities (ported from PCBCraft) |
 | `geometry` | §7 | M0-M1 | done | | Exact polygons, paths, transforms, Manhattan region booleans and sizing, trapezoid decomposition and triangulation |
 | `spatial` | §7.3 | M1 | done | geometry | Balanced incremental bounds index with exact range and nearest queries |
-| `pdk` | §8 | M2 | 2 | geometry, units | Installed package locks, layer maps, and native rule, via, device and corner declarations. Rule coverage and installation are planned. |
+| `pdk` | §8 | M2 | 1 | geometry, units | Installed package locks, layer maps, and native rule, via, device and corner declarations. Installation is planned. |
 | `database` | §6 | M0 | done | geometry, pdk | Libraries, cells, views, instances, shapes, nets, revisions |
 | `commands` | §14.2 | M0 | done | database, geometry, pdk | Commands, transactions, undo, redo, audit |
 | `storage` | §12.3 | M0 | 4 | database, pdk | Project folders, deterministic saves, recovery, archives |
@@ -57,7 +57,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `pcell` | §9 | M2 | 8 | database, geometry, pdk | Device generators, native and scripted |
 | `waveform` | §4.3 | M3 | 7 | | Simulator output, measurements, comparison |
 | `adapters` | §15 | M3 | 9 | netlist, waveform | ngspice, KLayout, Netgen, Magic, Yosys, OpenROAD, OpenSTA |
-| `drc` | §4.4 | M3 | 7 | database, geometry, layout, pdk | Native minimum-area checks with rule coverage. Other rule kinds are planned. |
+| `drc` | §4.4 | M3 | 1 | database, geometry, layout, pdk | Native width, spacing, enclosure, extension, area and density checks, rule coverage and report comparison. Antenna checks are planned. |
 | `lvs` | §4.4 | M3 | 3 | database, netlist, pdk, connectivity | Layout versus schematic |
 | `pex` | §4.4 | M3-M5 | 4 | database, netlist, pdk, connectivity | Parasitic extraction, SPEF |
 | `spice` | §10 | M3-M5 | 7 | netlist, waveform | Analyses and the native simulator |

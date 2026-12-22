@@ -32,7 +32,8 @@ GDSII import requires an existing destination library and a mapping for every GD
 GDSII export requires a new output file and a mapping for every native layer in use.
 The GDSII library name defaults to the selected native library name.
 Use --library=<name> for a native library name that starts with --.
-DRC checks minimum-area rules and names every declared rule it could not check.
+DRC checks width, spacing, enclosure, extension and area rules, and names every declared rule it
+could not check, with the reason.
 DRC exits with 0 when all checked rules pass, 2 when a rule is broken or no rule could be checked,
 and 1 when the check could not run.
 ";
@@ -285,12 +286,16 @@ fn drc_json(library: &str, cell: &str, report: &DrcReport) -> String {
             serde_json::json!({ "rule": violation.rule_id, "message": violation.message, "markers_nm": markers })
         })
         .collect();
+    let unsupported = &report.coverage.unsupported;
+    let reasons: BTreeMap<_, _> = unsupported.iter().map(|rule| (&rule.rule_id, &rule.reason)).collect();
     serde_json::json!({
         "library": library,
         "cell": cell,
         "status": drc_status(report.status()),
-        "checked_rules": report.coverage.native,
-        "unsupported_rules": report.coverage.unsupported,
+        "checked_rules": report.coverage.checked,
+        "unsupported_rules": unsupported.iter().map(|rule| &rule.rule_id).collect::<Vec<_>>(),
+        "unsupported_reasons": reasons,
+        "truncated_rules": report.truncated,
         "violations": violations,
         "revision": report.provenance.revision.0,
         "technology": report.provenance.pdk,
@@ -300,21 +305,32 @@ fn drc_json(library: &str, cell: &str, report: &DrcReport) -> String {
 }
 
 fn drc_text(library: &str, cell: &str, report: &DrcReport) -> String {
-    let rules = |ids: &[String]| if ids.is_empty() { "none".to_owned() } else { ids.join(", ") };
+    let rules = |ids: Vec<&str>| if ids.is_empty() { "none".to_owned() } else { ids.join(", ") };
     let (provenance, coverage) = (&report.provenance, &report.coverage);
     let verdict = match report.status() {
         DrcStatus::NotVerified => "Not verified: no declared rule could be checked".to_owned(),
-        DrcStatus::Failed => format!("Failed: {} violation(s) of the checked rules", report.violations.len()),
+        DrcStatus::Failed => {
+            let more = if report.truncated.is_empty() { "" } else { "at least " };
+            format!("Failed: {more}{} violation(s) of the checked rules", report.violations.len())
+        }
         DrcStatus::PassedCoveredRules => "Passed the checked rules only".to_owned(),
     };
     let mut lines = vec![
         format!("DRC of cell {cell:?} in library {library:?} at revision {}", provenance.revision.0),
         verdict,
-        format!("Checked rules {}", rules(&coverage.native)),
-        format!("Unsupported rules {}", rules(&coverage.unsupported)),
+        format!("Checked rules {}", rules(coverage.checked.iter().map(String::as_str).collect())),
+        format!("Unsupported rules {}", rules(coverage.unsupported.iter().map(|rule| rule.rule_id.as_str()).collect())),
+    ];
+    // A reason can be a description from the package, with line breaks of its own.
+    let line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    lines.extend(coverage.unsupported.iter().map(|rule| format!("  {}: {}", rule.rule_id, line(&rule.reason))));
+    if !report.truncated.is_empty() {
+        lines.push(format!("Not all violations are listed for {}", report.truncated.join(", ")));
+    }
+    lines.extend([
         format!("Technology {} {} (SHA-256 {})", provenance.pdk.name, provenance.pdk.version, provenance.pdk.sha256),
         format!("Tool {} {}", provenance.tool, provenance.tool_version),
-    ];
+    ]);
     for violation in &report.violations {
         lines.push(format!("{}: {}", violation.rule_id, violation.message));
         for marker in &violation.markers {

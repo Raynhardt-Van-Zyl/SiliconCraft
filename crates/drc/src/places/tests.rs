@@ -1,0 +1,87 @@
+use super::*;
+use crate::test_cells::*;
+use crate::{check_spacing, check_width};
+
+/// Bars 1 nm wide, 50 in a row. Each breaks a larger width in one strip.
+fn bars(count: Coord) -> Result<Region> {
+    region(&(0..count).map(|i| rect(20 * (i % 50), 30 * (i / 50), 20 * (i % 50) + 1, 30 * (i / 50) + 10)).collect::<Vec<_>>())
+}
+
+#[test]
+fn a_rule_lists_as_many_markers_as_the_limit_and_says_when_there_are_more() -> Result<()> {
+    let full = check_width(&bars(MAX_MARKERS as Coord)?, 5)?;
+    assert_eq!((full.places.len(), full.truncated), (MAX_MARKERS, false));
+    let more = bars(MAX_MARKERS as Coord + 1)?;
+    let cut = check_width(&more, 5)?;
+    assert_eq!((cut.places.len(), cut.truncated), (MAX_MARKERS, true));
+    assert!(cut.places.iter().all(|place| place.fault == Fault::Distance { dx: 1, dy: 0 } && place.markers.len() == 1));
+    assert_eq!(check_width(&more, 5)?, cut);
+    Ok(())
+}
+
+#[test]
+fn a_truncated_check_always_lists_a_place() -> Result<()> {
+    for cap in [0, 1] {
+        let cut = crate::facing::width(&bars(2)?, 5, cap)?;
+        assert_eq!(cut, Findings { places: vec![gap(1, 0, &[rect(0, 0, 1, 10)])], truncated: true });
+    }
+    assert!(!crate::facing::width(&bars(2)?, 5, 2)?.truncated);
+    Ok(())
+}
+
+#[test]
+fn places_join_markers_that_share_an_edge_but_not_those_that_meet_at_a_point() {
+    let distance = |dx, dy| Fault::Distance { dx, dy };
+    let found = vec![
+        (distance(5, 0), rect(10, 0, 15, 5)),
+        (distance(0, 5), rect(5, 0, 10, 5)),
+        // The same marker again with another distance: the smaller one counts.
+        (distance(3, 3), rect(5, 0, 10, 5)),
+        (distance(4, 0), rect(15, 5, 19, 9)),
+        // Another kind of fault in the same area is a place of its own.
+        (Fault::Outside, rect(5, 0, 15, 5)),
+        (distance(9, 0), rect(0, 100, 9, 110)),
+        (distance(8, 1), rect(5, 105, 13, 106)),
+    ];
+    let mut backwards = found.clone();
+    backwards.reverse();
+    let places = group(found);
+    let expected = [
+        gap(3, 3, &[rect(5, 0, 10, 5), rect(10, 0, 15, 5)]),
+        fault(Fault::Outside, &[rect(5, 0, 15, 5)]),
+        gap(4, 0, &[rect(15, 5, 19, 9)]),
+        gap(8, 1, &[rect(0, 100, 9, 110), rect(5, 105, 13, 106)]),
+    ];
+    assert_eq!(places, expected);
+    assert_eq!(group(backwards), expected);
+}
+
+#[test]
+fn markers_without_width_are_widened_inside_the_coordinate_range() {
+    let (lo, hi) = (Coord::MIN, Coord::MAX);
+    let mut search = Search::new("test", 9);
+    for marker in [rect(5, 0, 5, 9), rect(lo, 7, lo, 7), rect(hi, hi, hi, hi), rect(0, 0, 1, 1)] {
+        assert!(search.found(Fault::Ends, marker).is_ok());
+    }
+    let markers: Vec<_> = search.found.iter().map(|&(_, marker)| marker).collect();
+    assert_eq!(markers, [rect(4, 0, 6, 9), rect(lo, 6, lo + 1, 8), rect(hi - 1, hi - 1, hi, hi), rect(0, 0, 1, 1)]);
+}
+
+#[test]
+fn work_above_the_limits_is_refused_with_the_count_and_the_limit() -> Result<()> {
+    let mut search = Search::new("test", 1);
+    assert_eq!(search.step(MAX_STEPS), Ok(()));
+    let refused = search.step(1);
+    assert!(matches!(&refused, Err(Refusal::Unsupported { what: "test", reason }) if reason.contains("1073741824")), "{refused:?}");
+
+    let dots = |count: usize| {
+        region(&(0..count as Coord).map(|i| rect(2 * (i % 1024), 2 * (i / 1024), 2 * (i % 1024) + 1, 2 * (i / 1024) + 1)).collect::<Vec<_>>())
+    };
+    let half = dots(MAX_RECTANGLES / 2 + 1)?;
+    assert_eq!(refuse_above_limit("test", &[&half]), Ok(()));
+    // Both layers of a check count.
+    let refused = check_spacing(&half, Some(&half), 0);
+    let explained = |reason: &str| reason.contains("1048578 rectangles") && reason.contains("1048576");
+    assert!(matches!(&refused, Err(Refusal::Unsupported { what: "drc::check_spacing", reason }) if explained(reason)), "{refused:?}");
+    Ok(())
+}
