@@ -5,7 +5,8 @@
 //! - Reuse: Follow PCBCraft's `pcbcraft-engine` Session (tangency-labs/pcbcraft crates/engine): one session type that the app, CLI and MCP server share.
 //!
 //! Sessions open native project folders and route all changes through the shared command history.
-//! Undo, redo and audit history last for the lifetime of an open session.
+//! Undo, redo and audit history last for the lifetime of an open session. A session can also combine
+//! layers, align shapes and snap them to the manufacturing grid, each as one undoable transaction.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -14,17 +15,19 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use siliconcraft_commands::{AuditEntry, ChangeSet, History, LayoutDefinition, LayoutPlacement, Preview};
 pub use siliconcraft_commands::{Command, Origin, Transaction};
-use siliconcraft_database::{CellId, Database, Geometry, Library, Revision, SCHEMA_VERSION, ViewId, ViewKind};
+use siliconcraft_database::{CellId, Database, Library, Revision, SCHEMA_VERSION, ViewId, ViewKind};
+pub use siliconcraft_database::{Geometry, Shape, ShapeId};
 use siliconcraft_drc as drc;
 pub use siliconcraft_drc::{DrcReport, Status as DrcStatus, Violation};
 use siliconcraft_formats::{GdsOptions, encode_gds, read_gds};
 use siliconcraft_layout::boolean_layers;
-pub use siliconcraft_layout::{BooleanOp, HierarchySpatialIndex, PlacedShapeBounds, ViewSpatialIndex};
+pub use siliconcraft_layout::{AlignEdge, BooleanOp, HierarchySpatialIndex, PlacedShapeBounds, ViewSpatialIndex};
 use siliconcraft_pdk::{self as pdk, PdkLock, Technology};
 pub use siliconcraft_pdk::{GdsLayer, LayerId};
 pub use siliconcraft_refusal::{Refusal, Result};
 use siliconcraft_storage::{self as storage, ProjectIdentity, ProjectManifest};
 
+mod shapes;
 #[cfg(test)]
 mod tests;
 
@@ -137,11 +140,12 @@ impl Session {
         })
     }
 
-    /// Commit a transaction through the shared command path.
+    /// Commit a transaction through the shared command path. A transaction that changes nothing
+    /// publishes no event.
     pub fn execute(&mut self, transaction: Transaction) -> Result<ChangeSet> {
-        let has_commands = !transaction.commands.is_empty();
+        let base = transaction.base;
         let changes = self.history.commit(&mut self.database, transaction)?;
-        if has_commands {
+        if changes.revision != base {
             self.publish_changes(&changes);
         }
         Ok(changes)
@@ -153,17 +157,10 @@ impl Session {
     /// undoable transaction. Either input layer may also be the output layer. An empty result
     /// returns an empty change set at the current revision.
     pub fn apply_layer_boolean(&mut self, edit: LayerBooleanEdit, base: Revision, origin: Origin) -> Result<ChangeSet> {
-        const WHAT: &str = "engine::Session::apply_layer_boolean";
-        let current = self.database.revision()?;
-        if base != current {
-            return Err(Refusal::conflict(
-                WHAT,
-                format!("the layer boolean was written against revision {}, and the design is at revision {}", base.0, current.0),
-            ));
-        }
+        self.check_base("engine::Session::apply_layer_boolean", "the layer boolean", base)?;
         let result = boolean_layers(&self.database, edit.view, edit.left, edit.right, edit.operation)?;
         if result.is_empty() {
-            return Ok(ChangeSet { revision: current, ..ChangeSet::default() });
+            return Ok(ChangeSet { revision: base, ..ChangeSet::default() });
         }
         let commands = result
             .rectangles()
@@ -172,6 +169,16 @@ impl Session {
             .collect();
         let label = format!("Layer boolean {:?} into layer {}", edit.operation, edit.output.0);
         self.execute(Transaction { label, origin, base, commands })
+    }
+
+    /// Refuse a request that was written against another revision of the design.
+    fn check_base(&self, what: &'static str, request: &str, base: Revision) -> Result<()> {
+        let current = self.database.revision()?;
+        if base != current {
+            let reason = format!("{request} was written against revision {}, and the design is at revision {}", base.0, current.0);
+            return Err(Refusal::conflict(what, reason));
+        }
+        Ok(())
     }
 
     /// Validate a proposed transaction and report what it would change.

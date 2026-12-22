@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
 use siliconcraft_database::{ArraySpec, Database, Geometry, ViewKind};
-use siliconcraft_engine::LayerId;
-use siliconcraft_geometry::{Point, Polygon, Rect, Rotation, Transform};
+use siliconcraft_engine::{LayerId, ShapeId};
+use siliconcraft_geometry::{Path as WirePath, PathEnd, Point, Polygon, Rect, Rotation, Transform};
 
 struct Sandbox(PathBuf);
 
@@ -727,6 +727,244 @@ fn drc_refusals_exit_with_an_error_instead_of_a_report() {
     assert!(stderr(&drc(&sandbox, "AMP", &[])).contains("expected locked PDK example/1.0"));
 }
 
+fn rect(x0: i64, y0: i64, x1: i64, y1: i64) -> Geometry {
+    Geometry::Rect(Rect { min: Point { x: x0, y: y0 }, max: Point { x: x1, y: y1 } })
+}
+
+fn vertical_wire(x: i64, width: i64, end: PathEnd) -> Geometry {
+    Geometry::Path(WirePath { points: vec![Point { x, y: 0 }, Point { x, y: 50 }], width, end })
+}
+
+/// Adds shapes on layers 11, 12, 13 and so on to a cell of [`project_with_rules`] and returns their
+/// ids. The project's manufacturing grid is 5 nm.
+fn add_shapes(sandbox: &Sandbox, cell: &str, shapes: &[Geometry]) -> Vec<ShapeId> {
+    let project = sandbox.0.join("amplifier");
+    let mut database = siliconcraft_storage::load(&project).unwrap().1;
+    let library = database.libraries().next().unwrap().id;
+    let view = database.find_view(database.find_cell(library, cell).unwrap(), ViewKind::Layout).unwrap().unwrap();
+    let ids = shapes.iter().zip(11..).map(|(shape, layer)| database.insert_shape(view, LayerId(layer), shape.clone()).unwrap()).collect();
+    siliconcraft_storage::save(&project, &database).unwrap();
+    ids
+}
+
+fn on_cell(sandbox: &Sandbox, command: &str, cell: &str, extra: &[&str]) -> Output {
+    sandbox.cli().args([command, "amplifier", cell, "--library", "analog"]).args(extra).output().unwrap()
+}
+
+const PDK: [&str; 2] = ["--pdk", "process"];
+
+#[test]
+fn shapes_lists_what_a_cell_holds_with_ids_layers_and_bounds() {
+    let sandbox = Sandbox::new();
+    project_with_rules(&sandbox, "rules = []");
+    let label = Geometry::Label { at: Point { x: 7, y: -8 }, text: "in".into() };
+    let ids =
+        add_shapes(&sandbox, "AMP", &[rect(0, 60, 52, 100), vertical_wire(3, 10, PathEnd::HalfWidth), vertical_wire(0, 10, PathEnd::Round), label]);
+    let project = sandbox.0.join("amplifier");
+    let before = siliconcraft_storage::load(&project).unwrap().1;
+    let entry = |index: usize, kind: &str, bounds: Value| json!({"id": ids[index].0, "layer": 11 + index, "kind": kind, "bounds_nm": bounds});
+
+    let mut listed = summary(&on_cell(&sandbox, "shapes", "AMP", &["--json"]));
+    let reason = listed["shapes"][2].as_object_mut().unwrap().remove("bounds_refusal").unwrap();
+    assert!(reason.as_str().unwrap().contains("round"), "{reason}");
+    let expected = json!({
+        "library": "analog",
+        "cell": "AMP",
+        "shapes": [
+            entry(0, "rect", json!([[0, 60], [52, 100]])),
+            entry(1, "path", json!([[-2, -5], [8, 55]])),
+            entry(2, "path", Value::Null),
+            entry(3, "label", json!([[7, -8], [7, -8]])),
+        ],
+        "placed_instances": 1,
+        "revision": before.revision().unwrap().0,
+    });
+    assert_eq!(listed, expected);
+
+    let text = on_cell(&sandbox, "shapes", "AMP", &[]);
+    let text = stdout(&text);
+    assert!(text.contains(&format!("  ID {}: layer 11, rect, (0, 60) to (52, 100) nm\n", ids[0].0)), "{text}");
+    assert!(text.contains("layer 13, path, bounds unknown: ") && text.contains("1 placed instance(s) are not listed"), "{text}");
+    let one_layer = summary(&on_cell(&sandbox, "shapes", "AMP", &["--layer", "12", "--json"]));
+    assert_eq!(one_layer["shapes"], json!([entry(1, "path", json!([[-2, -5], [8, 55]]))]));
+    let no_layer = on_cell(&sandbox, "shapes", "AMP", &["--layer", "99"]);
+    assert!(stdout(&no_layer).starts_with("0 shape(s) on layer 99 in cell \"AMP\""));
+    assert_eq!(siliconcraft_storage::load(&project).unwrap().1, before);
+}
+
+#[test]
+fn snap_moves_the_shapes_that_off_grid_reports_and_saves_the_project() {
+    let sandbox = Sandbox::new();
+    project_with_rules(&sandbox, "rules = []");
+    let label = Geometry::Label { at: Point { x: 7, y: -8 }, text: "in".into() };
+    let ids = add_shapes(&sandbox, "AMP", &[rect(0, 60, 52, 100), rect(0, 0, 5, 5), vertical_wire(3, 10, PathEnd::Flush), label]);
+    let project = sandbox.0.join("amplifier");
+    let before = siliconcraft_storage::load(&project).unwrap().1;
+    let revision = before.revision().unwrap().0;
+    let technology = summary(&sandbox.cli().args(["info", "amplifier", "--json"]).output().unwrap())["technology"].clone();
+    let entry = |index: usize, kind: &str, bounds: Value| json!({"id": ids[index].0, "layer": 11 + index, "kind": kind, "bounds_nm": bounds});
+
+    let check = on_cell(&sandbox, "off-grid", "AMP", &[&PDK[..], &["--json"]].concat());
+    assert_eq!(check.status.code(), Some(2));
+    assert!(check.stderr.is_empty());
+    let expected = json!({
+        "library": "analog",
+        "cell": "AMP",
+        "grid_nm": 5,
+        "checked_shapes": 3,
+        "off_grid": [entry(0, "rect", json!([[0, 60], [52, 100]])), entry(2, "path", json!([[-2, 0], [8, 50]]))],
+        "placed_instances": 1,
+        "revision": revision,
+        "technology": technology,
+    });
+    assert_eq!(serde_json::from_slice::<Value>(&check.stdout).unwrap(), expected);
+    let text = on_cell(&sandbox, "off-grid", "AMP", &PDK);
+    assert_eq!(text.status.code(), Some(2));
+    let text = String::from_utf8(text.stdout).unwrap();
+    for expected in ["2 of 3 shape(s) off the 5 nm grid", "Labels and 1 placed instance(s) are not checked", "Technology example 1.0"] {
+        assert!(text.contains(expected), "{text}");
+    }
+    assert_eq!(siliconcraft_storage::load(&project).unwrap().1, before, "a check changes nothing");
+
+    let snapped = summary(&on_cell(&sandbox, "snap", "AMP", &[&PDK[..], &["--json"]].concat()));
+    let expected = json!({
+        "library": "analog",
+        "cell": "AMP",
+        "grid_nm": 5,
+        "snapped": [entry(0, "rect", json!([[0, 60], [50, 100]])), entry(2, "path", json!([[0, 0], [10, 50]]))],
+        "revision": revision + 2,
+        "technology": technology,
+    });
+    assert_eq!(snapped, expected);
+    let after = siliconcraft_storage::load(&project).unwrap().1;
+    assert_eq!(after.revision().unwrap().0, revision + 2);
+    let (old, new) = (before.to_parts().views, after.to_parts().views);
+    let view = new.iter().find(|view| view.shapes.contains_key(&ids[0])).unwrap();
+    assert_eq!(view.shapes[&ids[0]].geometry, rect(0, 60, 50, 100));
+    assert_eq!(view.shapes[&ids[2]].geometry, vertical_wire(5, 10, PathEnd::Flush));
+    let untouched = |views: Vec<_>| {
+        views
+            .into_iter()
+            .map(|mut view: siliconcraft_database::CellView| {
+                view.shapes.retain(|id, _| *id != ids[0] && *id != ids[2]);
+                view
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(untouched(new.clone()), untouched(old));
+
+    let passed = on_cell(&sandbox, "off-grid", "AMP", &PDK);
+    assert!(stdout(&passed).contains("0 of 3 shape(s) off the 5 nm grid"));
+    let again = on_cell(&sandbox, "snap", "AMP", &PDK);
+    assert!(
+        stdout(&again).contains(&format!("Snapped 0 shape(s) in cell \"AMP\" of library \"analog\" to the 5 nm grid at revision {}", revision + 2))
+    );
+    assert_eq!(siliconcraft_storage::load(&project).unwrap().1, after);
+}
+
+#[test]
+fn snap_moves_only_the_given_shapes_and_all_or_none_of_them() {
+    let sandbox = Sandbox::new();
+    project_with_rules(&sandbox, "rules = []");
+    let label = Geometry::Label { at: Point { x: 7, y: -8 }, text: "in".into() };
+    let ids = add_shapes(&sandbox, "AMP", &[rect(0, 60, 52, 100), rect(0, 0, 2, 40), vertical_wire(3, 15, PathEnd::Flush), label]);
+    let id = |index: usize| ids[index].0.to_string();
+    let project = sandbox.0.join("amplifier");
+    let before = siliconcraft_storage::load(&project).unwrap().1;
+    let design_files = fs::read(project.join("design.json")).unwrap();
+
+    let refusals: [(&[&str], String); 9] = [
+        (&[], format!("ShapeId({}): the rectangle has no positive width", id(1))),
+        (&["--shape", &id(0), "--shape", &id(1)], format!("ShapeId({}): the rectangle has no positive width", id(1))),
+        (&["--shape", &id(0), "--shape", &id(2)], format!("ShapeId({}): width 15", id(2))),
+        (&["--shape", &id(0), "--shape", "999"], "ShapeId(999) is not a shape".into()),
+        (&["--shape", &id(0), "--shape", &id(0)], format!("shape {} is selected more than once", id(0))),
+        (&["--shape", "first"], "must be a decimal shape ID".into()),
+        (&["--shape", "-1"], "must be a decimal shape ID".into()),
+        (&["--shape"], "--shape requires a value".into()),
+        (&["--layer", "11"], "unexpected option \"--layer\"".into()),
+    ];
+    for (extra, reason) in refusals {
+        let output = on_cell(&sandbox, "snap", "AMP", &[&PDK[..], extra].concat());
+        assert_eq!(output.status.code(), Some(1));
+        assert!(stderr(&output).contains(&reason), "{}", stderr(&output));
+    }
+    assert_eq!(siliconcraft_storage::load(&project).unwrap().1, before);
+    assert_eq!(fs::read(project.join("design.json")).unwrap(), design_files);
+
+    let text = on_cell(&sandbox, "snap", "AMP", &[&PDK[..], &["--shape", &id(3), "--shape", &id(0)]].concat());
+    let lines: Vec<_> = stdout(&text).lines().skip(1).collect();
+    let expected =
+        [format!("  ID {}: layer 11, rect, (0, 60) to (50, 100) nm", id(0)), format!("  ID {}: layer 14, label, (5, -10) to (5, -10) nm", id(3))];
+    assert_eq!(lines, expected);
+    let remaining = on_cell(&sandbox, "off-grid", "AMP", &[&PDK[..], &["--json"]].concat());
+    let remaining: Value = serde_json::from_slice(&remaining.stdout).unwrap();
+    assert_eq!(remaining["off_grid"].as_array().unwrap().iter().map(|shape| shape["id"].as_u64().unwrap()).collect::<Vec<_>>(), [ids[1].0, ids[2].0]);
+    assert!(remaining["off_grid"][1]["bounds_refusal"].is_string(), "an odd width has no exact outline: {remaining}");
+}
+
+#[test]
+fn a_grid_check_that_cannot_run_is_an_error_and_not_a_result() {
+    let sandbox = Sandbox::new();
+    project_with_rules(&sandbox, "rules = []");
+    let [round] = add_shapes(&sandbox, "SLANTED", &[vertical_wire(0, 10, PathEnd::Round)])[..] else { panic!("expected one shape") };
+    for command in ["off-grid", "snap"] {
+        let unsupported = on_cell(&sandbox, command, "SLANTED", &PDK);
+        assert_eq!(unsupported.status.code(), Some(1));
+        assert!(stderr(&unsupported).contains(&format!("{round:?}")), "{}", stderr(&unsupported));
+        assert!(stderr(&on_cell(&sandbox, command, "MISSING", &PDK)).contains("MISSING"));
+        assert!(stderr(&on_cell(&sandbox, command, "AMP", &[])).contains("--pdk is required"));
+        let no_library = sandbox.cli().args([command, "amplifier", "AMP"]).args(PDK).output().unwrap();
+        assert!(stderr(&no_library).contains("--library is required"));
+        assert!(stderr(&sandbox.cli().args([command, "amplifier", "--library", "analog"]).output().unwrap()).contains("a cell name is required"));
+    }
+    assert!(stderr(&on_cell(&sandbox, "shapes", "AMP", &PDK)).contains("unexpected option \"--pdk\""));
+    assert!(stderr(&on_cell(&sandbox, "shapes", "AMP", &["--layer", "metal1"])).contains("must be a decimal native layer ID"));
+
+    fs::write(sandbox.0.join("process/rules.toml"), area_rules(2)).unwrap();
+    for command in ["off-grid", "snap"] {
+        let mismatch = on_cell(&sandbox, command, "AMP", &PDK);
+        assert_eq!(mismatch.status.code(), Some(1));
+        assert!(stderr(&mismatch).contains("expected locked PDK example/1.0"));
+    }
+}
+
+#[test]
+fn an_imported_layout_can_be_edited_and_exported_again() {
+    let sandbox = Sandbox::new();
+    project_with_rules(&sandbox, "rules = []");
+    let shapes = [rect(0, 0, 52, 41)];
+    add_shapes(&sandbox, "AMP", &shapes);
+    let maps = ["--layer-map", "11=5/0"];
+    let gds = |command: &str, project: &str, extra: &[&str]| sandbox.cli().args([command, project]).args(extra).args(maps).output().unwrap();
+    stdout(&gds("export-gds", "amplifier", &["AMP", "drawn.gds", "--library", "analog"]));
+
+    stdout(&sandbox.cli().args(["new", "received", "--pdk", "process"]).output().unwrap());
+    stdout(&sandbox.cli().args(["add-library", "received", "incoming"]).output().unwrap());
+    stdout(&gds("import-gds", "received", &["drawn.gds", "--library", "incoming"]));
+    let on_received = |command: &str, extra: &[&str]| {
+        sandbox.cli().args([command, "received", "AMP", "--library", "incoming", "--json"]).args(extra).output().unwrap()
+    };
+    let listed = summary(&on_received("shapes", &[]));
+    assert_eq!(listed["shapes"][0]["bounds_nm"], json!([[0, 0], [52, 41]]));
+    let id = listed["shapes"][0]["id"].as_u64().unwrap().to_string();
+    assert_eq!(on_received("off-grid", &PDK).status.code(), Some(2));
+    stdout(&on_received("snap", &[&PDK[..], &["--shape", &id]].concat()));
+    stdout(&on_received("off-grid", &PDK));
+
+    stdout(&gds("export-gds", "received", &["AMP", "edited.gds", "--library", "incoming"]));
+    let (drawn, edited) = (fs::read(sandbox.0.join("drawn.gds")).unwrap(), fs::read(sandbox.0.join("edited.gds")).unwrap());
+    // One XY record holds the edited rectangle. The placement and the leaf cell are as they were.
+    let corners =
+        |x: i32, y: i32| [(0, 0), (x, 0), (x, y), (0, y), (0, 0)].iter().flat_map(|&(x, y)| [x, y]).flat_map(i32::to_be_bytes).collect::<Vec<u8>>();
+    let (before, after) = (corners(52, 41), corners(50, 40));
+    let shapes_in =
+        |bytes: &[u8]| gds_records(bytes).into_iter().filter(|&(code, _)| code == 0x1003).map(|(_, points)| points.to_vec()).collect::<Vec<_>>();
+    assert!(shapes_in(&drawn).contains(&before), "{:?}", shapes_in(&drawn));
+    let expected: Vec<_> = shapes_in(&drawn).into_iter().map(|points| if points == before { after.clone() } else { points }).collect();
+    assert_eq!(shapes_in(&edited), expected);
+}
+
 #[test]
 fn shows_help_and_refuses_invalid_usage() {
     let sandbox = Sandbox::new();
@@ -737,6 +975,9 @@ fn shows_help_and_refuses_invalid_usage() {
     assert!(stdout(&help).contains("siliconcraft-cli import-gds <dir> <file> --library <name>"));
     assert!(stdout(&help).contains("siliconcraft-cli export-gds <dir> <cell> <file> --library <name>"));
     assert!(stdout(&help).contains("siliconcraft-cli drc <dir> <cell> --library <name> --pdk <dir>"));
+    assert!(stdout(&help).contains("siliconcraft-cli shapes <dir> <cell> --library <name>"));
+    assert!(stdout(&help).contains("siliconcraft-cli off-grid <dir> <cell> --library <name> --pdk <dir>"));
+    assert!(stdout(&help).contains("siliconcraft-cli snap <dir> <cell> --library <name> --pdk <dir>"));
 
     let missing_path = sandbox.cli().args(["info", "--json"]).output().unwrap();
     assert!(stderr(&missing_path).contains("a project folder is required"));

@@ -8,6 +8,8 @@ use siliconcraft_geometry::{Path as WirePath, PathEnd, Point, Polygon, Rect, Rot
 
 use super::*;
 
+mod shapes;
+
 struct Scratch(PathBuf);
 
 impl Scratch {

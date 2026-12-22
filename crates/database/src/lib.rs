@@ -1,12 +1,13 @@
-//! The authoritative design database: libraries, cells, views, instances, shapes, nets and revisions
+//! The authoritative design database: libraries, cells, views, instances, shapes, nets, ports and revisions
 //!
 //! - Design: DESIGN_SPEC.md §6
 //! - Milestone: M0
 //! - Reuse: Study PCBCraft's identity and net registry design (tangency-labs/pcbcraft docs/design/net-identity.md, object-queries.md); port with attribution.
 //!
-//! **Status: implemented for M0.** Libraries, cells, views, shapes, instances and nets can be
-//! created, queried and removed; hierarchy, flattening and bounding boxes work without flattening
-//! the stored design. The representation is recorded in
+//! **Status: implemented for M0.** Libraries, cells, views, shapes, instances, nets and ports can be
+//! created and queried. Shapes and instances can be changed under the same id, and shapes, instances
+//! and ports can be removed. Hierarchy, flattening and bounding boxes work without flattening the
+//! stored design. The representation is recorded in
 //! `docs/adr/0001-design-database-representation.md`. Serialisation lives in `siliconcraft-storage`;
 //! transactions, undo and redo in `siliconcraft-commands`.
 

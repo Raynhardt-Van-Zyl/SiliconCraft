@@ -44,10 +44,10 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `geometry` | §7 | M0-M1 | 2 | | Exact polygons, paths, transforms and Manhattan region booleans |
 | `spatial` | §7.3 | M1 | done | geometry | Balanced incremental bounds index with exact range and nearest queries |
 | `pdk` | §8 | M2 | 3 | geometry, units | Installed package locks, layer maps, native rule and via declarations. Device lookups, rule coverage and installation are planned. |
-| `database` | §6 | M0 | done | geometry, pdk | Libraries, cells, views, instances, shapes, nets, revisions |
-| `commands` | §14.2 | M0 | done | database, geometry, pdk | Commands, transactions, undo, redo, audit |
+| `database` | §6 | M0 | done | geometry, pdk | Libraries, cells, views, instances, shapes, nets, ports, revisions |
+| `commands` | §14.2 | M0 | done | database, geometry, pdk | Commands that create, change and remove design objects, transactions, undo, redo, audit |
 | `storage` | §12.3 | M0 | 4 | database, pdk | Project folders, deterministic saves, recovery, archives |
-| `engine` | §5 | M0-M2 | done | everything below the apps | Project sessions, commands, events, transactional layer Boolean edits, layout snapshots, verified PDK binding and native DRC |
+| `engine` | §5 | M0-M2 | done | everything below the apps | Project sessions, commands, events, transactional layer Boolean, alignment and grid snapping edits, layout snapshots, verified PDK binding and native DRC |
 | `formats` | §12.1 | M1 | 6 | database, geometry, pdk | GDSII boundary and hierarchy import and export. OASIS, LEF and DEF are planned. |
 | `layout` | §4.2, §7.3 | M1 | 3 | database, geometry, pdk, spatial | Hierarchical layer queries and booleans, authored and placed spatial snapshots, alignment, grid snapping, off-grid checks and measuring. Via stacks and matching are planned. |
 | `rendering` | §13 | M1 | 7 | database, geometry, pdk | Layer styles, level of detail, tessellation, picking |
@@ -68,7 +68,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `routing` | §11.1 | M2-M6 | 4 | geometry, pdk, database, synthesis, placement, floorplan | Analog routes, global and detailed routing |
 | `timing` | §11.1 | M6 | 3 | synthesis, pex | Static timing analysis |
 | `plugins` | §14.2 | M7 | 3 | | Plugin manifests and permissions |
-| `apps/cli` | §19 | M0-M1 | done | engine, storage, formats, drc, lvs, adapters | Project creation, library creation, inspection, hierarchical GDSII import and export, and native DRC. |
+| `apps/cli` | §19 | M0-M1 | done | engine, storage, formats, drc, lvs, adapters | Project creation, library creation, inspection, shape listing, grid checks and snapping, hierarchical GDSII import and export, and native DRC. |
 | `apps/mcp` | §14 | M2 | 4 | engine, commands | `siliconcraft-mcp` |
 | `apps/desktop` | §13 | M1 | 1 | engine, rendering | `siliconcraft` |
 | `apps/web` | §13.3 | M1 | 1 | engine, rendering | Browser build |

@@ -2,6 +2,8 @@ use siliconcraft_geometry::{Point, Rect};
 
 use super::*;
 
+mod edits;
+
 const METAL1: LayerId = LayerId(1);
 
 fn rect(x1: i64, y1: i64) -> Geometry {
