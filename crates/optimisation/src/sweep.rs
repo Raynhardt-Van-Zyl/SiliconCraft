@@ -18,7 +18,7 @@ mod tests;
 ///
 /// Refused before anything is evaluated:
 /// - zero steps, and one step for a variable whose bounds differ;
-/// - more steps than there are `f64` values between the bounds;
+/// - so many steps that two neighbouring values would round to the same `f64`;
 /// - more points than [`Study::max_evaluations`];
 /// - more than 2^20 points, or results with more than 2^26 numbers in all.
 ///

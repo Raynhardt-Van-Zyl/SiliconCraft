@@ -45,8 +45,8 @@ pub fn pareto_front(study: &Study, evaluations: &[Evaluation]) -> Result<Vec<Eva
             return Err(Refusal::invalid(WHAT, format!("variable {:?} is {value:?}, which is not finite ({})", variable.name, context())));
         }
         check_measured(WHAT, &study.objectives, objectives, context)?;
-        let row: Vec<f64> = study.objectives.iter().zip(objectives).map(|(objective, &value)| objective.goal.distance(value)).collect();
-        if let Some((objective, _)) = study.objectives.iter().zip(&row).find(|(_, distance)| !distance.is_finite()) {
+        let row: Vec<[f64; 2]> = study.objectives.iter().zip(objectives).map(|(objective, &value)| objective.goal.distance(value)).collect();
+        if let Some((objective, _)) = study.objectives.iter().zip(&row).find(|(_, distance)| !distance[0].is_finite()) {
             let name = &objective.name;
             return Err(Refusal::unsupported(WHAT, format!("objective {name:?} is too far from its goal to compare ({})", context())));
         }
@@ -68,6 +68,6 @@ pub fn pareto_front(study: &Study, evaluations: &[Evaluation]) -> Result<Vec<Eva
     Ok(front.into_iter().map(|index| evaluations[index].clone()).collect())
 }
 
-fn dominates(a: &[f64], b: &[f64]) -> bool {
+fn dominates(a: &[[f64; 2]], b: &[[f64; 2]]) -> bool {
     a.iter().zip(b).all(|(a, b)| a <= b) && a != b
 }

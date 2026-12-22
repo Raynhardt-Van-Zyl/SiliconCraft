@@ -62,6 +62,20 @@ fn restarts_escape_a_local_minimum() {
     assert_finds(&wells, &[minimum, minimum], 1e-4, |v| vec![v.iter().map(|x| square(x * x - 1.0) + 0.2 * x).sum()]);
 }
 
+/// A broad basin at 0.2 hides a deeper one at 0.9 that covers a fiftieth of the range, so most
+/// populations miss it. Points never agree on variables without effect, and must still restart.
+#[test]
+fn variables_without_effect_do_not_prevent_restarts() -> Result<()> {
+    let variables = ["x", "unused", "idle", "spare"].map(|name| variable(name, 0.0, 1.0));
+    let basins = study(&variables, &minimise(), 20_000);
+    for seed in SEEDS {
+        let found = optimise(&basins, seed, &mut |v| Ok(vec![square(v[0] - 0.2).min(5e3 * square(v[0] - 0.9) - 0.1)]))?;
+        assert!((found.evaluation.values[0] - 0.9).abs() < 1e-5, "seed {seed}: {found:?}");
+        assert_eq!(found.evaluations, 20_000);
+    }
+    Ok(())
+}
+
 #[test]
 fn maximises_and_hits_targets_by_weight() {
     let line = [variable("x", 0.0, 1.0)];
@@ -204,6 +218,20 @@ fn studies_that_cannot_rank_points_are_refused() {
         let message = refusal(optimise(&study(&line, &heavy, 10), 1, &mut |_| Ok(measured.to_vec())));
         assert!(message.contains("the weighted score is beyond the f64 range (evaluation 1 at \"x\" = 0."), "{message}");
     }
+}
+
+/// The distance of `info` and `limit` is beyond the `f64` range, but it carries no weight.
+#[test]
+fn a_weight_of_zero_removes_any_distance_from_the_score() -> Result<()> {
+    let line = [variable("x", 0.0, 1.0)];
+    let recorded = [objective("cost", Goal::Minimise, 1.0), objective("info", Goal::Target(-1e308), 0.0)];
+    let found = optimise(&study(&line, &recorded, 100), 1, &mut |v| Ok(vec![v[0], 1e308]))?;
+    assert_eq!((found.evaluation.values, found.evaluations), (vec![0.0], 100));
+
+    let limited = [objective("cost", Goal::Minimise, 1.0), objective("limit", Goal::AtMost(-1e308), 0.0)];
+    let found = optimise(&study(&line, &limited, 100), 1, &mut |v| Ok(vec![v[0], 1e308]))?;
+    assert_eq!((found.evaluation.values, found.broken_constraints), (vec![0.0], vec!["limit".to_string()]));
+    Ok(())
 }
 
 #[test]

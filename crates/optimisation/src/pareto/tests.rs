@@ -63,6 +63,20 @@ fn zeros_of_either_sign_are_equal() -> Result<()> {
     Ok(())
 }
 
+/// The distances to 1e17 round to the same `f64`, but the values are not equally close.
+#[test]
+fn distances_that_round_to_the_same_number_are_still_told_apart() -> Result<()> {
+    for goal in [Goal::Target(1e17), Goal::AtLeast(1e17)] {
+        assert_eq!(front(&[goal, Goal::Minimise], &[&[2.0, 5.0], &[1.0, 4.0], &[1.0, 5.0]])?, [0, 1]);
+        assert_eq!(front(&[goal], &[&[1.0], &[2.0]])?, [1]);
+    }
+    assert_eq!(front(&[Goal::AtMost(-1e17)], &[&[2.0], &[1.0]])?, [1]);
+    // 1e17 is 1e17 + 1 away from the first value and 1e17 - 1 from the second.
+    assert_eq!(front(&[Goal::Target(1e17)], &[&[2e17], &[1.0]])?, [1]);
+    assert_eq!(front(&[Goal::Target(f64::MAX)], &[&[1.0], &[2.0]])?, [1]);
+    Ok(())
+}
+
 #[test]
 fn weights_do_not_change_the_front() -> Result<()> {
     let mut goals = objectives(&[Goal::Minimise, Goal::Minimise]);
@@ -121,6 +135,25 @@ fn better(goal: Goal, a: f64, b: f64) -> bool {
     }
 }
 
+/// Integers from -6 * 2^90 to 6 * 2^90 that `f64` holds exactly, although their differences often
+/// do not fit.
+fn wide_integer() -> impl Strategy<Value = i128> {
+    (-6_i128..=6, 0_u32..=90).prop_map(|(digit, shift)| digit << shift)
+}
+
+/// The kind of goal, by position in the match of [`exact_distance`], with its target or limit.
+type ExactGoal = (u8, i128);
+
+fn exact_distance((kind, number): ExactGoal, value: i128) -> i128 {
+    match kind {
+        0 => value,
+        1 => -value,
+        2 => (value - number).abs(),
+        3 => (number - value).max(0),
+        _ => (value - number).max(0),
+    }
+}
+
 proptest! {
     /// Small integers make ties and duplicates common.
     #[test]
@@ -142,5 +175,27 @@ proptest! {
         let feasible = |evaluation: &Evaluation| goals.iter().zip(&evaluation.objectives).all(|(goal, &value)| goal.accepts(value));
         let only_feasible: Vec<_> = evaluations.iter().filter(|evaluation| feasible(evaluation)).cloned().collect();
         prop_assert_eq!(front.into_iter().filter(feasible).collect::<Vec<_>>(), brute_force(&only_feasible));
+    }
+
+    /// Integer distances do not round, so the front must match them at any magnitude.
+    #[test]
+    fn the_front_matches_exact_integer_distances(
+        (goals, rows) in prop::collection::vec((0_u8..5, wide_integer()), 1..4).prop_flat_map(|goals| {
+            let row = prop::collection::vec(wide_integer(), goals.len());
+            (Just(goals), prop::collection::vec(row, 0..8))
+        }),
+    ) {
+        let study = objectives(&goals.iter().map(|&(kind, number)| match kind {
+            0 => Goal::Minimise,
+            1 => Goal::Maximise,
+            2 => Goal::Target(number as f64),
+            3 => Goal::AtLeast(number as f64),
+            _ => Goal::AtMost(number as f64),
+        }).collect::<Vec<_>>());
+        let evaluations: Vec<_> = rows.iter().map(|row| point(&row.iter().map(|&value| value as f64).collect::<Vec<_>>())).collect();
+        let distances: Vec<Vec<i128>> = rows.iter().map(|row| goals.iter().zip(row).map(|(&goal, &value)| exact_distance(goal, value)).collect()).collect();
+        let dominates = |a: &Vec<i128>, b: &Vec<i128>| a != b && a.iter().zip(b).all(|(a, b)| a <= b);
+        let expected: Vec<_> = evaluations.iter().zip(&distances).filter(|(_, b)| !distances.iter().any(|a| dominates(a, b))).map(|(evaluation, _)| evaluation.clone()).collect();
+        prop_assert_eq!(pareto_front(&study, &evaluations)?, expected);
     }
 }

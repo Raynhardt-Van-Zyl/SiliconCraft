@@ -46,10 +46,10 @@ pub struct BestFound {
 ///   `Maximise` objective: every constraint is met and every weighted target is hit.
 ///
 /// **How it searches.** Differential evolution (Storn and Price, 1997). It starts from a Latin
-/// hypercube of 8 to 128 points, fewer for a small budget. When the points converge, it keeps the
-/// best one and starts again elsewhere with what is left of the budget. Points stay within the
-/// bounds and can lie exactly on them. The same study and seed always evaluate the same points in
-/// the same order.
+/// hypercube of 8 to 128 points, fewer for a small budget. When the points converge or all score the
+/// same, it keeps the best one and starts again elsewhere with what is left of the budget. Points
+/// stay within the bounds and can lie exactly on them. The same study and seed always evaluate the
+/// same points in the same order.
 ///
 /// Refuses a study without variables, without evaluations or without an objective that can rank
 /// points, and a point whose weighted score exceeds the `f64` range. An evaluation that is refused
@@ -92,7 +92,8 @@ struct Score {
 fn score(objectives: &[Objective], measured: &[f64]) -> Option<Score> {
     let mut score = Score::default();
     for (Objective { goal, weight, .. }, &value) in objectives.iter().zip(measured) {
-        let weighted = weight * goal.distance(value);
+        // A weight of zero removes even a distance beyond the `f64` range.
+        let weighted = if *weight == 0.0 { 0.0 } else { weight * goal.distance(value)[0] };
         if goal.is_constraint() {
             // Not read from the weighted distance, which can round to zero.
             score.breaks_constraint |= !goal.accepts(value);
@@ -226,6 +227,9 @@ impl Search<'_> {
     }
 }
 
+/// Whether evolving this population further is pointless: its points agree, or its scores do.
+/// Scores have to count too, because points never agree on a variable that has no effect.
 fn has_converged(population: &[Candidate]) -> bool {
-    population.windows(2).all(|pair| pair[0].position.iter().zip(&pair[1].position).all(|(a, b)| (a - b).abs() <= CONVERGED))
+    let agree = |a: &Candidate, b: &Candidate| a.position.iter().zip(&b.position).all(|(a, b)| (a - b).abs() <= CONVERGED);
+    population.windows(2).all(|pair| pair[0].score == pair[1].score) || population.windows(2).all(|pair| agree(&pair[0], &pair[1]))
 }

@@ -29,9 +29,8 @@ pub use sweep::sweep;
 
 /// What is wanted of a measured value.
 ///
-/// Each goal defines a distance that is better when lower. [`optimise`] adds up weighted distances
-/// and [`pareto_front`] compares them one by one. A distance is rounded to `f64`, which can make
-/// two nearly equal distances tie but never reverses them.
+/// Each goal defines a distance that is better when lower. [`optimise`] adds up weighted distances,
+/// each rounded to `f64`. [`pareto_front`] compares them one by one without rounding.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Goal {
     /// The distance is the value.
@@ -62,17 +61,28 @@ impl Goal {
         }
     }
 
-    /// Infinite when a finite value is too far from the goal's number.
-    fn distance(self, value: f64) -> f64 {
+    /// The distance of a finite value, rounded to `f64`, and what the rounding left out. The two add
+    /// up to the exact distance, so comparing the pairs in order compares exact distances. The first
+    /// is infinite when the value is too far from the goal's number.
+    fn distance(self, value: f64) -> [f64; 2] {
         match self {
-            Self::Minimise => value,
-            Self::Maximise => -value,
-            Self::Target(target) => (value - target).abs(),
-            Self::AtLeast(_) | Self::AtMost(_) if self.accepts(value) => 0.0,
-            Self::AtLeast(limit) => limit - value,
-            Self::AtMost(limit) => value - limit,
+            Self::Minimise => [value, 0.0],
+            Self::Maximise => [-value, 0.0],
+            Self::Target(target) if value < target => subtract(target, value),
+            Self::Target(target) => subtract(value, target),
+            Self::AtLeast(_) | Self::AtMost(_) if self.accepts(value) => [0.0, 0.0],
+            Self::AtLeast(limit) => subtract(limit, value),
+            Self::AtMost(limit) => subtract(value, limit),
         }
     }
+}
+
+/// `a - b` rounded to `f64`, and the exact rounding error if that is finite (Dekker's Fast2Sum,
+/// which needs the operand of larger magnitude first).
+fn subtract(a: f64, b: f64) -> [f64; 2] {
+    let (large, small) = if a.abs() >= b.abs() { (a, -b) } else { (-b, a) };
+    let sum = large + small;
+    [sum, small - (sum - large)]
 }
 
 /// A measured objective.
