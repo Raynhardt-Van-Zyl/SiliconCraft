@@ -3,11 +3,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::TryRecvError;
 
 use siliconcraft_commands::{AuditAction, Command, Created};
-use siliconcraft_database::{ArraySpec, PathStep, ViewKind};
+use siliconcraft_database::{ArraySpec, ViewKind};
 use siliconcraft_geometry::{Path as WirePath, PathEnd, Point, Polygon, Rect, Rotation, Transform};
 
 use super::*;
 
+mod nets;
 mod shapes;
 
 struct Scratch(PathBuf);

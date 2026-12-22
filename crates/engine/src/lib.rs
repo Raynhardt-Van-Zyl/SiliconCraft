@@ -7,6 +7,7 @@
 //! Sessions open native project folders and route all changes through the shared command history.
 //! Undo, redo and audit history last for the lifetime of an open session. A session can also combine
 //! layers, align shapes and snap them to the manufacturing grid, each as one undoable transaction.
+//! It runs the native design rule checks and extracts the nets of a layout with the verified PDK.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -15,8 +16,12 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use siliconcraft_commands::{AuditEntry, ChangeSet, History, LayoutDefinition, LayoutPlacement, Preview};
 pub use siliconcraft_commands::{Command, Origin, Transaction};
+pub use siliconcraft_connectivity::{
+    Connectivity, DanglingCut, ExtractedNet, NameCoverage, Open, PlacedLabel, PlacedShape, Short, Status as NetStatus, UnattachedLabel,
+    UnattachedReason,
+};
 use siliconcraft_database::{CellId, Database, Library, Revision, SCHEMA_VERSION, ViewId, ViewKind};
-pub use siliconcraft_database::{Geometry, Shape, ShapeId};
+pub use siliconcraft_database::{Geometry, PathStep, Shape, ShapeId};
 use siliconcraft_drc as drc;
 pub use siliconcraft_drc::{DrcReport, Status as DrcStatus, Violation};
 pub use siliconcraft_formats::{GdsLimits, UnsupportedRecord};
@@ -28,6 +33,7 @@ pub use siliconcraft_pdk::{GdsLayer, LayerId};
 pub use siliconcraft_refusal::{Refusal, Result};
 use siliconcraft_storage::{self as storage, ProjectIdentity, ProjectManifest};
 
+mod nets;
 mod shapes;
 #[cfg(test)]
 mod tests;
