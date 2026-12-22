@@ -174,6 +174,26 @@ pub fn page_deck() -> Technology {
     technology(5, page_rules(), vias, devices)
 }
 
+/// The page's technology, whose NMOS bulk tap has an active layer and a cut layer of its own. No rule of the
+/// transistor stands in for one of the tap here.
+pub fn separate_tap_deck() -> Technology {
+    let mut technology = page_deck();
+    technology.vias.push(via("tap_contact", [TAP, TAP_CUT, METAL1], 50, 60));
+    let layout = technology.devices[0].layout.as_mut().unwrap();
+    layout.bulk_tap = Some(BulkTap { active: TAP, implant: Some(PPLUS), via: "tap_contact".to_owned() });
+    technology.rules.extend([
+        rule("tap.width", width(TAP, 100)),
+        rule("tap.space", spacing(TAP, TAP, 120)),
+        rule("tap.active_space", spacing(TAP, ACTIVE, 120)),
+        rule("tap.gate_space", spacing(TAP, GATE, 40)),
+        rule("tap.nplus_space", spacing(TAP, NPLUS, 60)),
+        rule("tap.in_pplus", enclosure(TAP, PPLUS, 30)),
+        rule("tap_cut.in_tap", enclosure(TAP_CUT, TAP, 20)),
+        rule("tap_cut.in_metal1", enclosure(TAP_CUT, METAL1, 10)),
+    ]);
+    technology
+}
+
 pub fn nmos_params(finger_width: Coord, length: Coord, fingers: u32, multiplier: u32, bulk_contact: bool) -> MosParams {
     MosParams { device: "nmos_core".to_owned(), finger_width, length, fingers, multiplier, bulk_contact }
 }

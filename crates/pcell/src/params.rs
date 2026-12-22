@@ -96,16 +96,17 @@ fn device_names<'a>(devices: impl IntoIterator<Item = &'a DeviceDef>) -> Allowed
     Allowed::OneOf(devices.into_iter().filter(|device| device.layout.is_some()).map(|device| device.name.clone()).collect())
 }
 
-/// The device that the values name, if it is one of the kinds and has a layout.
-fn chosen<'a>(technology: &'a Technology, values: &Values, kinds: &[DeviceKind]) -> Option<(&'a DeviceDef, &'a MosLayout)> {
-    let name = given_text(values, DEVICE)?;
-    let device = technology.devices.iter().find(|device| device.name == name && kinds.contains(&device.kind))?;
-    Some((device, device.layout.as_ref()?))
+/// The device that the values name, if it is one of the kinds. A device without a layout isn't among the
+/// choices, but the package does declare it, so it is refused for that reason and not as a wrong name.
+fn chosen<'a>(technology: &'a Technology, values: &Values, kinds: &[DeviceKind]) -> Result<Option<(&'a DeviceDef, &'a MosLayout)>> {
+    let name = given_text(values, DEVICE);
+    let device = technology.devices.iter().find(|device| name.as_ref() == Some(&device.name) && kinds.contains(&device.kind));
+    device.map(|device| Ok((device, device.mos_layout()?))).transpose()
 }
 
 fn mos_parameters(kind: DeviceKind, technology: &Technology, values: &Values) -> Result<Vec<ParamDef>> {
     let rules = Rules::new("pcell::Generator::parameters", technology)?;
-    let (finger_width, length) = match chosen(technology, values, &[kind]) {
+    let (finger_width, length) = match chosen(technology, values, &[kind])? {
         Some((device, layout)) => {
             let contact = technology.via(&layout.source_drain_via)?;
             let one_contact = i128::from(contact.cut_size) + 2 * rules.enclosure(contact.cut, layout.active).unwrap_or(0);
@@ -264,7 +265,7 @@ impl Generator for GuardRing {
     fn parameters(&self, technology: &Technology, values: &Values) -> Result<Vec<ParamDef>> {
         const KINDS: [DeviceKind; 2] = [DeviceKind::Nmos, DeviceKind::Pmos];
         let rules = Rules::new("pcell::Generator::parameters", technology)?;
-        let least = match chosen(technology, values, &KINDS) {
+        let least = match chosen(technology, values, &KINDS)? {
             Some((_, layout)) => guard_ring::least_width(&rules, layout)?.unwrap_or(1),
             None => 1,
         };

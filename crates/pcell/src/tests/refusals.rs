@@ -86,6 +86,38 @@ fn each_needed_rule_is_missed_by_name() -> TestResult {
     Ok(())
 }
 
+/// The lists of docs/pdk-package-format.md for a tap that shares no layer with the transistor. If the
+/// generator asked for one rule less, it would draw the tap at a distance the package never gave.
+#[test]
+fn a_tap_with_its_own_layers_needs_its_own_rules() -> TestResult {
+    let technology = separate_tap_deck();
+    let around = rect(0, 0, 1000, 600);
+    let (mut transistor, mut ring) = (Vec::new(), Vec::new());
+    for removed in &technology.rules {
+        let mut partial = technology.clone();
+        partial.rules.retain(|rule| rule != removed);
+        let cells = [nmos(&partial, &nmos_params(300, 100, 2, 1, true)), guard_ring(&partial, "nmos_core", around, 100)];
+        for (needed, cell) in [&mut transistor, &mut ring].into_iter().zip(cells) {
+            match cell {
+                Ok(cell) => assert_eq!(faults(&partial, &rectangles(&cell)), Vec::<String>::new()),
+                refused => {
+                    let reason = unsupported(refused);
+                    assert_eq!(missing(&reason).len(), 1, "{}: {reason}", removed.id);
+                    needed.push(removed.id.as_str());
+                }
+            }
+        }
+    }
+    let tap = ["tap.width", "tap.active_space", "tap.gate_space", "tap.nplus_space", "tap.in_pplus", "tap_cut.in_tap", "tap_cut.in_metal1"];
+    assert_eq!(transistor.iter().copied().filter(|id| id.starts_with("tap")).collect::<Vec<_>>(), tap);
+    let shared = ["M1.width", "M1.space", "pplus.width", "pplus.space", "pplus.active_space", "nplus.pplus_space"];
+    let mut expected: Vec<_> = shared.into_iter().chain(tap).chain(["tap.space"]).collect();
+    expected.sort_unstable();
+    ring.sort_unstable();
+    assert_eq!(ring, expected);
+    Ok(())
+}
+
 #[test]
 fn zero_is_accepted_between_implants_but_not_between_conductors() -> TestResult {
     let technology = page_deck();
@@ -161,7 +193,7 @@ fn devices_and_contacts_the_generator_cannot_draw_are_refused_by_name() {
     refuse(&|t| t.rules.push(rule("bad", spacing(GATE, METAL1, -1))), &["rule \"bad\" has the value -1"]);
     refuse(&|t| t.rules.push(rule("flat", width(GATE, 0))), &["rule \"flat\" has the value 0", "at least 1"]);
     refuse(&|t| t.devices[0].terminals.truncate(3), &["needs 4 terminals, not 3"]);
-    refuse(&|t| t.devices[0].layout = None, &["device must be a name, but the technology declares none"]);
+    refuse(&|t| t.devices[0].layout = None, &["device \"nmos_core\" declares no MOS layout"]);
 }
 
 /// Counting never makes a list, so it can be asked about cells that no memory would hold.
@@ -249,6 +281,12 @@ fn the_final_measurement_sees_what_the_declared_rules_do_not() {
         shapes[cut].rect = rect(-95, 175, -45, 225);
     });
     assert!(reason.contains("cut spacing of the via \"active_contact\"") && reason.contains("55 nm apart, less than 60 nm"), "{reason}");
+    // Two cuts that abut merge into one, so there is no gap left to measure.
+    let reason = measure_changed(|shapes| {
+        let cut = find(shapes, CONTACT, -95, 180);
+        shapes[cut].rect = rect(-95, 120, -45, 170);
+    });
+    assert!(reason.contains("8 cuts on \"contact\" (ID 10) form 7 shapes"), "{reason}");
     // Metal that joins the source to the gate leaves every spacing legal.
     let reason = measure_changed(|shapes| shapes.push(Shape { layer: METAL1, rect: rect(-105, 295, 15, 670), via: None }));
     assert!(reason.contains("pin"), "{reason}");

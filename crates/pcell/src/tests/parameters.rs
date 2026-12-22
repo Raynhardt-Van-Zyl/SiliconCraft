@@ -95,6 +95,28 @@ fn ranges_follow_the_chosen_device_and_via() -> TestResult {
     Ok(())
 }
 
+/// The package does declare this device, so a refusal that lists the other devices would mislead.
+#[test]
+fn a_device_without_a_layout_is_refused_for_that_reason() {
+    let mut technology = page_deck();
+    technology.devices[0].layout = None;
+    let sizes = [("finger_width", Length(300)), ("length", Length(100))];
+    let nmos_values = values(&[&[device("nmos_core")][..], &sizes].concat());
+    let ring_values = values(&[device("nmos_core"), ("inner_width", Length(1000)), ("inner_height", Length(600)), ("ring_width", Length(100))]);
+    for reason in [
+        unsupported(validate(&Nmos, &technology, &nmos_values)),
+        unsupported(Nmos.generate(&technology, &nmos_values)),
+        unsupported(validate(&GuardRing, &technology, &ring_values)),
+        unsupported(GuardRing.generate(&technology, &ring_values)),
+    ] {
+        assert_eq!(reason, "device \"nmos_core\" declares no MOS layout, so it can only be used in netlists");
+    }
+    // It isn't offered as a choice, and a device of another kind is still a wrong name.
+    assert_eq!(allowed(&GuardRing, &technology, &[], "device"), Allowed::OneOf(vec!["pmos_low_vt".into()]));
+    let wrong = values(&[&[device("gate_resistor")][..], &sizes].concat());
+    assert!(invalid(validate(&Nmos, &technology, &wrong)).starts_with("device must be"));
+}
+
 #[test]
 fn only_parameters_with_one_sensible_value_have_a_default() -> TestResult {
     let technology = page_deck();

@@ -37,7 +37,8 @@ pub use params::validate;
 /// session keeps up to 200 copies of the design for undo.
 pub const MAX_SHAPES: usize = 1 << 14;
 
-/// MOSFET parameters (DESIGN_SPEC.md §9).
+/// MOSFET parameters (DESIGN_SPEC.md §9). The terminal configuration that the spec asks for is not one of
+/// them yet: every row starts with a source and has its gate contacts on top.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MosParams {
     /// Name of an NMOS or PMOS device of the technology.
@@ -186,7 +187,8 @@ pub trait Generator {
     /// Bumped whenever output changes for the same parameters.
     fn version(&self) -> u32;
     /// The parameters it accepts in this technology. `values` may be partial or wrong. A device or via
-    /// it names narrows the ranges of the other parameters.
+    /// it names narrows the ranges of the other parameters. A device that the package declares without a
+    /// layout, or with limits that its rules don't allow, is refused.
     fn parameters(&self, technology: &Technology, values: &[(String, ParamValue)]) -> Result<Vec<ParamDef>>;
     /// Generate the cell. Validates the values first.
     fn generate(&self, technology: &Technology, values: &[(String, ParamValue)]) -> Result<GeneratedCell>;
@@ -258,7 +260,8 @@ pub fn via_array(technology: &Technology, via: &str, area: Rect) -> Result<Gener
 /// declared spacing of each of its layers to `around`, so shapes on any layer may reach the edge of that
 /// area. For its contacts that includes the cut spacing of every via on the same cut layer. If the
 /// device has a well, the ring fills its opening with it. The function sees only a rectangle: put only
-/// devices of the same kind inside, or the well covers a device it must not.
+/// devices of the same kind inside, or the well covers a device it must not. The ring has none of the
+/// device's markers.
 pub fn guard_ring(technology: &Technology, device: &str, around: Rect, ring_width: Coord) -> Result<GeneratedCell> {
     params::draw_ring(technology, device, &around, ring_width)
 }

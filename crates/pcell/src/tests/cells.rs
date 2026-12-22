@@ -177,6 +177,20 @@ fn large_minimum_widths_stretch_the_cell_instead_of_refusing_it() -> TestResult 
     Ok(())
 }
 
+/// Implants, wells and markers grow in height for their minimum area, evenly to both sides.
+#[test]
+fn a_large_minimum_area_makes_the_covers_taller() -> TestResult {
+    let mut technology = with_rule(page_deck(), "pplus.area", area(PPLUS, 200_000));
+    technology.rules.extend([rule("nwell.area", area(NWELL, 630_000)), rule("low_vt.area", area(LOW_VT, 510_000))]);
+    let cell = pmos(&technology, &MosParams { bulk_contact: false, ..pmos_params(300, 150) })?;
+    // At widths of 490, 630 and 510 these areas need heights of 410, 1000 and 1000.
+    for (layer, shape) in [(PPLUS, rect(-170, -55, 320, 355)), (NWELL, rect(-240, -350, 390, 650)), (LOW_VT, rect(-180, -300, 330, 700))] {
+        assert_eq!(on_layer(&cell, layer), [shape], "{layer:?}");
+    }
+    check(&technology, &cell);
+    Ok(())
+}
+
 #[test]
 fn a_tap_grows_past_a_row_that_is_too_short_for_its_contact() -> TestResult {
     let mut technology = page_deck();

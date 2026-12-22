@@ -72,6 +72,27 @@ fn the_cut_spacing_of_every_via_on_the_layer_moves_the_ring_out() -> TestResult 
     Ok(())
 }
 
+/// The implant grows outwards to its minimum width, and past the metal and the contacts if the package asks
+/// for it.
+#[test]
+fn the_implant_of_a_ring_covers_what_the_rules_ask_for() -> TestResult {
+    let around = rect(0, 0, 1000, 600);
+    let implant = |technology: &Technology| -> crate::Result<[Rect; 2]> {
+        let ring = guard_ring(technology, "nmos_core", around, 100)?;
+        assert_eq!(faults(technology, &rectangles(&ring)), Vec::<String>::new());
+        let bands = on_layer(&ring, PPLUS);
+        Ok([bands[0], bands[1]])
+    };
+    let wide = with_rule(page_deck(), "pplus.width", width(PPLUS, 300));
+    assert_eq!(implant(&wide)?, [rect(-390, -390, 1390, -90), rect(-390, -90, -90, 690)]);
+    let metal = with_rule(page_deck(), "M1.in_pplus", enclosure(METAL1, PPLUS, 55));
+    assert_eq!(implant(&metal)?, [rect(-290, -290, 1290, -80), rect(-290, -80, -80, 680)]);
+    // The contacts sit 25 nm inside the band.
+    let contact = with_rule(page_deck(), "contact.in_pplus", enclosure(CONTACT, PPLUS, 90));
+    assert_eq!(implant(&contact)?, [rect(-310, -310, 1310, -80), rect(-310, -80, -80, 680)]);
+    Ok(())
+}
+
 #[test]
 fn a_ring_around_a_transistor_keeps_every_rule() -> TestResult {
     let technology = page_deck();
@@ -115,6 +136,11 @@ fn bad_rings_are_refused_by_name() -> TestResult {
     without_tap.devices[0].layout.as_mut().unwrap().bulk_tap = None;
     let reason = unsupported(guard_ring(&without_tap, "nmos_core", around, 100));
     assert!(reason.contains("\"nmos_core\" declares no bulk_tap"), "{reason}");
+
+    let mut wrong_tap = technology.clone();
+    wrong_tap.devices[0].layout.as_mut().unwrap().bulk_tap.as_mut().unwrap().via = "gate_contact".to_owned();
+    let reason = unsupported(guard_ring(&wrong_tap, "nmos_core", around, 100));
+    assert!(reason.contains("bulk_tap.via \"gate_contact\", which starts on \"gate\" (ID 2), not on \"active\" (ID 1)"), "{reason}");
 
     let mut bare = technology.clone();
     bare.rules.retain(|rule| rule.id == "M1.width");
