@@ -20,8 +20,10 @@
 //!   joins every conductor it covers on those two layers, wherever each of them meets the cut. A
 //!   cut that completes several vias joins all their layers.
 //! - A cut that completes no via joins nothing, even where it lies on two separate conductors of
-//!   one layer. It is reported as a [`DanglingCut`]. Each cut shape stands alone, so two abutting
-//!   cuts that each cover one layer are two dangling cuts.
+//!   one layer. A cut that completes a via can also cover a conductor on a layer of another via,
+//!   which it does not complete. That conductor stays apart. Both are reported as a
+//!   [`DanglingCut`]. Each cut shape stands alone, so two abutting cuts that each cover one layer
+//!   are two dangling cuts.
 //! - Layers are taken as declared. Pin and drawing layers are separate conductors even when they
 //!   share a GDS layer number, and only a via definition joins two layers.
 //! - The intended net recorded on an authored shape is not used (DESIGN_SPEC.md §6.2).
@@ -95,13 +97,15 @@ pub struct UnattachedLabel {
     pub reason: UnattachedReason,
 }
 
-/// A cut that completes no via. It joins nothing.
+/// A cut that covers a conductor it does not join, or no conductor at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DanglingCut {
     pub cut: PlacedShape,
-    /// The layers on which it covers a conductor, among those its vias could join. Two layers
-    /// here have no via definition between them.
+    /// The layers on which it covers a conductor, among those its vias could join.
     pub lands_on: Vec<LayerId>,
+    /// The layers in `lands_on` that it joins, as the bottom or top of a via it completes. Empty
+    /// for a cut that completes no via. Conductors on the other layers stay apart.
+    pub joins: Vec<LayerId>,
 }
 
 /// A net with more than one name.
@@ -172,8 +176,8 @@ impl Connectivity {
         &self.unattached_labels
     }
 
-    /// Cuts that complete no via, in path and shape order. Such a cut is on no net, unless its
-    /// layer conducts and it is a conductor as well.
+    /// Cuts that leave a conductor they cover apart, or cover none, in path and shape order. One
+    /// that completes no via is on no net, unless its layer conducts and it is a conductor as well.
     pub fn dangling_cuts(&self) -> &[DanglingCut] {
         &self.dangling_cuts
     }
@@ -294,7 +298,8 @@ pub fn extract(database: &Database, view: ViewId, technology: &Technology) -> Re
     let mut placed = expand(WHAT, database, top, &layers)?;
     let (graph, dangling) = Graph::new(&mut placed, &layers);
     let Placed { shapes, labels, without_area, .. } = placed;
-    let dangling_cuts = dangling.into_iter().map(|cut| DanglingCut { cut: shapes[cut.node].clone(), lands_on: cut.lands_on }).collect();
+    let dangling_cuts =
+        dangling.into_iter().map(|cut| DanglingCut { cut: shapes[cut.node].clone(), lands_on: cut.lands_on, joins: cut.joins }).collect();
 
     let (net_of, count) = graph.trace();
     let mut nets: Vec<_> = group(shapes, &net_of, count).into_iter().map(|shapes| ExtractedNet { shapes, ..ExtractedNet::default() }).collect();

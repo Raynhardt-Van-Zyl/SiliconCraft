@@ -78,20 +78,24 @@ impl Model {
         let covered: BTreeSet<Site> = shapes.iter().flat_map(|shape| shape.squares.iter().map(|&square| (shape.placed.layer, square))).collect();
         let sites: BTreeSet<Site> = covered.iter().copied().filter(|(layer, _)| CONDUCTORS.contains(layer)).collect();
 
-        // Join the squares under each cut, one via definition at a time.
+        // Join the squares under each cut on the layers of every via it completes.
         let mut links: BTreeMap<Site, Vec<Site>> = BTreeMap::new();
         let mut joins = Vec::new();
         for shape in &shapes {
             let mut joined = BTreeSet::new();
+            let mut under = BTreeSet::new();
             for via in design.technology.vias.iter().filter(|via| via.cut == shape.placed.layer) {
-                let under = |layer| shape.squares.iter().map(|&square| (layer, square)).filter(|site| sites.contains(site)).collect::<Vec<_>>();
-                let (bottom, top) = (under(via.bottom), under(via.top));
-                if let (Some(&hub), Some(_)) = (bottom.first(), top.first()) {
+                let on = |layer| shape.squares.iter().map(|&square| (layer, square)).filter(|site| sites.contains(site)).collect::<Vec<_>>();
+                let (bottom, top) = (on(via.bottom), on(via.top));
+                if !bottom.is_empty() && !top.is_empty() {
                     joined.extend([via.bottom, via.top]);
-                    for site in bottom.into_iter().chain(top) {
-                        links.entry(hub).or_default().push(site);
-                        links.entry(site).or_default().push(hub);
-                    }
+                    under.extend(bottom.into_iter().chain(top));
+                }
+            }
+            if let Some(&hub) = under.first() {
+                for site in under {
+                    links.entry(hub).or_default().push(site);
+                    links.entry(site).or_default().push(hub);
                 }
             }
             joins.push(joined);
@@ -176,14 +180,16 @@ fn check(design: &Design, view: ViewId) -> TestCaseResult {
     }
     prop_assert_eq!(extracted.nets().iter().map(|net| net.shapes.clone()).collect::<Vec<_>>(), nets);
 
-    // A cut is on a net or reported, with the layers it covers.
+    // A cut joins every layer it covers, or is reported.
     let mut dangling = Vec::new();
-    for (index, shape) in model.shapes.iter().enumerate() {
-        if !CONDUCTORS.contains(&shape.placed.layer) && model.joins[index].is_empty() {
-            let vias = design.technology.vias.iter().filter(|via| via.cut == shape.placed.layer);
-            let layers: BTreeSet<_> = vias.flat_map(|via| [via.bottom, via.top]).collect();
-            let covers = |layer: &LayerId| shape.squares.iter().any(|&square| model.islands.contains_key(&(*layer, square)));
-            dangling.push(DanglingCut { cut: shape.placed.clone(), lands_on: layers.into_iter().filter(covers).collect() });
+    for (shape, joined) in model.shapes.iter().zip(&model.joins).filter(|(shape, _)| !CONDUCTORS.contains(&shape.placed.layer)) {
+        let vias = design.technology.vias.iter().filter(|via| via.cut == shape.placed.layer);
+        let layers: BTreeSet<_> = vias.flat_map(|via| [via.bottom, via.top]).collect();
+        let covers = |layer: &LayerId| shape.squares.iter().any(|&square| model.islands.contains_key(&(*layer, square)));
+        let lands_on: Vec<_> = layers.into_iter().filter(covers).collect();
+        let joins: Vec<_> = joined.iter().copied().collect();
+        if joins.is_empty() || joins != lands_on {
+            dangling.push(DanglingCut { cut: shape.placed.clone(), lands_on, joins });
         }
     }
     prop_assert_eq!(extracted.dangling_cuts(), dangling);
@@ -315,8 +321,13 @@ proptest! {
         labels in prop::collection::vec(label(), 0..9),
         inner in placement(),
         outer in prop::collection::vec((any::<bool>(), placement()), 0..3),
+        separate_contacts in any::<bool>(),
     ) {
         let mut design = Design::new()?;
+        if separate_contacts {
+            // The two vias on the contact layer then have no layer in common.
+            design.technology.vias[1].top = METAL2;
+        }
         let mut cells = Vec::new();
         for (name, shapes) in [("leaf", leaf), ("middle", middle), ("top", top.into_iter().chain(labels).collect())] {
             let (cell, view) = design.cell(name)?;

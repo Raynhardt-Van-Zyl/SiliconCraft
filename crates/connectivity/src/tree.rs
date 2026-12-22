@@ -73,16 +73,22 @@ impl Tree {
         let items = &mut self.items[start..end];
         let bounds = around(items.iter().map(|&(rect, _)| rect));
         self.nodes.push(Node { bounds, start, end, second: None });
-        let Some(bounds) = bounds.filter(|_| items.len() > LEAF) else {
+        if items.len() <= LEAF {
             return;
+        }
+        // Twice the centre, which is exact. Split where the centres spread furthest: long parallel
+        // wires reach furthest along their direction, where a split would not separate them.
+        let centre = |rect: &Rect| {
+            let twice = |min: i64, max: i64| i128::from(min) + i128::from(max);
+            [twice(rect.min.x, rect.max.x), twice(rect.min.y, rect.max.y)]
         };
-        let length = |min: i64, max: i64| i128::from(max) - i128::from(min);
-        let split_x = length(bounds.min.x, bounds.max.x) >= length(bounds.min.y, bounds.max.y);
+        let spread = |axis: usize| {
+            let along = items.iter().map(|(rect, _)| centre(rect)[axis]);
+            along.clone().max().zip(along.min()).map_or(0, |(max, min)| max - min)
+        };
+        let axis = usize::from(spread(0) < spread(1));
         let middle = items.len() / 2;
-        items.select_nth_unstable_by_key(middle, |&(rect, number)| {
-            let (min, max) = if split_x { (rect.min.x, rect.max.x) } else { (rect.min.y, rect.max.y) };
-            (i128::from(min) + i128::from(max), number)
-        });
+        items.select_nth_unstable_by_key(middle, |&(rect, number)| (centre(&rect)[axis], number));
         self.build(start, start + middle);
         self.nodes[index].second = Some(self.nodes.len());
         self.build(start + middle, end);
@@ -143,4 +149,36 @@ fn around(rects: impl Iterator<Item = Rect>) -> Option<Rect> {
         min: Point { x: a.min.x.min(b.min.x), y: a.min.y.min(b.min.y) },
         max: Point { x: a.max.x.max(b.max.x), y: a.max.y.max(b.max.y) },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    #[test]
+    fn parallel_wires_in_any_order_are_found_without_visiting_them_all() {
+        // Equal lengths, so the wires differ only across their direction, where they span less.
+        const WIRES: i64 = 1 << 12;
+        for upright in [false, true] {
+            let wire = |track: i64| {
+                let (min, max) = (Point { x: 0, y: 2 * track }, Point { x: 4 * WIRES, y: 2 * track + 1 });
+                let turn = |at: Point| if upright { Point { x: at.y, y: at.x } } else { at };
+                Rect { min: turn(min), max: turn(max) }
+            };
+            // An odd factor permutes the tracks.
+            let tree = Tree::new((0..WIRES).map(|index| (wire(index * 2_654_435_761 % WIRES), index as usize)).collect());
+            for index in 0..WIRES {
+                let compared = Cell::new(0);
+                let probe = wire(index * 2_654_435_761 % WIRES);
+                let found = tree.find(|rect| {
+                    compared.set(compared.get() + 1);
+                    connect(&probe, rect)
+                });
+                assert_eq!(found, Some(index as usize));
+                assert!(compared.get() < 100, "{} comparisons for one of {WIRES} wires", compared.get());
+            }
+        }
+    }
 }

@@ -35,10 +35,11 @@ pub(crate) struct Graph {
     sheets: Sheets,
 }
 
-/// A cut that completes no via, and the layers it covers a conductor on.
+/// A cut that does not join every layer it covers a conductor on, or covers none.
 pub(crate) struct Dangling {
     pub(crate) node: Node,
     pub(crate) lands_on: Vec<LayerId>,
+    pub(crate) joins: Vec<LayerId>,
 }
 
 /// Where a label sits.
@@ -77,8 +78,10 @@ impl Graph {
             };
             let lands_on: Vec<_> = layer.lands_on.iter().copied().filter(covers).collect();
             let joined = layer.joined(&lands_on);
+            if joined.is_empty() || joined != lands_on {
+                dangling.push(Dangling { node, lands_on, joins: joined.clone() });
+            }
             if joined.is_empty() {
-                dangling.push(Dangling { node, lands_on });
                 continue;
             }
             for &layer in &joined {

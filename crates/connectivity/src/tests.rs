@@ -165,7 +165,7 @@ fn a_cut_joins_its_layers_where_it_covers_area_of_both() -> Result<()> {
     let (design, view, [a, b, cut]) = flat([bottom, top, (VIA1, rect(9, 0, 20, 10))])?;
     let apart = design.extract(view)?;
     assert_eq!(nets(&apart), [[a], [b]]);
-    let dangling = |shape, lands_on| DanglingCut { cut: PlacedShape { path: vec![], shape, layer: VIA1 }, lands_on };
+    let dangling = |shape, lands_on| DanglingCut { cut: PlacedShape { path: vec![], shape, layer: VIA1 }, lands_on, joins: vec![] };
     assert_eq!(apart.dangling_cuts(), [dangling(cut, vec![METAL1])]);
 
     // Two abutting cuts stay two cuts, and one that covers nothing is reported as well.
@@ -210,6 +210,25 @@ fn vias_that_share_a_cut_layer_are_told_apart_by_what_the_cut_covers() -> Result
     let bare = design.extract(view)?;
     assert_eq!(nets(&bare), [[a], [b]]);
     assert_eq!(bare.dangling_cuts()[0].lands_on, [POLY, DIFFUSION]);
+    Ok(())
+}
+
+#[test]
+fn a_cut_that_completes_one_via_reports_a_conductor_it_leaves_apart() -> Result<()> {
+    let contact = (CONTACT, rect(8, 4, 22, 6));
+    let (mut design, view, [poly, metal, diffusion, cut]) =
+        flat([(POLY, rect(0, 0, 10, 10)), (METAL1, rect(0, 0, 10, 10)), (DIFFUSION, rect(20, 0, 30, 10)), contact])?;
+    // Diffusion now needs the second metal above it, where poly needs the first.
+    design.technology.vias[1].top = METAL2;
+    let apart = design.extract(view)?;
+    assert_eq!(nets(&apart), [vec![poly, metal, cut], vec![diffusion]]);
+    let cut_shape = PlacedShape { path: vec![], shape: cut, layer: CONTACT };
+    assert_eq!(apart.dangling_cuts(), [DanglingCut { cut: cut_shape, lands_on: vec![POLY, DIFFUSION, METAL1], joins: vec![POLY, METAL1] }]);
+
+    let above = design.add(view, METAL2, rect(20, 0, 30, 10))?;
+    let joined = design.extract(view)?;
+    assert_eq!(nets(&joined), [[poly, metal, diffusion, cut, above]], "the cut is one piece of metal, whichever vias it completes");
+    assert!(joined.dangling_cuts().is_empty());
     Ok(())
 }
 
