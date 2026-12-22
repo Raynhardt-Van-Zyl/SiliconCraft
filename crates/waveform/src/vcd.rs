@@ -6,6 +6,7 @@ use std::collections::hash_map::Entry;
 use crate::{Refusal, Result, excerpt, parse_number};
 
 const WHAT: &str = "waveform::read_vcd";
+const DECLARATIONS: [&str; 8] = ["$comment", "$date", "$enddefinitions", "$scope", "$timescale", "$upscope", "$var", "$version"];
 
 /// A digital simulation: the design's named variables and every recorded change of their values.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -45,8 +46,8 @@ impl DigitalSet {
     }
 }
 
-/// A level of the design hierarchy. A hierarchy is stored as links, not as full paths, so deep
-/// nesting takes no more memory than its text.
+/// A level of the design hierarchy. A hierarchy is stored as links, not as full paths, so its
+/// memory grows with the number of scopes and not with their depth.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scope {
     pub kind: ScopeKind,
@@ -191,6 +192,9 @@ impl LogicValue<'_> {
 
     /// Every bit, most significant first, with the digits the file left out filled in: `0` before
     /// a leading `0` or `1`, and otherwise the leading `x` or `z` itself.
+    ///
+    /// These are [`width`](Self::width) states, and a file of a few bytes can declare 2^32 - 1 of
+    /// them. Check the width before collecting them.
     pub fn states(&self) -> impl Iterator<Item = Logic> {
         let fill = self.digits.first().map_or(Logic::X, |leading| leading.extension());
         let missing = (self.width as usize).saturating_sub(self.digits.len());
@@ -272,8 +276,14 @@ impl Trace {
 ///
 /// Keeps every declaration and change. Several names for one identifier code share a
 /// [`Trace`]. Vector values with fewer digits than bits are extended on the left when read back,
-/// so a wide variable costs no more memory than its text. Changes before the first time marker
-/// are at time 0, where simulation starts. The file need not close its last scopes.
+/// so a change takes memory for the digits written and not for the declared width. Changes before
+/// the first time marker are at time 0, where simulation starts. The file need not close its last
+/// scopes.
+///
+/// Two faults cannot be told from a sound dump. One that was cut off at the end of a line reads as
+/// a shorter simulation, because the format has no end marker: compare [`DigitalSet::end`] with the
+/// time the run should have reached. And a `$comment` may hold anything, so one without its `$end`
+/// runs on to the next `$end`. What it took in is in [`DigitalSet::comments`].
 ///
 /// Refused, with the line number:
 /// - decreasing times, and times of 2^64 or more;
@@ -281,7 +291,8 @@ impl Trace {
 /// - values that do not fit their variable: too many digits, or real for logic and the reverse;
 /// - a part-select whose length is not the declared size;
 /// - changes while dumping is off, time markers inside a `$dump...` section, and sections or
-///   declarations without an `$end`;
+///   declarations without an `$end`. That includes a `$date` or `$version` that runs into the next
+///   declaration, and a text whose last word has `$end` stuck to it;
 /// - a file that ends right after a time or an identifier code. Either still reads as a valid one
 ///   when it is cut short;
 /// - keywords, scope types and variable types outside the standard, such as extended dumps.
@@ -336,6 +347,18 @@ impl<'a> Input<'a> {
         Err(invalid(command.line, format_args!("{} has no $end", command.text)))
     }
 
+    /// The text of `$date`, `$version` or `$comment`. Without an `$end` of its own it would take in
+    /// what follows it, up to the next one.
+    fn free_text(&mut self, command: &Word) -> Result<String> {
+        let text = self.body(command)?;
+        let strays = |word: &&str| word.ends_with("$end") || command.text != "$comment" && DECLARATIONS.contains(word);
+        if let Some(word) = text.split_ascii_whitespace().find(strays) {
+            let reason = format_args!("the text of {} runs into {}: its $end is missing or not a word of its own", command.text, excerpt(word));
+            return Err(invalid(command.line, reason));
+        }
+        Ok(text.to_string())
+    }
+
     /// Refuse a word that ends the file: it may be cut short.
     fn whole(&self, word: &Word) -> Result<()> {
         if self.offset == self.text.len() {
@@ -355,9 +378,9 @@ fn read_declarations<'a>(input: &mut Input<'a>, set: &mut DigitalSet) -> Result<
     loop {
         let command = input.word().ok_or_else(|| invalid(input.line, "the file ends before $enddefinitions"))?;
         match command.text {
-            "$comment" => set.comments.push(input.body(&command)?.to_string()),
-            "$date" => set.dates.push(input.body(&command)?.to_string()),
-            "$version" => set.versions.push(input.body(&command)?.to_string()),
+            "$comment" => set.comments.push(input.free_text(&command)?),
+            "$date" => set.dates.push(input.free_text(&command)?),
+            "$version" => set.versions.push(input.free_text(&command)?),
             "$timescale" => {
                 let body = input.body(&command)?;
                 let step = timescale(body).ok_or_else(|| invalid(command.line, format_args!("{} is not a timescale", excerpt(body))))?;
@@ -525,7 +548,7 @@ fn read_changes<'a>(input: &mut Input<'a>, codes: &HashMap<&'a str, usize>, set:
                 let open = section.map_or("", |section| section.text);
                 return Err(invalid(word.line, format_args!("{} inside {open}, which has no $end yet", excerpt(text))));
             }
-            (_, "$comment") => set.comments.push(input.body(&word)?.to_string()),
+            (_, "$comment") => set.comments.push(input.free_text(&word)?),
             (_, "$dumpvars" | "$dumpall") => section = Some(word),
             (_, "$dumpoff") => {
                 off_since.get_or_insert(time);

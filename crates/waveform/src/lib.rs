@@ -161,6 +161,12 @@ mod tests {
     }
 
     #[test]
+    fn units_belong_to_their_quantities() {
+        let units = [Quantity::Time, Quantity::Frequency, Quantity::Voltage, Quantity::Current, Quantity::Other("notype".into())];
+        assert_eq!(units.map(|quantity| quantity.unit()), [Some("s"), Some("Hz"), Some("V"), Some("A"), None]);
+    }
+
+    #[test]
     fn remaining_stubs_refuse() {
         assert!(matches!(read_fst(&[]), Err(Refusal::NotImplemented { .. })));
         assert!(matches!(derive(&WaveformSet::default(), "v(out)"), Err(Refusal::NotImplemented { .. })));

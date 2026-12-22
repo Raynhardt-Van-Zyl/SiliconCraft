@@ -106,8 +106,8 @@ pub fn compare(a: &WaveformSet, b: &WaveformSet, tolerance: Tolerance) -> Result
         differences.push(Difference::SweepRange { a: range_a, b: range_b });
     }
 
-    let index_a = run_a.by_name()?;
-    let index_b = run_b.by_name()?;
+    let index_a = run_a.by_name("a")?;
+    let index_b = run_b.by_name("b")?;
     for signal in &a.signals {
         let Some(other) = index_b.get(signal.name.as_str()) else {
             differences.push(Difference::Missing { signal: signal.name.clone(), missing_from: Run::B });
@@ -189,11 +189,11 @@ impl<'a> Samples<'a> {
         (self.sweep[0], self.sweep[self.sweep.len() - 1])
     }
 
-    fn by_name(&self) -> Result<HashMap<&'a str, &'a Signal>> {
+    fn by_name(&self, name: &str) -> Result<HashMap<&'a str, &'a Signal>> {
         let mut signals = HashMap::new();
         for signal in &self.set.signals {
             if signals.insert(signal.name.as_str(), signal).is_some() {
-                return Err(Refusal::invalid(WHAT, format!("more than one signal is called {:?}", signal.name)));
+                return Err(Refusal::invalid(WHAT, format!("in run {name}, more than one signal is called {:?}", signal.name)));
             }
         }
         Ok(signals)

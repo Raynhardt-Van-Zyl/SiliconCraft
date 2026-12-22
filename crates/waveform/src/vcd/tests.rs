@@ -117,6 +117,35 @@ fn wide_vectors_and_deep_scopes_stay_small() -> Result<()> {
     Ok(())
 }
 
+/// A wrong unit would scale every time in the dump.
+#[test]
+fn every_timescale_is_exact() -> Result<()> {
+    let mut unit_fs = 1;
+    for unit in ["fs", "ps", "ns", "us", "ms", "s"] {
+        for number in [1, 10, 100] {
+            let set = read_vcd(&format!("$timescale {number}{unit} $end $enddefinitions $end"))?;
+            assert_eq!(set.timescale_fs, Some(number * unit_fs), "{number} {unit}");
+        }
+        unit_fs *= 1000;
+    }
+    Ok(())
+}
+
+#[test]
+fn every_scope_and_variable_type_keeps_its_name() -> Result<()> {
+    for kind in ["begin", "fork", "function", "module", "task"] {
+        let set = read_vcd(&format!("$scope {kind} s $end $enddefinitions $end"))?;
+        assert_eq!(format!("{:?}", set.scopes[0].kind).to_lowercase(), kind);
+    }
+    let kinds = "event integer parameter real realtime reg supply0 supply1 time tri triand trior trireg tri0 tri1 wand wire wor";
+    for kind in kinds.split(' ') {
+        let set = read_vcd(&format!("$var {kind} 1 ! a $end $enddefinitions $end"))?;
+        assert_eq!(format!("{:?}", set.variables[0].kind).to_lowercase(), kind);
+        assert_eq!(matches!(set.traces[0].values, Recorded::Real(_)), kind.starts_with("real"), "{kind}");
+    }
+    Ok(())
+}
+
 #[test]
 fn accepts_what_the_grammar_allows() -> Result<()> {
     // Changes before any time marker are at the start of simulation.
@@ -131,6 +160,9 @@ fn accepts_what_the_grammar_allows() -> Result<()> {
     assert_eq!(set.variables[1].range, Some(BitRange { msb: -1, lsb: 0 }));
     assert_eq!((set.timescale_fs, set.end), (None, None));
     assert_eq!(read_vcd("$timescale\n\t100s\n$end\n$enddefinitions $end")?.timescale_fs, Some(100_000_000_000_000_000));
+    // A comment is free text, whatever it quotes. The standard's own example names a system task in `$version`.
+    let set = read_vcd("$version V 1.0 $dumpfile(\"a.vcd\") $end\n$comment was $timescale 1 ps, $var wire 1 $end\n$enddefinitions $end")?;
+    assert_eq!((&set.versions[0][..], &set.comments[0][..]), ("V 1.0 $dumpfile(\"a.vcd\")", "was $timescale 1 ps, $var wire 1"));
     // Turning dumping off twice is one gap.
     assert_eq!(read_vcd(&dump("#1\n$dumpoff $end\n#2\n$dumpoff $end\n#3\n$dumpon $end\n"))?.gaps, [DumpGap { from: 1, until: Some(3) }]);
     Ok(())
@@ -154,13 +186,20 @@ fn refuses_malformed_declarations_with_the_line() {
         ("$var logic 1 ! a $end", "the variable type \"logic\""),
         ("$var wire 0 ! a $end", "the size \"0\" is not from 1"),
         ("$var wire 4294967296 ! a $end", "the size \"4294967296\" is not from 1"),
+        ("$var wire +1 ! a $end", "the size \"+1\" is not from 1"),
         ("$var wire 1 \u{e9} a $end", "is not printable ASCII"),
         ("$var wire 8 ! a [6:0] $end", "the select \"[6:0]\" does not have the declared 8 bits"),
         ("$var wire 1 ! a [7 0] $end", "\"[7 0]\" is not a bit-select or part-select"),
         ("$var wire 1 ! a b $end", "\"b\" is not a bit-select or part-select"),
         ("$var wire 1 ! a $end\n$var wire 2 ! b $end", "line 2: the identifier code \"!\" is declared again"),
         ("$var wire 64 ! a $end\n$var real 64 ! b $end", "line 2: the identifier code \"!\" is declared again"),
+        ("$var real 64 ! a $end\n$var wire 64 ! b $end", "line 2: the identifier code \"!\" is declared again"),
         ("$enddefinitions now $end", "unexpected text in $enddefinitions"),
+        // Read as free text, these would drop the time unit or the scope without a word.
+        ("\n$date today\n$timescale 1ps $end\n$enddefinitions $end", "line 2: the text of $date runs into \"$timescale\""),
+        ("$version one\n$scope module top $end\n$enddefinitions $end", "line 1: the text of $version runs into \"$scope\""),
+        ("$version one$end\n$timescale 1ps $end\n$enddefinitions $end", "line 1: the text of $version runs into \"one$end\""),
+        ("$comment one$end\n$timescale 1ps $end\n$enddefinitions $end", "line 1: the text of $comment runs into \"one$end\""),
     ] {
         let reason = reason(text);
         assert!(reason.contains(expected), "{text:?}: {reason}");
@@ -172,6 +211,7 @@ fn refuses_malformed_changes_with_the_line() {
     for (body, expected) in [
         ("#5\n#4\n", "line 7: time 4 comes after time 5"),
         ("#-1\n", "line 6: \"#-1\" is not a time below 2^64"),
+        ("#+5\n", "line 6: \"#+5\" is not a time below 2^64"),
         ("#18446744073709551616\n", "is not a time below 2^64"),
         ("#\n", "is not a time below 2^64"),
         ("#1\n1?\n", "line 7: the identifier code \"?\" is not declared"),
@@ -191,6 +231,7 @@ fn refuses_malformed_changes_with_the_line() {
         ("#1\n$dumpvars\n1!\n#2\n", "line 9: \"#2\" inside $dumpvars, which has no $end yet"),
         ("#1\n$end\n", "line 7: $end closes nothing"),
         ("#1\n$dumpports 1! $end\n", "line 7: the simulation keyword \"$dumpports\""),
+        ("#1\n$comment one$end\n#2\n1!\n$comment two $end\n", "line 7: the text of $comment runs into \"one$end\""),
         ("#1\n$dumpoff x! $end\n#2\n1!\n", "line 9: a value change while dumping is off"),
         ("#1\n$dumpoff $end\n$dumpall 1! $end\n", "line 8: a value change while dumping is off"),
         // Each could be the start of a longer time or identifier code.

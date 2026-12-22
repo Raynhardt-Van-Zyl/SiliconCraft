@@ -108,6 +108,10 @@ fn a_loose_tolerance_does_not_hide_a_run_that_stopped_early() -> Result<()> {
     let stopped = run(&[0.0, 96.0], vec![signal("x", &[1.0, 1.0])]);
     let expected = Difference::SweepRange { a: (0.0, 100.0), b: (0.0, 96.0) };
     assert_eq!(compare(&whole, &stopped, Tolerance { absolute: 1.0, relative: 0.05 })?, [expected]);
+    // However little is missing, unless it is rounding.
+    let nearly = run(&[0.0, 96.0, 98.0, 99.9999], vec![signal("x", &[1.0, 1.0, 1000.0, 1.0])]);
+    let expected = Difference::SweepRange { a: (0.0, 100.0), b: (0.0, 99.9999) };
+    assert_eq!(compare(&whole, &nearly, Tolerance { absolute: 1.0, relative: 0.05 })?, [expected]);
     Ok(())
 }
 
@@ -119,6 +123,15 @@ fn compares_complex_data_and_results_without_a_sweep() -> Result<()> {
     let found = compare(&a, &b, relative(1.0))?;
     assert!(matches!(found[..], [Difference::Values { at: None, deviation: 5.0, allowed: 4.0, .. }]), "{found:?}");
     assert_eq!(compare(&a, &b, relative(1.25))?, []);
+    // Both parts are interpolated where a run has no sample.
+    let line = |times: &[f64], values: &[(f64, f64)]| {
+        run(times, vec![Signal { values: Values::Complex(values.iter().map(|&(re, im)| Complex { re, im }).collect()), ..signal("x", &[]) }])
+    };
+    let coarse = line(&[0.0, 2.0], &[(0.0, 0.0), (2.0, 4.0)]);
+    assert_eq!(compare(&coarse, &line(&[0.0, 1.0, 2.0], &[(0.0, 0.0), (1.0, 2.0), (2.0, 4.0)]), EXACT)?, []);
+    let found = compare(&coarse, &line(&[0.0, 1.0, 2.0], &[(0.0, 0.0), (1.0, 3.0), (2.0, 4.0)]), EXACT)?;
+    let (at_a, at_b) = (Complex { re: 1.0, im: 2.0 }, Complex { re: 1.0, im: 3.0 });
+    assert_eq!(found, [Difference::Values { signal: "x".into(), at: Some(1.0), a: at_a, b: at_b, deviation: 1.0, allowed: 0.0 }]);
     // A real sample equals a complex one without an imaginary part.
     assert_eq!(compare(&a, &point(signal("x", &[3.0])), EXACT)?, []);
     Ok(())
@@ -156,7 +169,8 @@ fn refuses_runs_that_cannot_be_compared() {
         assert!(reason(&bad, &good, EXACT).contains(&format!("in run a, {expected}")), "{expected}");
     }
     let twice = run(&[0.0, 1.0], vec![signal("x", &[0.0, 1.0]), signal("x", &[0.0, 1.0])]);
-    assert!(reason(&good, &twice, EXACT).contains("more than one signal is called \"x\""));
+    assert!(reason(&good, &twice, EXACT).contains("in run b, more than one signal is called \"x\""));
+    assert!(reason(&twice, &good, EXACT).contains("in run a, more than one signal is called \"x\""));
     assert!(reason(&good, &run(&[2.0, 3.0], vec![]), EXACT).contains("share no point"));
     let mut frequency = good.clone();
     if let Some(sweep) = &mut frequency.sweep {

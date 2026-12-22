@@ -10,19 +10,21 @@ pub(crate) enum Direction {
 }
 
 /// Refuse a sweep that is empty, not finite, or not strictly monotonic: it does not give each
-/// sweep value one sample.
+/// sweep value one sample. The first two points set the direction.
 pub(crate) fn check_sweep(what: &'static str, sweep: &[f64]) -> Result<Direction> {
     if sweep.is_empty() {
         return Err(Refusal::invalid(what, "the sweep has no points"));
     }
     check_finite(what, "the sweep", sweep)?;
-    let direction = if sweep.is_sorted_by(|a, b| a < b) {
-        Direction::Ascending
-    } else if sweep.is_sorted_by(|a, b| a > b) {
-        Direction::Descending
-    } else {
-        return Err(Refusal::invalid(what, "the sweep is not strictly monotonic, so a sweep value has no single sample"));
+    let direction = if matches!(sweep, [first, second, ..] if first > second) { Direction::Descending } else { Direction::Ascending };
+    let breaks = |pair: &[f64]| match direction {
+        Direction::Ascending => pair[0] >= pair[1],
+        Direction::Descending => pair[0] <= pair[1],
     };
+    if let Some(index) = sweep.windows(2).position(breaks) {
+        let place = format!("{} follows {} at point {}", sweep[index + 1], sweep[index], index + 1);
+        return Err(Refusal::invalid(what, format!("the sweep is not strictly monotonic: {place}, so a sweep value has no single sample")));
+    }
     Ok(direction)
 }
 
@@ -104,6 +106,18 @@ mod tests {
         assert_eq!(interpolate(1.0, 1.0 + f64::EPSILON, 0.4), 1.0);
     }
 
+    /// The measurements rely on this: a crossing never lies outside its step of the sweep.
+    #[test]
+    fn interpolation_stays_between_its_ends() {
+        let almost_one = 1.0 - f64::EPSILON / 2.0;
+        for (from, to) in (-50..50).flat_map(|from| (-50..50).map(move |to| (f64::from(from) / 10.0, f64::from(to) / 10.0))) {
+            for fraction in [0.0, 0.3, almost_one, 1.0] {
+                let value = interpolate(from, to, fraction);
+                assert!((from.min(to)..=from.max(to)).contains(&value), "{value} is not between {from} and {to}");
+            }
+        }
+    }
+
     #[test]
     fn sweeps_must_be_finite_and_strictly_monotonic() {
         assert_eq!(check_sweep("test", &[3.0]), Ok(Direction::Ascending));
@@ -111,6 +125,16 @@ mod tests {
         assert_eq!(check_sweep("test", &[2.0, 0.0, -1.0]), Ok(Direction::Descending));
         for sweep in [&[][..], &[0.0, 0.0], &[0.0, 1.0, 1.0], &[0.0, 1.0, 0.5], &[f64::NAN], &[0.0, f64::INFINITY]] {
             assert!(matches!(check_sweep("test", sweep), Err(Refusal::Invalid { .. })), "{sweep:?}");
+        }
+        for (sweep, place) in [
+            (&[0.0, 1.0, 1.0, 2.0][..], "1 follows 1 at point 2"),
+            (&[0.0, 1.0, 2.0, 0.0, 1.0, 2.0], "0 follows 2 at point 3"),
+            (&[2.0, 1.0, 1.5], "1.5 follows 1 at point 2"),
+            (&[2.0, 1.0, 1.0], "1 follows 1 at point 2"),
+            (&[3.0, 3.0], "3 follows 3 at point 1"),
+        ] {
+            let reason = check_sweep("test", sweep).expect_err("the sweep must be refused").to_string();
+            assert!(reason.contains(&format!("the sweep is not strictly monotonic: {place}")), "{sweep:?}: {reason}");
         }
     }
 }

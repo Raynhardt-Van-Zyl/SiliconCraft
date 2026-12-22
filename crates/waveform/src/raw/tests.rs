@@ -154,7 +154,10 @@ fn refuses_malformed_and_unsupported_files_with_the_position() {
         (header("real", "2", "1", "0 time time\n1 v\n"), "variable 1 needs a name and a type".into()),
         (header("real", "2", "1", "0 time time\n1 a - b voltage\n"), "variable 1 has an unexpected word \"b\"".into()),
         (header("real", "2", "6", "0 time time\n1 v voltage dims=2,2\n"), "variable \"v\" with \"dims=2,2\" for 6 points".into()),
+        (header("real", "2", "6", "0 time time\n1 v voltage dims=x\n"), "variable \"v\" with \"dims=x\" for 6 points".into()),
         (header("real", "2", "6", "0 time time\n1 v voltage scale=other\n"), "variable \"v\" with its own sweep \"other\"".into()),
+        (header("real", "2", "6", "0 time time scale=other\n1 v voltage\n"), "variable \"time\" with its own sweep \"other\"".into()),
+        (format!("{}Values:\n0 1,0 5\n", header("complex", "2", "1", table)), "\"5\" is not a value of \"v\"".into()),
         (format!("{}Data:\n", header("real", "2", "2", table)), "expected \"Values:\" or \"Binary:\", found \"Data:\"".into()),
         (values("0 0 1\n2 1 1\n"), format!("at byte {}, expected the index of point 1, found \"2\"", start + 6)),
         (values("0 0 1\n1 1 x\n"), format!("at byte {}, \"x\" is not a value of \"v\"", start + 10)),
@@ -168,8 +171,23 @@ fn refuses_malformed_and_unsupported_files_with_the_position() {
         assert!(reason.contains(&expected), "{text:?}: {reason}");
     }
     assert!(reason(b"Title: caf\xe9\n").contains("at byte 10, bytes that are not UTF-8 text"));
-    let bent = binary(&header("complex", "1", "2", "0 frequency frequency\n"), &[1.0, 0.0, 2.0, 1e-30]);
-    assert!(reason(&bent).contains("the sweep \"frequency\" has an imaginary part at point 1"));
+    for imaginary in [1e-30, -1e-30, f64::NAN] {
+        let bent = binary(&header("complex", "1", "2", "0 frequency frequency\n"), &[1.0, 0.0, 2.0, imaginary]);
+        assert!(reason(&bent).contains("the sweep \"frequency\" has an imaginary part at point 1"), "{imaginary}");
+    }
+}
+
+/// Each of these lines settles what the numbers mean, so nothing stands in for a missing one.
+#[test]
+fn refuses_a_plot_without_a_line_that_its_data_need() {
+    let text = format!("{}Values:\n0 1 2\n", header("real", "2", "1", "0 time time\n1 v voltage\n"));
+    assert!(read_ngspice_raw(text.as_bytes()).is_ok());
+    for (field, line) in
+        [("Plotname", "Plotname: p\n"), ("Flags", "Flags: real\n"), ("No. Variables", "No. Variables: 2\n"), ("No. Points", "No. Points: 1\n")]
+    {
+        let reason = reason(text.replace(line, "").as_bytes());
+        assert!(reason.contains(&format!("the plot has no {field:?} line before its variables")), "{field}: {reason}");
+    }
 }
 
 #[test]

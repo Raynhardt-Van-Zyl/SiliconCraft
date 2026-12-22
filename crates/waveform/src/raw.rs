@@ -17,8 +17,8 @@ const NUMBER_BYTES: usize = 8;
 /// frequency or, outside an operating point, a swept source such as `v-sweep` or `v(v-sweep)`.
 /// Otherwise every variable is a signal. In a complex plot the sweep must have zero imaginary parts.
 ///
-/// Counts are checked against the bytes present before anything is allocated. Refused, with the
-/// byte offset:
+/// Counts are checked against the bytes present before memory for the samples is allocated. Refused,
+/// with the byte offset:
 /// - missing or left-over data, wrong point or variable indices, and malformed numbers;
 /// - an ASCII file that ends right after a number, because a cut number still reads as one;
 /// - binary data followed by anything but another plot's `Title:` line. A plot with missing numbers

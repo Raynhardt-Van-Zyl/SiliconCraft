@@ -123,6 +123,8 @@ fn delay_pairs_the_first_crossings_and_refuses_ambiguous_ones() -> Result<()> {
     let ambiguous = delay(Edge::Falling, Edge::Falling, None);
     assert!(matches!(measure(&set, &ambiguous), Err(Refusal::Unsupported { .. })));
     assert_eq!(measure(&set, &delay(Edge::Falling, Edge::Falling, Some(3.0)))?, 3.0);
+    let itself = Measurement::Delay { from: crossing("in", 1.0, Edge::Rising), to: crossing("in", 1.0, Edge::Rising), after: None };
+    assert_eq!(measure(&set, &itself)?, 0.0, "two crossings at the same time are in order");
     assert!(reason(&set, &delay(Edge::Rising, Edge::Rising, Some(7.0))).contains("\"in\" does not rise through 1 at or after 7"));
     for after in [-1.0, 8.5, f64::NAN] {
         assert!(reason(&set, &delay(Edge::Rising, Edge::Falling, Some(after))).contains("outside the sweep"), "{after}");
@@ -177,6 +179,14 @@ fn bandwidth_is_the_half_power_frequency_of_a_low_pass() -> Result<()> {
     // Exactly half the power at a sample.
     let flat = response(&[0.0, 1.0, 2.0], [2.0, 2.0, 0.0].map(|re| Complex { re, im: 0.0 }).to_vec());
     expect_near(measure(&flat, &bandwidth())?, 2.0 - FRAC_1_SQRT_2, 1e-15);
+    // A peak just below 3 dB is still a low-pass response. One just above it is not.
+    let peaked = |peak| response(&[0.0, 1.0, 2.0], [1.0, peak, 0.0].map(|re| Complex { re, im: 0.0 }).to_vec());
+    expect_near(measure(&peaked(1.41), &bandwidth())?, 2.0 - FRAC_1_SQRT_2 / 1.41, 1e-15);
+    assert!(reason(&peaked(1.42), &bandwidth()).contains("rises more than 3 dB above"));
+    // The sweep has to start a decade below the result, and no lower. Its first sample is the reference.
+    let started = |corner| response(&frequencies, one_pole(&frequencies, 1.0, corner));
+    expect_near(measure(&started(11.0), &bandwidth())?, 11.0 * (1.0 + 2.0 / 121.0_f64).sqrt(), 1e-4);
+    assert!(reason(&started(9.0), &bandwidth()).contains("less than a decade"));
     Ok(())
 }
 
@@ -202,6 +212,8 @@ fn bandwidth_refuses_a_response_without_a_low_frequency_reference() {
     assert!(reason(&response(&[-1.0, 1.0], one_pole(&[-1.0, 1.0], 1.0, 1.0)), &bandwidth()).contains("negative frequency"));
     let huge = Complex { re: f64::MAX, im: f64::MAX };
     assert!(reason(&response(&[0.0, 1.0], vec![huge; 2]), &bandwidth()).contains("the magnitude of \"v\" is inf"));
+    let half = [Complex::default(), Complex { re: 1.0, im: f64::NAN }];
+    assert!(reason(&response(&[0.0, 1.0], half.to_vec()), &bandwidth()).contains("signal \"v\" is not finite at point 1"));
     let decibels = set(Quantity::Frequency, &[0.0, 1.0], &[("v", &[0.0, -20.0])]);
     assert!(matches!(measure(&decibels, &bandwidth()), Err(Refusal::Unsupported { .. })));
 }
