@@ -58,10 +58,11 @@ instances, nets and ports, also as `BTreeMap`s keyed by id.
 - Lookups are `O(log n)`. That is fine for M0; profiling at M1 scale may justify a faster map,
   as long as iteration order stays deterministic.
 - Creating a cell, adding a view or a shape and placing an instance take logarithmic time, apart from
-  the cycle check. That takes up to 256 steps, and now and then moves cells to a higher level. `n`
-  distinct placements take at most in the order of `n * (256 + n / 256)` steps in any order, and a few
-  steps each in the usual orders. The ignored tests in `crates/database/tests/scale.rs` and
-  `crates/engine/tests/scale.rs` measure this.
+  the cycle check. That takes up to 256 steps, and now and then moves cells to a higher level. While
+  nothing is removed, `n` distinct placements take at most in the order of `n * (256 + n / 256)` steps
+  in any order, and a few steps each in the usual orders. Removing placements and making them again has
+  no such bound: at worst each takes a walk over everything below its master, as before. The ignored
+  tests in `crates/database/tests/scale.rs` and `crates/engine/tests/scale.rs` measure imports.
 - A view is the unit of sharing. A transaction that edits one shape in a view of a million shapes copies
   the whole view, for the edit and for undo.
 - `siliconcraft-commands` needs methods that restore an object under its old id, for undo. They are

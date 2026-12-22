@@ -17,10 +17,13 @@ use super::Tables;
 use crate::{CellId, Instance, InstanceId, ViewId};
 
 /// How many placements a search upwards follows before it gives up. A new level needs a search that gave
-/// up, through this many placements of cells on the level below, so there are few levels: at most one
-/// for each 256 distinct placements made since loading. A placement takes up to 256 steps to search, and
-/// is followed again each time the cell with it goes up a level. More steps for the search would mean
-/// fewer levels. The two are even at 65,536 distinct placements.
+/// up, through this many placements of cells on the level below. While nothing is removed there are
+/// therefore few levels: at most one for each 256 distinct placements made since loading. A placement
+/// takes up to 256 steps to search, and is followed again each time the cell with it goes up a level.
+/// More steps for the search would mean fewer levels. The two are even at 65,536 distinct placements.
+///
+/// Removing placements and making them again can use the same 256 for one level after another. Each
+/// placement then takes at most one walk over everything below its master, like a full search.
 const SEARCH_LIMIT: usize = 256;
 
 /// The place of a cell in the hierarchy, over all of its views.

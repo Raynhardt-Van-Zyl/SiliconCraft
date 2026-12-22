@@ -143,3 +143,27 @@ fn a_large_hierarchy_placed_in_no_order_gives_up_long_searches_and_stays_exact()
     let levels: BTreeSet<_> = tables.cells.values().map(|cell| cell.derived.level).collect();
     assert!(levels.len() > 2, "no search reached the limit: {levels:?}");
 }
+
+/// Two placements made and removed in turn raise a level every second time, because 300 cells place one
+/// of the two and every search from it gives up. The answers stay exact, and no level rises by more than one.
+#[test]
+fn placements_made_again_after_removal_stay_exact_as_levels_rise() -> crate::Result<()> {
+    const EDITS: u64 = 600;
+    let (popular, other) = (CellId(0), CellId(1));
+    let mut placed: Vec<(u64, u64)> = (4..304).map(|parent| (parent, popular.0)).collect();
+    placed.extend([(popular.0, 2), (other.0, 2), (2, 3)]);
+    let mut tables = tables(304, &placed);
+    let highest = |tables: &Tables| tables.cells.values().map(|cell| cell.derived.level).max();
+    for step in 0..EDITS {
+        let (parent, master) = if step % 2 == 0 { (popular, other) } else { (other, popular) };
+        let before = highest(&tables);
+        let allowed = tables.allow_placement(parent, master).ok_or_else(|| crate::Refusal::invalid("test", format!("step {step} is refused")))?;
+        tables.add_instance(view_of(parent), instance(9000 + step, master), allowed);
+        assert!(tables.allow_placement(master, parent).is_none(), "step {step} would close a cycle");
+        tables.assert_nesting();
+        assert!(highest(&tables) <= before.map(|level| level + 1), "step {step}");
+        tables.remove_instance(view_of(parent), InstanceId(9000 + step));
+    }
+    assert!(highest(&tables) > Some(EDITS / 3), "the levels hardly rose: {:?}", highest(&tables));
+    Ok(())
+}
