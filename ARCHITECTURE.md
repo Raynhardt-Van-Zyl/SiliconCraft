@@ -60,7 +60,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `drc` | §4.4 | M3 | 7 | database, geometry, layout, pdk | Native minimum-area checks with rule coverage. Other rule kinds are planned. |
 | `lvs` | §4.4 | M3 | 3 | database, netlist, pdk, connectivity | Layout versus schematic |
 | `pex` | §4.4 | M3-M5 | 4 | database, netlist, pdk, connectivity | Parasitic extraction, SPEF |
-| `spice` | §10 | M3-M5 | 7 | netlist, waveform | Analyses and the native simulator |
+| `spice` | §10 | M3-M5 | 2 | netlist, waveform | Operating point, AC and transient analysis of linear circuits with a sparse solver, and diagnosis of circuits it refuses. DC sweeps, noise and semiconductor models are planned. |
 | `optimisation` | §4.3 | M5 | 4 | | Sweeps, Monte Carlo, optimisation |
 | `synthesis` | §4.5 | M6 | 7 | | Verilog, synthesis, Liberty, mapping |
 | `floorplan` | §11.1 | M6 | 3 | geometry, pdk, synthesis, database | Die, rows, IO, power grid |
