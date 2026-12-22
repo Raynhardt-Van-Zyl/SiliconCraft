@@ -267,6 +267,23 @@ fn rejects_bad_framing_and_out_of_order_records() -> Result<()> {
 }
 
 #[test]
+fn only_known_releases_are_read() -> Result<()> {
+    let written_by = |version: i16| {
+        let mut stream = one_boundary();
+        stream[4..6].copy_from_slice(&version.to_be_bytes());
+        stream
+    };
+    for version in [0, 3, 4, 5, 6, 7, 600] {
+        let (mut database, library) = destination()?;
+        read_gds(written_by(version).as_slice(), &mut database, library, &mapping())?;
+    }
+    for version in [-1, 1, 2, 8, 599, 601] {
+        unsupported(&written_by(version), &format!("at byte 0, GDSII version {version}, expected Release 6"))?;
+    }
+    Ok(())
+}
+
+#[test]
 fn rejects_malformed_boundaries_and_unrepresentable_geometry() -> Result<()> {
     for (points, expected) in [
         (&[(0, 0), (3, 0), (0, 0)][..], "at least four complete coordinate pairs"),
@@ -396,23 +413,35 @@ fn reads_a_forward_reflected_rotated_array_using_parent_pitch() -> Result<()> {
     Ok(())
 }
 
+fn cycle_with_itself() -> Vec<u8> {
+    let mut stream = header(&CONVENTIONAL_UNITS);
+    append_sref(&mut stream, b"BOX$?\0", (0, 0));
+    stream
+}
+
 #[test]
 fn missing_duplicate_and_cyclic_structure_references_are_atomic() -> Result<()> {
     let mut unknown = header(&CONVENTIONAL_UNITS);
     append_sref(&mut unknown, b"existing", (0, 0));
-    invalid(&complete(unknown), "unknown referenced structure \"existing\"")?;
+    // The headers take 102 bytes, of which the last 10 are STRNAME. A reference here takes 28.
+    invalid(&complete(unknown), "at byte 102, unknown referenced structure \"existing\"")?;
 
     let mut duplicate = header(&CONVENTIONAL_UNITS);
     append_record(&mut duplicate, [0x07, 0x00], &[]);
     begin_structure(&mut duplicate, b"BOX$?\0");
-    invalid(&complete(duplicate), "duplicate structure name")?;
+    invalid(&complete(duplicate), "at byte 134, duplicate structure name")?;
+    let mut empty = library_header(&CONVENTIONAL_UNITS);
+    append_record(&mut empty, [0x04, 0x00], &[]);
+    unsupported(&empty, "at byte 64, a library without a structure")?;
 
     let mut cycle = header(&CONVENTIONAL_UNITS);
     append_sref(&mut cycle, b"LEAF", (0, 0));
     append_record(&mut cycle, [0x07, 0x00], &[]);
     begin_structure(&mut cycle, b"LEAF");
     append_sref(&mut cycle, b"BOX$?\0", (0, 0));
-    invalid(&complete(cycle), "would make the hierarchy cyclic")?;
+    // The first of the two references is fine on its own. The second one starts at byte 170.
+    invalid(&complete(cycle), "at byte 170, placing CellId")?;
+    invalid(&complete(cycle_with_itself()), "at byte 102, placing CellId")?;
     Ok(())
 }
 
@@ -427,6 +456,7 @@ fn reference_field_refusals_keep_the_entire_database_unchanged() -> Result<()> {
         complete(stream)
     };
     unsupported(&with_sref([0, 0x02], [0x10, 0x03], &[0; 8]), "absolute STRANS")?;
+    unsupported(&with_sref([0, 0x04], [0x10, 0x03], &[0; 8]), "absolute STRANS")?;
     invalid(&with_sref([0, 0x01], [0x10, 0x03], &[0; 8]), "STRANS contains reserved bits")?;
     unsupported(&with_sref([0; 2], [0x1b, 0x05], &[0x41, 0x20, 0, 0, 0, 0, 0, 0]), "magnification other than 1")?;
     unsupported(&with_sref([0; 2], [0x1c, 0x05], &[0x42, 0x5a, 0, 0, 0, 0, 0, 1]), "ANGLE that is not an exact quarter turn")?;
@@ -445,6 +475,7 @@ fn reference_field_refusals_keep_the_entire_database_unchanged() -> Result<()> {
     invalid(&with_aref([0, 3, 0x80, 0], &lattice), "row count -32768")?;
     invalid(&with_aref([0, 3, 0, 2], &lattice[..2]), "exactly three coordinate pairs")?;
     unsupported(&with_aref([0, 3, 0, 2], &[(0, 0), (7, 0), (0, 4)]), "not an integer number of nanometres")?;
+    unsupported(&with_aref([0, 3, 0, 2], &[(0, 0), (0, 7), (4, 0)]), "not an integer number of nanometres")?;
     unsupported(&with_aref([0, 3, 0, 2], &[(0, 0), (6, 0), (2, 4)]), "nonorthogonal AREF lattice")?;
     Ok(())
 }
@@ -506,7 +537,7 @@ fn destination_refusals_and_counter_exhaustion_are_atomic() -> Result<()> {
     let mut duplicate = database;
     duplicate.create_cell(library, "BOX$?")?;
     let failure = assert_atomic_refusal(bytes.as_slice(), &mut duplicate, library, &map)?;
-    assert!(matches!(&failure, Refusal::Invalid { reason, .. } if reason.contains("already exists")));
+    assert!(matches!(&failure, Refusal::Invalid { reason, .. } if reason.contains("at byte 92, a cell named \"BOX$?\" already exists")), "{failure}");
     Ok(())
 }
 
@@ -602,7 +633,10 @@ fn path_defaults_types_and_extensions_follow_the_manual() -> Result<()> {
     unsupported(&refused(&[path_type(&[0xff, 0xff]), LINE]), "PATHTYPE -1")?;
     invalid(&refused(&[begin, LINE]), "BGNEXTN or ENDEXTN on a PATH whose PATHTYPE is not 4")?;
     invalid(&refused(&[path_type(&[0, 2]), end, LINE]), "whose PATHTYPE is not 4")?;
-    invalid(&refused(&[width, width, LINE]), "a second WIDTH in one PATH")?;
+    let flush = path_type(&[0, 4]);
+    for (repeated, name) in [(flush, "PATHTYPE"), (width, "WIDTH"), (begin, "BGNEXTN"), (end, "ENDEXTN")] {
+        invalid(&refused(&[flush, width, begin, end, repeated, LINE]), &format!("a second {name} in one PATH"))?;
+    }
     invalid(&refused(&[([0x0f, 0x03], &[0, 3]), LINE]), "needs a 4-byte payload")?;
     invalid(&refused(&[([0x10, 0x03], &[0; 8])]), "PATH XY needs at least two complete coordinate pairs")?;
     invalid(&refused(&[([0x10, 0x03], &[0; 20])]), "PATH XY needs at least two complete coordinate pairs")?;
@@ -617,11 +651,12 @@ fn a_boundary_without_corners_worth_keeping_loses_no_area() -> Result<()> {
     let repeated = [(0, 0), (4, 0), (4, 0), (8, 0), (8, 6), (0, 6), (0, 6), (0, 0)];
     let spiked = [(0, 0), (4, 0), (4, -9), (4, 0), (8, 0), (8, 6), (0, 6), (0, 0)];
     let expected = polygon(&[(0, 0), (4, 0), (8, 0), (8, 6), (0, 6)]);
-    let elements = [boundary(&straight), boundary(&repeated), boundary(&spiked)].concat();
+    let once = [(0, 0), (4, 0), (8, 0), (8, 0), (8, 6), (0, 6), (0, 0)];
+    let elements = [boundary(&straight), boundary(&once), boundary(&repeated), boundary(&spiked)].concat();
     let (shapes, report) = import_elements(&CONVENTIONAL_UNITS, &elements)?;
-    assert_eq!(shapes, [(METAL, expected.clone()), (METAL, expected.clone()), (METAL, expected)]);
+    assert_eq!(shapes, vec![(METAL, expected); 4]);
     // The first boundary starts at byte 102 and has 4 + 6 + 6 + 52 + 4 bytes.
-    let warning = "BOUNDARY elements that lost repeated points or zero-width spikes, with the same area: 2, first at byte 174 in structure \"BOX$?\"";
+    let warning = "BOUNDARY elements that lost repeated points or zero-width spikes, with the same area: 3, first at byte 174 in structure \"BOX$?\"";
     assert_eq!(report.warnings, [warning]);
 
     // The smallest clockwise boundary is half a square nanometre, and turns counter-clockwise.
@@ -685,6 +720,21 @@ fn text_keeps_its_place_and_string_and_reports_its_appearance() -> Result<()> {
 }
 
 #[test]
+fn a_box_is_the_same_rectangle_from_any_corner_in_either_direction() -> Result<()> {
+    let corners = [(-2, 1), (4, 1), (4, 9), (-2, 9)];
+    for start in 0..4 {
+        for step in [1, 3] {
+            let points: Vec<_> = (0..5).map(|index| corners[(start + index * step) % 4]).collect();
+            let mut element = hex("0004 2d00  0006 0d02 0005  0006 2e02 0000");
+            append_xy(&mut element, &points);
+            append_record(&mut element, [0x11, 0x00], &[]);
+            assert_eq!(import_elements(&CONVENTIONAL_UNITS, &element)?.0, [(METAL, rect(-2, 1, 4, 9))], "{points:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_box_must_be_a_rectangle_along_the_axes() -> Result<()> {
     let with_points = |points: &[(i32, i32)]| {
         let mut stream = header(&CONVENTIONAL_UNITS);
@@ -699,6 +749,7 @@ fn a_box_must_be_a_rectangle_along_the_axes() -> Result<()> {
         [(0, 0), (4, 4), (0, 8), (-4, 4), (0, 0)],
         [(0, 0), (4, 0), (4, 4), (1, 4), (0, 0)],
         [(0, 0), (4, 0), (4, 0), (0, 0), (0, 0)],
+        [(0, 0), (0, 0), (0, 4), (0, 4), (0, 0)],
         [(0, 0), (4, 0), (4, 0), (4, 4), (0, 0)],
     ] {
         unsupported(&with_points(&points), "a BOX that is not a closed rectangle parallel to the axes")?;
@@ -768,6 +819,28 @@ fn a_million_repeated_records_give_one_report_line() -> Result<()> {
     let (shapes, report) = import_elements(&CONVENTIONAL_UNITS, &element)?;
     assert_eq!(shapes.len(), 1);
     assert_eq!(report.unsupported, [not_kept("PROPATTR and PROPVALUE on BOUNDARY", 1_000_000, "at byte 162 in structure \"BOX$?\"")]);
+    Ok(())
+}
+
+#[test]
+fn a_long_structure_name_does_not_fill_the_report() -> Result<()> {
+    // Every kind of finding names a structure, and a name can take a whole record.
+    let mut stream = library_header(&CONVENTIONAL_UNITS);
+    let name = b"\"cell\"".repeat(10_000);
+    begin_structure(&mut stream, &name);
+    append_record(&mut stream, [0x34, 0x01], &[0, 1]);
+    stream.extend(boundary(&[(0, 0), (4, 0), (4, 0), (4, 4), (0, 0)]));
+    stream.extend(hex("0004 0800  0006 2601 0001  0008 2f03 00000009  0006 0d02 0005  0006 0e02 0000"));
+    append_xy(&mut stream, &RECT);
+    stream.extend(hex("0004 1100"));
+    let (mut database, library) = destination()?;
+    let report = read_gds(complete(stream).as_slice(), &mut database, library, &mapping())?;
+    assert_eq!(database.cell(report.cells[0])?.name.as_bytes(), name, "the cell keeps the whole name");
+    assert_eq!((report.warnings.len(), report.unsupported.len()), (1, 3));
+    for text in report.warnings.iter().chain(report.unsupported.iter().map(|item| &item.location)) {
+        assert!(text.len() < 1000, "{} characters", text.len());
+        assert!(text.contains("at byte") && text.contains("in structure \"\\\"cell\\\"") && text.ends_with("..."), "{text}");
+    }
     Ok(())
 }
 
@@ -867,6 +940,11 @@ fn coarser_and_finer_database_units_scale_every_length_exactly() -> Result<()> {
     let (fine, report) = import_elements(&units(TENTH_NM), &elements(10))?;
     assert_eq!(fine, shapes(1));
     assert_eq!(report.warnings, ["coordinates were converted exactly from a database unit of 1/10 nm"]);
+
+    // A metre as the user unit only changes how numbers are shown, but the design does not say so.
+    let (shown_in_metres, report) = import_elements(&units("3944b82fa09b5a53 3944b82fa09b5a53"), &elements(1))?;
+    assert_eq!(shown_in_metres, shapes(1));
+    assert_eq!(report.warnings, ["the file displays lengths in a user unit other than the micrometre, which was not kept"]);
 
     // The largest coordinate does not overflow, although it no longer fits an export.
     let (wide, _) = import_elements(&units(FIVE_NM), &boundary(&[(i32::MIN, 0), (i32::MAX, 0), (0, 1), (i32::MIN, 0)]))?;

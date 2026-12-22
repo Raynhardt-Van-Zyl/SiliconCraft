@@ -58,7 +58,7 @@ pub struct GdsImport {
     pub changes: ChangeSet,
     /// What the design represents in another way than the file did, with the same geometry.
     pub warnings: Vec<String>,
-    /// Kinds of record in the file that have no place in the design, with how often each occurs.
+    /// Kinds of optional record in the file that have no place in the design, with how often each occurs.
     pub not_kept: Vec<UnsupportedRecord>,
 }
 
@@ -270,8 +270,9 @@ impl Session {
 
     /// Append layouts from a GDSII stream to the named project library in one undoable transaction.
     ///
-    /// The result lists every kind of record in the stream that the design could not keep. Show it to
-    /// the person who asked for the import: the audit log and the design do not record it.
+    /// The result lists every kind of optional record in the stream that the design could not keep. Show
+    /// it to the person who asked for the import: the audit log and the design do not record it. The
+    /// library name and the dates that every stream carries are not kept, and are not in the list.
     pub fn import_gds<R: Read>(
         &mut self,
         library: &str,

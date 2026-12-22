@@ -258,6 +258,8 @@ fn long_records_need_the_callers_choice() -> Result<()> {
         options.limits = GdsLimits::LongRecords;
         assert_refused(&database, &options, long);
         assert_refused(&database, &options, found);
+        let refusal = encode_gds(&database, &options).err().map(|refusal| refusal.to_string()).unwrap_or_default();
+        assert!(!refusal.contains("long-records"), "nothing longer is left to suggest: {refusal}");
     }
 
     let mut longest = vec![(largest, 8191 * 8), (wire(&zigzag(8191), 1, PathEnd::Round), 8191 * 8), (label("x".repeat(65_530)), 65_530)];
@@ -315,6 +317,7 @@ fn refuses_malformed_or_unsupported_shapes_without_partial_output() -> Result<()
 
     let inputs = [
         (rect(0, 0, 0, 1), "rectangle without positive area"),
+        (rect(0, 0, 1, 0), "rectangle without positive area"),
         (rect(0, 0, i64::from(i32::MAX) + 1, 1), "outside the signed 32-bit GDSII range"),
         (rect(0, i64::from(i32::MIN) - 1, 1, 0), "outside the signed 32-bit GDSII range"),
         (polygon(&[(0, 0), (2, 0), (2, 0), (2, 2), (0, 2)]), "zero-length polygon edges"),

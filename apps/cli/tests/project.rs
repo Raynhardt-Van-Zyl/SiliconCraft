@@ -282,6 +282,32 @@ fn imports_wires_labels_and_slopes_and_lists_what_was_not_kept() {
     assert!(!sandbox.0.join("strict.gds").exists());
 }
 
+#[test]
+fn exports_a_shape_of_more_than_200_points_only_on_request() {
+    let sandbox = Sandbox::new();
+    let mut database = project_with_flat_layouts(&sandbox);
+    let library = database.libraries().find(|library| library.name == "digital").unwrap().id;
+    let cell = database.create_cell(library, "COIL").unwrap();
+    let view = database.add_view(cell, ViewKind::Layout).unwrap();
+    let points: Vec<_> = (0..201).map(|x| Point { x, y: x % 2 }).collect();
+    database.insert_shape(view, LayerId(31), Geometry::Path(Path { points, width: 2, end: PathEnd::Flush })).unwrap();
+    siliconcraft_storage::save(&sandbox.0.join("amplifier"), &database).unwrap();
+
+    let export = |limits: &[&str]| {
+        let mut command = sandbox.cli();
+        command.args(["export-gds", "amplifier", "COIL", "coil.gds", "--library", "digital", "--layer-map", "31=5/0"]);
+        command.args(limits).output().unwrap()
+    };
+    for limits in [&[][..], &["--gds-limits", "current"], &["--gds-limits", "release-6"]] {
+        let refused = export(limits);
+        assert!(stderr(&refused).contains("has 201 points; its GDSII element supports at most 200. The long-records limits"), "{}", stderr(&refused));
+        assert!(!sandbox.0.join("coil.gds").exists());
+    }
+    stdout(&export(&["--gds-limits", "long-records"]));
+    let bytes = fs::read(sandbox.0.join("coil.gds")).unwrap();
+    assert!(gds_records(&bytes).iter().any(|&(code, payload)| code == 0x1003 && payload.len() == 201 * 8));
+}
+
 // These fixture names contain bytes that APFS does not accept.
 #[cfg(target_os = "linux")]
 #[test]

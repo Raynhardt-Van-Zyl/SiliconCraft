@@ -38,20 +38,22 @@ fn accepts_rounding_and_refuses_a_different_unit() -> Result<()> {
         assert_eq!(scale(MILLI.wrapping_add_signed(step), NANO.wrapping_add_signed(step))?, (1, 1, true), "{step}");
     }
     assert_eq!(scale(MILLI + (1 << 20), NANO)?, (1, 1, false));
+    // Each refusal shows the unit it found, which was worked out outside this crate.
     let refused = [
-        NANO - (1 << 20),
-        NANO + (1 << 20),
-        0x3944_b830_0000_0000, // 1e-9 rounded to single precision
-        0x39ab_cc77_1184_61cf, // 2.5e-9
-        0x391b_7cdf_d9d7_bdbb, // 4e-10
-        0x3424_075f_3dce_ac2b, // 5e-16
-        0x4120_0000_0000_0000, // 2 metres
-        0x0010_0000_0000_0000, // the smallest and the largest number
-        0x7fff_ffff_ffff_ffff,
+        (NANO - 18_000, "9.999999999990695e-10 m"), // just outside the tolerance
+        (NANO + 18_000, "1.0000000000009306e-9 m"),
+        (0x3944_b830_0000_0000, "1.000000082740371e-9 m"), // 1e-9 rounded to single precision
+        (0x39ab_cc77_1184_61cf, "2.5e-9 m"),
+        (0x391b_7cdf_d9d7_bdbb, "4e-10 m"),
+        (0x3424_075f_3dce_ac2b, "5e-16 m"),
+        (0x4120_0000_0000_0000, "2e0 m"),
+        (0x0010_0000_0000_0000, "5.397605346934028e-79 m"), // the smallest and the largest number
+        (0x7fff_ffff_ffff_ffff, "7.237005577332262e75 m"),
     ];
-    for metres in refused {
+    for (metres, shown) in refused {
         let result = scale(MILLI, metres);
-        assert!(matches!(&result, Err(crate::Refusal::Unsupported { reason, .. }) if reason.contains("at byte 44, UNITS other than")), "{result:?}");
+        let expected = |reason: &str| reason.contains("at byte 44, UNITS other than") && reason.ends_with(&format!("; this one is about {shown}"));
+        assert!(matches!(&result, Err(crate::Refusal::Unsupported { reason, .. }) if expected(reason)), "{result:?}");
     }
     for (user, metres) in [(MILLI, 0), (0, NANO), (MILLI | 1 << 63, NANO), (MILLI, NANO | 1 << 63), (MILLI, 0x3904_b82f_a09b_5a53)] {
         let result = scale(user, metres);

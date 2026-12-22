@@ -106,8 +106,9 @@ session applies the import as one undoable transaction.
 Some records have no place in a native design, such as the font and size of a label or the properties
 of a shape. The command lists each kind that it did not keep, how often it occurs and where the first
 one is. With `--json` they are in `not_kept`, and changes such as a converted database unit are in
-`warnings`. Each member is only present when there is something to report. A file with geometry that
-cannot be kept exactly is refused, with the byte offset of the reason.
+`warnings`. Each member is only present when there is something to report. The library name and the
+dates that every file has are not kept, and are not in the list. A file with geometry that cannot be
+kept exactly is refused, with the byte offset of the reason.
 
 ## Checking design rules
 

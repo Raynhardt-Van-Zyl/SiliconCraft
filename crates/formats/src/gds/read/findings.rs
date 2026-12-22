@@ -4,6 +4,10 @@ use std::collections::BTreeMap;
 
 use crate::UnsupportedRecord;
 
+/// The longest part of a structure name that a report shows. A name can take a whole record, and every
+/// kind of finding shows one. The byte offset still says where to look.
+const SHOWN_NAME_BYTES: usize = 200;
+
 /// One kind of remark about the stream. There is a fixed number of kinds, and each is counted
 /// instead of listed, so the report stays small however large the stream is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -31,7 +35,13 @@ pub(super) struct Findings {
 impl Findings {
     pub(super) fn add(&mut self, finding: Finding, offset: u64, structure: Option<&str>) {
         let new = || {
-            let first = structure.map_or_else(|| format!("at byte {offset}"), |name| format!("at byte {offset} in structure {name:?}"));
+            let first = match structure {
+                None => format!("at byte {offset}"),
+                Some(name) => match name.get(..SHOWN_NAME_BYTES) {
+                    Some(shown) if shown.len() < name.len() => format!("at byte {offset} in structure {shown:?}..."),
+                    _ => format!("at byte {offset} in structure {name:?}"),
+                },
+            };
             (offset, Seen { count: 0, first })
         };
         let (_, seen) = self.seen.entry(finding).or_insert_with(new);

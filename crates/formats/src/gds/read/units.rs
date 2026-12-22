@@ -61,9 +61,11 @@ pub(super) fn read_units(record: &Record) -> Result<Units> {
     }
     let [in_user_units, in_metres] = values;
     let scale = in_metres.nanometres_per_unit().ok_or_else(|| {
-        record.unsupported(
-            "UNITS other than a database unit of a whole number of nanometres (1 to 1000000000) or a whole fraction of one (1/2 to 1/1000000)",
-        )
+        record.unsupported(format_args!(
+            "UNITS other than a database unit of a whole number of nanometres (1 to 1000000000) or a whole fraction of one (1/2 to 1/1000000); \
+             this one is about {:e} m",
+            in_metres.rounded()
+        ))
     })?;
     // One micrometre is 1000 nm, so a database unit of N nm is N/1000 user units.
     let user_unit_is_micrometre = in_user_units.is_near(scale.multiply.unsigned_abs().into(), 1000 * u128::from(scale.divide.unsigned_abs()));
@@ -83,6 +85,11 @@ impl Real {
             return None;
         }
         Some(Self { mantissa: u64::from_be_bytes(bytes) & 0x00ff_ffff_ffff_ffff, shift: 4 * (i32::from(bytes[0]) - 64) - 56 })
+    }
+
+    /// The nearest `f64`, for a refusal to show. It decides nothing.
+    fn rounded(self) -> f64 {
+        self.mantissa as f64 * 2f64.powi(self.shift)
     }
 
     /// `self * factor` as an integer fraction with a power of two below it, when both sides fit.

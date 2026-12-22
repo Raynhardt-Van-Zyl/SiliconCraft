@@ -85,6 +85,13 @@ fn areas_that_fill_rules_disagree_on_have_no_rectangles() {
 }
 
 #[test]
+fn rectangles_come_by_increasing_bottom_then_left() {
+    // A base with a tall arm on the left and a short one on the right, which ends first.
+    let arms = ring(&[(0, 0), (9, 0), (9, 5), (7, 5), (7, 2), (3, 2), (3, 8), (0, 8)]);
+    assert_eq!(rectangles(&arms), Some(vec![rect(0, 0, 9, 2), rect(0, 2, 3, 8), rect(7, 2, 9, 5)]));
+}
+
+#[test]
 fn rectangle_count_stays_linear_for_a_comb() -> Result<()> {
     // Every tooth has its own height, so a cut at every height through every tooth would give
     // half a million pieces.

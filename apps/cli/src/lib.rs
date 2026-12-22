@@ -32,7 +32,8 @@ Use new --pdk to bind an installed package and info --pdk to verify its lock.
 GDSII import requires an existing destination library and a mapping for every GDSII pair in use.
 GDSII export requires a new output file and a mapping for every native layer in use.
 A label's text type takes the place of the datatype in a mapping.
-GDSII import lists every kind of record in the file that the design could not keep.
+GDSII import lists every kind of record in the file that the design could not keep, except the
+library name and the dates, which every file has.
 The GDSII library name defaults to the selected native library name.
 --gds-limits release-6 keeps to the manual's names, layers up to 63 and 200 points. The default
 allows current names and layers up to 65535. long-records also allows 8191 points per shape.
