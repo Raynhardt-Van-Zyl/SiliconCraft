@@ -53,7 +53,8 @@ pub enum Fill {
 /// of the viewport, at `(width / 2, height / 2)`.
 ///
 /// The centre must lie in the `i64` coordinate range. The scale and the viewport size must be
-/// positive and finite. Every method refuses a camera or viewport that breaks this.
+/// positive and finite, and the size may not be a subnormal `f32`. Every method refuses a camera or
+/// viewport that breaks this.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Camera {
     pub centre_x: f64,

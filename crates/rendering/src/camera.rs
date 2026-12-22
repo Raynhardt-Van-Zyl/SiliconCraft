@@ -25,8 +25,9 @@ impl Axis {
         if !nm_per_pixel.is_finite() || nm_per_pixel <= 0.0 {
             return Err(Refusal::invalid(what, format!("the scale must be a positive number of nanometres per pixel, not {nm_per_pixel}")));
         }
-        if !size.is_finite() || size <= 0.0 {
-            return Err(Refusal::invalid(what, format!("the viewport size must be a positive number of pixels, not {size}")));
+        // The error of an `f32` pixel is a share of its size only for normal numbers.
+        if !size.is_normal() || size < 0.0 {
+            return Err(Refusal::invalid(what, format!("the viewport size must be a positive, normal number of pixels, not {size}")));
         }
         if !centre.is_finite() || centre.abs() > COORD_LIMIT {
             return Err(Refusal::invalid(what, format!("the camera centre {centre} is outside the coordinate range")));
@@ -62,9 +63,10 @@ impl Camera {
         Ok((Axis::new(what, self.centre_x, self.nm_per_pixel, width)?, Axis::new(what, self.centre_y, self.nm_per_pixel, height)?))
     }
 
-    /// The world point under a screen position, to the nearest nanometre. The position may be
-    /// outside the viewport, for example during a drag. A world point outside the coordinate range
-    /// returns [`Refusal::Overflow`].
+    /// The world point under a screen position, rounded to a whole nanometre. The `f64` error before
+    /// rounding is at most 2^-51 of the distance from the camera centre, so it only shows thousands
+    /// of kilometres away. The position may be outside the viewport, for example during a drag. A
+    /// world point outside the coordinate range returns [`Refusal::Overflow`].
     pub fn screen_to_world(&self, x: f32, y: f32, width: f32, height: f32) -> Result<Point> {
         const WHAT: &str = "rendering::Camera::screen_to_world";
         let (across, up) = self.axes(WHAT, width, height)?;
@@ -84,7 +86,8 @@ impl Camera {
     /// coordinates. Passing the result to [`Camera::screen_to_world`] gives the point back within
     /// `1/2 + nm_per_pixel * m * 2^-23` nanometres on each axis, where `m` is the larger of the
     /// viewport size and the pixel position. A point on the screen therefore comes back exactly
-    /// when the view is less than 2^22 nm (about 4.2 mm) across.
+    /// when the view is less than 2^22 nm (about 4.2 mm) across. Where that error leads past the end
+    /// of the coordinate range, the way back returns [`Refusal::Overflow`].
     pub fn world_to_screen(&self, point: Point, width: f32, height: f32) -> Result<(f32, f32)> {
         const WHAT: &str = "rendering::Camera::world_to_screen";
         let (across, up) = self.axes(WHAT, width, height)?;
@@ -171,7 +174,7 @@ mod tests {
             cases.push((camera(bad, 0.0, 1.0), 10.0, 10.0));
             cases.push((camera(0.0, bad, 1.0), 10.0, 10.0));
         }
-        for bad in [f32::NAN, f32::INFINITY, 0.0, -10.0] {
+        for bad in [f32::NAN, f32::INFINITY, 0.0, -10.0, f32::from_bits(1)] {
             cases.push((good, bad, 10.0));
             cases.push((good, 10.0, bad));
         }
@@ -200,6 +203,14 @@ mod tests {
         let tiny = camera(0.0, 0.0, 1e-300);
         assert!(matches!(tiny.world_to_screen(p(0, 1), 10.0, 10.0), Err(Refusal::Unsupported { .. })));
         assert_eq!(tiny.world_to_screen(p(0, 0), 10.0, 10.0)?, (5.0, 5.0));
+        Ok(())
+    }
+
+    #[test]
+    fn a_round_trip_that_leaves_the_range_is_refused() -> Result<()> {
+        let view = camera(0.0, 0.0, 1.0001e12);
+        let (x, y) = view.world_to_screen(p(Coord::MAX, 0), 1000.0, 1000.0)?;
+        assert_eq!(view.screen_to_world(x, y, 1000.0, 1000.0), Err(Refusal::overflow("rendering::Camera::screen_to_world")));
         Ok(())
     }
 
@@ -237,6 +248,29 @@ mod tests {
                 prop_assert!(error <= bound, "{} nm is over {}", error, bound);
                 if (0.0..=size).contains(&pixel) && view.nm_per_pixel * f64::from(size) < f64::exp2(22.0) {
                     prop_assert_eq!(before, after);
+                }
+            }
+        }
+
+        #[test]
+        fn any_point_in_the_range_comes_back_within_the_stated_error_or_is_refused(
+            (centre, x, y) in (any::<Coord>(), any::<Coord>(), any::<Coord>()),
+            zoom in -30.0..64.0,
+            size in 1.0f32..8192.0,
+        ) {
+            let view = camera(centre as f64, centre as f64, f64::exp2(zoom));
+            let (across, down) = view.world_to_screen(p(x, y), size, size)?;
+            let bound = |pixel: f32| 0.5 + view.nm_per_pixel * f64::from(pixel.abs().max(size)) * f64::exp2(-23.0);
+            match view.screen_to_world(across, down, size, size) {
+                Ok(back) => {
+                    prop_assert!(x.abs_diff(back.x) as f64 <= bound(across), "{} came back as {}", x, back.x);
+                    prop_assert!(y.abs_diff(back.y) as f64 <= bound(down), "{} came back as {}", y, back.y);
+                }
+                // Only a point this close to an end of the range can land outside it.
+                Err(refusal) => {
+                    prop_assert_eq!(refusal, Refusal::overflow("rendering::Camera::screen_to_world"));
+                    let to_the_end = |coordinate: Coord| COORD_LIMIT - coordinate.unsigned_abs() as f64;
+                    prop_assert!(to_the_end(x) <= bound(across) || to_the_end(y) <= bound(down));
                 }
             }
         }

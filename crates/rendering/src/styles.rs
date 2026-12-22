@@ -9,11 +9,12 @@ use crate::{Fill, LayerStyle, Refusal, Result};
 
 const WHAT: &str = "rendering::default_styles";
 
-/// Hues in one sequence, 36 degrees apart.
-const HUES: usize = 10;
+/// Hues in one sequence, 30 degrees apart.
+const HUES: usize = 12;
 
-/// The lowest and highest channel value of the vivid, pale and deep tones.
-const TONES: [(usize, usize); 3] = [(0, 255), (152, 255), (48, 152)];
+/// The lowest and highest channel value of the vivid, muted, pale, deep and light tones. They keep
+/// any two colours of the sequence at least 56 apart in RGB space.
+const TONES: [(usize, usize); 5] = [(16, 240), (72, 192), (128, 248), (16, 184), (72, 248)];
 
 /// Clearly different colours before the sequence starts again. The hue and tone counts share no
 /// factor, so taking the next of each at every step meets all of their combinations.
@@ -59,10 +60,10 @@ fn fill(purpose: LayerPurpose) -> Fill {
 ///
 /// The colour depends only on the layer's position, so a package always gets the same colours and
 /// adding layers at the end changes none of the others. No two layers get the same colour. The
-/// first 30 are clearly different. After that the sequence repeats with shifts that are hard to see.
+/// first 60 are clearly different. After that the sequence repeats with shifts that are hard to see.
 /// The fill follows the layer's purpose.
 ///
-/// Repeated layer IDs are refused, and so are technologies with more than 15,360 layers.
+/// Repeated layer IDs are refused, and so are technologies with more than 30,720 layers.
 pub fn default_styles(technology: &Technology) -> Result<Vec<LayerStyle>> {
     let layers = &technology.layers;
     if layers.len() > MAX_LAYERS {
@@ -134,12 +135,12 @@ mod tests {
 
     #[test]
     fn the_first_colours_are_far_apart_and_visible_on_black() -> Result<()> {
-        let styles = default_styles(&drawing_layers(SEQUENCE))?;
+        let styles = default_styles(&drawing_layers(60))?;
         for (i, a) in styles.iter().enumerate() {
             assert!(a.rgba[..3].iter().any(|&channel| channel >= 144), "{a:?} is too dark");
             for b in &styles[..i] {
                 let distance: u32 = (0..3).map(|channel| u32::from(a.rgba[channel].abs_diff(b.rgba[channel])).pow(2)).sum();
-                assert!(distance >= 40 * 40, "{a:?} and {b:?} look alike");
+                assert!(distance >= 56 * 56, "{a:?} and {b:?} look alike");
             }
         }
         Ok(())
@@ -150,7 +151,7 @@ mod tests {
         let all = default_styles(&drawing_layers(MAX_LAYERS))?;
         assert_eq!(all.iter().map(|style| style.rgba).collect::<BTreeSet<_>>().len(), MAX_LAYERS);
         assert_eq!(default_styles(&drawing_layers(100))?, all[..100]);
-        assert_eq!(MAX_LAYERS, 15_360, "the documented limit");
+        assert_eq!(MAX_LAYERS, 30_720, "the documented limit");
         assert!(matches!(default_styles(&drawing_layers(MAX_LAYERS + 1)), Err(Refusal::Unsupported { .. })));
         Ok(())
     }

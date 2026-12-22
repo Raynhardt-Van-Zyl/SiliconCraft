@@ -24,7 +24,8 @@ fn squared_distance(point: Point, rect: &Rect, reach: u64) -> Option<u128> {
 ///
 /// The index chooses the view. Only shapes authored in that view count, not those of the cells
 /// placed in it. Rebuild the index after an edit: one from another revision is refused with
-/// [`Refusal::Conflict`].
+/// [`Refusal::Conflict`]. The index must come from the same design. One from another design at the
+/// same revision cannot be recognised, and shapes can then be missing from the result.
 ///
 /// Distances are exact and Euclidean, to the filled shape instead of its bounding box, and 0 inside
 /// it or on its edge. A label counts as its anchor point. Layer visibility and
@@ -49,6 +50,10 @@ pub fn pick(database: &Database, index: &ViewSpatialIndex, at: Point, tolerance:
     let mut hits = Vec::new();
     for id in index.query(&area)? {
         let shape = shapes.get(&id).ok_or_else(|| Refusal::invalid(WHAT, format!("the spatial index has {id:?}, which is not in the view")))?;
+        // The corners of the search area are farther away than the tolerance.
+        if squared_distance(at, &shape.geometry.bounding_box()?, reach).is_none() {
+            continue;
+        }
         let parts = filled_rectangles(&shape.geometry)
             .map_err(|reason| Refusal::unsupported(WHAT, format!("{id:?} is near the point but has no exact distance: {reason}")))?;
         if let Some(distance) = parts.iter().filter_map(|part| squared_distance(at, part, reach)).min() {
@@ -148,7 +153,7 @@ mod tests {
     }
 
     #[test]
-    fn an_index_from_another_revision_or_design_is_refused() -> Result<()> {
+    fn an_index_from_another_revision_or_without_the_same_shapes_is_refused() -> Result<()> {
         let (mut db, _, view) = design()?;
         db.insert_shape(view, METAL, rect(0, 0, 5, 5))?;
         let index = ViewSpatialIndex::build(&db, view)?;
@@ -170,6 +175,9 @@ mod tests {
         assert_eq!(pick_once(&db, view, p(5, 5), 14)?, [square]);
         let refused = pick_once(&db, view, p(5, 5), 15);
         assert!(matches!(&refused, Err(Refusal::Unsupported { reason, .. }) if reason.contains(&format!("{triangle:?}"))), "{refused:?}");
+        // The corner of the triangle's bounds at (30, 10) is 5 from (33, 14), though each gap is only 3 or 4.
+        assert_eq!(pick_once(&db, view, p(33, 14), 4)?, []);
+        assert!(matches!(pick_once(&db, view, p(33, 14), 5), Err(Refusal::Unsupported { .. })));
         Ok(())
     }
 
