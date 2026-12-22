@@ -153,8 +153,10 @@ the pieces of an open. Labels inside placed cells name no net, so run the comman
 
 The exit code is 0 when nothing was found, 2 when there is a short, an open or a loose end, and 1 when
 the command could not run. It is also 2 when fewer than two labels name a net, because no short or open
-could have shown. The report says how many names it could check. Geometry on a conducting or cut layer
-that is not Manhattan stops the command with an error that names the shape.
+could have shown. A short needs two different names and an open needs one name on two labels, so a cell
+with one label on each net can exit with 0 although no open could have shown. The report says which of
+the two it checked, and for how many names. Geometry on a conducting or cut layer that is not Manhattan
+stops the command with an error that names the shape.
 
 The text lists up to 20 entries of each kind, and only counts the nets without a name. `--json` lists
 every net with its shape count and first shape, whole chains, and every finding. It stops after 64 MiB

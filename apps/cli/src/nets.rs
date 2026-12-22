@@ -57,6 +57,7 @@ impl Report<'_> {
         let loose = labels.len() + cuts.len() + lines_without_area.len();
         let named: Vec<_> = named_nets(found).collect();
         let provenance = found.provenance();
+        let NameCoverage { names, repeated } = found.coverage();
         let mut lines = vec![
             format!("Nets of cell {:?} in library {:?} at revision {}", self.cell, self.library, provenance.revision.0),
             match found.status() {
@@ -64,16 +65,23 @@ impl Report<'_> {
                 NetStatus::NotChecked => {
                     "Not checked: fewer than two labels of this cell name a net, so no short or open could have shown".to_owned()
                 }
-                NetStatus::NothingFound => "Found no short or open between the names of this cell, and no loose ends".to_owned(),
+                // Only what the names could show counts as looked for.
+                NetStatus::NothingFound => {
+                    let absent = match (names, repeated) {
+                        (0 | 1, _) => "open in",
+                        (_, 0) => "short between",
+                        _ => "short or open between",
+                    };
+                    format!("Found no {absent} the names of this cell, and no loose ends")
+                }
             },
         ];
-        let NameCoverage { names, repeated } = found.coverage();
         lines.push(match names {
             0 | 1 => format!("Shorts not checked: they show between two names, and the labels of this cell give {names}"),
             _ => format!("Shorts checked between {names} names"),
         });
         lines.push(match repeated {
-            0 => "Opens not checked: they show for a name on two labels, and this cell has none".to_owned(),
+            0 => "Opens not checked: they show for a name on two labels that name a net, and this cell has none".to_owned(),
             _ => format!("Opens checked for {repeated} name(s) on more than one label"),
         });
         lines.push(format!("{} net(s), {} with a name", found.nets().len(), named.len()));

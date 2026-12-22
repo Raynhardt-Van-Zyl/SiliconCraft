@@ -59,8 +59,9 @@ impl Connectivity {
     /// conduct, and for a rectangle without area.
     ///
     /// This is a binary search that copies nothing: at most 22 path comparisons in the largest
-    /// result. An occurrence that the extraction did not place is refused, and so are a label and a
-    /// shape on a layer that takes no part. For a label, ask [`Self::net_at`] about its anchor.
+    /// result, and as many again for a rectangle without area or a refused shape. An occurrence that
+    /// the extraction did not place is refused, and so are a label and a shape on a layer that takes
+    /// no part. For a label, ask [`Self::net_at`] about its anchor.
     pub fn net_of(&self, shape: &PlacedShape) -> Result<Option<usize>> {
         Ok(self.find("connectivity::Connectivity::net_of", shape)?.and_then(|node| self.members.net_of[node]))
     }

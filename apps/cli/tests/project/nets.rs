@@ -175,7 +175,7 @@ fn a_short_through_an_array_is_told_as_a_chain_of_named_shapes() {
     for expected in [
         "Found 1 short(s), 0 open(s) and 0 loose end(s)",
         "Shorts checked between 2 names",
-        "Opens not checked: they show for a name on two labels, and this cell has none",
+        "Opens not checked: they show for a name on two labels that name a net, and this cell has none",
         "2 net(s), 1 with a name",
         "1 net(s) without a name are not listed",
         "6 label(s) inside placed cells name no net here",
@@ -323,6 +323,36 @@ fn a_clean_exit_needs_names_that_could_have_shown_a_problem() {
     assert!(text.contains("It is not LVS"), "{text}");
     let report = nets_json(&sandbox, "CLEAN", 0);
     assert_eq!((&report["status"], &report["coverage"]), (&json!("nothing_found"), &json!({"names": 2, "names_on_several_labels": 1})));
+}
+
+#[test]
+fn the_verdict_names_only_what_the_labels_could_show() {
+    let sandbox = Sandbox::new();
+    let mut design = Design::new();
+    let no_opens = "Opens not checked: they show for a name on two labels that name a net, and this cell has none";
+    let no_shorts = "Shorts not checked: they show between two names, and the labels of this cell give 1";
+    // Labels by their place, on wires at 0 to 10 and 20 to 30.
+    type Labels = &'static [(i64, &'static str)];
+    let cases: [(&str, Labels, &str, &str); 3] = [
+        ("ONCE", &[(0, "VDD"), (20, "VSS")], "Found no short between the names of this cell, and no loose ends", no_opens),
+        ("TWICE", &[(0, "VDD"), (10, "VDD")], "Found no open in the names of this cell, and no loose ends", no_shorts),
+        // The second label has lost its wire, so its name cannot show the open.
+        ("LOST", &[(0, "VDD"), (15, "VDD")], "Found 0 short(s), 0 open(s) and 1 loose end(s)", no_opens),
+    ];
+    for (cell, labels, ..) in &cases {
+        let (_, view) = design.cell(cell);
+        design.add(view, METAL1, [0, 0, 10, 10]);
+        design.add(view, METAL1, [20, 0, 30, 10]);
+        for &(x, name) in *labels {
+            design.label(view, METAL1, (x, 0), name);
+        }
+    }
+    design.save(&sandbox);
+    for (cell, _, verdict, unchecked) in cases {
+        let text = nets(&sandbox, cell, &[], if cell == "LOST" { 2 } else { 0 });
+        assert_eq!(text.lines().nth(1), Some(verdict));
+        assert!(text.lines().any(|line| line == unchecked), "{text}");
+    }
 }
 
 #[test]

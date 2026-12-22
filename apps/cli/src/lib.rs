@@ -55,7 +55,8 @@ a gate, so a chain of shapes through a transistor counts as a short.
 nets prints up to 20 entries of each kind. --json lists every net and finding, up to 64 MiB, and
 counts what it left out.
 nets exits with 0 when it found none of these, 2 when it found one, or when fewer than two labels
-name a net and no short or open could have shown, and 1 when it could not run.
+name a net and no short or open could have shown, and 1 when it could not run. A short shows between
+two names and an open for a name on two labels. The report says which of them it could check.
 shapes, off-grid and snap cover the cell's own shapes, not the cells placed in it.
 off-grid exits with 0 when no shape is off the manufacturing grid, 2 when one is, and 1 when the
 check could not run. It does not check labels.
