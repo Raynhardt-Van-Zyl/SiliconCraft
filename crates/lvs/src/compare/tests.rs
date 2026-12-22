@@ -173,38 +173,42 @@ fn numbers_words_and_defaults() {
     assert!(!report(&top(ports, "D1 a b dio 2"), &top(ports, "D1 a b dio")).matched());
     assert!(!report(&top(ports, "R1 a b 1k rpoly"), &top(ports, "R1 a b 1k")).matched());
 
-    // Words compare as text, and the report lists them.
-    let words = report(&device("region=SAT w=10A"), &device("region=sat w=10a"));
+    // Words compare as text, and so do numbers with too many decimal places. The report lists them.
+    let words = report(&device("region=SAT w=1.2345F"), &device("region=sat w=1.2345f"));
     assert!(words.matched());
     let text = |parameter: &str| TextParameter { element: 'M', parameter: parameter.into(), devices: 2 };
     assert_eq!(words.text_parameters, [text("region"), text("w")]);
     // The count is of devices, and the name is that of the end.
-    let two = top(ports, "M1 a b c d nch as=10A\nM2 a b c d nch as=10A");
+    let two = top(ports, "M1 a b c d nch as=1e-19\nM2 a b c d nch as=1e-19");
     assert_eq!(report(&two, &two).text_parameters, [TextParameter { element: 'M', parameter: "as".into(), devices: 4 }]);
-    // As numbers these could be equal: ten ampere, or ten atto.
-    assert_eq!(differs(&device("w=10A"), &device("w=10")), ["w is 10A in the layout, 10 in the schematic (compared as text): M1 = M1"]);
-    assert_eq!(differs(&device("w=10"), &device("w=10A")), ["w is 10 in the layout, 10A in the schematic (compared as text): M1 = M1"]);
+    // Such a number equals only its own spelling, and no other number.
+    let text = "in the schematic (compared as text): M1 = M1";
+    assert_eq!(differs(&device("w=1e-19"), &device("w=0.1e-18")), [format!("w is 1e-19 in the layout, 0.1e-18 {text}")]);
+    assert_eq!(differs(&device("w=0"), &device("w=1e-19")), [format!("w is 0 in the layout, 1e-19 {text}")]);
+    // `10A` is ten ampere or ten atto, and `1e-12F` a picofarad or a millionth of a femto.
+    let options = CompareOptions::default();
+    refused(with(&device("w=10A"), &device("w=10A"), &options), "layout: \"w\" of \"M1\" in subcircuit \"top\": \"10A\": \"10A\" is ambiguous");
+    refused(with(&device("w=1"), &device("w=1 cx=1e-12F"), &options), "schematic: \"cx\" of \"M1\" in subcircuit \"top\": \"1e-12F\"");
 }
 
 #[test]
 fn what_cannot_be_compared_is_refused() {
     let plain = top("a", "R1 a 0 1");
     let options = CompareOptions::default();
-    for text in ["{2*w}", "'w'"] {
-        let expression = top("a", &format!("R1 a 0 1 w={text}"));
-        refused(with(&expression, &expression, &options), "layout: \"R1\": w: ");
-        refused(with(&plain, &expression, &options), "schematic: \"R1\": w: ");
+    for text in ["{2*w}", "'w'", "w", "2*w", "{1/3}"] {
+        let undefined = top("a", &format!("R1 a 0 1 w={text}"));
+        refused(with(&undefined, &undefined, &options), &format!("layout: \"w\" of \"R1\" in subcircuit \"top\": {text:?}: "));
+        refused(with(&plain, &undefined, &options), &format!("schematic: \"w\" of \"R1\" in subcircuit \"top\": {text:?}: "));
     }
-    refused(with(&top("a", "R1 a 0 1 w=2*x"), &plain, &options), "is an expression");
-    refused(with(&top("a", "R1 a 0 1 w=1t"), &plain, &options).and_then(|_| with(&top("a", "R1 a 0 1e21"), &plain, &options)), "beyond 1.7e20");
-    // A name is only a word as long as nothing could give it a value.
-    let named = |parameters: &str| top(&format!("a {parameters}"), "R1 a 0 1 w=wide");
-    assert!(with(&named(""), &named(""), &options).unwrap().matched());
-    refused(with(&named("wide=1u"), &named("wide=2u"), &options), "may be a parameter of the top circuit");
-    refused(with(&named(""), &named("wide=2u"), &options), "schematic: \"R1\": w: wide may be a parameter of the top circuit");
-    // A badly formed number is not a name.
-    let ambiguous = top("a wide=1u", "R1 a 0 1 w=10A");
-    assert!(with(&ambiguous, &ambiguous, &options).unwrap().matched());
+    refused(with(&top("a", "R1 a 0 1e21"), &plain, &options), "layout: \"R1\": r: 1e21 is beyond 1.7e20");
+    refused(with(&plain, &top("a", "R1 a 0 1 w=-1e21"), &options), "schematic: \"R1\": w: -1e21 is beyond 1.7e20");
+    // A name is only a word as long as nothing gives it a value.
+    let named = |parameters: &str| top(&format!("a {parameters}"), "R1 a 0 1 note=wide");
+    assert_eq!(report(&named(""), &named("")).text_parameters.len(), 1);
+    assert_eq!(report(&named("wide=1u"), &named("wide=1u")).text_parameters, []);
+    matches(&named("wide=1u"), &top("a", "R1 a 0 1 note=1000n"));
+    assert_eq!(differs(&named("wide=1u"), &named("wide=2u")), ["note is 0.000001 in the layout, 0.000002 in the schematic: R1 = R1"]);
+    assert_eq!(differs(&named(""), &named("wide=2u")), ["note is wide in the layout, 0.000002 in the schematic (compared as text): R1 = R1"]);
 
     let mut included = plain.clone();
     included.includes.push("models.sp".into());
@@ -389,7 +393,10 @@ fn the_same_devices_in_another_hierarchy_match() {
     assert_eq!(pairs(&mapping.devices), [("M.X1.MP", "M3"), ("M.X1.MN", "M1"), ("M.X2.MP", "M4"), ("M.X2.MN", "M2")]);
     let crossed = differs(&hierarchical("X1 in n vdd vss inv\nX2 n out vss vdd inv"), &flat);
     assert!(!crossed.is_empty() && crossed.len() <= 4, "{crossed:#?}");
-    refused(with(&hierarchical("X1 in n vdd vss inv m=2"), &flat, &CompareOptions::default()), "resolve_parameters");
+    // `m` on an instance multiplies every device in it.
+    let doubled = hierarchical("X1 in n vdd vss inv m=2\nX2 n out vdd vss inv");
+    assert_eq!(differs(&doubled, &flat), ["m is 2 in the layout, 1 in the schematic: M.X1.MP = M3, M.X1.MN = M1"]);
+    matches(&doubled, &top("in out vdd vss", "M1 n in vss vss nch m=2\nM2 out n vss vss nch\nM3 vdd in n vdd pch m=2\nM4 vdd n out vdd pch"));
 }
 
 #[test]

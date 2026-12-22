@@ -12,8 +12,10 @@ use crate::{Merge, Reduction};
 pub struct CompareOptions {
     /// How to check single parameters. A parameter without a rule has to be equal.
     pub parameters: Vec<ParameterRule>,
-    /// What to merge on both sides before comparing them. This goes by the exact value of every parameter,
-    /// also of one that `parameters` ignores or gives a tolerance.
+    /// What to merge on both sides before comparing them. This goes by exact values, whatever tolerance
+    /// `parameters` gives. A parameter that it ignores does not count here either: devices merge as if they did
+    /// not have it. If it is one that adds up, such as `w`, they merge whatever it is, and a multiplier that is
+    /// turned into it is ignored too.
     pub reduction: Reduction,
     /// The design that both netlists were made from, for [`LvsReport::provenance`]. A netlist does not
     /// name its origin, so only the caller can know it. It stays `None` for netlist files.
@@ -43,7 +45,9 @@ pub enum Check {
     /// The layout may differ from the schematic by this many millionths of the schematic value. Less
     /// than 1,000,000. Words still have to be equal.
     Within { ppm: u32 },
-    /// The parameter is not read. A match then says nothing about it.
+    /// The parameter is not read, so its value may even be an expression with an undefined name. A match then
+    /// says nothing about it. This is about parameters of devices. A value that an instance gives to a parameter
+    /// of its subcircuit has to be valid, even if only ignored parameters use it.
     Ignored,
 }
 
@@ -81,7 +85,8 @@ impl LvsReport {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
-    /// The circuits are the same within the options, and this is how they correspond.
+    /// The circuits are the same within the options and with the default parameters of both tops, and this is
+    /// how they correspond.
     Matched(Mapping),
     /// No mapping exists. The mismatches describe one way to line the circuits up, which is not always
     /// the one with the fewest differences.
@@ -133,8 +138,8 @@ pub enum Mismatch {
     Connection { layout: NetRef, schematic: NetRef, terminals: Vec<(Terminal, Terminal)> },
     /// Corresponding devices with different models.
     Model { layout: Option<String>, schematic: Option<String>, devices: Vec<Pair> },
-    /// Corresponding devices with different values for a parameter. `None` is a parameter that side does
-    /// not give.
+    /// Corresponding devices with different values for a parameter, as they are after flattening: an expression
+    /// is its result. `None` is a parameter that side does not give.
     Parameter {
         element: char,
         /// The name in lower case. If the drain of one transistor corresponds to the source of the other, this

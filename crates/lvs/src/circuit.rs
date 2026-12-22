@@ -2,9 +2,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use siliconcraft_netlist::{DeviceInstance, Subcircuit, flatten, parse_spice_number};
+use siliconcraft_netlist::{DeviceInstance, Subcircuit, parse_spice_number};
 
-use crate::{Check, ParameterRule, Refusal, Result, Side, Source};
+use crate::{Check, ParameterRule, Refusal, Result, Side};
 
 /// 1 in the unit of [`Value::Number`]: 10^-18, the finest step `parse_spice_number` reads.
 pub(crate) const ONE: i128 = 1_000_000_000_000_000_000;
@@ -38,16 +38,13 @@ pub(crate) fn is_global(net: &str) -> bool {
     net == "0" || net.eq_ignore_ascii_case("gnd") || net.ends_with('!')
 }
 
-/// Flatten one side. Files that were not read could define or join anything, so they are refused.
-pub(crate) fn flat(source: Source<'_>, what: &'static str, place: &str) -> Result<Subcircuit> {
-    if let Some(path) = source.netlist.includes.first() {
-        return Err(Refusal::unsupported(what, format!("{place}the netlist includes {path:?}, which has not been read")));
-    }
-    flatten(source.netlist, source.top).map_err(|refusal| match refusal {
+/// Report a refusal under the public function that was called, with the place it applies to.
+pub(crate) fn locate(refusal: Refusal, what: &'static str, place: &str) -> Refusal {
+    match refusal {
         Refusal::Unsupported { reason, .. } => Refusal::unsupported(what, format!("{place}{reason}")),
         Refusal::Invalid { reason, .. } => Refusal::invalid(what, format!("{place}{reason}")),
         other => other,
-    })
+    }
 }
 
 /// The roles of an element's terminals, in order. Only the last one of a `Q` is optional.
@@ -104,37 +101,23 @@ pub(crate) fn check_device(device: &DeviceInstance, what: &'static str, place: &
     Ok(())
 }
 
-/// A value of a parameter.
+/// A value of a parameter in a flattened circuit.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Value {
     /// A multiple of 10^-18.
     Number(i128),
-    /// A word that is not a number, or a number with two readings, in lower case.
+    /// A word, or a number outside the limits of `parse_spice_number`, in lower case.
     Text(String),
 }
 
 impl Value {
-    /// Read a value, or say why it has none.
+    /// Read a value, or say why it has none. `flatten` leaves numbers and words, and no expressions.
     pub(crate) fn read(text: &str) -> std::result::Result<Self, String> {
         match parse_spice_number(text) {
             Ok(decimal) => number(&decimal).map(Self::Number).ok_or_else(|| format!("{text} is beyond 1.7e20 either way")),
-            Err(_) if is_word(text) => Ok(Self::Text(folded(text))),
-            Err(_) => Err(format!("{text} is an expression, which needs netlist::resolve_parameters")),
+            Err(_) => Ok(Self::Text(folded(text))),
         }
     }
-}
-
-/// Whether the text can only be a name or a badly formed number, and not something to evaluate.
-fn is_word(text: &str) -> bool {
-    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
-    let like_a_number = unsigned.starts_with(|c: char| c.is_ascii_digit() || c == '.');
-    let mut previous = None;
-    !text.is_empty()
-        && text.chars().all(|c| {
-            let sign = matches!(c, '+' | '-') && like_a_number && matches!(previous, None | Some('e' | 'E'));
-            previous = Some(c);
-            sign || c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '$' | '#' | '!')
-        })
 }
 
 /// A canonical decimal as a multiple of 10^-18.
@@ -157,7 +140,8 @@ pub(crate) fn decimal(number: i128) -> Option<String> {
     (parse_spice_number(&text).as_deref() == Ok(&text)).then_some(text)
 }
 
-/// The caller's parameter rules, by element and name.
+/// The caller's parameter rules, by element and name. The default has none.
+#[derive(Default)]
 pub(crate) struct Rules(BTreeMap<(char, String), Check>);
 
 impl Rules {
@@ -180,6 +164,15 @@ impl Rules {
 
     fn check(&self, element: char, parameter: &str) -> Check {
         self.0.get(&(element, parameter.to_owned())).copied().unwrap_or(Check::Within { ppm: 0 })
+    }
+
+    pub(crate) fn ignores_any(&self) -> bool {
+        self.0.values().any(|check| *check == Check::Ignored)
+    }
+
+    /// Whether the caller ignores a parameter, given its name in any case at either end.
+    pub(crate) fn ignores(&self, element: char, parameter: &str) -> bool {
+        !self.0.is_empty() && self.check(element, &end_parameter(element, &folded(parameter)).0) == Check::Ignored
     }
 
     /// The tolerance of a parameter that is compared.
@@ -215,7 +208,7 @@ pub(crate) fn name_at_end(name: &str, end: usize) -> &str {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Parameter {
     pub(crate) name: String,
-    /// As the netlist spells the value.
+    /// As the flattened netlist spells the value.
     pub(crate) text: String,
     pub(crate) value: Value,
 }
@@ -236,9 +229,8 @@ pub(crate) struct Kind {
 }
 
 impl Kind {
-    /// Read a device that passed [`check_device`]. `bound` says that names could stand for parameters of
-    /// the top circuit.
-    fn read(device: &DeviceInstance, rules: &Rules, bound: bool) -> std::result::Result<Self, Refusal> {
+    /// Read a device that passed [`check_device`].
+    fn read(device: &DeviceInstance, rules: &Rules) -> Result<Self> {
         const WHAT: &str = crate::compare::WHAT;
         let element = device.element;
         let mut given: BTreeMap<String, &str> = BTreeMap::new();
@@ -254,19 +246,15 @@ impl Kind {
             given.entry("area".to_owned()).or_insert("1");
         }
 
-        let polar = POLAR.iter().any(|name| given.contains_key(*name) && rules.check(element, name) != Check::Ignored);
+        let polar = POLAR.iter().any(|name| given.contains_key(*name) && !rules.ignores(element, name));
         let turnable = ends(element).is_some() && !polar;
         let (mut shared, mut per_end) = (Vec::new(), [Vec::new(), Vec::new()]);
         for (given_name, text) in given {
-            let (name, end) = end_parameter(element, &given_name);
-            if rules.check(element, &name) == Check::Ignored {
+            if rules.ignores(element, &given_name) {
                 continue;
             }
+            let (name, end) = end_parameter(element, &given_name);
             let value = Value::read(text).map_err(|reason| Refusal::unsupported(WHAT, format!("{given_name}: {reason}")))?;
-            if bound && matches!(&value, Value::Text(word) if !word.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '.' | '+' | '-'))) {
-                let reason = format!("{given_name}: {text} may be a parameter of the top circuit, which needs netlist::resolve_parameters");
-                return Err(Refusal::unsupported(WHAT, reason));
-            }
             let parameter = Parameter { name, text: text.to_owned(), value };
             end.map_or(&mut shared, |end| &mut per_end[end]).push(parameter);
         }
@@ -323,9 +311,8 @@ pub(crate) fn parameter_differences<'a>(layout: &'a Kind, schematic: &'a Kind, t
     differences
 }
 
-/// What decides a [`Kind`]: element, terminal count, value, model, parameters, and whether names could be
-/// parameters of the top circuit.
-type Written<'a> = (char, usize, Option<&'a str>, Option<&'a str>, &'a [(String, String)], bool);
+/// What decides a [`Kind`]: element, terminal count, value, model and parameters.
+type Written<'a> = (char, usize, Option<&'a str>, Option<&'a str>, &'a [(String, String)]);
 
 /// The kinds of device on both sides.
 #[derive(Default)]
@@ -335,14 +322,14 @@ pub(crate) struct Kinds<'a> {
 }
 
 impl<'a> Kinds<'a> {
-    fn of(&mut self, device: &'a DeviceInstance, rules: &Rules, bound: bool) -> Result<u32> {
+    fn of(&mut self, device: &'a DeviceInstance, rules: &Rules) -> Result<u32> {
         let DeviceInstance { element, terminals, value, model, parameters, .. } = device;
-        let written = (*element, terminals.len(), value.as_deref(), model.as_deref(), parameters.as_slice(), bound);
+        let written = (*element, terminals.len(), value.as_deref(), model.as_deref(), parameters.as_slice());
         if let Some(&kind) = self.index.get(&written) {
             return Ok(kind);
         }
         let kind = self.list.len() as u32;
-        self.list.push(Kind::read(device, rules, bound)?);
+        self.list.push(Kind::read(device, rules)?);
         self.index.insert(written, kind);
         Ok(kind)
     }
@@ -382,14 +369,7 @@ impl<'a> Circuit<'a> {
         let mut devices = Vec::with_capacity(source.devices.len());
         for device in &source.devices {
             check_device(device, WHAT, &format!("{side}: "))?;
-            let kind = kinds.of(device, rules, !source.parameters.is_empty()).map_err(|refusal| {
-                let place = |reason: String| format!("{side}: {:?}: {reason}", device.name);
-                match refusal {
-                    Refusal::Unsupported { reason, .. } => Refusal::unsupported(WHAT, place(reason)),
-                    Refusal::Invalid { reason, .. } => Refusal::invalid(WHAT, place(reason)),
-                    other => other,
-                }
-            })?;
+            let kind = kinds.of(device, rules).map_err(|refusal| locate(refusal, WHAT, &format!("{side}: {:?}: ", device.name)))?;
             let mut terminals = [0; 4];
             for (terminal, name) in terminals.iter_mut().zip(&device.terminals) {
                 *terminal = *numbers.entry(name).or_insert_with(|| {

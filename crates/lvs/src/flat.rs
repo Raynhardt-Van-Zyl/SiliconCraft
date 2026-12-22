@@ -1,0 +1,169 @@
+//! One side as one flat circuit, with every value worked out.
+
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+
+use siliconcraft_netlist::{Netlist, Subcircuit, flatten};
+
+use crate::circuit::{Rules, folded, locate, positional};
+use crate::{Refusal, Result, Source};
+
+/// Flatten one side, without reading the values that `rules` ignore. `place` starts the reason of a refusal.
+///
+/// This refuses some netlists that `flatten` accepts: one with files that were not read, which could define or join
+/// anything, and one in which [`Hierarchy`] finds something that the flat circuit would not show.
+pub(crate) fn flat(source: Source<'_>, rules: &Rules, what: &'static str, place: &str) -> Result<Subcircuit> {
+    let unsupported = |reason: String| Refusal::unsupported(what, format!("{place}{reason}"));
+    if let Some(path) = source.netlist.includes.first() {
+        return Err(unsupported(format!("the netlist includes {path:?}, which has not been read")));
+    }
+    let netlist = without_ignored(source.netlist, rules);
+    let circuit = flatten(&netlist, source.top).map_err(|refusal| locate(refusal, what, place))?;
+    let hierarchy = Hierarchy::new(&netlist, source.top);
+    hierarchy.refuse_empty().and_then(|()| hierarchy.refuse_outer_words()).map_err(unsupported)?;
+    Ok(circuit)
+}
+
+/// The netlist with a plain number in place of every value that is ignored, so that no fault in one is found.
+/// The parameters themselves stay, because a device can mean something else without one: in `R1 a b {x} rpoly`,
+/// `rpoly` can only be a model.
+fn without_ignored<'a>(netlist: &'a Netlist, rules: &Rules) -> Cow<'a, Netlist> {
+    if !rules.ignores_any() {
+        return Cow::Borrowed(netlist);
+    }
+    let mut netlist = netlist.clone();
+    for device in netlist.subcircuits.iter_mut().flat_map(|circuit| &mut circuit.devices) {
+        let element = device.element;
+        let by_position = device.value.iter_mut().filter_map(|text| Some((positional(element)?, text)));
+        let by_name = device.parameters.iter_mut().map(|(name, text)| (name.as_str(), text));
+        by_position.chain(by_name).filter(|(name, _)| rules.ignores(element, name)).for_each(|(_, text)| "1".clone_into(text));
+    }
+    Cow::Owned(netlist)
+}
+
+/// The subcircuits of a netlist that `flatten` accepted.
+struct Hierarchy<'a> {
+    netlist: &'a Netlist,
+    /// For each instance in each subcircuit, the position of what it is an instance of.
+    children: Vec<Vec<usize>>,
+    /// The top and everything under it, each after all that contain it.
+    order: Vec<usize>,
+}
+
+impl<'a> Hierarchy<'a> {
+    fn new(netlist: &'a Netlist, top: &str) -> Self {
+        let circuits = &netlist.subcircuits;
+        let positions: HashMap<String, usize> = circuits.iter().zip(0..).map(|(circuit, at)| (folded(&circuit.name), at)).collect();
+        let position = |name: &str| positions.get(&folded(name)).copied();
+        let inside = |circuit: &Subcircuit| circuit.instances.iter().filter_map(|instance| position(&instance.subcircuit)).collect();
+        let children: Vec<Vec<usize>> = circuits.iter().map(inside).collect();
+
+        // Count the instances of each circuit under the top. Then a circuit follows once all of them have been seen.
+        let mut unseen = vec![0_usize; circuits.len()];
+        let mut found: Vec<usize> = position(top).into_iter().collect();
+        let mut order = found.clone();
+        let mut next = 0;
+        while let Some(&at) = found.get(next) {
+            for &child in &children[at] {
+                if unseen[child] == 0 {
+                    found.push(child);
+                }
+                unseen[child] += 1;
+            }
+            next += 1;
+        }
+        next = 0;
+        while let Some(&at) = order.get(next) {
+            for &child in &children[at] {
+                unseen[child] -= 1;
+                if unseen[child] == 0 {
+                    order.push(child);
+                }
+            }
+            next += 1;
+        }
+        Self { netlist, children, order }
+    }
+
+    /// Refuse an instance of a subcircuit with nothing in it. It leaves no trace in the flat circuit, and usually
+    /// stands for a cell that is described elsewhere.
+    fn refuse_empty(&self) -> std::result::Result<(), String> {
+        let circuits = &self.netlist.subcircuits;
+        let is_empty = |child: &usize| circuits[*child].devices.is_empty() && circuits[*child].instances.is_empty();
+        for &at in &self.order {
+            if let Some(place) = self.children[at].iter().position(is_empty) {
+                let (instance, circuit) = (&circuits[at].instances[place], &circuits[at].name);
+                let reason = "which has nothing in it, so the instance would be lost; describe the subcircuit or remove the instance";
+                return Err(format!("instance {:?} in {circuit:?} is of subcircuit {:?}, {reason}", instance.name, instance.subcircuit));
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse a word that has a value in a circuit further out, as a parameter or as the multiplier `m`. `flatten`
+    /// keeps it as a word, but some simulators would find it there, so equal words could be different values.
+    fn refuse_outer_words(&self) -> std::result::Result<(), String> {
+        let circuits = &self.netlist.subcircuits;
+        let own = |at: usize| circuits[at].parameters.iter().chain(&circuits[at].local_parameters).map(|(name, _)| folded(name));
+        // `flatten` has refused a name that both an outer circuit and a `.param` outside every subcircuit define.
+        let defined: HashSet<String> = self.order.iter().flat_map(|&at| own(at)).chain(["m".to_owned()]).collect();
+        let open_words = |&at: &usize| {
+            let own: HashSet<String> = own(at).collect();
+            let is_open = |(name, _): &(String, Word<'_>)| defined.contains(name) && !own.contains(name);
+            words(&circuits[at]).map(|word| (folded(word.text), word)).filter(is_open).collect()
+        };
+        let open: Vec<Vec<(String, Word<'_>)>> = self.order.iter().map(open_words).collect();
+
+        let mut names: Vec<&String> = open.iter().flatten().map(|(name, _)| name).collect();
+        names.sort_unstable();
+        names.dedup();
+        let number = |name: &String| names.binary_search(&name).ok();
+        let read: Vec<Vec<usize>> = open.iter().map(|words| words.iter().filter_map(|(name, _)| number(name)).collect()).collect();
+        let give = |&at: &usize| own(at).chain(["m".to_owned()]).filter_map(|name| number(&name)).collect();
+        let given: Vec<Vec<usize>> = self.order.iter().map(give).collect();
+        // One bit for each name keeps the memory in proportion to the netlist.
+        for first in (0..names.len()).step_by(64) {
+            let bit = |number: usize| if (first..first + 64).contains(&number) { 1_u64 << (number - first) } else { 0 };
+            let mut outside = vec![0_u64; circuits.len()];
+            for (place, &at) in self.order.iter().enumerate() {
+                if let Some(found) = read[place].iter().position(|&number| outside[at] & bit(number) != 0) {
+                    let (Word { card, field, text }, circuit) = (&open[place][found].1, &circuits[at].name);
+                    let card = card.map(|card| format!(" of {card:?}")).unwrap_or_default();
+                    let reason = format!("has a value only outside {circuit:?}, and simulators differ on whether that counts");
+                    return Err(format!(
+                        "{field:?}{card} in subcircuit {circuit:?} is the word {text:?}, which {reason}; give {circuit:?} a parameter for it"
+                    ));
+                }
+                let seen = given[place].iter().fold(outside[at], |seen, &number| seen | bit(number));
+                self.children[at].iter().for_each(|&child| outside[child] |= seen);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Text that `flatten` may have kept as a word, and where it stands.
+struct Word<'a> {
+    /// The device or instance, or nothing for the default of a parameter.
+    card: Option<&'a str>,
+    field: &'a str,
+    text: &'a str,
+}
+
+/// Every text in a circuit that can be a word, which a `.param` definition cannot. In `R1 a b rval` the model is
+/// one, because some simulators take it as the value.
+fn words(circuit: &Subcircuit) -> impl Iterator<Item = Word<'_>> {
+    fn given<'a>(card: Option<&'a str>, parameters: &'a [(String, String)]) -> impl Iterator<Item = Word<'a>> {
+        parameters.iter().map(move |(name, text)| Word { card, field: name, text })
+    }
+    let devices = circuit.devices.iter().flat_map(|device| {
+        let model = device.model.as_deref().filter(|_| device.value.is_none() && matches!(device.element, 'R' | 'C' | 'L'));
+        let card = Some(device.name.as_str());
+        model.map(|text| Word { card, field: "model", text }).into_iter().chain(given(card, &device.parameters))
+    });
+    let instances = circuit.instances.iter().flat_map(|instance| given(Some(&instance.name), &instance.parameters));
+    given(None, &circuit.parameters).chain(devices).chain(instances)
+}
+
+#[cfg(test)]
+mod tests;

@@ -58,7 +58,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `waveform` | §4.3 | M3 | 2 | | ngspice raw files, four-state VCD, measurements, run comparison and display decimation. FST and derived signals are planned. |
 | `adapters` | §15 | M3 | 9 | netlist, waveform | ngspice, KLayout, Netgen, Magic, Yosys, OpenROAD, OpenSTA |
 | `drc` | §4.4 | M3 | 7 | database, geometry, layout, pdk | Native minimum-area checks with rule coverage. Other rule kinds are planned. |
-| `lvs` | §4.4 | M3-M5 | 1 | database, netlist, pdk, connectivity | Netlist comparison with a checked mapping of devices and nets, and reduction of parallel and series devices. Device extraction from a layout is planned. |
+| `lvs` | §4.4 | M3-M5 | 1 | database, netlist, pdk, connectivity | Comparison of netlists, with parameterised hierarchies on either side and a checked mapping of devices and nets, and reduction of parallel and series devices. Device extraction from a layout is planned. |
 | `pex` | §4.4 | M3-M5 | 4 | database, netlist, pdk, connectivity | Parasitic extraction, SPEF |
 | `spice` | §10 | M3-M5 | 7 | netlist, waveform | Analyses and the native simulator |
 | `optimisation` | §4.3 | M5 | 4 | | Sweeps, Monte Carlo, optimisation |

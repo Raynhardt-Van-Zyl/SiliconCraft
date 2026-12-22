@@ -31,14 +31,32 @@
 //! - The bulk of an `M` is a terminal like any other: it has to be on the corresponding net. So does the
 //!   substrate of a `Q`, and one with a substrate terminal does not match one without.
 //!
+//! # Subcircuits
+//!
+//! Both sides are flattened by [`flatten`](siliconcraft_netlist::flatten) first, which gives every device the
+//! values of its own instance.
+//!
+//! - Only what reaches a device counts. The sides may divide the circuit into other subcircuits, call their
+//!   parameters something else, and come to a value by other defaults, `.param` definitions and expressions.
+//! - The top circuits have their default parameters, and a match holds for those. For other values, compare a
+//!   subcircuit that has one instance of the top with these values on it.
+//! - An instance with `m=2` is its devices with twice their `m`. Two instances side by side are other devices,
+//!   which only [`CompareOptions::reduction`] can merge, and not if the subcircuit has nets of its own.
+//! - An instance of a subcircuit with nothing in it is refused, because flattening would drop it.
+//!
 //! # Parameters
 //!
 //! - Numbers are read by [`parse_spice_number`](siliconcraft_netlist::parse_spice_number) and are equal
-//!   when their exact decimals are, or within the tolerance of a [`ParameterRule`].
-//! - A word that is not a number, such as `region=sat` or `10A`, is compared as text, and
-//!   [`LvsReport::text_parameters`] lists it. So is a number with more than 18 decimal places, such as
-//!   `1.2345f`, or more than 36 digits, such as `1e40`: it equals only the same spelling, and a tolerance
-//!   does not apply to it.
+//!   when their exact decimals are, or within the tolerance of a [`ParameterRule`]. The same goes for the results
+//!   of expressions. One without an exact decimal, such as `{1/3}`, is refused.
+//! - A word, such as `region=sat`, is compared as text, and [`LvsReport::text_parameters`] lists it. So is a
+//!   number with more than 18 decimal places, such as `1.2345f`, or more than 36 digits, such as `1e40`: it
+//!   equals only the same spelling, and a tolerance does not apply to it.
+//! - A word is refused where only a number will do, such as `w=wide` if nothing defines `wide`, and so is text
+//!   that starts as a number does and is none or has two readings, such as `3x` or `10A`.
+//! - Below the top, a word is also refused if a circuit further out has a parameter of that name, or if it is
+//!   `m`. Some simulators would use the value from there, so equal words could be different values.
+//! - The value of a parameter that the caller ignores ([`Check::Ignored`]) is not read, whatever it is.
 //! - A value given by position is the parameter `r`, `c` or `l` of an `R`, `C` or `L`, and `area` of a `Q`
 //!   or `D`.
 //! - `m` is 1 when it is not given, and so is the `area` of a `Q` or `D`. Any other parameter that only one
@@ -48,6 +66,7 @@ mod align;
 mod circuit;
 mod compare;
 mod explain;
+mod flat;
 mod partition;
 mod problem;
 mod reduce;

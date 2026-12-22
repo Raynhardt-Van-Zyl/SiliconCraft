@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use siliconcraft_netlist::{DeviceInstance, Subcircuit};
 
-use crate::circuit::{ONE, POLAR, Value, check_device, decimal, end_parameter, flat, folded, is_global, positional};
+use crate::circuit::{ONE, POLAR, Rules, Value, check_device, decimal, end_parameter, folded, is_global, positional};
+use crate::flat::flat;
 use crate::{Result, Source};
 
 /// What to merge. The default merges nothing.
@@ -50,8 +51,9 @@ pub struct Merge {
 
 /// Flatten a circuit and merge devices that are electrically equal to one.
 ///
-/// Values are added as exact decimals. A merged device keeps the name, place and orientation of its first
-/// device. The rules are chosen one by one in [`Reduction`]:
+/// Flattening comes first and works out every parameter and expression for each instance, so nothing is merged by
+/// the text of a value. Values are added as exact decimals. A merged device keeps the name, place and orientation
+/// of its first device. The rules are chosen one by one in [`Reduction`]:
 ///
 /// - Parallel transistors, as [`ParallelTransistors`] says. Sources and drains may be exchanged. Adding widths
 ///   also adds `ad`, `as`, `pd` and `ps` at each net. Any other parameter than those, `w`, `l` and `m` rules it
@@ -67,21 +69,29 @@ pub struct Merge {
 /// - parallel resistors and series capacitors, whose value need not be a finite decimal;
 /// - transistors in series, even with a common gate, because the net between them matters;
 /// - diodes, bipolar transistors and inductors;
-/// - devices with an expression as a value, widths that are not positive, widths and capacitances with an
-///   `m` that is not a positive whole number, and sums that
-///   [`parse_spice_number`](siliconcraft_netlist::parse_spice_number) could not read back.
+/// - widths and capacitances that are words or numbers outside the limits of
+///   [`parse_spice_number`](siliconcraft_netlist::parse_spice_number), widths that are not positive, widths and
+///   capacitances with an `m` that is not a positive whole number, and sums that `parse_spice_number` could not
+///   read back.
 ///
-/// Refuses what [`flatten`](siliconcraft_netlist::flatten) refuses, and a netlist with `.include` files,
-/// because they are not read and could give a net inside the circuit another connection.
+/// # Refusals
+///
+/// - What [`flatten`](siliconcraft_netlist::flatten) refuses, such as an expression with an undefined name or
+///   without an exact decimal as its result.
+/// - A netlist with `.include` files, because they are not read and could give a net inside the circuit another
+///   connection, and an instance of a subcircuit with nothing in it, for the same reason.
+/// - A word that has a value only in a circuit further out, as in the documentation of this crate: two devices
+///   with that word could differ.
 pub fn reduce(source: Source<'_>, rules: &Reduction) -> Result<Reduced> {
     const WHAT: &str = "lvs::reduce";
-    reduce_flat(flat(source, WHAT, "")?, rules, WHAT, "")
+    reduce_side(source, rules, &Rules::default(), WHAT, "")
 }
 
-/// Reduce a flattened circuit. `place` starts the reason of a refusal.
-pub(crate) fn reduce_flat(circuit: Subcircuit, rules: &Reduction, what: &'static str, place: &str) -> Result<Reduced> {
+/// Flatten and reduce a circuit, without the parameters that `checks` ignores. `place` starts the reason of a refusal.
+pub(crate) fn reduce_side(source: Source<'_>, rules: &Reduction, checks: &Rules, what: &'static str, place: &str) -> Result<Reduced> {
+    let circuit = flat(source, checks, what, place)?;
     circuit.devices.iter().try_for_each(|device| check_device(device, what, place))?;
-    let mut merger = Merger { from: (0..circuit.devices.len()).map(|device| vec![device]).collect(), changed: Vec::new(), circuit };
+    let mut merger = Merger { from: (0..circuit.devices.len()).map(|device| vec![device]).collect(), changed: Vec::new(), circuit, checks };
     match rules.parallel_transistors {
         ParallelTransistors::Keep => {}
         ParallelTransistors::AddMultipliers => merger.add_multipliers(),
@@ -96,24 +106,14 @@ pub(crate) fn reduce_flat(circuit: Subcircuit, rules: &Reduction, what: &'static
     Ok(merger.finish())
 }
 
-struct Merger {
+struct Merger<'r> {
     circuit: Subcircuit,
+    /// Which parameters to ignore.
+    checks: &'r Rules,
     /// For each device, those it stands for. Empty if another device stands for it.
     from: Vec<Vec<usize>>,
     /// The devices that stand for others or were rewritten.
     changed: Vec<usize>,
-}
-
-/// The values of a device by folded name, unless one of them cannot be read.
-fn values(device: &DeviceInstance) -> Option<BTreeMap<String, Value>> {
-    let mut values = BTreeMap::new();
-    let by_position = device.value.iter().filter_map(|value| Some((positional(device.element)?.to_owned(), value)));
-    for (name, text) in by_position.chain(device.parameters.iter().map(|(name, value)| (folded(name), value))) {
-        if values.insert(name, Value::read(text).ok()?).is_some() {
-            return None;
-        }
-    }
-    Some(values)
 }
 
 /// Take `m` out of the values. It is 1 if it is not given.
@@ -181,7 +181,24 @@ struct Finger {
 const AREAS: [&str; 2] = ["ad", "as"];
 const PERIMETERS: [&str; 2] = ["pd", "ps"];
 
-impl Merger {
+impl Merger<'_> {
+    /// The values of a device by folded name, unless one of them cannot be read. Ignored ones are left out. If the
+    /// value that adds up is ignored, so is the sum, and it is 1 for every device.
+    fn values(&self, device: &DeviceInstance) -> Option<BTreeMap<String, Value>> {
+        let mut values = BTreeMap::new();
+        let ignored = |name: &str| self.checks.ignores(device.element, name);
+        let by_position = device.value.iter().filter_map(|value| Some((positional(device.element)?.to_owned(), value)));
+        let by_name = device.parameters.iter().map(|(name, value)| (folded(name), value));
+        for (name, text) in by_position.chain(by_name).filter(|(name, _)| !ignored(name)) {
+            if values.insert(name, Value::read(text).ok()?).is_some() {
+                return None;
+            }
+        }
+        let added = if device.element == 'M' { Some("w") } else { positional(device.element) };
+        values.extend(added.filter(|name| ignored(name)).map(|name| (name.to_owned(), Value::Number(ONE))));
+        Some(values)
+    }
+
     fn devices(&self, element: char) -> impl Iterator<Item = (usize, &DeviceInstance)> {
         self.circuit.devices.iter().enumerate().filter(move |(_, device)| device.element == element)
     }
@@ -202,7 +219,7 @@ impl Merger {
         type Key<'a> = (Option<String>, [&'a str; 2], bool, [End<'a>; 2], BTreeMap<String, Value>);
         let mut groups: BTreeMap<Key<'_>, Vec<(usize, i128)>> = BTreeMap::new();
         for (index, device) in self.devices('M') {
-            let Some(mut values) = values(device) else { continue };
+            let Some(mut values) = self.values(device) else { continue };
             let Some(multiplier) = take_multiplier(&mut values) else { continue };
             let [drain, gate, source, bulk] = [0, 1, 2, 3].map(|terminal| device.terminals[terminal].as_str());
             let turnable = !POLAR.iter().any(|name| values.contains_key(*name));
@@ -234,7 +251,7 @@ impl Merger {
         type Key<'a> = (Option<String>, [&'a str; 2], [(&'a str, bool, bool); 2], Option<i128>);
         let mut groups: BTreeMap<Key<'_>, Vec<Finger>> = BTreeMap::new();
         for (index, device) in self.devices('M') {
-            let Some(mut values) = values(device) else { continue };
+            let Some(mut values) = self.values(device) else { continue };
             let Some(multiplier) = take_whole_multiplier(&mut values) else { continue };
             if !is_only(&values, &["w", "l", "ad", "as", "pd", "ps"]) || number(&values, "w").is_none_or(|width| width <= 0) {
                 continue;
@@ -272,7 +289,7 @@ impl Merger {
     fn add_capacitors(&mut self) {
         let mut groups: BTreeMap<[&str; 2], Vec<(usize, i128, i128)>> = BTreeMap::new();
         for (index, device) in self.devices('C').filter(|(_, device)| device.model.is_none()) {
-            let Some(mut values) = values(device) else { continue };
+            let Some(mut values) = self.values(device) else { continue };
             let Some(multiplier) = take_whole_multiplier(&mut values) else { continue };
             let Some(value) = number(&values, "c").filter(|_| values.len() == 1) else { continue };
             let mut nets = [device.terminals[0].as_str(), device.terminals[1].as_str()];
@@ -309,7 +326,7 @@ impl Merger {
         // For each resistor that can be merged, its value and the nets of its ends.
         let mut resistors: BTreeMap<usize, (i128, [usize; 2])> = BTreeMap::new();
         for (index, device) in self.devices('R').filter(|(_, device)| device.model.is_none()) {
-            let Some(mut values) = values(device) else { continue };
+            let Some(mut values) = self.values(device) else { continue };
             let plain = take_multiplier(&mut values) == Some(ONE) && values.len() == 1;
             if let Some(value) = number(&values, "r").filter(|_| plain) {
                 resistors.insert(index, (value, [0, 1].map(|end| numbers[device.terminals[end].as_str()])));

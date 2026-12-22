@@ -5,11 +5,11 @@ use std::collections::BTreeMap;
 use siliconcraft_database::Provenance;
 
 use crate::align::{Pairing, align};
-use crate::circuit::{Circuit, Kinds, Rules, Value, flat, name_at_end, parameter_differences};
+use crate::circuit::{Circuit, Kinds, Rules, Value, name_at_end, parameter_differences};
 use crate::explain::{differences, size};
 use crate::partition::Partition;
 use crate::problem::{Level, Problem};
-use crate::reduce::reduce_flat;
+use crate::reduce::reduce_side;
 use crate::search::{Guide, Loose, Outcome, search};
 use crate::verify::is_isomorphism;
 use crate::{CompareOptions, LvsReport, Mapping, Mismatch, Pair, Refusal, Result, Side, Source, TextParameter, Verdict};
@@ -29,9 +29,9 @@ const MAX_MISMATCHES: usize = 100;
 
 /// Decide whether two netlists describe the same circuit.
 ///
-/// Both sides are flattened, so they may divide the circuit into subcircuits in different ways. Devices
-/// outside every subcircuit, as in a testbench, are not part of either top. What has to agree, and how
-/// parameters are read, is in the crate documentation. Nothing is merged unless
+/// Both sides are flattened, so they may divide the circuit into subcircuits in different ways, with different
+/// parameters. Devices outside every subcircuit, as in a testbench, are not part of either top. What has to
+/// agree, and how parameters are read, is in the crate documentation. Nothing is merged unless
 /// [`CompareOptions::reduction`] asks for it.
 ///
 /// # Method
@@ -52,12 +52,15 @@ const MAX_MISMATCHES: usize = 100;
 ///
 /// # Refusals
 ///
-/// - What [`flatten`](siliconcraft_netlist::flatten) refuses, which today includes every parameter on an
-///   instance and every default parameter of a subcircuit below the top. So a device written as an `X` line
-///   that calls a model subcircuit, as some PDKs need, cannot be compared yet.
+/// The reason names the side, and the device or instance if there is one.
+///
+/// - What [`flatten`](siliconcraft_netlist::flatten) refuses, except for faults in values that are ignored. This
+///   includes a value that cannot be worked out exactly, a parameter that a subcircuit does not have, and a
+///   subcircuit that is not defined. So a device that a PDK describes in a file of its own, called by an `X`
+///   line, needs that subcircuit in the netlist.
 /// - A netlist with `.include` files, because they are not read and could change the circuit.
-/// - An expression as the value of a parameter that is not ignored, and a name as a value if the top
-///   circuit has parameters. Default parameters of the top are otherwise not compared: nothing uses them.
+/// - An instance of a subcircuit with nothing in it, which flattening would drop.
+/// - A word that has a value only in a circuit further out.
 /// - A number beyond 1.7e20 either way, unless it has more than 36 digits and is compared as text.
 /// - Two circuits without devices, because a match would say nothing.
 /// - Contradicting parameter rules, or a tolerance of 1,000,000 ppm or more.
@@ -67,7 +70,7 @@ pub fn compare(layout: Source<'_>, schematic: Source<'_>, options: &CompareOptio
 
 fn compare_within(layout: Source<'_>, schematic: Source<'_>, options: &CompareOptions, effort: Effort) -> Result<LvsReport> {
     let rules = Rules::new(&options.parameters, WHAT)?;
-    let read = |source, side: Side| reduce_flat(flat(source, WHAT, &format!("{side}: "))?, &options.reduction, WHAT, &format!("{side}: "));
+    let read = |source, side: Side| reduce_side(source, &options.reduction, &rules, WHAT, &format!("{side}: "));
     let (layout, schematic) = (read(layout, Side::Layout)?, read(schematic, Side::Schematic)?);
     if layout.circuit.devices.is_empty() && schematic.circuit.devices.is_empty() {
         return Err(Refusal::invalid(WHAT, "neither circuit has a device, so there is nothing to compare"));

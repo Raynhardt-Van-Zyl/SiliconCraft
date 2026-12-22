@@ -94,14 +94,15 @@ fn what_is_not_exact_or_needs_a_pdk_rule_stays() {
         unchanged("a b", &format!("R1 a {net} 1\nR2 {net} b 1"));
     }
     unchanged("a b c", "R1 a x 1\nR2 x b 1\nC1 x c 1");
-    // Expressions, and multipliers that are not whole.
-    unchanged("a b", "R1 a x {r}\nR2 x b 1\nC1 a b {c}\nC2 a b 1\nC3 b b 1 m=1.5");
-    unchanged("d g s b", "M1 d g s b nch w={w} l=1u\nM2 d g s b nch w={w} l=1u\nM3 d g s b nch w=3u l=1u m=1.5\nM4 d g s b nch w=3u l=1u m=0");
+    // Multipliers that are not whole, and numbers with too many decimal places to add.
+    unchanged("a b", "C1 a b 1 m=1.5\nC2 b b 1 m=0.5");
+    unchanged("d g s b", "M1 d g s b nch w=3u l=1u m=1.5\nM2 d g s b nch w=3u l=1u m=0");
+    unchanged("a b", "R1 a x 1e-19\nR2 x b 1e-19\nC1 a b 1.2345f\nC2 a b 1.2345f");
     // Sums beyond what can be read back.
     unchanged("a b", "C1 a b 100000000000000000000\nC2 a b 100000000000000000000\nR1 a x 999999999999999999.000000000000000001\nR2 x b 1");
     unchanged("d g s b", "M1 d g s b nch w=1u nf=1\nM2 d g s b nch w=1u nf=1 m=999999999999999999.000000000000000001");
-    // Lengths that are not numbers, widths that are not positive, and areas that one of two transistors does not give.
-    unchanged("d g s b", "M1 d g s b nch w=1u l=short\nM2 d g s b nch w=1u l=long");
+    // Lengths that cannot be read, widths that are not positive, and areas that one of two transistors does not give.
+    unchanged("d g s b", "M1 d g s b nch w=1u l=1e-19\nM2 d g s b nch w=1u l=2e-19");
     unchanged("d g s b", "M1 d g s b nch w=0 l=1u\nM2 d g s b nch w=1u l=1u\nM3 d g s b nch w=-1u l=1u");
     unchanged("d g s b", "M1 d g s b nch w=1u l=1u ad=1p\nM2 d g s b nch w=1u l=1u\nM3 d g s b nch w=1u l=1u pd=1u");
     // Parameters whose meaning after a merge depends on the model keep widths apart.
@@ -110,6 +111,36 @@ fn what_is_not_exact_or_needs_a_pdk_rule_stays() {
     assert_eq!(reduced("d g s b", fingers, &ALL_MULTIPLIERS).0, ["M1 d g s b nch w=1u l=1u nf=1 m=2"]);
     // The default merges nothing.
     assert_eq!(reduced("a b", "C1 a b 1\nC2 a b 1", &Reduction::default()).1, Vec::<String>::new());
+}
+
+/// Every value is worked out for its instance before devices are compared or added.
+#[test]
+fn expressions_and_parameters_are_worked_out_first() {
+    let (after, merges) = reduced("a b r=1k half={r/2}", "R1 a x {r}\nR2 x b {half}\nC1 a b {r*1p}\nC2 a b 1n", &ALL_WIDTHS);
+    assert_eq!((after, merges.len()), (vec!["R1 a b 1500".to_owned(), "C1 a b 0.000000002".to_owned()], 2));
+
+    // The transistors of two instances have one text for their width, and it means 1u in one and 3u in the other.
+    let text = |parameters: &str| {
+        format!(
+            "title\n.subckt cell d g s b w=1u {parameters}\nM1 d g s b nch w={{w}} l=1u delvto=dvt\n.ends\n.subckt mid d g s b dvt=1m\n\
+             X1 d g s b cell\n.ends\n.subckt top d g s b\nX1 d g s b mid\nX2 d g s b cell w=3u\nX3 d g s b cell m=2\n.ends"
+        )
+    };
+    let reduced = |text: &str, rules: &Reduction| reduce(Source { netlist: &parse(text, Dialect::Ngspice).unwrap(), top: "top" }, rules);
+    let Reduced { circuit, merges } = reduced(&text("dvt=2m"), &ALL_MULTIPLIERS).unwrap();
+    let devices: Vec<_> = circuit.devices.iter().map(|device| (device.name.as_str(), device.parameters[0].1.as_str())).collect();
+    assert_eq!(devices, [("M.X1.X1.M1", "0.000001"), ("M.X2.M1", "0.000003")]);
+    assert_eq!(circuit.devices[0].parameters.last(), Some(&("m".to_owned(), "3".to_owned())));
+    assert_eq!(merges, [Merge { device: "M.X1.X1.M1".into(), from: vec!["M.X1.X1.M1".into(), "M.X3.M1".into()] }]);
+    // Without a parameter of its own, `dvt` may be 1m in the first instance and nothing in the others.
+    let refusal = reduced(&text(""), &ALL_MULTIPLIERS).unwrap_err().to_string();
+    assert!(refusal.starts_with("lvs::reduce ") && refusal.contains("is the word \"dvt\", which has a value only outside \"cell\""), "{refusal}");
+
+    for (value, reason) in [("{r}", "\"r\" at character 2 is not defined"), ("{1/3}", "no finite decimal")] {
+        let netlist = top("a b", &format!("R1 a x {value}\nR2 x b {value}"));
+        let refusal = reduce(Source { netlist: &netlist, top: "top" }, &ALL_WIDTHS).unwrap_err().to_string();
+        assert!(refusal.starts_with("lvs::reduce ") && refusal.contains(reason), "{refusal}");
+    }
 }
 
 /// A device that cannot be merged does not keep those beside it apart.
