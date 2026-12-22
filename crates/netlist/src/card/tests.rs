@@ -147,7 +147,18 @@ fn control_cards_take_only_their_own_fields() {
     refused(".subckt", Dialect::Ngspice, "has no name");
     refused(".subckt inv a A", Dialect::Ngspice, "\"A\" twice");
     refused(".subckt inv a 0", Dialect::Ngspice, "always ground");
-    for line in [".param w=1", ".model nch nmos", ".global vdd", ".lib a tt", ".inc a", ".tran 1n 1u", ".option scale=1u", ".title x"] {
+    let definitions = vec![("w".to_owned(), "1u".to_owned()), ("L_2".to_owned(), "{ w*2 }".to_owned())];
+    assert_eq!(read(".PARAM w = 1u L_2={ w*2 }"), Ok(Card::Param(definitions)));
+    for line in [".param", ".param w", ".param w w=1"] {
+        refused(line, Dialect::Ngspice, ".param takes name=value definitions");
+    }
+    refused(".param w=1 l", Dialect::Ngspice, "comes after a parameter");
+    refused(".param w=1 W=2", Dialect::Ngspice, "given twice");
+    refused(".param w=a + b", Dialect::Ngspice, "comes after a parameter");
+    refused(".param f(x)={x}", Dialect::Ngspice, "neither a name nor a value");
+    refused(".param a.b=1", Dialect::Ngspice, "not made of letters");
+    refused(".param a-b=1", Dialect::Ngspice, "not made of letters");
+    for line in [".params w=1", ".model nch nmos", ".global vdd", ".lib a tt", ".inc a", ".tran 1n 1u", ".option scale=1u", ".title x"] {
         refused(line, Dialect::Ngspice, "the control card");
     }
 }

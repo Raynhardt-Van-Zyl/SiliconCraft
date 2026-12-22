@@ -29,6 +29,7 @@ fn example() -> Netlist {
         name: "half".into(),
         ports: words("a y vss"),
         parameters: vec![("n".into(), "2".into())],
+        local_parameters: vec![("lmin".into(), "0.13u".into()), ("w".into(), "'n * lmin'".into())],
         devices: vec![mos, diode],
         instances: Vec::new(),
     };
@@ -41,6 +42,7 @@ fn example() -> Netlist {
     Netlist {
         title: String::new(),
         includes: vec!["models/a.sp".into(), "my models/b.sp".into()],
+        parameters: vec![("n".into(), "{k}".into()), ("k".into(), "3".into())],
         subcircuits: vec![half],
         devices: vec![resistor("R1", "out 0", "10k")],
         instances: vec![x1],
@@ -52,7 +54,11 @@ fn each_dialect_has_one_exact_form() -> Result<()> {
     let body = "\
 .include models/a.sp
 .include \"my models/b.sp\"
+.param n={k}
+.param k=3
 .subckt half a y vss n=2
+.param lmin=0.13u
+.param w='n * lmin'
 M1 y a vss vss nch w=1u l={2 * lmin}
 D1 vss a dio
 .ends half
@@ -73,7 +79,7 @@ R1 out 0 10k
 #[test]
 fn what_would_not_read_back_is_refused_by_name() {
     type Change = fn(&mut Netlist);
-    let changes: [(Change, &str); 22] = [
+    let changes: [(Change, &str); 25] = [
         (|n| n.title = "a\nb".into(), "title: the title has a control character"),
         (|n| n.title = "a\r".into(), "title: the title has a control character"),
         (|n| n.title = "\u{feff}a".into(), "title: the title has a control character"),
@@ -81,6 +87,9 @@ fn what_would_not_read_back_is_refused_by_name() {
         (|n| n.includes[0] = "a\nb".into(), "include \"a\\nb\": the line has a control character"),
         (|n| n.includes[0] = "a'\"b".into(), "include \"a'\\\"b\": .include takes one path"),
         (|n| n.includes[0].clear(), "include \"\": .include takes one path"),
+        (|n| n.parameters[0].0 = "a.b".into(), "parameter \"a.b\" in the main circuit: the parameter name \"a.b\" is not made of"),
+        (|n| n.parameters[0].0 = "K".into(), "parameter \"k\" in the main circuit: the parameter \"k\" is defined twice"),
+        (|n| n.subcircuits[0].local_parameters[1].0 = "N".into(), "parameter \"N\" in subcircuit \"half\": the parameter \"N\" is defined twice"),
         (|n| n.devices[0].name = "R 1".into(), "\"R 1\" in the main circuit"),
         (|n| n.devices[0].name = "C1".into(), "\"C1\" in the main circuit: \"C1 out 0 10k\" would not read back"),
         (|n| n.devices[0].name = "V1".into(), "\"V1\" in the main circuit: \"V1\" is not an M"),
@@ -124,6 +133,13 @@ fn parameters(nasty: u32) -> impl Strategy<Value = Vec<(String, String)>> {
     let values = text(&["1u", "2", "wn", "{a + {b}}", "'a * 2'"], nasty);
     (0_usize..3, values.clone(), values, text(&["w"], nasty), text(&["l"], nasty))
         .prop_map(|(count, a, b, w, l)| [(w, a), (l, b)].into_iter().take(count).collect())
+}
+
+/// What `.param` cards define. The names differ from those of `parameters`, as they must in one circuit.
+fn definitions(nasty: u32) -> impl Strategy<Value = Vec<(String, String)>> {
+    let values = text(&["1u", "x", "{a + {b}}", "'a * 2'", "2*w"], nasty);
+    prop::collection::vec((text(&["p"], nasty), values), 0..3)
+        .prop_map(|parameters| parameters.into_iter().enumerate().map(|(at, (name, value))| (format!("{name}{at}"), value)).collect())
 }
 
 /// One spelling of each net, so that CDL accepts them.
@@ -174,16 +190,19 @@ fn elements(nasty: u32) -> impl Strategy<Value = Elements> {
 }
 
 fn netlists(nasty: u32) -> impl Strategy<Value = Netlist> {
-    let subcircuit = (0..=NETS.len(), parameters(nasty), elements(nasty), text(&[""], nasty));
+    let subcircuit = (0..=NETS.len(), parameters(nasty), definitions(nasty), elements(nasty), text(&[""], nasty));
     let title = text(&["", "Title", "* a ; b", "+ 1", "  M1 d g"], nasty);
     let includes = list(text(&["a.sp", "a b.sp", "$X/a,b.sp", "it's", "\"q\"", "é"], nasty), 0..3);
-    (title, includes, prop::collection::vec(subcircuit, 0..3), elements(nasty)).prop_map(|(title, includes, subcircuits, (devices, instances))| {
-        let subcircuits = (0..).zip(subcircuits).map(|(index, (ports, parameters, (devices, instances), suffix))| {
-            let ports = NETS.iter().filter(|net| **net != "0").take(ports).map(|net| (*net).to_owned()).collect();
-            Subcircuit { name: format!("s{index}{suffix}"), ports, parameters, devices, instances }
-        });
-        Netlist { title, includes, subcircuits: subcircuits.collect(), devices, instances }
-    })
+    let circuit = (definitions(nasty), elements(nasty));
+    (title, includes, prop::collection::vec(subcircuit, 0..3), circuit).prop_map(
+        |(title, includes, subcircuits, (parameters, (devices, instances)))| {
+            let subcircuits = (0..).zip(subcircuits).map(|(index, (ports, defaults, local_parameters, (devices, instances), suffix))| {
+                let ports = NETS.iter().filter(|net| **net != "0").take(ports).map(|net| (*net).to_owned()).collect();
+                Subcircuit { name: format!("s{index}{suffix}"), ports, parameters: defaults, local_parameters, devices, instances }
+            });
+            Netlist { title, includes, parameters, subcircuits: subcircuits.collect(), devices, instances }
+        },
+    )
 }
 
 proptest! {
