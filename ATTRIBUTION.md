@@ -13,7 +13,7 @@ but it is not made, endorsed or maintained by Tangency Labs.
 | Project | Repository | Licence | Revision read | How SiliconCraft uses it |
 | --- | --- | --- | --- | --- |
 | PCBCraft | <https://github.com/tangency-labs/pcbcraft> | MIT OR Apache-2.0 | `94de587cd2fd09d391d1f5565225e5022cc6e6a4` | Workspace conventions, contributor rules, ported crates (below) |
-| SolidCraft | <https://github.com/tangency-labs/solidcraft> | MIT OR Apache-2.0; brand and icon artwork under the SolidCraft Brand Licence | `646061fe14418fe9e37a9209d5234ee273a4c2c5` | Planned git dependencies on its shared crates (DESIGN_SPEC.md §5.4) |
+| SolidCraft | <https://github.com/tangency-labs/solidcraft> | MIT OR Apache-2.0; brand and icon artwork under the SolidCraft Brand Licence | `646061fe14418fe9e37a9209d5234ee273a4c2c5`; the ported MCP server at `6fc7c8262cbb9e9fc5b3a422383a502256fde73f` | Ported MCP protocol code (below) and planned git dependencies on its shared crates (DESIGN_SPEC.md §5.4) |
 | solidcore | <https://github.com/tangency-labs/solidcore> (mirror of `solidcraft/solidcore`) | Apache-2.0 (a port of NVIDIA's USD BRep SMLib) | `d0689e4255dcfad646b134097df645ef37eab376` | Not used yet; candidate for 3D die and package views (DESIGN_SPEC.md §5.4) |
 
 Copyright: PCBCraft is copyright 2026 PCBCraft contributors. SolidCraft is copyright 2026 SolidCraft
@@ -40,6 +40,22 @@ contributors.
   `edit_label`, `LengthError` and `MAX_LENGTH_NM`. SiliconCraft adds the `Nm` and `Um` units and
   the `micron` and `µm` spellings, makes the micrometre the default, replaces the two-unit
   `toggled` with `Unit::ALL`, and rewrites the tests for IC-scale values.
+
+### MCP protocol (`apps/mcp/src/protocol`)
+
+The files in `apps/mcp/src/protocol` are ported from SolidCraft's `solidcraft-mcp-server`
+(`crates/mcp-server`) at revision `6fc7c8262cbb9e9fc5b3a422383a502256fde73f`, MIT OR Apache-2.0,
+copyright 2026 SolidCraft contributors. `apps/mcp/src/protocol/NOTICE` carries the part of its NOTICE
+that covers this code and its MIT licence text.
+
+- `server.rs` comes from `src/server.rs` and `src/content.rs`. It keeps the JSON-RPC framing, bounded
+  lines, batches, version negotiation and the tool methods. HTTP, resources, prompts, completions,
+  images, progress and cancellation are left out. SiliconCraft requires one `initialize` with a client
+  name, returns arguments that break a schema as a tool error, explains tools that are switched off,
+  and limits batches to 16 messages.
+- `schema.rs` comes from `src/schema.rs`. The argument check covers ranges, lengths, patterns and
+  nested values, and null or a quoted boolean no longer passes. SolidCraft's own hints are left out.
+- `tests.rs` adapts the cases of `src/tests.rs` for the methods that remain, and adds more.
 
 ## Designs followed, without code
 

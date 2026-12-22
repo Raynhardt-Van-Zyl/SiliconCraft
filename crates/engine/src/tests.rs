@@ -106,6 +106,26 @@ fn events_and_audit_follow_successful_history_operations() -> std::result::Resul
 }
 
 #[test]
+fn undo_and_redo_record_who_asked_and_the_saved_revision_follows_saves() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let scratch = Scratch::new()?;
+    let mut session = Session::create(&scratch.0, "Amplifier", None)?;
+    let agent = Origin::Agent { client: "layout agent".into() };
+    assert_eq!(session.undo_as(agent.clone())?, None);
+    session.execute(transaction(Revision(0), vec![create_library("analog")]))?;
+    let undone = session.undo_as(agent.clone())?.ok_or("missing undo")?;
+    let redone = session.redo_as(agent.clone())?.ok_or("missing redo")?;
+    session.undo()?.ok_or("missing undo")?;
+    let origins: Vec<_> = session.audit_log()?.into_iter().map(|entry| entry.origin).collect();
+    assert_eq!(origins, [Origin::Script { name: "engine test".into() }, agent.clone(), agent, Origin::Person]);
+
+    assert!(undone.revision < redone.revision);
+    assert_eq!(session.saved_revision()?, Revision(0));
+    let saved = session.save()?;
+    assert_eq!((session.saved_revision()?, saved), (saved, session.database()?.revision()?));
+    Ok(())
+}
+
+#[test]
 fn a_stale_session_cannot_overwrite_saved_edits() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let scratch = Scratch::new()?;
     let mut first = Session::create(&scratch.0, "Amplifier", None)?;

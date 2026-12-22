@@ -293,7 +293,7 @@ Every crate above exists from the start as an architectural skeleton: its propos
 | Testing                | Rust test framework, proptest          |
 | Fuzz testing           | cargo-fuzz                             |
 | Performance testing    | Criterion                              |
-| Automation             | MCP (solidcraft-mcp-server) and structured CLI |
+| Automation             | MCP (ported from solidcraft-mcp-server) and structured CLI |
 | Continuous integration | GitHub Actions                         |
 
 Dependencies shall be selected following technical, maintenance and licensing reviews.
@@ -315,12 +315,15 @@ SiliconCraft builds on PCBCraft, SolidCraft and solidcore wherever their code fi
 | 2D canvas camera and navigation | PCBCraft `crates/app` canvas camera | Port |
 | UI kit, theme, interface text, UI registry | SolidCraft `solidcraft-ui-kit`, `-theme`, `-ui-text`, `-ui-registry` | Git dependency |
 | GPU viewport | SolidCraft `solidcraft-viewport`, `-viewport-gpu`, `-viewport-egui` | Git dependency |
-| MCP server machinery and local control channel | SolidCraft `solidcraft-mcp-server`, `solidcraft-control` | Git dependency |
+| MCP server machinery | SolidCraft `solidcraft-mcp-server` | Ported (done: `apps/mcp/src/protocol`) |
+| Local control channel, for an agent to work in an open desktop app | SolidCraft `solidcraft-control` | Undecided |
 | Scripted PCells | SolidCraft `craft-script` (sandboxed Rhai) | Git dependency |
 | Plugin contracts and permissions | SolidCraft `craft-plugin` | Git dependency |
 | Agent chat panel | PCBCraft `craft-agents` | Git dependency |
 | Workspace conventions, licence rules, contributor rules | PCBCraft `Cargo.toml`, `deny.toml`, `clippy.toml`, `rustfmt.toml`, `AGENTS.md` | Adopted (done) |
 | 3D die, package and process cross-section views, STEP export | solidcore | Candidate, M5 or later |
+
+The MCP server machinery was planned as a git dependency. SolidCraft's repository is 1.9 GB and needs Rust 1.98, while SiliconCraft promises Rust 1.95, and only the part that serves tools over standard input and output is needed. That part is ported instead.
 
 The following are not reused:
 
@@ -699,7 +702,7 @@ project.inspect
 library.list_cells
 schematic.create_device
 schematic.connect_terminals
-layout.create_polygon
+layout.create_shape
 layout.place_pcell
 layout.route_net
 layout.measure_distance

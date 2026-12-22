@@ -1,59 +1,86 @@
-//! The MCP server: the engine's commands as tools for AI agents, over stdio
+//! The MCP server: one project's design commands and queries as tools for AI agents, over stdio
 //!
 //! - Design: DESIGN_SPEC.md §14
 //! - Milestone: M2
-//! - Reuse: Build on SolidCraft's app-independent `solidcraft-mcp-server` and `solidcraft-control` (tangency-labs/solidcraft crates/mcp-server, crates/control) as git dependencies, as PCBCraft's `pcbcraft-mcp` does.
+//! - Reuse: `protocol` is ported from SolidCraft's `solidcraft-mcp-server` (ATTRIBUTION.md). It is
+//!   not a git dependency as first planned: SolidCraft's repository is 1.9 GB and needs Rust 1.98, and
+//!   this workspace promises 1.95. SolidCraft's control channel is not used.
 //!
-//! **Status: architectural skeleton.** The types below are the proposed design. Every function
-//! returns [`Refusal::NotImplemented`] until someone implements it: pick one, read its spec
-//! section, and send a PR with tests (CONTRIBUTING.md, "Finding work").
-#![allow(unused_variables)] // Stub parameters. Remove once this crate's functions are implemented.
+//! **Status: implemented for the layout work of M2.** The tools inspect the project, edit layouts
+//! through the session's commands, check design rules and export GDSII. Each is defined once, with the
+//! schema that its arguments are checked against. Schematic editing, simulation, LVS, routing and
+//! parametric cells have no tools until the engine has them.
+//!
+//! - Without the editing permission no tool that changes the design is listed or runs.
+//! - An edit names the revision it was written against and is refused when the design has moved on.
+//! - Edits stay in memory until `project.save`. Edits that are not saved are lost when the client
+//!   disconnects, and the server says so on standard error.
+//! - An answer has a size limit, and lists continue on the next page.
 
+use std::ffi::OsString;
+use std::io::{self, Write};
+
+use siliconcraft_commands::Permission;
 use siliconcraft_engine::Session;
 pub use siliconcraft_refusal::{Refusal, Result};
 
-/// The tools the server offers (DESIGN_SPEC.md §14.1).
-pub const TOOLS: [&str; 13] = [
-    "project.inspect",
-    "library.list_cells",
-    "schematic.create_device",
-    "schematic.connect_terminals",
-    "layout.create_polygon",
-    "layout.place_pcell",
-    "layout.route_net",
-    "layout.measure_distance",
-    "simulation.run",
-    "verification.run_drc",
-    "verification.run_lvs",
-    "verification.get_coverage",
-    "export.write_gds",
-];
+use protocol::{Info, Server};
+use tools::Project;
 
-/// A tool's description and input schema.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ToolSpec {
-    pub name: String,
-    pub description: String,
-    pub read_only: bool,
-    pub input_schema: String,
+mod options;
+mod protocol;
+mod tools;
+
+pub use options::{Options, parse_args};
+
+const HELP: &str = "\
+Serve one SiliconCraft project to an AI agent over MCP, on standard input and output.
+
+Usage
+  siliconcraft-mcp <project dir> [--pdk <dir>] [--edit] [--export-dir <dir>]
+
+--pdk loads the installed package that the project is bound to. Design rule checks, the layer list
+and grid snapping need it.
+Without --edit the agent can read the design and not change it. With --edit its changes stay in
+memory until it calls project.save. Changes that are not saved are lost when it disconnects.
+--export-dir lets the agent write new GDSII files in that folder. It never replaces a file.
+";
+
+const INFO: Info = Info {
+    name: "siliconcraft-mcp",
+    title: "SiliconCraft",
+    version: env!("CARGO_PKG_VERSION"),
+    // Room for a transaction of a few hundred commands or some shapes with thousands of points.
+    max_line: 1024 * 1024,
+};
+
+/// Parse native arguments, excluding the executable name, and serve until the client disconnects.
+pub fn run(args: &[OsString]) -> Result<()> {
+    match parse_args(args)? {
+        Some(options) => serve(options),
+        None => {
+            tell(HELP);
+            Ok(())
+        }
+    }
 }
 
-/// TODO(M2): Specs for every tool in `TOOLS`.
-pub fn tool_specs() -> Result<Vec<ToolSpec>> {
-    Err(Refusal::not_implemented("mcp::tool_specs", "§14"))
+/// Write to the person who runs the server. Standard output is only for protocol messages. A client
+/// may have closed standard error, which is no reason to fail.
+pub fn tell(message: &str) {
+    let _ = io::stderr().write_all(message.as_bytes());
 }
 
-/// TODO(M2): Call a tool with JSON arguments; edits go through the session's command path.
-pub fn call_tool(session: &mut Session, name: &str, arguments: &str) -> Result<String> {
-    Err(Refusal::not_implemented("mcp::call_tool", "§14"))
-}
-
-/// TODO(M2): Serve MCP over stdio until the client disconnects.
-pub fn serve_stdio(session: &mut Session) -> Result<()> {
-    Err(Refusal::not_implemented("mcp::serve_stdio", "§14"))
-}
-
-/// TODO(M2): Open a project and serve it.
-pub fn run(args: &[String]) -> Result<()> {
-    Err(Refusal::not_implemented("mcp::run", "§14"))
+fn serve(options: Options) -> Result<()> {
+    let session = match &options.pdk {
+        Some(pdk) => Session::open_with_pdk(&options.project, pdk)?,
+        None => Session::open(&options.project)?,
+    };
+    let permission = if options.edit { Permission::Edit } else { Permission::ReadOnly };
+    let mut server = Server::new(INFO, Project::new(session, permission, options.export_dir()?)?);
+    let served = server.serve(io::stdin().lock(), io::stdout().lock());
+    if server.tools().has_unsaved_changes()? {
+        tell("The client disconnected without saving. Its unsaved changes are lost; the project folder is as it was last saved.\n");
+    }
+    served.map_err(|error| Refusal::io("mcp::serve", format!("the connection to the client failed: {error}")))
 }

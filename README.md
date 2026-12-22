@@ -3,9 +3,9 @@
 **An open-source semiconductor design suite, from transistor to tapeout. Built in Rust.**
 
 > **Status: engineering foundations.** The headless engine supports project creation, editing,
-> undo, redo and saves. The CLI can create and inspect project folders and add libraries. See
-> [CAPABILITIES.md](CAPABILITIES.md) for implemented features and [ARCHITECTURE.md](ARCHITECTURE.md)
-> for planned work.
+> undo, redo and saves. The CLI can create and inspect project folders and add libraries, and an AI
+> agent can work on a layout over MCP. See [CAPABILITIES.md](CAPABILITIES.md) for implemented features
+> and [ARCHITECTURE.md](ARCHITECTURE.md) for planned work.
 
 SiliconCraft aims to be a free, cross-platform EDA platform for designing, simulating, verifying and
 laying out integrated circuits: schematic capture, physical layout, circuit simulation, DRC/LVS/PEX
@@ -23,8 +23,8 @@ SiliconCraft follows the architecture of, and reuses code from:
 - [**PCBCraft**](https://github.com/tangency-labs/pcbcraft): open-source PCB design in Rust
   (MIT OR Apache-2.0). Workspace conventions, contributor rules and the units crate come from it.
 - [**SolidCraft**](https://github.com/tangency-labs/solidcraft): parametric 3D CAD in Rust
-  (MIT OR Apache-2.0). Its shared UI kit, viewport, MCP server and control channel crates are the
-  planned basis for SiliconCraft's interfaces.
+  (MIT OR Apache-2.0). The MCP protocol code comes from it, and its shared UI kit and viewport crates
+  are the planned basis for SiliconCraft's interfaces.
 - [**solidcore**](https://github.com/tangency-labs/solidcore): the B-rep kernel behind SolidCraft
   (Apache-2.0), a candidate for 3D die and package views.
 
@@ -154,6 +154,34 @@ folder in Git to go back.
 The shared Rust session makes the same edits with undo and redo. It can also align shapes on an edge or
 centre line, change a shape's geometry or layer, place arrays, remove instances, and create or remove
 ports. GDSII export refuses a layout with nets or ports.
+
+## Connecting an AI agent
+
+`siliconcraft-mcp` serves one project to an MCP client over standard input and output. Build it with
+`cargo build --release -p siliconcraft-mcp` and add it to your client's list of servers. Many clients read
+this form:
+
+```json
+{
+  "mcpServers": {
+    "siliconcraft": {
+      "command": "/path/to/siliconcraft-mcp",
+      "args": ["/path/to/amplifier", "--pdk", "/path/to/pdks/example/1.0.0"]
+    }
+  }
+}
+```
+
+The agent can read the design and run DRC, and change nothing. You decide what else it may do:
+
+- `--edit` lets it change the design and save it. Its edits stay in memory until it calls `project.save`,
+  and edits that are not saved are lost when it disconnects. Undo reaches back to when the server started.
+- `--export-dir <dir>` lets it write new GDSII files in that folder. It never replaces a file.
+
+`--pdk` loads the project's installed package, which DRC, grid snapping and the layer list need. The
+server reads the project when it starts, and doesn't see what another program saves later. If one did,
+the agent's save is refused and yours is kept. As with every SiliconCraft program, opening a project
+finishes a save that was interrupted, also without `--edit`.
 
 ## Contributing
 

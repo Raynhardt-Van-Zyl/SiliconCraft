@@ -455,9 +455,17 @@ dependencies = [
 name = "siliconcraft-mcp"
 version = "0.0.1"
 dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
  "siliconcraft-commands",
+ "siliconcraft-database",
  "siliconcraft-engine",
+ "siliconcraft-geometry",
+ "siliconcraft-layout",
+ "siliconcraft-pdk",
  "siliconcraft-refusal",
+ "siliconcraft-storage",
 ]
 
 [[package]]

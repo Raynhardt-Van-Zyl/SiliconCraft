@@ -199,16 +199,26 @@ impl Session {
 
     /// Undo the last transaction as a user action.
     pub fn undo(&mut self) -> Result<Option<ChangeSet>> {
-        let changes = self.history.undo(&mut self.database, Origin::Person)?;
+        self.undo_as(Origin::Person)
+    }
+
+    /// Redo the last undone transaction as a user action.
+    pub fn redo(&mut self) -> Result<Option<ChangeSet>> {
+        self.redo_as(Origin::Person)
+    }
+
+    /// Undo the last transaction and record in the audit log who asked for it.
+    pub fn undo_as(&mut self, origin: Origin) -> Result<Option<ChangeSet>> {
+        let changes = self.history.undo(&mut self.database, origin)?;
         if let Some(changes) = &changes {
             self.publish_changes(changes);
         }
         Ok(changes)
     }
 
-    /// Redo the last undone transaction as a user action.
-    pub fn redo(&mut self) -> Result<Option<ChangeSet>> {
-        let changes = self.history.redo(&mut self.database, Origin::Person)?;
+    /// Redo the last undone transaction and record in the audit log who asked for it.
+    pub fn redo_as(&mut self, origin: Origin) -> Result<Option<ChangeSet>> {
+        let changes = self.history.redo(&mut self.database, origin)?;
         if let Some(changes) = &changes {
             self.publish_changes(changes);
         }
@@ -352,6 +362,11 @@ impl Session {
         self.saved_database.clone_from(&self.database);
         self.publish(Event::Saved { revision });
         Ok(revision)
+    }
+
+    /// The revision last loaded or saved. The design has unsaved changes when it is at another one.
+    pub fn saved_revision(&self) -> Result<Revision> {
+        self.saved_database.revision()
     }
 
     /// Receive subsequent successful changes and saves in order.
