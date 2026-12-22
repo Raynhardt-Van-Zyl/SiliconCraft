@@ -231,6 +231,21 @@ fn nets_without_a_label_are_named_after_ids_that_never_return() -> Result<()> {
     Ok(())
 }
 
+/// A saved name means a pin, and not the net the pin was on.
+#[test]
+fn a_generated_name_goes_with_its_pin() -> Result<()> {
+    let drawing = Drawing::new(&[((0, 0), (9, 0)), ((0, 5), (9, 5))], &[], &[(0, 0), (9, 0), (9, 5)], &[]);
+    let Stored { mut bench, view, wires, pins, .. } = drawing.store()?;
+    let name_of = |bench: &Bench, wire: ShapeId| -> Result<NetName> {
+        Ok(nets(&bench.db, view)?.nets.into_iter().find(|net| net.shapes.contains(&wire)).unwrap().name)
+    };
+    let generated = |pin: InstanceId| NetName::Generated(format!("_n{}_p", pin.0));
+    assert_eq!([name_of(&bench, wires[0])?, name_of(&bench, wires[1])?], [generated(pins[0]), generated(pins[2])]);
+    bench.db.move_instance(view, pins[0], at(0, 5))?;
+    assert_eq!([name_of(&bench, wires[0])?, name_of(&bench, wires[1])?], [generated(pins[1]), generated(pins[0])]);
+    Ok(())
+}
+
 /// The pins of one instance are told apart by the order of the symbol's ports, not by their names.
 #[test]
 fn pins_and_nets_are_in_id_order() -> Result<()> {

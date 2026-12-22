@@ -113,7 +113,8 @@ pub enum NetName {
     Named(String),
     /// A name for a net with no label or port: `_n31_Y` is the net at pin `Y` of instance 31, its lowest
     /// pin, and `_w8` is the net of wire 8, when it has no pin. Identifiers are never reused, so a saved
-    /// name never comes to mean another place.
+    /// name never comes to mean another pin or wire. It does go with its pin: after an edit that connects
+    /// the pin somewhere else, the name is on another net.
     Generated(String),
     /// Two or more names, sorted. None of them is chosen.
     Conflict(Vec<String>),

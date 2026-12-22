@@ -115,6 +115,10 @@ fn unconnected_port() -> Result<()> {
     let mut top = Drawing::new()?;
     let port = top.port("n", Input)?;
     assert_eq!(top.found(RULE)?, [(vec![port.clone()], None)]);
+    // A label on nothing does not put the port anywhere.
+    top.name("n", 3, 3)?;
+    assert_eq!(top.found(RULE)?, [(vec![port.clone()], None)]);
+    assert_eq!(top.found(ErcRule::LooseLabel)?.len(), 1);
     top.row(0)?;
     top.name("n", 5, 0)?;
     top.name("n", 0, 0)?;

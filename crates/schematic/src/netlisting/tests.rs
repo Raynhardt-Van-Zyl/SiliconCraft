@@ -92,6 +92,26 @@ fn a_hierarchy_defines_each_cell_once_and_before_its_use() -> Result<()> {
     Ok(())
 }
 
+/// A subcircuit has a list of elements and a list of `X` lines, so lines of different kinds do not keep the
+/// order the instances were placed in.
+#[test]
+fn elements_come_before_x_lines_each_in_the_order_placed() -> Result<()> {
+    let mut bench = Bench::new()?;
+    let inverter = bench.inverter()?;
+    let nch = bench.db.find_cell(bench.library, "nch")?;
+    let (top, view) = bench.schematic("top")?;
+    for (index, (name, cell)) in [("X2", inverter.cell), ("M2", nch), ("X1", inverter.cell), ("M1", nch)].into_iter().enumerate() {
+        let instance = bench.place(view, cell, name, 5000 * index as i64, 0)?;
+        if cell == nch {
+            bench.set(view, instance, &[("w", "1u"), ("l", "130n")])?;
+        }
+    }
+    let text = text_of(&to_netlist(&bench.db, top, &table())?)?;
+    let lines: Vec<&str> = text.lines().skip_while(|line| *line != ".subckt top").skip(1).filter_map(|line| line.split(' ').next()).collect();
+    assert_eq!(lines, ["M2", "M1", "X2", "X1", ".ends", ".end"]);
+    Ok(())
+}
+
 /// A project folder that is removed when the test ends.
 struct Scratch(PathBuf);
 

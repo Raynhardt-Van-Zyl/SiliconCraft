@@ -82,8 +82,10 @@ pub struct Device {
 ///
 /// - One subcircuit for each cell with a schematic, after the subcircuits it uses. Its name is the cell
 ///   name and its ports are those of the schematic, in the order they were made.
-/// - One line for each instance, in the order they were placed. Its name is the instance name, with the
-///   element letter put before it unless it starts with that letter: `M1` on an `X` line is `XM1`.
+/// - One line for each instance. In a subcircuit the element lines come first and then the `X` lines,
+///   because [`Subcircuit`] has a list of each. Both lists are in the order the instances were placed.
+/// - The name of a line is the instance name, with the element letter put before it unless it starts with
+///   that letter: `M1` on an `X` line is `XM1`.
 /// - Every pin appears. One that connects to nothing is on a net of its own, with the name
 ///   [`nets`](crate::nets()) generates. Nets with no pin and no port are left out.
 /// - The title is the name of the top cell, because some tools skip a blank first line. CDL has no
@@ -109,7 +111,8 @@ pub struct Device {
 /// - A parameter that is missing or not declared, and any parameter for a cell with a schematic, because
 ///   such cells declare none.
 /// - A value that is not a plain SPICE number, or that SPICE and SI read differently: `1M`, `5P` and
-///   `10F` are milli, pico and femto in SPICE.
+///   `10F` are milli, pico and femto in SPICE. `K` and `m` are accepted and are always kilo and milli, so
+///   `10K` is not ten kelvin and `1m` is not a metre.
 /// - More than [`MAX_PINS_PER_VIEW`] pins in one view or [`MAX_CONNECTIONS`] in all.
 pub fn to_netlist(database: &Database, top: CellId, devices: &[Device]) -> Result<Netlist> {
     to_netlist_within(database, top, devices, MAX_CONNECTIONS)

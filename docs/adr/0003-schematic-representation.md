@@ -47,8 +47,9 @@ none of these: it names the one piece of net it is on, and one on a crossing tha
 names neither wire.
 
 A net without a label or port gets a name made of ids: `_n31_Y` for pin `Y` of instance 31, `_w8` for
-wire 8. Ids are never reused (ADR 0001), so a saved name can stop existing but cannot move to another
-net. Labels and schematic ports cannot start with `_`.
+wire 8. Ids are never reused (ADR 0001), so a saved name can stop existing but never means another pin or
+wire. It goes with its pin: when an edit connects the pin somewhere else, the name is on that net. What
+must stay with one net needs a label. Labels and schematic ports cannot start with `_`.
 
 ### Names
 
@@ -80,7 +81,7 @@ and the parameters are not stored in the design. They come from a table that the
 - **The model and terminal order stored with the device cell:** a design would keep the values of an
   older PDK version than its technology lock names.
 - **Names of unnamed nets made of instance names, such as `_X1_Y`:** easier to read, but after a rename the
-  same name could mean another net.
+  same name could mean the pin of another instance.
 
 ## Consequences and open points
 

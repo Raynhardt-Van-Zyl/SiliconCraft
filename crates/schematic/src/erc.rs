@@ -22,7 +22,8 @@ use crate::{LooseReason, MAX_PINS_PER_VIEW, NetName, Nets, PinRef, Result, Schem
 pub enum ErcRule {
     /// A net has one pin and no port, whatever wires or labels are on it.
     UnconnectedPin,
-    /// The net of a port has no pin. Placed at the lowest label with the port's name, if there is one.
+    /// The net of a port has no pin. Placed at the lowest label that puts the port's name on a wire. A
+    /// loose label has its own violation and gives the port no place.
     UnconnectedPort,
     /// A net with two or more members has an input pin or an output port, and no driver.
     FloatingInput,
@@ -41,9 +42,10 @@ pub enum ErcRule {
     GlobalName,
     /// A label is on nothing, or on a crossing where it could name either wire.
     LooseLabel,
-    /// Fewer than two wires or pins meet at a junction dot.
+    /// Fewer than two wires or pins meet at a junction dot. The wires along one line count as one.
     LooseJunction,
-    /// A wire ends with no other wire, pin or label there. Once for each point.
+    /// A wire ends where no pin or label is and no wire goes on. Once for each point, with all the wires
+    /// that end there.
     DanglingWire,
     /// A net has no pin and no port, so a netlist leaves it out.
     EmptyNet,
