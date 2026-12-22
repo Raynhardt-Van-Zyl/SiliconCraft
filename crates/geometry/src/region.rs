@@ -67,11 +67,62 @@ impl Region {
         rest.iter().try_fold(first, |bounds, rect| bounds.union(rect))
     }
 
+    /// Split the region into its connected islands, ordered by each island's first rectangle.
+    /// Pieces belong to one island when they share an edge of positive length. Contact at a single
+    /// point leaves them separate. Holes remain uncovered.
+    pub fn islands(&self) -> Vec<Region> {
+        // Spans are maximal within a slab, so pieces can only meet along horizontal edges. Pieces
+        // that start, or end, at the same height have disjoint spans.
+        let mut starting: BTreeMap<Coord, Vec<usize>> = BTreeMap::new();
+        let mut ending: BTreeMap<Coord, Vec<usize>> = BTreeMap::new();
+        for (index, rect) in self.rectangles.iter().enumerate() {
+            starting.entry(rect.min.y).or_default().push(index);
+            ending.entry(rect.max.y).or_default().push(index);
+        }
+
+        let mut parents: Vec<usize> = (0..self.rectangles.len()).collect();
+        for (y, mut below) in ending {
+            let Some(above) = starting.get(&y) else {
+                continue;
+            };
+            below.sort_unstable_by_key(|&index| self.rectangles[index].min.x);
+            let (mut lower, mut upper) = (0, 0);
+            while let (Some(&a), Some(&b)) = (below.get(lower), above.get(upper)) {
+                let (left, right) = (&self.rectangles[a], &self.rectangles[b]);
+                if left.min.x.max(right.min.x) < left.max.x.min(right.max.x) {
+                    let (a, b) = (root(&mut parents, a), root(&mut parents, b));
+                    // The earliest rectangle stays the root.
+                    parents[a.max(b)] = a.min(b);
+                }
+                if left.max.x <= right.max.x {
+                    lower += 1;
+                } else {
+                    upper += 1;
+                }
+            }
+        }
+
+        let mut islands: BTreeMap<usize, Vec<Rect>> = BTreeMap::new();
+        for (index, &rect) in self.rectangles.iter().enumerate() {
+            islands.entry(root(&mut parents, index)).or_default().push(rect);
+        }
+        islands.into_values().map(|rectangles| Region { rectangles }).collect()
+    }
+
     /// Return the pieces as simple counter-clockwise polygons in rectangle order. Every polygon
     /// has no hole. Their interiors are disjoint and preserve the region's coverage.
     pub fn without_holes(&self) -> Result<Vec<Polygon>> {
         self.rectangles.iter().map(Rect::to_polygon).collect()
     }
+}
+
+/// The representative of a piece's island. Halves the path walked to keep later lookups short.
+fn root(parents: &mut [usize], mut index: usize) -> usize {
+    while parents[index] != index {
+        parents[index] = parents[parents[index]];
+        index = parents[index];
+    }
+    index
 }
 
 /// All positive-area coverage in either region.

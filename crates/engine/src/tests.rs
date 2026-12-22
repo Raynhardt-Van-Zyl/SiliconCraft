@@ -226,6 +226,43 @@ fn boolean_project(dir: &Path, read_only: bool) -> Result<(Session, LayerBoolean
 }
 
 #[test]
+fn drc_needs_the_verified_technology_and_follows_unsaved_edits() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let scratch = Scratch::new()?;
+    let package = scratch.0.join("package");
+    write_installed_pdk(&package)?;
+    let manifest = fs::read_to_string(package.join("pdk.toml"))?;
+    fs::write(package.join("pdk.toml"), format!("{manifest}rules_file = 'rules.toml'\n"))?;
+    fs::write(package.join("rules.toml"), "[[rules]]\nid = 'M1.area'\nkind = 'min_area'\nlayer = 11\narea_nm2 = 100\n")?;
+    let project = scratch.0.join("amplifier");
+    let mut session = Session::create(&project, "Amplifier", Some(&package))?;
+    let library = session.execute(transaction(Revision(0), vec![create_library("analog")]))?;
+    let [Created::Library(id)] = library.created[..] else { return Err("expected a library".into()) };
+    let cells = ["AMP", "EMPTY"].map(|name| Command::CreateCell { library: id, name: name.into() });
+    let cells = session.execute(transaction(library.revision, cells.into()))?;
+    let Created::Cell(cell) = cells.created[0] else { return Err("expected a cell".into()) };
+    let views = session.execute(transaction(cells.revision, vec![Command::AddView { cell, kind: ViewKind::Layout }]))?;
+    let view = session.find_layout("analog", "AMP")?;
+    assert_eq!(views.views, [view]);
+    assert!(matches!(session.find_layout("analog", "EMPTY"), Err(Refusal::Invalid { reason, .. }) if reason.contains("no layout view")));
+    assert!(matches!(session.find_layout("digital", "AMP"), Err(Refusal::Invalid { .. })));
+
+    let add = |x| Command::AddShape { view, layer: LayerId(11), geometry: Geometry::Rect(rect(x, 0, x + 10, 5)) };
+    let half = session.execute(transaction(views.revision, vec![add(0)]))?;
+    let failed = session.run_drc(view)?;
+    assert_eq!((failed.status(), failed.violations.len()), (DrcStatus::Failed, 1));
+    assert_eq!(failed.provenance.revision, half.revision);
+    let whole = session.execute(transaction(half.revision, vec![add(10)]))?;
+    let passed = session.run_drc(view)?;
+    assert_eq!(passed.status(), DrcStatus::PassedCoveredRules);
+    assert_eq!(passed.provenance.revision, whole.revision);
+    assert_eq!(passed.provenance.pdk, session.technology()?.lock);
+
+    session.save()?;
+    assert!(matches!(Session::open(&project)?.run_drc(view), Err(Refusal::Unsupported { .. })));
+    Ok(())
+}
+
+#[test]
 fn layer_boolean_appends_one_undoable_transaction_and_persists() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let scratch = Scratch::new()?;
     let (mut session, edit) = boolean_project(&scratch.0, false)?;

@@ -5,13 +5,14 @@
 //!
 //! Create, inspect or edit a native project folder using the shared engine.
 
-use siliconcraft_engine::{Command, GdsLayer, LayerId, Origin, ProjectSummary, Session, Transaction};
+use siliconcraft_engine::{Command, DrcReport, DrcStatus, GdsLayer, LayerId, Origin, ProjectSummary, Session, Transaction};
 pub use siliconcraft_refusal::{Refusal, Result};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 const HELP: &str = "\
 Usage
@@ -22,6 +23,7 @@ Usage
       [--layer-map <native-id>=<layer>/<datatype>]... [--json]
   siliconcraft-cli export-gds <dir> <cell> <file> --library <name>
       [--gds-library <name>] [--layer-map <native-id>=<layer>/<datatype>]... [--json]
+  siliconcraft-cli drc <dir> <cell> --library <name> --pdk <dir> [--json]
   siliconcraft-cli --help
 
 The directory name is used as the project name unless --name is supplied.
@@ -30,6 +32,9 @@ GDSII import requires an existing destination library and a mapping for every GD
 GDSII export requires a new output file and a mapping for every native layer in use.
 The GDSII library name defaults to the selected native library name.
 Use --library=<name> for a native library name that starts with --.
+DRC checks minimum-area rules and names every declared rule it could not check.
+DRC exits with 0 when all checked rules pass, 2 when a rule is broken or no rule could be checked,
+and 1 when the check could not run.
 ";
 
 /// A CLI command.
@@ -75,6 +80,9 @@ pub enum CliCommand {
     Drc {
         dir: PathBuf,
         cell: String,
+        library: String,
+        pdk: PathBuf,
+        json: bool,
     },
     Lvs {
         dir: PathBuf,
@@ -94,6 +102,7 @@ enum Subcommand {
     AddLibrary,
     ImportGds,
     ExportGds,
+    Drc,
 }
 
 /// Parse arguments, excluding the executable name.
@@ -113,14 +122,16 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
         Some("add-library") => Subcommand::AddLibrary,
         Some("import-gds") => Subcommand::ImportGds,
         Some("export-gds") => Subcommand::ExportGds,
+        Some("drc") => Subcommand::Drc,
         Some("help" | "--help" | "-h") => return Ok(CliCommand::Help),
-        Some("drc" | "lvs" | "simulate" | "tools") => {
+        Some("lvs" | "simulate" | "tools") => {
             return Err(Refusal::unsupported(WHAT, format!("{command:?} is planned")));
         }
         _ => return Err(Refusal::invalid(WHAT, format!("unknown command {command:?}. Use --help for usage."))),
     };
 
     let is_gds = matches!(subcommand, Subcommand::ImportGds | Subcommand::ExportGds);
+    let takes_library = is_gds || subcommand == Subcommand::Drc;
     let mut dir = None;
     let mut name = None;
     let mut pdk = None;
@@ -138,13 +149,13 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
             Some("--help" | "-h") => return Ok(CliCommand::Help),
             Some("--json") => json = true,
             Some("--name") if subcommand == Subcommand::New && name.is_none() => name = Some(text_option(&mut args, "--name")?.to_owned()),
-            Some("--pdk") if matches!(subcommand, Subcommand::New | Subcommand::Info) && pdk.is_none() => {
+            Some("--pdk") if matches!(subcommand, Subcommand::New | Subcommand::Info | Subcommand::Drc) && pdk.is_none() => {
                 pdk = Some(PathBuf::from(option_value(&mut args, "--pdk")?));
             }
-            Some("--library") if is_gds && library.is_none() => {
+            Some("--library") if takes_library && library.is_none() => {
                 library = Some(text_option(&mut args, "--library")?.to_owned());
             }
-            Some(value) if is_gds && library.is_none() && value.starts_with("--library=") => {
+            Some(value) if takes_library && library.is_none() && value.starts_with("--library=") => {
                 library = Some(value["--library=".len()..].to_owned());
             }
             Some("--gds-library") if subcommand == Subcommand::ExportGds && gds_library.is_none() => {
@@ -163,7 +174,7 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
             _ if subcommand == Subcommand::AddLibrary && name.is_none() => {
                 name = Some(arg.to_str().ok_or_else(|| Refusal::invalid(WHAT, "the library name must be valid UTF-8"))?.to_owned());
             }
-            _ if subcommand == Subcommand::ExportGds && name.is_none() => {
+            _ if matches!(subcommand, Subcommand::ExportGds | Subcommand::Drc) && name.is_none() => {
                 name = Some(arg.to_str().ok_or_else(|| Refusal::invalid(WHAT, "the cell name must be valid UTF-8"))?.to_owned());
             }
             _ if is_gds && file.is_none() => file = Some(PathBuf::from(arg)),
@@ -198,6 +209,12 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
             let file = file.ok_or_else(|| Refusal::invalid(WHAT, "an output file is required. Use --help for usage."))?;
             let library = library.ok_or_else(|| Refusal::invalid(WHAT, "--library is required to select a cell's library"))?;
             Ok(CliCommand::ExportGds { dir, cell, file, library, gds_library, layer_map, json })
+        }
+        Subcommand::Drc => {
+            let cell = name.ok_or_else(|| Refusal::invalid(WHAT, "a cell name is required. Use --help for usage."))?;
+            let library = library.ok_or_else(|| Refusal::invalid(WHAT, "--library is required to select a cell's library"))?;
+            let pdk = pdk.ok_or_else(|| Refusal::invalid(WHAT, "--pdk is required to load the project's design rules"))?;
+            Ok(CliCommand::Drc { dir, cell, library, pdk, json })
         }
     }
 }
@@ -250,8 +267,68 @@ fn summary_text(summary: &ProjectSummary) -> String {
     format!("Project {}\nRevision {}\nTechnology {technology}\nLibraries {libraries}", summary.name, summary.revision.0)
 }
 
-/// Run a command and write its result to standard output.
-pub fn execute(command: &CliCommand) -> Result<()> {
+fn drc_status(status: DrcStatus) -> &'static str {
+    match status {
+        DrcStatus::NotVerified => "not_verified",
+        DrcStatus::Failed => "failed",
+        DrcStatus::PassedCoveredRules => "passed_covered_rules",
+    }
+}
+
+fn drc_json(library: &str, cell: &str, report: &DrcReport) -> String {
+    let violations: Vec<_> = report
+        .violations
+        .iter()
+        .map(|violation| {
+            let markers: Vec<Vec<_>> =
+                violation.markers.iter().map(|marker| marker.points.iter().map(|point| [point.x, point.y]).collect()).collect();
+            serde_json::json!({ "rule": violation.rule_id, "message": violation.message, "markers_nm": markers })
+        })
+        .collect();
+    serde_json::json!({
+        "library": library,
+        "cell": cell,
+        "status": drc_status(report.status()),
+        "checked_rules": report.coverage.native,
+        "unsupported_rules": report.coverage.unsupported,
+        "violations": violations,
+        "revision": report.provenance.revision.0,
+        "technology": report.provenance.pdk,
+        "tool": { "name": report.provenance.tool, "version": report.provenance.tool_version },
+    })
+    .to_string()
+}
+
+fn drc_text(library: &str, cell: &str, report: &DrcReport) -> String {
+    let rules = |ids: &[String]| if ids.is_empty() { "none".to_owned() } else { ids.join(", ") };
+    let (provenance, coverage) = (&report.provenance, &report.coverage);
+    let verdict = match report.status() {
+        DrcStatus::NotVerified => "Not verified: no declared rule could be checked".to_owned(),
+        DrcStatus::Failed => format!("Failed: {} violation(s) of the checked rules", report.violations.len()),
+        DrcStatus::PassedCoveredRules => "Passed the checked rules only".to_owned(),
+    };
+    let mut lines = vec![
+        format!("DRC of cell {cell:?} in library {library:?} at revision {}", provenance.revision.0),
+        verdict,
+        format!("Checked rules {}", rules(&coverage.native)),
+        format!("Unsupported rules {}", rules(&coverage.unsupported)),
+        format!("Technology {} {} (SHA-256 {})", provenance.pdk.name, provenance.pdk.version, provenance.pdk.sha256),
+        format!("Tool {} {}", provenance.tool, provenance.tool_version),
+    ];
+    for violation in &report.violations {
+        lines.push(format!("{}: {}", violation.rule_id, violation.message));
+        for marker in &violation.markers {
+            let points: Vec<_> = marker.points.iter().map(|point| format!("({}, {})", point.x, point.y)).collect();
+            lines.push(format!("  marker {} nm", points.join(" ")));
+        }
+    }
+    lines.join("\n")
+}
+
+/// Run a command and write its result to standard output. The exit code is a failure when a check
+/// ran to completion without passing. A command that could not run returns its refusal.
+pub fn execute(command: &CliCommand) -> Result<ExitCode> {
+    let mut exit = ExitCode::SUCCESS;
     let output = match command {
         CliCommand::New { dir, name, pdk, json } => {
             let name = match name {
@@ -317,18 +394,27 @@ pub fn execute(command: &CliCommand) -> Result<()> {
                 format!("Exported cell {cell:?} from library {library:?} at revision {} to {}", revision.0, file.display())
             }
         }
+        CliCommand::Drc { dir, cell, library, pdk, json } => {
+            let session = Session::open_with_pdk(dir, pdk)?;
+            let report = session.run_drc(session.find_layout(library, cell)?)?;
+            if report.status() != DrcStatus::PassedCoveredRules {
+                exit = ExitCode::from(2);
+            }
+            if *json { drc_json(library, cell, &report) } else { drc_text(library, cell, &report) }
+        }
         CliCommand::Help => HELP.trim_end().to_owned(),
         _ => return Err(Refusal::unsupported("cli::execute", "this workflow is planned")),
     };
-    writeln!(io::stdout().lock(), "{output}").map_err(|error| Refusal::io("cli::execute", format!("standard output: {error}")))
+    writeln!(io::stdout().lock(), "{output}").map_err(|error| Refusal::io("cli::execute", format!("standard output: {error}")))?;
+    Ok(exit)
 }
 
 /// Parse and run a command, excluding the executable name.
-pub fn run(args: &[String]) -> Result<()> {
+pub fn run(args: &[String]) -> Result<ExitCode> {
     execute(&parse_args(args)?)
 }
 
 /// Parse and run native arguments so a project path can contain non-UTF-8 bytes.
-pub fn run_os(args: &[OsString]) -> Result<()> {
+pub fn run_os(args: &[OsString]) -> Result<ExitCode> {
     execute(&parse(args.iter().map(OsString::as_os_str))?)
 }
