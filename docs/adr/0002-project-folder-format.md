@@ -48,18 +48,21 @@ amplifier/
   Every other error, and every error on other systems, is reported at once.
   - A denied rename, removal or hard link can have taken effect. Before each further try, storage
     looks at the files. The staged journal is recognised by its complete contents, a retired journal by
-    its freshly reserved directory, a document by its bytes, and an export by the second link to its
-    staged file. An operation that took effect counts as done and does not run again.
+    its freshly reserved directory, a document or the technology lock by its bytes, and an export by the
+    second link to its staged file. An operation that took effect counts as done and does not run again.
   - Waiting gives other programs time to write. After any wait, each document must again hold the bytes
     that the plan was checked against before it is replaced or removed. Otherwise recovery stops
     and keeps the journal, as above. A `project.toml` that appears while a project is being created is
-    refused in the same way.
+    refused in the same way. A wait while the documents are read makes storage read them again, until a
+    reading needs no wait or finds the same bytes as the one before it, so that it never mixes the
+    documents from before and after a wait.
   - A file or directory that must be new is never taken over, even if a denied try may have made it. A
     save then uses another staging directory and leaves the empty one. Creating a project reports that
     the folder is not empty.
   - Removing staging data after the outcome is decided is also repeated, and accepts "directory not
-    empty" (145), because Windows can list a removed file until its last user closes it. What still
-    cannot be removed is left behind without failing the save.
+    empty" (145), because Windows can list a removed file until its last user closes it. It uses at most
+    half of the waiting that is left, so that the steps after it can still wait. What still cannot be
+    removed is left behind without failing the save.
   - Not repeated: taking the lock on `project.toml`, which already waits for the other session; reading
     the manifest or a file identity through an open handle; stepping through an opened directory
     listing; and flushing a directory, which happens only on Unix.
@@ -86,7 +89,8 @@ amplifier/
 - The advisory lock coordinates SiliconCraft operations. External tools should avoid replacing
   `project.toml` or modifying design files while an operation is underway.
 - A wait extends the time in which another program's change goes unnoticed, from milliseconds to at most
-  2 seconds, for documents that the save does not touch.
+  2 seconds, for documents that the save does not touch and between the documents and the technology
+  lock of a load.
 - The 2 seconds are for the whole call, so a very large save can still run out of them while every file
   is being scanned. If the journal is already published, the next save or load continues where it
   stopped. If not, the project is unchanged.

@@ -128,9 +128,13 @@ impl Patience {
         self.repeat(step, path, self.waits, run, || Ok(Look::Ready), |error| error)
     }
 
-    /// Remove something that only this call uses. What cannot be removed is left behind.
+    /// Remove something that only this call uses. What cannot be removed is left behind. This uses at
+    /// most half of the waiting that is left, so that the steps after it can still wait.
     pub(crate) fn discard(&mut self, path: &Path, run: impl FnMut() -> io::Result<()>) {
+        let kept = self.remaining / 2;
+        self.remaining -= kept;
         let _ = self.retry(Step::Discard, path, run);
+        self.remaining += kept;
     }
 
     /// Run an operation that must not blindly run twice. `look` says whether it may run. It is asked
@@ -273,6 +277,21 @@ mod tests {
             Err(denied(LOCK_VIOLATION))
         });
         assert_eq!((code(result), tries, waits.borrow().len()), (Some(LOCK_VIOLATION), 1, 14));
+    }
+
+    #[test]
+    fn cleaning_up_keeps_half_of_the_waiting_for_later_steps() {
+        let (mut patience, waits) = recorded(true);
+        let waited = || waits.borrow().iter().sum::<Duration>();
+        patience.discard(Path::new("a"), || Err(denied(SHARING_VIOLATION)));
+        assert_eq!(waited(), LIMIT / 2);
+        patience.discard(Path::new("b"), || Err(denied(DIR_NOT_EMPTY)));
+        assert_eq!(waited(), LIMIT * 3 / 4);
+        // A step that matters may use all that is left, and the limit holds for all of them together.
+        assert!(patience.retry(Step::Rename, Path::new("c"), || -> io::Result<()> { Err(denied(ACCESS_DENIED)) }).is_err());
+        assert_eq!(waited(), LIMIT);
+        patience.discard(Path::new("d"), || Err(denied(ACCESS_DENIED)));
+        assert_eq!(waited(), LIMIT);
     }
 
     #[test]

@@ -84,8 +84,22 @@ fn existing(path: &Path, patience: &mut Patience) -> Result<Option<Vec<u8>>> {
     patience.retry(Step::Read, path, || read_regular(path)).map_err(|e| io_error(WHAT, path, e))
 }
 
-/// Every document currently in the folder.
+/// Every document currently in the folder. A wait gives another program time to replace documents that
+/// were already read, which would mix two designs. The folder is then read again, until a reading
+/// needs no wait or finds the same documents as the one before it.
 pub(crate) fn read_documents(root: &Path, patience: &mut Patience) -> Result<Documents> {
+    let mut earlier = None;
+    loop {
+        let since = patience.waits();
+        let documents = read_documents_once(root, patience)?;
+        if patience.waits() == since || earlier.as_ref() == Some(&documents) {
+            return Ok(documents);
+        }
+        earlier = Some(documents);
+    }
+}
+
+fn read_documents_once(root: &Path, patience: &mut Patience) -> Result<Documents> {
     let mut documents = Documents::new();
     if let Some(bytes) = existing(&root.join("design.json"), patience)? {
         documents.insert("design.json".to_string(), bytes);
@@ -140,6 +154,13 @@ fn sync_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The sibling that holds the new contents of a file until it is renamed into place.
+pub(crate) fn temporary_path(path: &Path) -> PathBuf {
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(TEMP_SUFFIX);
+    PathBuf::from(temporary)
+}
+
 /// Replace one file atomically: write a sibling, then rename it over the target. See [`publish_file`]
 /// for `since` and `look`.
 pub(crate) fn write_atomic(
@@ -150,10 +171,9 @@ pub(crate) fn write_atomic(
     since: u32,
     look: impl FnMut() -> io::Result<Look<(), Refusal>>,
 ) -> Result<()> {
-    let mut temporary = path.as_os_str().to_owned();
-    temporary.push(TEMP_SUFFIX);
-    let temporary = PathBuf::from(temporary);
-    patience.discard(&temporary, || fs::remove_file(&temporary));
+    let temporary = temporary_path(path);
+    // An abandoned sibling is in the way, so unlike other cleanup this may use all the waiting that is left.
+    let _ = patience.retry(Step::Discard, &temporary, || fs::remove_file(&temporary));
     write_synced(what, &temporary, bytes, patience)?;
     publish_file(what, &temporary, path, patience, since, look)
 }
@@ -171,7 +191,7 @@ pub(crate) fn publish_file(
     patience.repeat(Step::Rename, path, since, || fs::rename(from, path), look, |e| io_error(what, path, e))?;
     if patience.waits() != since {
         // The look may have found the target in place without a rename, which leaves the sibling.
-        let _ = fs::remove_file(from);
+        patience.discard(from, || fs::remove_file(from));
     }
     if let Some(parent) = path.parent() {
         sync_dir(parent)?;

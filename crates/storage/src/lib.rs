@@ -372,8 +372,15 @@ fn write_lock_with(dir: &Path, lock: &PdkLock, patience: &mut Patience) -> Resul
 fn write_technology_lock(what: &'static str, dir: &Path, lock: &PdkLock, patience: &mut Patience) -> Result<()> {
     let text = toml::to_string(lock).map_err(|e| Refusal::invalid(what, e.to_string()))?;
     let path = dir.join(TECHNOLOGY_LOCK);
+    let temporary = folder::temporary_path(&path);
     // The new lock replaces whatever is there, so only a finished rename stops another try.
-    let look = || Ok(if fs::read(&path).is_ok_and(|now| now == text.as_bytes()) { Look::Done(()) } else { Look::Ready });
+    let look = || match fs::symlink_metadata(&temporary) {
+        Ok(_) => Ok(Look::Ready),
+        // The sibling is gone: a denied try renamed it, if the lock holds the new text. While the lock
+        // cannot be read this is not known, and a second rename would fail for want of the sibling.
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(if fs::read(&path)? == text.as_bytes() { Look::Done(()) } else { Look::Ready }),
+        Err(e) => Err(e),
+    };
     let since = patience.waits();
     folder::write_atomic(what, &path, text.as_bytes(), patience, since, look)
 }

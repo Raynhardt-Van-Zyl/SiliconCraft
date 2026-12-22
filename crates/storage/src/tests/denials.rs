@@ -249,8 +249,30 @@ fn leftovers_that_cannot_be_removed_do_not_fail_a_save() -> Result<()> {
         |_| {},
     );
     assert_eq!(save_through(&dir, &new, &mut patience)?, new.revision()?);
-    assert_eq!(log.borrow().waited, LIMIT);
+    // Cleaning up keeps half of the waiting for other steps.
+    let waited = log.borrow().waited;
+    assert!(waited >= LIMIT / 2 && waited < LIMIT, "{waited:?}");
     assert_eq!(load(dir.path())?.1, new);
+    Ok(())
+}
+
+#[test]
+fn cleanup_that_stays_denied_leaves_waiting_time_for_the_steps_after_it() -> Result<()> {
+    let dir = Scratch::new();
+    // Publishing the empty design leaves a journal that cannot be removed. The manifest follows, and is
+    // denied once.
+    let mut denied = false;
+    let (mut patience, log) = rehearse(
+        move |(step, path), _| match (step, path.as_str()) {
+            (Step::Discard, ".siliconcraft-save-retired") => Fault::Denied(32),
+            (Step::Rename, PROJECT_FILE) if !std::mem::replace(&mut denied, true) => Fault::Denied(5),
+            _ => Fault::None,
+        },
+        |_| {},
+    );
+    create_project("test", dir.path(), &manifest(), None, &mut patience)?;
+    assert!(log.borrow().waited < LIMIT);
+    assert_eq!(load(dir.path())?.1, Database::new()?);
     Ok(())
 }
 
@@ -337,6 +359,50 @@ fn an_interrupted_save_is_recovered_through_brief_denials() -> Result<()> {
         assert_eq!(leftovers(dir.path()), Vec::<String>::new());
         assert!(log.borrow().faulted.len() > 10);
     }
+    Ok(())
+}
+
+#[test]
+fn a_design_replaced_while_a_load_waits_is_loaded_whole() -> Result<()> {
+    let (old, new) = versions()?;
+    // The denied read, during which a sync client replaces every document.
+    for denied in ["design.json", "libraries", "libraries/L1.json", "libraries/L2.json", "layouts"] {
+        let dir = project(&old)?;
+        let root = dir.path().to_path_buf();
+        let (before, after) = (documents::to_documents(&old)?, documents::to_documents(&new)?);
+        let mut left = 1;
+        let (mut patience, _) = rehearse(
+            move |operation, _| {
+                if left == 0 || *operation != (Step::Read, denied.to_string()) {
+                    return Fault::None;
+                }
+                left -= 1;
+                Fault::Denied(32)
+            },
+            move |_| {
+                before.keys().for_each(|path| fs::remove_file(root.join(path)).unwrap());
+                after.iter().for_each(|(path, bytes)| fs::write(root.join(path), bytes).unwrap());
+            },
+        );
+        assert_eq!(load_project(dir.path(), &mut patience)?.2, new, "{denied}");
+    }
+
+    // A document that every reading has to wait for does not make a load read forever.
+    let dir = project(&old)?;
+    let mut tries = 0;
+    let (mut patience, _) = rehearse(
+        move |operation, _| {
+            if *operation != (Step::Read, "libraries/L1.json".to_string()) {
+                return Fault::None;
+            }
+            tries += 1;
+            if tries % 2 == 1 { Fault::Denied(32) } else { Fault::None }
+        },
+        |_| {},
+    );
+    assert_eq!(load_project(dir.path(), &mut patience)?.2, old);
+    // Two readings agree. Reading until the waiting is used up would take about a thousand.
+    assert!(patience.waits() < 20, "{}", patience.waits());
     Ok(())
 }
 
@@ -581,6 +647,31 @@ mod handles {
         assert!(waits.borrow().len() >= 3);
         assert_eq!(snapshot(output.path()), [("chip.gds".to_string(), b"layout".to_vec())]);
         assert_eq!(leftovers(output.path()), Vec::<String>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn a_technology_lock_that_took_effect_is_recognised_while_a_scanner_reads_it() -> Result<()> {
+        let dir = project(&versions()?.0)?;
+        let second = PdkLock { version: "2026.2".into(), ..technology() };
+        let path = dir.path().join(TECHNOLOGY_LOCK);
+        // The denied rename took effect. During the next wait a scanner has the new file to itself.
+        let mut scanner = None;
+        let mut scanned = false;
+        let (mut patience, log) = rehearse(
+            |operation, _| if *operation == (Step::Rename, TECHNOLOGY_LOCK.to_string()) { Fault::TookEffect(5) } else { Fault::None },
+            move |_| {
+                drop(scanner.take());
+                if !std::mem::replace(&mut scanned, true) {
+                    scanner = Some(OpenOptions::new().read(true).share_mode(0).open(&path).unwrap());
+                }
+            },
+        );
+        write_lock_with(dir.path(), &second, &mut patience)?;
+        drop(patience);
+        assert_eq!(log.borrow().faulted.len(), 1, "the finished rename ran again");
+        assert_eq!(read_lock(dir.path())?, second);
+        assert_eq!(leftovers(dir.path()), Vec::<String>::new());
         Ok(())
     }
 
