@@ -32,7 +32,8 @@ const UNITS: [&str; 21] = [
 /// - `A` straight after the number is refused: some SPICE versions read it as atto, others as ampere.
 ///
 /// Nothing is rounded. A value that needs more than 36 digits or 18 fractional places, the limits
-/// of `siliconcraft-units`, is refused.
+/// of `siliconcraft-units`, is refused. So are texts of more than about 120 characters and powers of
+/// ten beyond 48 either way, even if the value would fit.
 pub fn parse_spice_number(text: &str) -> Result<String> {
     let Number { mantissa, exponent, multiplier, power } = split(text)?;
     let out_of_range = |reason: String| Refusal::unsupported(WHAT, format!("{text:?} is out of range: {reason}"));

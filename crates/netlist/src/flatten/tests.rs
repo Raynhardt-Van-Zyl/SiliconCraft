@@ -185,6 +185,30 @@ fn deep_hierarchies_do_not_recurse_and_wide_ones_stop_at_the_limit() -> Result<(
     Ok(())
 }
 
+/// The limit is on memory, so it has to count what short words cost: a vector entry each.
+#[test]
+fn the_limit_holds_for_devices_with_many_short_words() -> Result<()> {
+    let mut source = tower(11, 2);
+    source.subcircuits[10].devices[0].parameters = (0..1000).map(|index| (format!("a{index}"), "1".into())).collect();
+    let entries = 1024 * 2 * 1000 * size_of::<String>();
+    let limited = flatten_within(&source, "s0", entries);
+    assert!(limited.is_err(), "{entries} bytes of parameters fitted in a limit of {entries} bytes");
+    assert_eq!(flatten_within(&source, "s0", 4 * entries)?.devices.len(), 1024);
+    Ok(())
+}
+
+/// Instances count even when there is nothing in them.
+#[test]
+fn an_empty_hierarchy_stops_at_the_limit() {
+    let mut source = tower(61, 2);
+    for circuit in &mut source.subcircuits {
+        circuit.ports.clear();
+        circuit.devices.clear();
+        circuit.instances.iter_mut().for_each(|instance| instance.connections.clear());
+    }
+    assert!(flatten_within(&source, "s0", 100_000).is_err_and(|refusal| refusal.to_string().contains("1 GiB")));
+}
+
 /// Subcircuits `s0` to `s3`, each with two ports, whose instances only use later ones.
 fn hierarchies() -> impl Strategy<Value = Netlist> {
     let net = prop::sample::select(vec!["p", "P", "q", "a", "A", "b", "0"]);

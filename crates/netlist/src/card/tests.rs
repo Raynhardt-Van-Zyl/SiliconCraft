@@ -96,6 +96,7 @@ fn words_with_a_special_meaning_are_refused() {
             refused(&format!("X1 {text}"), dialect, "start a comment");
         }
         refused("X1 a\u{b}b inv", dialect, "control character");
+        refused("X1 a inv w$=1", dialect, "\"w$\"");
         for word in ["a*b", "a$b", "a/b", "/a", "a.b", "a[1]", "a<1>", "vdd!", "+in", "in-", "a:b", "#1", "\\a"] {
             assert!(Card::read(&format!("X1 a {word} inv"), dialect).is_ok(), "{word}");
         }

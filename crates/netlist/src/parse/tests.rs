@@ -108,6 +108,19 @@ fn cdl_data_that_cannot_be_held_is_refused() -> Result<()> {
     Ok(())
 }
 
+/// SPICE3 and ngspice run a line that starts with `*#`, so it is not a comment to skip.
+#[test]
+fn simulator_commands_behind_a_star_are_refused() -> Result<()> {
+    for dialect in [Dialect::Spice3, Dialect::Ngspice] {
+        refused("t\nR1 a b 1\n*# tran 1n 1u", dialect, "line 3", "\"*# tran 1n 1u\"");
+        refused("t\n *#save all", dialect, "line 2", "a simulator command");
+        // A ruled line holds no command.
+        assert_eq!(parse("t\n*#####\n*#\n*# ---- #\n* # tran", dialect)?, parse("t", dialect)?);
+    }
+    assert_eq!(parse("*# tran 1n 1u", Dialect::Cdl)?, Netlist::default());
+    Ok(())
+}
+
 #[test]
 fn subcircuits_must_open_and_close_in_turn() {
     let ngspice = Dialect::Ngspice;
@@ -125,6 +138,7 @@ fn subcircuits_must_open_and_close_in_turn() {
 fn names_are_unique_without_regard_to_case() -> Result<()> {
     let ngspice = Dialect::Ngspice;
     refused("t\nR1 a b 1\nr1 c d 1", ngspice, "line 3", "\"r1\" is used twice");
+    refused("t\nX1 a s\nx1 b s", ngspice, "line 3", "\"x1\" is used twice");
     refused("t\n.subckt a\n.ends\n.subckt A\n.ends", ngspice, "line 4", "\"A\" is defined twice");
     let netlist = parse("t\nR1 a b 1\n.subckt s\nR1 a b 1\n.ends\nC1 A b 1", ngspice)?;
     assert_eq!((netlist.devices.len(), netlist.subcircuits[0].devices.len()), (2, 1));
@@ -137,7 +151,9 @@ fn cdl_names_have_one_spelling() -> Result<()> {
     let cdl = Dialect::Cdl;
     refused("R1 a b 1\nR2 A c 1", cdl, "line 2", "differ only in case");
     refused(".subckt s a\nR1 A b 1\n.ends", cdl, "line 2", "differ only in case");
+    refused("X1 a / s\nX2 A / s", cdl, "line 2", "differ only in case");
     refused("X1 a / inv\n.subckt INV a\n.ends", cdl, "line 2", "differ only in case");
+    refused(".subckt INV a\n.ends inv", cdl, "line 2", "differ only in case");
     assert!(parse("R1 a b 1\n.subckt s\nR1 A b 1\n.ends", cdl).is_ok());
     assert!(parse("t\nR1 a b 1\nR2 A c 1", Dialect::Spice3).is_ok());
     Ok(())

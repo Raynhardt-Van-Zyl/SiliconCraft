@@ -8,9 +8,10 @@ use crate::{DeviceInstance, Netlist, Refusal, Result, Subcircuit, folded};
 
 const WHAT: &str = "netlist::flatten";
 
-/// The most text a flattened netlist may hold: 1 GiB, counting [`ITEM_BYTES`] for each net, device
-/// and instance on top of its text.
+/// The limit on the text that flattening makes: 1 GiB, counting [`ITEM_BYTES`] on top of each name and
+/// each other word. Most words are short, so without that the limit would not bound memory.
 const MAX_BYTES: usize = 1 << 30;
+/// About what one word takes besides its text: a `String` and its allocation.
 const ITEM_BYTES: usize = 64;
 
 /// Flatten the hierarchy under the subcircuit `top` into one subcircuit, with hierarchical names.
@@ -41,8 +42,9 @@ const ITEM_BYTES: usize = 64;
 ///   [`resolve_parameters`](crate::resolve_parameters). When `top` itself has parameters, that also
 ///   goes for any device below it with an expression or a name as a value.
 /// - A net below `top` named `gnd`, or ending in `!`, that is not a port. Some tools make it global.
-/// - A result of more than 1 GiB. Instances are expanded one by one from a list, so depth has no
-///   limit of its own.
+/// - A hierarchy that needs more than 1 GiB, counting 64 bytes on top of each word: room for about a
+///   million transistors. Instances are expanded one by one from a list, so depth has no limit of its
+///   own, but the instance names above each instance count too: a chain some 27,000 deep reaches it.
 pub fn flatten(netlist: &Netlist, top: &str) -> Result<Subcircuit> {
     flatten_within(netlist, top, MAX_BYTES)
 }
@@ -110,7 +112,7 @@ struct FlatNames {
 impl FlatNames {
     fn charge(&mut self, bytes: usize) -> Result<()> {
         let left = self.budget.checked_sub(bytes.saturating_add(ITEM_BYTES));
-        self.budget = left.ok_or_else(|| Refusal::unsupported(WHAT, "the flattened netlist is larger than the 1 GiB limit"))?;
+        self.budget = left.ok_or_else(|| Refusal::unsupported(WHAT, "flattening needs more than the 1 GiB limit"))?;
         Ok(())
     }
 
@@ -125,7 +127,7 @@ impl FlatNames {
     fn device(&mut self, device: &DeviceInstance) -> Result<()> {
         let DeviceInstance { name, terminals, value, model, parameters, .. } = device;
         let texts = terminals.iter().chain(value).chain(model).chain(parameters.iter().flat_map(|(name, value)| [name, value]));
-        self.charge(texts.fold(name.len(), |bytes, text| bytes.saturating_add(text.len())))?;
+        self.charge(texts.fold(name.len(), |bytes, text| bytes.saturating_add(text.len()).saturating_add(ITEM_BYTES)))?;
         if !self.devices.insert(folded(name)) {
             return Err(Refusal::invalid(WHAT, format!("two different devices would both be named {name:?}")));
         }

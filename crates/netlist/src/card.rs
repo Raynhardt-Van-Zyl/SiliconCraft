@@ -338,7 +338,7 @@ fn tokens(text: &str) -> Result<Vec<Token>> {
 
 /// A word, unless some tool would read it as something other than a name or a value.
 fn read_word(word: &str) -> Result<Token> {
-    if word.contains([',', ';', '(', ')', '}', '"']) || word.starts_with(['*', '$']) || word.ends_with(['\\', ':']) {
+    if word.contains([',', ';', '(', ')', '}', '"']) || word.starts_with(['*', '$']) || word.ends_with(['$', '\\', ':']) {
         return Err(Refusal::unsupported(WHAT, format!("{word:?} is neither a name nor a value")));
     }
     Ok(Token::Word(word.to_owned()))

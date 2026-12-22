@@ -55,7 +55,8 @@ pub struct DeviceInstance {
     /// The number or expression given by position: the value of an `R`, `C` or `L`, or the area
     /// factor of a `Q` or `D`.
     pub value: Option<String>,
-    /// The model. `R`, `C` and `L` can do without one.
+    /// The model. `R`, `C` and `L` can do without one. In `R1 a b rpoly`, the only word after the nets
+    /// is the model, because a value starts as a number does or is an expression in delimiters.
     pub model: Option<String>,
     pub parameters: Vec<(String, String)>,
 }
@@ -102,7 +103,8 @@ pub struct Netlist {
 /// Netlist syntaxes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dialect {
-    /// The first line is the title. A line starting with `*` is a comment.
+    /// The first line is the title. A line starting with `*` is a comment, but one starting with `*#`
+    /// is a command that the simulator runs, and is refused if there is a letter or digit in it.
     Spice3,
     /// As [`Spice3`](Self::Spice3), and `;`, `//` or `$` with a blank after it starts a comment
     /// that runs to the end of the line. The marker needs a blank before it.

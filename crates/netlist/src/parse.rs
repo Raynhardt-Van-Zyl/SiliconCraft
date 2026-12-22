@@ -43,6 +43,9 @@ pub fn parse(text: &str, dialect: Dialect) -> Result<Netlist> {
         if dialect == Dialect::Cdl && line.strip_prefix("*.").is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_alphabetic())) {
             return Err(Refusal::unsupported(WHAT, format!("line {number}: the CDL directive {line:?}")));
         }
+        if dialect != Dialect::Cdl && line.strip_prefix("*#").is_some_and(|rest| rest.contains(char::is_alphanumeric)) {
+            return Err(Refusal::unsupported(WHAT, format!("line {number}: {line:?} is a simulator command, because it starts with *#")));
+        }
         if !line.is_empty() && !line.starts_with('*') {
             reader.card = Some(Lines { first: number, last: number, text: line.to_owned() });
         }
@@ -182,8 +185,11 @@ impl Builder {
                 let Some((circuit, _)) = self.open.take() else {
                     return Err(Refusal::invalid(WHAT, ".ends has no .subckt before it"));
                 };
-                if let Some(name) = name.filter(|name| !name.eq_ignore_ascii_case(&circuit.name)) {
-                    return Err(Refusal::invalid(WHAT, format!(".ends names {name:?} but the open subcircuit is {:?}", circuit.name)));
+                if let Some(name) = name {
+                    if !name.eq_ignore_ascii_case(&circuit.name) {
+                        return Err(Refusal::invalid(WHAT, format!(".ends names {name:?} but the open subcircuit is {:?}", circuit.name)));
+                    }
+                    self.subcircuits.check(dialect, &name)?;
                 }
                 self.netlist.subcircuits.push(circuit);
             }
