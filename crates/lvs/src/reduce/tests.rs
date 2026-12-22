@@ -69,6 +69,8 @@ fn capacitors_add_and_resistor_chains_add() {
     assert_eq!(merges, ["C1: C1 C2", "R1: R1 R2 R3"]);
     // Merges are listed in the order of the devices.
     assert_eq!(reduced("a b", "R1 a x 1\nC1 a b 1\nR2 x b 1\nC2 a b 1", &ALL_WIDTHS).1, ["R1: R1 R2", "C1: C1 C2"]);
+    // A value that has a name gives way to the sum.
+    assert_eq!(reduced("a b", "C1 a b C=1\nC2 a b 2\nR1 a x r=1\nR2 x b 2", &ALL_WIDTHS).0, ["C1 a b 3", "R1 a b 3"]);
     // The first resistor keeps its direction.
     assert_eq!(reduced("a b", "R1 x a 1\nR2 x b 2", &ALL_WIDTHS).0, ["R1 b a 3"]);
     // A ring with one connection to the rest ends as one resistor on that net.
@@ -101,6 +103,9 @@ fn what_is_not_exact_or_needs_a_pdk_rule_stays() {
     // Sums beyond what can be read back.
     unchanged("a b", "C1 a b 100000000000000000000\nC2 a b 100000000000000000000\nR1 a x 999999999999999999.000000000000000001\nR2 x b 1");
     unchanged("d g s b", "M1 d g s b nch w=1u nf=1\nM2 d g s b nch w=1u nf=1 m=999999999999999999.000000000000000001");
+    // A sum that can be read back does not wait for one that cannot.
+    let chain = "R1 a x 999999999999999998\nR2 x y 1\nR3 y b 1.000000000000000001";
+    assert_eq!(reduced("a b", chain, &ALL_WIDTHS).0, ["R1 a y 999999999999999999", "R3 y b 1.000000000000000001"]);
     // Lengths that cannot be read, widths that are not positive, and areas that one of two transistors does not give.
     unchanged("d g s b", "M1 d g s b nch w=1u l=1e-19\nM2 d g s b nch w=1u l=2e-19");
     unchanged("d g s b", "M1 d g s b nch w=0 l=1u\nM2 d g s b nch w=1u l=1u\nM3 d g s b nch w=-1u l=1u");

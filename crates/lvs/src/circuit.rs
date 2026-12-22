@@ -10,8 +10,9 @@ use crate::{Check, ParameterRule, Refusal, Result, Side};
 pub(crate) const ONE: i128 = 1_000_000_000_000_000_000;
 
 /// Parameters of a transistor's drain and the same for its source: areas, perimeters and squares, BSIM4's
-/// body resistances, contact resistances, BSIMSOI's body contacts, and the junctions of PSP.
-const END_PAIRS: [(&str, &str); 10] = [
+/// body resistances, contact resistances, BSIMSOI's body contacts, the junctions of PSP, and BSIM-CMG's junctions,
+/// oxides and constant capacitances.
+const END_PAIRS: [(&str, &str); 16] = [
     ("ad", "as"),
     ("pd", "ps"),
     ("nrd", "nrs"),
@@ -22,10 +23,16 @@ const END_PAIRS: [(&str, &str); 10] = [
     ("abdrain", "absource"),
     ("lsdrain", "lssource"),
     ("lgdrain", "lgsource"),
+    ("adej", "asej"),
+    ("pdej", "psej"),
+    ("adeo", "aseo"),
+    ("pdeo", "pseo"),
+    ("covd", "covs"),
+    ("cgdp", "cgsp"),
 ];
 /// Parameters that tell the two ends of a device apart: initial conditions, a linear voltage
 /// coefficient, and the choice of end geometry.
-pub(crate) const POLAR: [&str; 9] = ["ic", "icvds", "icvgs", "icvbs", "vc1", "geo", "geomod", "rgeomod", "min"];
+pub(crate) const POLAR: [&str; 10] = ["ic", "icvds", "icvgs", "icvbs", "vc1", "geo", "geomod", "rgeomod", "min", "minz"];
 
 /// Names are compared in this form.
 pub(crate) fn folded(name: &str) -> String {

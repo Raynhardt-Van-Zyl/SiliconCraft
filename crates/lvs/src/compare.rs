@@ -60,7 +60,8 @@ const MAX_MISMATCHES: usize = 100;
 ///   line, needs that subcircuit in the netlist.
 /// - A netlist with `.include` files, because they are not read and could change the circuit.
 /// - An instance of a subcircuit with nothing in it, which flattening would drop.
-/// - A word that has a value only in a circuit further out.
+/// - A word that has a value only in a circuit further out, and the model of an `M`, `Q` or `D` with the name of a
+///   parameter.
 /// - A number beyond 1.7e20 either way, unless it has more than 36 digits and is compared as text.
 /// - Two circuits without devices, because a match would say nothing.
 /// - Contradicting parameter rules, or a tolerance of 1,000,000 ppm or more.
@@ -70,6 +71,7 @@ pub fn compare(layout: Source<'_>, schematic: Source<'_>, options: &CompareOptio
 
 fn compare_within(layout: Source<'_>, schematic: Source<'_>, options: &CompareOptions, effort: Effort) -> Result<LvsReport> {
     let rules = Rules::new(&options.parameters, WHAT)?;
+    let (layout_defaults, schematic_defaults) = (defaults(layout), defaults(schematic));
     let read = |source, side: Side| reduce_side(source, &options.reduction, &rules, WHAT, &format!("{side}: "));
     let (layout, schematic) = (read(layout, Side::Layout)?, read(schematic, Side::Schematic)?);
     if layout.circuit.devices.is_empty() && schematic.circuit.devices.is_empty() {
@@ -91,12 +93,20 @@ fn compare_within(layout: Source<'_>, schematic: Source<'_>, options: &CompareOp
     Ok(LvsReport {
         tops: Pair { layout: layout.circuit.name.clone(), schematic: schematic.circuit.name.clone() },
         verdict,
+        layout_defaults,
+        schematic_defaults,
         options: options.clone(),
         text_parameters,
         layout_merges: layout.merges,
         schematic_merges: schematic.merges,
         provenance,
     })
+}
+
+/// The parameters that the top declares, as they are written.
+fn defaults(source: Source<'_>) -> Vec<(String, String)> {
+    let top = source.netlist.subcircuits.iter().find(|circuit| circuit.name.eq_ignore_ascii_case(source.top));
+    top.map(|top| top.parameters.clone()).unwrap_or_default()
 }
 
 fn decide(problem: &Problem<'_>, effort: Effort) -> Verdict {

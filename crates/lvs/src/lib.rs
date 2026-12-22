@@ -11,7 +11,7 @@
 //!
 //! [`Verdict::Matched`] carries a one-to-one [`Mapping`] of devices and nets. A separate check walks
 //! every device under that mapping before it is reported. A match covers what the two netlists say, not
-//! the layout they came from, and the [`LvsReport`] holds the options it depends on.
+//! the layout they came from, and the [`LvsReport`] holds the options and default parameters it depends on.
 //!
 //! # What corresponds
 //!
@@ -24,8 +24,10 @@
 //!   terminal has its own role, including both ends of an `L` or `D`.
 //! - When a transistor is turned around, the parameters of its drain are compared with those of the source:
 //!   `ad` with `as`, `pd` with `ps`, `nrd` with `nrs`, `rbdb` with `rbsb`, `rbpd` with `rbps`, `rdc` with `rsc`,
-//!   `pdbcp` with `psbcp`, `abdrain` with `absource`, `lsdrain` with `lssource` and `lgdrain` with `lgsource`.
-//! - A device with `ic`, `icvds`, `icvgs`, `icvbs`, `vc1`, `geo`, `geomod`, `rgeomod` or `min` is not turned
+//!   `pdbcp` with `psbcp`, `abdrain` with `absource`, `lsdrain` with `lssource`, `lgdrain` with `lgsource`,
+//!   `adej` with `asej`, `pdej` with `psej`, `adeo` with `aseo`, `pdeo` with `pseo`, `covd` with `covs` and `cgdp`
+//!   with `cgsp`.
+//! - A device with `ic`, `icvds`, `icvgs`, `icvbs`, `vc1`, `geo`, `geomod`, `rgeomod`, `min` or `minz` is not turned
 //!   around, because these tell its ends apart, unless the caller ignores them. Any other parameter is taken
 //!   to describe the whole device.
 //! - The bulk of an `M` is a terminal like any other: it has to be on the corresponding net. So does the
@@ -38,10 +40,11 @@
 //!
 //! - Only what reaches a device counts. The sides may divide the circuit into other subcircuits, call their
 //!   parameters something else, and come to a value by other defaults, `.param` definitions and expressions.
-//! - The top circuits have their default parameters, and a match holds for those. For other values, compare a
-//!   subcircuit that has one instance of the top with these values on it.
-//! - An instance with `m=2` is its devices with twice their `m`. Two instances side by side are other devices,
-//!   which only [`CompareOptions::reduction`] can merge, and not if the subcircuit has nets of its own.
+//! - The top circuits have their default parameters, and a match holds for those. The [`LvsReport`] lists them. For
+//!   other values, compare a subcircuit that has one instance of the top with these values on it.
+//! - An instance with `m=2` is its devices with twice their `m`. Two instances side by side are other devices.
+//!   [`CompareOptions::reduction`] can merge those that are transistors or capacitors, if the subcircuit has no nets
+//!   of its own.
 //! - An instance of a subcircuit with nothing in it is refused, because flattening would drop it.
 //!
 //! # Parameters
@@ -57,6 +60,8 @@
 //! - Below the top, a word is also refused if a circuit further out has a parameter of that name, or if it is
 //!   `m`. Some simulators would use the value from there, so equal words could be different values. This includes
 //!   each name in the model of an `R`, `C` or `L` without a value, as in `R1 a b rval` or `R1 a b rval*2`.
+//! - The model of an `M`, `Q` or `D` is a name to `flatten`. It is refused if its circuit or one further out has a
+//!   parameter of that name: instances could give that parameter different models, and the match would not show it.
 //! - The value of a parameter that the caller ignores ([`Check::Ignored`]) is not read, whatever it is.
 //! - A value given by position is the parameter `r`, `c` or `l` of an `R`, `C` or `L`, and `area` of a `Q`
 //!   or `D`.

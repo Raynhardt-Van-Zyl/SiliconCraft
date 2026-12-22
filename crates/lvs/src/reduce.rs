@@ -52,7 +52,7 @@ pub struct Merge {
 /// Flatten a circuit and merge devices that are electrically equal to one.
 ///
 /// Flattening comes first and works out every parameter and expression for each instance, so nothing is merged by
-/// the text of a value. Values are added as exact decimals. A merged device keeps the name, place and orientation
+/// the text of an expression. Values are added as exact decimals. A merged device keeps the name, place and orientation
 /// of its first device. The rules are chosen one by one in [`Reduction`]:
 ///
 /// - Parallel transistors, as [`ParallelTransistors`] says. Sources and drains may be exchanged. Adding widths
@@ -72,7 +72,8 @@ pub struct Merge {
 /// - widths and capacitances that are words or numbers outside the limits of
 ///   [`parse_spice_number`](siliconcraft_netlist::parse_spice_number), widths that are not positive, widths and
 ///   capacitances with an `m` that is not a positive whole number, and sums that `parse_spice_number` could not
-///   read back.
+///   read back;
+/// - devices with any number beyond 1.7e20 either way.
 ///
 /// # Refusals
 ///
@@ -80,8 +81,8 @@ pub struct Merge {
 ///   without an exact decimal as its result.
 /// - A netlist with `.include` files, because they are not read and could give a net inside the circuit another
 ///   connection, and an instance of a subcircuit with nothing in it, for the same reason.
-/// - A word that has a value only in a circuit further out, as in the documentation of this crate: two devices
-///   with that word could differ.
+/// - A word that has a value only in a circuit further out, and the model of an `M`, `Q` or `D` with the name of a
+///   parameter, as in the documentation of this crate: two devices with that word could differ.
 pub fn reduce(source: Source<'_>, rules: &Reduction) -> Result<Reduced> {
     const WHAT: &str = "lvs::reduce";
     reduce_side(source, rules, &Rules::default(), WHAT, "")

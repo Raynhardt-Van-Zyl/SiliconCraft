@@ -101,7 +101,8 @@ impl<'a> Hierarchy<'a> {
     }
 
     /// Refuse a word that has a value in a circuit further out, as a parameter or as the multiplier `m`. `flatten`
-    /// keeps it as a word, but some simulators would find it there, so equal words could be different values.
+    /// keeps it as a word, but some simulators would find it there, so equal words could be different values. The
+    /// model of an `M`, `Q` or `D` is refused for a parameter of its own circuit too, which `flatten` also ignores.
     fn refuse_outer_words(&self) -> std::result::Result<(), String> {
         let circuits = &self.netlist.subcircuits;
         let own = |at: usize| circuits[at].parameters.iter().chain(&circuits[at].local_parameters).map(|(name, _)| folded(name));
@@ -109,7 +110,7 @@ impl<'a> Hierarchy<'a> {
         let defined: HashSet<String> = self.order.iter().flat_map(|&at| own(at)).chain(["m".to_owned()]).collect();
         let open_words = |&at: &usize| {
             let own: HashSet<String> = own(at).collect();
-            let is_open = |(name, _): &(String, Word<'_>)| defined.contains(name) && !own.contains(name);
+            let is_open = |(name, word): &(String, Word<'_>)| defined.contains(name) && (word.is_only_a_name || !own.contains(name));
             words(&circuits[at]).map(|word| (folded(word.name), word)).filter(is_open).collect()
         };
         let open: Vec<Vec<(String, Word<'_>)>> = self.order.iter().map(open_words).collect();
@@ -119,24 +120,19 @@ impl<'a> Hierarchy<'a> {
         names.dedup();
         let number = |name: &String| names.binary_search(&name).ok();
         let read: Vec<Vec<usize>> = open.iter().map(|words| words.iter().filter_map(|(name, _)| number(name)).collect()).collect();
-        let give = |&at: &usize| own(at).chain(["m".to_owned()]).filter_map(|name| number(&name)).collect();
-        let given: Vec<Vec<usize>> = self.order.iter().map(give).collect();
+        let declared: Vec<Vec<usize>> = self.order.iter().map(|&at| own(at).filter_map(|name| number(&name)).collect()).collect();
+        let multiplier = number(&"m".to_owned());
         // One bit for each name keeps the memory in proportion to the netlist.
         for first in (0..names.len()).step_by(64) {
             let bit = |number: usize| if (first..first + 64).contains(&number) { 1_u64 << (number - first) } else { 0 };
             let mut outside = vec![0_u64; circuits.len()];
             for (place, &at) in self.order.iter().enumerate() {
-                if let Some(found) = read[place].iter().position(|&number| outside[at] & bit(number) != 0) {
-                    let (Word { card, field, text, name }, circuit) = (&open[place][found].1, &circuits[at].name);
-                    let card = card.map(|card| format!(" of {card:?}")).unwrap_or_default();
-                    let which = if name == text { "which".to_owned() } else { format!("in which {name:?}") };
-                    let reason = format!("has a value only outside {circuit:?}, and simulators differ on whether that counts");
-                    return Err(format!(
-                        "{field:?}{card} in subcircuit {circuit:?} is the word {text:?}, {which} {reason}; give {circuit:?} a parameter for it"
-                    ));
+                let seen = declared[place].iter().fold(outside[at], |seen, &number| seen | bit(number));
+                if let Some(found) = read[place].iter().position(|&number| seen & bit(number) != 0) {
+                    return Err(open[place][found].1.refusal(&circuits[at].name));
                 }
-                let seen = given[place].iter().fold(outside[at], |seen, &number| seen | bit(number));
-                self.children[at].iter().for_each(|&child| outside[child] |= seen);
+                let below = seen | multiplier.map_or(0, bit);
+                self.children[at].iter().for_each(|&child| outside[child] |= below);
             }
         }
         Ok(())
@@ -151,21 +147,41 @@ struct Word<'a> {
     text: &'a str,
     /// What could have a value: the whole text, or a name in a model.
     name: &'a str,
+    /// Whether this is the model of an `M`, `Q` or `D`, which `flatten` takes as a name whatever it could stand for.
+    is_only_a_name: bool,
+}
+
+impl Word<'_> {
+    /// Why this word is refused in a circuit, and what helps.
+    fn refusal(&self, circuit: &str) -> String {
+        let Self { card, field, text, name, is_only_a_name } = self;
+        let card = card.map(|card| format!(" of {card:?}")).unwrap_or_default();
+        let which = if name == text { "which".to_owned() } else { format!("in which {name:?}") };
+        let reason = if name.eq_ignore_ascii_case("m") {
+            "is the multiplier of the instance in some simulators; use another word".to_owned()
+        } else if *is_only_a_name {
+            "is also the name of a parameter, so instances could mean different models by it; rename the parameter".to_owned()
+        } else {
+            format!("has a value only outside {circuit:?}, and simulators differ on whether that counts; give {circuit:?} a parameter for it")
+        };
+        format!("{field:?}{card} in subcircuit {circuit:?} is the word {text:?}, {which} {reason}")
+    }
 }
 
 /// Every text in a circuit that can be a word, which a `.param` definition cannot. In `R1 a b rval` the model is
 /// one, because some simulators take it as the value. They would also calculate `rval*2`, so there each name counts,
-/// as it does in `flatten`.
+/// as it does in `flatten`. The model of an `M`, `Q` or `D` could be a parameter that names one.
 fn words(circuit: &Subcircuit) -> impl Iterator<Item = Word<'_>> {
     fn given<'a>(card: Option<&'a str>, parameters: &'a [(String, String)]) -> impl Iterator<Item = Word<'a>> {
-        parameters.iter().map(move |(name, text)| Word { card, field: name, text, name: text })
+        parameters.iter().map(move |(name, text)| Word { card, field: name, text, name: text, is_only_a_name: false })
     }
     let devices = circuit.devices.iter().flat_map(|device| {
-        let model = device.model.as_deref().filter(|_| device.value.is_none() && matches!(device.element, 'R' | 'C' | 'L'));
+        let is_passive = matches!(device.element, 'R' | 'C' | 'L');
+        let model = device.model.as_deref().filter(|_| device.value.is_none() || !is_passive);
         let card = Some(device.name.as_str());
         let names = model.into_iter().flat_map(move |text| {
-            let names = text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
-            names.map(move |name| Word { card, field: "model", text, name })
+            let names = text.split(move |c: char| is_passive && !c.is_ascii_alphanumeric() && c != '_');
+            names.map(move |name| Word { card, field: "model", text, name, is_only_a_name: !is_passive })
         });
         names.chain(given(card, &device.parameters))
     });

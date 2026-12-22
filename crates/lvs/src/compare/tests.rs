@@ -326,9 +326,11 @@ fn equal_devices_are_paired_by_name() {
 
 #[test]
 fn the_report_names_both_circuits() {
-    let netlist = parse("title\n.subckt Cell a\nR1 a 0 1\n.ends\n.subckt inv a\nR1 a 0 1\n.ends", Dialect::Ngspice).unwrap();
+    let netlist = parse("title\n.subckt inv a r=1\nR1 a 0 1\n.ends\n.subckt Cell a w=1u\nR1 a 0 1\n.ends", Dialect::Ngspice).unwrap();
     let report = compare(Source { netlist: &netlist, top: "CELL" }, Source { netlist: &netlist, top: "inv" }, &CompareOptions::default()).unwrap();
     assert_eq!(report.tops, Pair { layout: "Cell".into(), schematic: "inv".into() });
+    assert_eq!(report.layout_defaults, [("w".to_owned(), "1u".to_owned())]);
+    assert_eq!(report.schematic_defaults, [("r".to_owned(), "1".to_owned())]);
 }
 
 #[test]
@@ -371,6 +373,12 @@ fn resistances_and_geometry_of_one_end_turn_with_the_transistor() {
         ("abdrain", "absource"),
         ("lsdrain", "lssource"),
         ("lgdrain", "lgsource"),
+        ("adej", "asej"),
+        ("pdej", "psej"),
+        ("adeo", "aseo"),
+        ("pdeo", "pseo"),
+        ("covd", "covs"),
+        ("cgdp", "cgsp"),
     ];
     for (drain, source) in pairs {
         let schematic = transistor("a b c", &format!("{drain}=1 {source}=2"));
@@ -379,7 +387,7 @@ fn resistances_and_geometry_of_one_end_turn_with_the_transistor() {
     }
     // The names of the two ends do not sort alike.
     matches(&transistor("c b a", "rbdb=2 rbsb=1 rbpd=4 rbps=3"), &transistor("a b c", "rbdb=1 rbsb=2 rbpd=3 rbps=4"));
-    for polar in ["geo", "rgeomod", "icvds", "icvgs", "icvbs"] {
+    for polar in ["geo", "minz", "rgeomod", "icvds", "icvgs", "icvbs"] {
         assert_eq!(differs(&transistor("c b a", &format!("{polar}=1")), &transistor("a b c", &format!("{polar}=1"))).len(), 2, "{polar}");
     }
 }
@@ -598,6 +606,15 @@ fn a_search_beyond_the_limit_is_undecided() {
     let named = Source { netlist: &named, top: "top" };
     let limited = compare_within(named, schematic, &CompareOptions::default(), Effort { fixed: 100, per_terminal: 0 }).unwrap();
     assert!(matches!(&limited.verdict, Verdict::Mismatched { mismatches, .. } if matches!(mismatches[0], Mismatch::Ports { .. })), "{limited:?}");
+}
+
+/// A line names the first four and counts the others.
+#[test]
+fn long_lists_are_cut_short() {
+    let resistors = |count: usize| top("a b", &(0..count).map(|index| format!("R{index} a b 1\n")).collect::<String>());
+    let missing = |count: usize| differs(&resistors(1), &resistors(1 + count));
+    assert_eq!(missing(4), ["4 R only in the schematic: R1, R2, R3, R4"]);
+    assert_eq!(missing(6), ["6 R only in the schematic: R1, R2, R3, R4 and 2 more"]);
 }
 
 #[test]

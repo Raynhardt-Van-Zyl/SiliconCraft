@@ -46,7 +46,8 @@ pub enum Check {
     /// than 1,000,000. Words still have to be equal.
     Within { ppm: u32 },
     /// The parameter is not read, so its value may even be an expression with an undefined name. A match then
-    /// says nothing about it. This is about parameters of devices. A value that an instance gives to a parameter
+    /// says nothing about it. This is about parameters of devices, and `m` includes what the instances around a
+    /// device multiply it by. A value that an instance gives to a parameter
     /// of its subcircuit has to be valid, even if only ignored parameters use it.
     Ignored,
 }
@@ -64,6 +65,11 @@ pub struct LvsReport {
     /// The subcircuits compared, as each netlist spells them.
     pub tops: Pair,
     pub verdict: Verdict,
+    /// The parameters on the `.subckt` card of the layout top, with their default values as they are written. The
+    /// verdict holds for these values, and says nothing about an instance that sets others.
+    pub layout_defaults: Vec<(String, String)>,
+    /// The same for the schematic top.
+    pub schematic_defaults: Vec<(String, String)>,
     /// The options the verdict depends on, with every tolerance and ignored parameter.
     pub options: CompareOptions,
     /// The parameters that could not be read as numbers on some device, and were compared as text there.

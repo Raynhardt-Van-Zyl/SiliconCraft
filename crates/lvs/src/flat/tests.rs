@@ -153,6 +153,10 @@ fn the_top_has_its_default_parameters() {
     matches(&divider("r=1k"), &plain("1k"));
     matches(&divider("r=1k"), &divider("half=500 r={2*half}"));
     assert_eq!(differs(&divider("r=2k"), &plain("1k")), ["r is 2000 in the layout, 1k in the schematic: R1 = R1"]);
+    // The report says for which values the verdict holds.
+    let report = report(&divider("half=500 R={2*half}"), &plain("1k"));
+    assert_eq!(report.layout_defaults, [("half", "500"), ("R", "{2*half}")].map(|(name, value)| (name.to_owned(), value.to_owned())));
+    assert!(report.matched() && report.schematic_defaults.is_empty());
     // An instance in another circuit gives it other values.
     let other = divider("r=1k").replace("top", "cell") + "\n.subckt top a\nX1 a cell r=2k\n.ends";
     matches(&other, &plain("2k"));
@@ -212,6 +216,12 @@ fn what_is_ignored_does_not_keep_devices_apart() {
         assert!(!with(&fingers.replace("{x}", "1"), &single, &ignoring(&ignored[1..], rules)).unwrap().matched());
     }
 
+    // The same goes for capacitors and resistors.
+    let parts = circuit("C1 d s 1 ic={x}\nC2 d s 2\nR1 d x 1 tc1=1\nR2 x s 2 tc1=2");
+    let whole = circuit("C1 d s 3\nR1 s d 3");
+    assert!(with(&parts, &whole, &ignoring(&[('C', "ic"), ('R', "tc1")], widths)).unwrap().matched());
+    assert!(!with(&parts.replace("{x}", "1"), &whole, &ignoring(&[('R', "tc1")], widths)).unwrap().matched());
+
     // The sums themselves can be ignored: 1 stands for a value that is not read or not there.
     let parts = circuit("M1 d g s b nch l=1u w={x}\nM2 d g s b nch l=1u m=3\nC1 d s {x}\nC2 d s 2 m=2\nR1 d x {x}\nR2 x s 5");
     let whole = circuit("M1 d g s b nch l=1u\nC1 d s 3\nR1 s d 7");
@@ -245,6 +255,7 @@ fn refusals_name_the_side_and_the_place() {
         ("r=1", "{r}", "r=big", "\"r\" of \"X1\" in subcircuit \"top\": \"big\""),
         ("r=1", "{r}", "m=1.5", "\"m\" of \"X1\" in subcircuit \"top\": \"1.5\": a multiplier counts parallel copies"),
         ("r={s} s={r}", "1", "", "the parameter \"r\" in subcircuit \"cell\" depends on itself"),
+        ("", "1\nX9 p nfet", "", "instance \"X9\" in \"cell\": subcircuit \"nfet\" is not defined"),
         ("r=1", "{r*1e21}", "", "\"R.X1.R1\": r: 1000000000000000000000 is beyond 1.7e20"),
     ] {
         refused(&cell(defaults, value, instance), plain, reason);
@@ -289,10 +300,17 @@ fn a_word_with_a_value_further_out_is_refused() {
         // Without a value, this could be one. `flatten` refuses it if `cell` itself has `dvt`.
         ("\nR1 p 0 dvt*2".into(), "\"model\" of \"R1\" in subcircuit \"cell\" is the word \"dvt*2\", in which \"dvt\" has a value only outside"),
         ("\nC1 p 0 x-DVT ic=1".into(), "\"model\" of \"C1\" in subcircuit \"cell\" is the word \"x-DVT\", in which \"DVT\" has a value only outside"),
-        ("\nR1 p 0 1 note=m".into(), "\"note\" of \"R1\" in subcircuit \"cell\" is the word \"m\""),
+        // A parameter `m` would not help: then no instance could have a multiplier.
+        ("\nR1 p 0 1 note=m".into(), "\"note\" of \"R1\" in subcircuit \"cell\" is the word \"m\", which is the multiplier of the instance"),
     ] {
         refused(&(text(&cell, "", "dvt=1") + leaf), &free, reason);
     }
+    // A model beside a value is only a model, and other names that contain this one are other words.
+    let plain = text("\nR1 p 0 1 dvt\nL1 p 0 my_dvt\nM1 p p 0 0 nch delvto=dvt2", "", "dvt=1");
+    matches(&plain, &plain);
+    refused(&text("\nL1 p 0 dvt", "", "dvt=1"), &free, "\"model\" of \"L1\" in subcircuit \"cell\" is the word \"dvt\", which has a value only");
+    // A definition in the circuit itself counts, on either card.
+    matches(&text(&format!("{word}\n.param dvt=1m"), "", "dvt=2m"), &free.replace("delvto=dvt", "delvto=1m"));
     // Nothing is further out than the top.
     let words = ".subckt top a\nR1 a 0 1 note=m\nR2 a 0 dvt\n.ends";
     matches(words, words);
@@ -304,6 +322,32 @@ fn a_word_with_a_value_further_out_is_refused() {
     let many = |top: &str| text(&format!("\nR1 p 0 1{words}"), "", top).replace("dvt=1", &format!("dvt=1{defaults}"));
     matches(&many(""), &many(""));
     refused(&many("n199=1"), &many(""), "\"an199\" of \"R1\" in subcircuit \"cell\" is the word \"n199\"");
+}
+
+/// `flatten` takes the model of a transistor or diode as a name. If it is also a parameter, instances may give that
+/// parameter another model on each side, and nothing in the flat circuits would show it.
+#[test]
+fn a_model_with_the_name_of_a_parameter_is_refused() {
+    let cell = |cards: &str, defaults: &str, instance: &str| {
+        format!(".subckt cell d g s b {defaults}\n{cards}\n.ends\n.subckt top d g s b\nX1 d g s b cell {instance}\n.ends")
+    };
+    let transistor = "M1 d g s b Kind w=1u";
+    let plain = cell(transistor, "", "");
+    matches(&plain, &plain);
+    let refusal = "\"model\" of \"M1\" in subcircuit \"cell\" is the word \"Kind\", which is also the name of a parameter";
+    for model in ["nch", "pch"] {
+        refused(&cell(transistor, "kind=nch", &format!("kind={model}")), &plain, refusal);
+    }
+    refused(&cell(transistor, "kind=nch", ""), &plain, refusal);
+    for (card, name) in [("Q1 d g s Kind", "Q1"), ("D1 d s Kind", "D1")] {
+        refused(&cell(card, "kind=a", "kind=b"), &plain, &format!("\"model\" of {name:?} in subcircuit \"cell\" is the word \"Kind\""));
+    }
+    // The top itself, and a parameter further out.
+    refused(&format!(".subckt top d g s b kind=nch\n{transistor}\n.ends"), &plain, &refusal.replace("cell", "top"));
+    refused(&plain.replace("top d g s b", "top d g s b kind=nch"), &plain, refusal);
+    // A parameter of a circuit beside it is no concern.
+    let beside = plain.replace("\nX1", "\nX2 d g s b other\nX1") + "\n.subckt other d g s b kind=1\nR1 d s {kind}\n.ends";
+    matches(&beside, &beside);
 }
 
 #[test]
