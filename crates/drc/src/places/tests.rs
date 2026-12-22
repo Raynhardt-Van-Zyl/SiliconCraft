@@ -1,6 +1,6 @@
 use super::*;
 use crate::test_cells::*;
-use crate::{check_area, check_density, check_spacing, check_width};
+use crate::{check_area, check_crossing_spacing, check_density, check_enclosure_where_met, check_spacing, check_width};
 
 /// Bars 1 nm wide, 50 in a row. Each breaks a larger width in one strip.
 fn bars(count: Coord) -> Result<Region> {
@@ -111,9 +111,14 @@ fn work_above_the_limits_is_refused_with_the_count_and_the_limit() -> Result<()>
     let half = dots(MAX_RECTANGLES / 2 + 1)?;
     assert_eq!(refuse_above_limit("test", &[&half]), Ok(()));
     // Both layers of a check count.
-    let refused = check_spacing(&half, Some(&half), 0);
-    let explained = |reason: &str| reason.contains("1048578 rectangles") && reason.contains("1048576");
-    assert!(matches!(&refused, Err(Refusal::Unsupported { what: "drc::check_spacing", reason }) if explained(reason)), "{refused:?}");
+    for (refused, check) in [
+        (check_spacing(&half, Some(&half), 0), "drc::check_spacing"),
+        (check_crossing_spacing(&half, &half, 0), "drc::check_crossing_spacing"),
+        (check_enclosure_where_met(&half, &half, 0), "drc::check_enclosure_where_met"),
+    ] {
+        let explained = |reason: &str| reason.contains("1048578 rectangles") && reason.contains("1048576");
+        assert!(matches!(&refused, Err(Refusal::Unsupported { what, reason }) if *what == check && explained(reason)), "{refused:?}");
+    }
     // One layer above the limit. The area check has no such limit.
     let more = dots(MAX_RECTANGLES + 1)?;
     let refused = check_density(&more, &rect(0, 0, 9, 9), 9, 9, 0, 100);

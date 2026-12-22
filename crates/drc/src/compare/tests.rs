@@ -24,7 +24,7 @@ fn report(engine: Engine, checked: &[&str], violations: Vec<Violation>) -> DrcRe
         view: ViewId(4),
         violations,
         truncated: Vec::new(),
-        coverage: RuleCoverage { checked: checked.iter().map(|&rule| rule.into()).collect(), unsupported: Vec::new() },
+        coverage: RuleCoverage { checked: checked.iter().map(|&rule| rule.into()).collect(), ..RuleCoverage::default() },
         provenance: Provenance {
             revision: Revision(7),
             pdk: PdkLock { name: "example".into(), version: "1".into(), sha256: "ab".repeat(32) },

@@ -55,9 +55,12 @@ pub(crate) struct Span {
 
 /// Decides whether a span starts at a change in the row, given the cover to the right of it.
 ///
-/// It may look at the cover next to the span and at no more than one change inside it, and the spans it
-/// finds in one row may not touch each other. [`scan`] relies on both to look only near what changed.
+/// It may look at the cover next to the span and at no more than [`MAX_INSIDE`] changes inside it, and the
+/// spans it finds in one row may not touch each other. [`scan`] relies on both to look only near what changed.
 pub(crate) type Find<'a> = &'a dyn Fn(&Row, Coord, Cover) -> Option<Span>;
+
+/// Most changes between the two ends of a span.
+const MAX_INSIDE: usize = 2;
 
 /// Takes the index of a [`Find`], a rectangle and the tag of its span.
 pub(crate) type Emit<'a> = &'a mut dyn FnMut(&mut Search, usize, Rect, u8) -> Step;
@@ -103,11 +106,11 @@ pub(crate) fn scan(a: &[Rect], b: &[Rect], exchanged: bool, finds: &[Find], sear
             }
         }
 
-        // A span depends on the changes at its ends, on one inside it and on the cover next to it. If any
+        // A span depends on the changes at its ends, on those inside it and on the cover next to it. If any
         // of that changed, a touched place lies on the span.
         anchors.clear();
         for &x in &touched {
-            anchors.extend(row.0.range(..=x).rev().take(3).map(|(&x, _)| x));
+            anchors.extend(row.0.range(..=x).rev().take(MAX_INSIDE + 2).map(|(&x, _)| x));
             anchors.extend(open.iter().filter_map(|spans| spans.range(..=x).next_back()).filter(|(_, open)| x <= open.span.right).map(|(&x, _)| x));
         }
         anchors.sort_unstable();

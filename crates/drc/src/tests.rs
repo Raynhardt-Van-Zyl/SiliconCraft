@@ -1,6 +1,6 @@
 use siliconcraft_database::{ArraySpec, Geometry, LibraryId};
 use siliconcraft_geometry::{Point, Transform};
-use siliconcraft_pdk::{PdkLock, Qualification, Rule};
+use siliconcraft_pdk::{PdkLock, Permission, Qualification, Rule};
 
 use super::*;
 
@@ -211,15 +211,28 @@ fn rule(id: &str, rule: DesignRule) -> Rule {
     Rule { id: id.into(), rule }
 }
 
+/// A spacing rule from [`METAL`].
+fn spacing(other: Option<LayerId>, overlap: Permission, spacing: Coord) -> DesignRule {
+    DesignRule::MinSpacing { layer: METAL, other, overlap, spacing }
+}
+
+/// An enclosure rule in [`METAL`].
+fn enclosure(inner: LayerId, inner_beside_outer: Permission, enclosure: Coord) -> DesignRule {
+    DesignRule::MinEnclosure { inner, outer: METAL, inner_beside_outer, enclosure }
+}
+
 /// One rule of every kind, and the two kinds that make no sense on a single layer.
 fn every_kind() -> Vec<Rule> {
     vec![
         rule("width", DesignRule::MinWidth { layer: METAL, width: 5 }),
-        rule("space", DesignRule::MinSpacing { layer: METAL, other: None, spacing: 5 }),
-        rule("space.same", DesignRule::MinSpacing { layer: METAL, other: Some(METAL), spacing: 4 }),
-        rule("space.other", DesignRule::MinSpacing { layer: METAL, other: Some(OTHER), spacing: 3 }),
-        rule("enclose", DesignRule::MinEnclosure { inner: OTHER, outer: METAL, enclosure: 2 }),
-        rule("enclose.same", DesignRule::MinEnclosure { inner: METAL, outer: METAL, enclosure: 2 }),
+        rule("space", spacing(None, Permission::Forbidden, 5)),
+        // With a single layer there is nothing to allow.
+        rule("space.same", spacing(Some(METAL), Permission::Allowed, 4)),
+        rule("space.other", spacing(Some(OTHER), Permission::Forbidden, 3)),
+        rule("space.crossing", spacing(Some(OTHER), Permission::Allowed, 3)),
+        rule("enclose", enclosure(OTHER, Permission::Forbidden, 2)),
+        rule("enclose.met", enclosure(OTHER, Permission::Allowed, 2)),
+        rule("enclose.same", enclosure(METAL, Permission::Allowed, 2)),
         rule("extend", DesignRule::MinExtension { layer: OTHER, over: METAL, extension: 6 }),
         rule("extend.same", DesignRule::MinExtension { layer: METAL, over: METAL, extension: 6 }),
         area_rule("area", METAL, 30),
@@ -232,7 +245,15 @@ fn every_kind() -> Vec<Rule> {
 fn the_coverage_names_every_rule_once_and_is_the_coverage_of_a_run() -> Result<()> {
     let technology = technology(every_kind());
     let covered = coverage(&technology);
-    assert_eq!(covered.checked, ["width", "space", "space.same", "space.other", "enclose", "extend", "area"]);
+    let checked = ["width", "space", "space.same", "space.other", "space.crossing", "enclose", "enclose.met", "extend", "area"];
+    assert_eq!(covered.checked, checked);
+    // What a checked rule allows is named, because a pass says nothing about it.
+    let exempt: Vec<_> = covered.exempt.iter().map(|exemption| (exemption.rule_id.as_str(), exemption.what.as_str())).collect();
+    let expected = [
+        ("space.crossing", "area that layers 11 and 12 share is not judged"),
+        ("enclose.met", "a shape of layer 12 that shares no area with layer 11 is not judged"),
+    ];
+    assert_eq!(exempt, expected);
     let unsupported: Vec<_> = covered.unsupported.iter().map(|rule| rule.rule_id.as_str()).collect();
     assert_eq!(unsupported, ["enclose.same", "extend.same", "density", "antenna"]);
     let reasons = ["can't enclose itself", "can't extend past itself", "neither the step between windows nor the chip area", "needs the nets"];
@@ -269,9 +290,12 @@ fn every_kind_of_rule_is_checked_through_the_placed_hierarchy() -> Result<()> {
     assert_eq!(count("width", "width 4 nm is below the minimum 5 nm"), 2);
     assert_eq!(count("space", "spacing 3 nm is below the minimum 5 nm"), 2);
     assert_eq!(count("space.same", "spacing 3 nm is below the minimum 4 nm"), 2);
-    assert_eq!(count("space.other", "layers 11 and 12 overlap, but must be 3 nm apart"), 2);
+    assert_eq!(count("space.other", "layers 11 and 12 overlap, which this rule forbids; they must be 3 nm apart"), 2);
     assert_eq!(count("enclose", "layer 12 is not covered by layer 11, which must enclose it by 2 nm"), 2);
     assert_eq!(count("enclose", "enclosure 1 nm is below the minimum 2 nm"), 2);
+    let partly = "layer 12 is only partly covered by layer 11, which must enclose it by 2 nm where the two meet";
+    assert_eq!((count("enclose.met", partly), count("enclose.met", "enclosure 1 nm is below the minimum 2 nm")), (2, 2));
+    assert!(!report.violations.iter().any(|violation| violation.rule_id == "space.crossing"), "the bar crosses the plate");
     assert_eq!(count("extend", "extension 5 nm is below the minimum 6 nm"), 2);
     assert_eq!(count("extend", "layer 12 ends or turns back on layer 11 instead of crossing it"), 2);
     assert_eq!(count("area", "area 24 nm^2 is below the minimum 30 nm^2"), 2);
@@ -288,12 +312,107 @@ fn every_kind_of_rule_is_checked_through_the_placed_hierarchy() -> Result<()> {
     Ok(())
 }
 
+/// The same layout and the same limits, with and without the permission.
+#[test]
+fn a_rule_passes_an_overlap_or_a_shape_beside_only_if_it_says_so() -> Result<()> {
+    let mut db = Database::new()?;
+    let library = db.create_library("lib")?;
+    let cut = LayerId(13);
+    let shapes = [(METAL, rect(0, 0, 100, 60)), (OTHER, rect(40, -20, 50, 75)), (cut, rect(10, 10, 20, 20)), (cut, rect(42, 65, 48, 71))];
+    let (_, view) = layout(&mut db, library, "gate", &shapes)?;
+    let deck =
+        |permission, limit| technology(vec![rule("space", spacing(Some(OTHER), permission, limit)), rule("enclose", enclosure(cut, permission, 10))]);
+    let messages = |db: &Database, deck: &Technology| -> Result<Vec<String>> {
+        let report = run(db, view, deck, Engine::Native)?;
+        assert_eq!(report.coverage, coverage(deck));
+        assert_eq!(report.status(), if report.violations.is_empty() { Status::PassedCoveredRules } else { Status::Failed });
+        Ok(report.violations.into_iter().map(|violation| format!("{}: {}", violation.rule_id, violation.message)).collect())
+    };
+    let silent = [
+        "space: layers 11 and 12 overlap, which this rule forbids; they must be 0 nm apart",
+        "enclose: layer 13 is not covered by layer 11, which must enclose it by 10 nm",
+    ];
+    assert_eq!(messages(&db, &deck(Permission::Forbidden, 0))?, silent);
+    assert_eq!(messages(&db, &deck(Permission::Allowed, 15))?, [""; 0]);
+    assert_eq!(coverage(&deck(Permission::Forbidden, 0)).exempt, []);
+
+    // A bend 5 nm above the plate. The run says how close the two are, and the cut on the plate still counts.
+    db.insert_shape(view, OTHER, Geometry::Rect(rect(50, 65, 90, 75)))?;
+    db.insert_shape(view, cut, Geometry::Rect(rect(60, 45, 70, 55)))?;
+    assert_eq!(
+        messages(&db, &deck(Permission::Allowed, 15))?,
+        ["space: spacing 5 nm is below the minimum 15 nm", "enclose: enclosure 5 nm is below the minimum 10 nm"]
+    );
+    Ok(())
+}
+
+/// [`check_rule`] gives what a run lists, without a database.
+#[test]
+fn one_rule_can_be_checked_on_its_own() -> Result<()> {
+    let regions = BTreeMap::from([(METAL, region(&[rect(0, 0, 10, 10), rect(13, 0, 17, 6)])?), (OTHER, region(&[rect(4, -5, 8, 9)])?)]);
+    let mut db = Database::new()?;
+    let library = db.create_library("lib")?;
+    let shapes: Vec<_> = regions.iter().flat_map(|(&layer, region)| region.rectangles().iter().map(move |&shape| (layer, shape))).collect();
+    let (_, view) = layout(&mut db, library, "top", &shapes)?;
+    let report = run(&db, view, &technology(every_kind()), Engine::Native)?;
+    let mut checked = Vec::new();
+    for Rule { id, rule } in every_kind() {
+        let outcome = check_rule(&rule, |layer| Ok(Rc::new(regions.get(&layer).cloned().unwrap_or_default())))?;
+        let listed = report.violations.iter().filter(|violation| violation.rule_id == id);
+        match outcome {
+            RuleCheck::Checked { breaches, truncated } => {
+                assert!(!truncated);
+                let polygons = |breach: &Breach| breach.markers.iter().map(Rect::to_polygon).collect::<Result<Vec<_>>>();
+                let found = breaches.iter().map(|breach| Ok((breach.message.clone(), polygons(breach)?))).collect::<Result<Vec<_>>>()?;
+                assert_eq!(found, listed.map(|violation| (violation.message.clone(), violation.markers.clone())).collect::<Vec<_>>());
+                checked.push(id);
+            }
+            RuleCheck::NotChecked { reason } => {
+                assert!(report.coverage.unsupported.contains(&UnsupportedRule { rule_id: id, reason }));
+            }
+        }
+    }
+    assert_eq!(checked, report.coverage.checked);
+
+    // An outer layer without shapes encloses nothing. That is no reason to pass.
+    let alone = |rule: &DesignRule| check_rule(rule, |layer| Ok(Rc::new(if layer == OTHER { regions[&OTHER].clone() } else { Region::default() })));
+    let message = "layer 12 is not covered by layer 11, which must enclose it by 2 nm".to_owned();
+    let breaches = vec![Breach { message, markers: vec![rect(4, -5, 8, 9)] }];
+    assert_eq!(alone(&enclosure(OTHER, Permission::Forbidden, 2))?, RuleCheck::Checked { breaches, truncated: false });
+    assert_eq!(alone(&enclosure(OTHER, Permission::Allowed, 2))?, RuleCheck::Checked { breaches: Vec::new(), truncated: false });
+    // A refusal of the layer or of the check comes back as it is.
+    let refused = check_rule(&spacing(None, Permission::Forbidden, 2), |_| Err(Refusal::overflow("test")));
+    assert_eq!(refused, Err(Refusal::overflow("test")));
+    assert!(matches!(alone(&spacing(None, Permission::Forbidden, -2)), Err(Refusal::Invalid { what: "drc::check_spacing", .. })));
+    Ok(())
+}
+
+#[test]
+fn rules_with_a_permission_list_a_limited_number_of_markers_too() -> Result<()> {
+    let mut db = Database::new()?;
+    let library = db.create_library("lib")?;
+    // Each element has a gap of 1 nm between the layers and a cut that hangs over the edge.
+    let shapes = [(METAL, rect(0, 0, 2, 2)), (OTHER, rect(3, 0, 5, 2)), (LayerId(13), rect(1, 0, 3, 2))];
+    let (leaf, _) = layout(&mut db, library, "leaf", &shapes)?;
+    let (_, view) = layout(&mut db, library, "top", &[])?;
+    let array = ArraySpec { columns: 137, rows: 73, column_pitch: Point { x: 20, y: 0 }, row_pitch: Point { x: 0, y: 20 } };
+    db.place_array_instance(view, leaf, "pairs", Transform::default(), array)?;
+    let deck = technology(vec![
+        rule("space", spacing(Some(OTHER), Permission::Allowed, 2)),
+        rule("enclose", enclosure(LayerId(13), Permission::Allowed, 0)),
+    ]);
+    let report = run(&db, view, &deck, Engine::Native)?;
+    assert_eq!(report.truncated, ["space", "enclose"]);
+    assert_eq!(report.violations.len(), 2 * MAX_MARKERS);
+    Ok(())
+}
+
 #[test]
 fn messages_give_both_extents_of_a_diagonal_distance() -> Result<()> {
     let mut db = Database::new()?;
     let library = db.create_library("lib")?;
     let (_, view) = layout(&mut db, library, "top", &[(METAL, rect(0, 0, 10, 10)), (METAL, rect(13, 14, 20, 20))])?;
-    let space = |spacing| technology(vec![rule("space", DesignRule::MinSpacing { layer: METAL, other: None, spacing })]);
+    let space = |limit| technology(vec![rule("space", spacing(None, Permission::Forbidden, limit))]);
     assert!(run(&db, view, &space(5), Engine::Native)?.violations.is_empty());
     let report = run(&db, view, &space(6), Engine::Native)?;
     let messages: Vec<_> = report.violations.iter().map(|violation| violation.message.as_str()).collect();
@@ -308,8 +427,8 @@ fn a_refused_check_names_its_rule_and_layers() -> Result<()> {
     let (_, view) = layout(&mut db, library, "top", &[(METAL, rect(0, 0, 10, 10))])?;
     let diagonal = Polygon { points: vec![Point { x: 0, y: 0 }, Point { x: 50, y: 0 }, Point { x: 50, y: 50 }] };
     db.insert_shape(view, OTHER, Geometry::Polygon(diagonal))?;
-    let refused = |enclosure, inner| {
-        let deck = technology(vec![rule("V1.enc", DesignRule::MinEnclosure { inner, outer: METAL, enclosure })]);
+    let refused = |limit, inner| {
+        let deck = technology(vec![rule("V1.enc", enclosure(inner, Permission::Forbidden, limit))]);
         run(&db, view, &deck, Engine::Native).unwrap_err().to_string()
     };
     // The layer that can't be read, or both layers when the check itself refuses.
@@ -386,8 +505,8 @@ fn an_island_can_be_cut_off_at_the_marker_limit() -> Result<()> {
     // Three steps make one island of three rectangles.
     let stairs = region(&[rect(0, 0, 1, 1), rect(0, 1, 2, 2), rect(0, 2, 3, 3), rect(9, 9, 10, 10)])?;
     let counts = |cap| -> Result<(Vec<usize>, bool)> {
-        let broken = undersized(&stairs, 100, cap)?;
-        Ok((broken.violations.iter().map(|(_, markers)| markers.len()).collect(), broken.truncated))
+        let (breaches, truncated) = undersized(&stairs, 100, cap)?;
+        Ok((breaches.iter().map(|breach| breach.markers.len()).collect(), truncated))
     };
     assert_eq!(counts(1)?, (vec![1], true));
     assert_eq!(counts(3)?, (vec![3], true));

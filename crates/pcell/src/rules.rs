@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 use siliconcraft_geometry::Coord;
-use siliconcraft_pdk::{DesignRule, LayerDef, LayerId, LayerPurpose, Technology, ViaDef};
+use siliconcraft_pdk::{DesignRule, LayerDef, LayerId, LayerPurpose, Permission, Technology, ViaDef};
 
 use crate::{Refusal, Result};
 
@@ -27,6 +27,10 @@ pub(crate) struct Rules<'a> {
     enclosures: BTreeMap<(LayerId, LayerId), i128>,
     /// Keyed by the layer that extends, then the layer it extends over.
     extensions: BTreeMap<(LayerId, LayerId), i128>,
+    /// The IDs of the spacing rules that forbid their two layers to overlap, keyed like `spacings`.
+    no_overlap: BTreeMap<(LayerId, LayerId), Vec<&'a str>>,
+    /// The IDs of the enclosure rules that forbid a shape of `inner` beside `outer`, keyed like `enclosures`.
+    no_inner_beside: BTreeMap<(LayerId, LayerId), Vec<&'a str>>,
 }
 
 /// Keep the largest value declared for a key: every one of them has to hold.
@@ -56,6 +60,8 @@ impl<'a> Rules<'a> {
             spacings: BTreeMap::new(),
             enclosures: BTreeMap::new(),
             extensions: BTreeMap::new(),
+            no_overlap: BTreeMap::new(),
+            no_inner_beside: BTreeMap::new(),
         };
         for rule in &technology.rules {
             let least = i128::from(matches!(rule.rule, DesignRule::MinWidth { .. } | DesignRule::MinArea { .. }));
@@ -75,13 +81,20 @@ impl<'a> Rules<'a> {
                     let area = checked(area_nm2)?;
                     keep_strictest(&mut rules.areas, layer, area);
                 }
-                DesignRule::MinSpacing { layer, other, spacing } => {
+                DesignRule::MinSpacing { layer, other, overlap, spacing } => {
                     let spacing = length(spacing)?;
-                    keep_strictest(&mut rules.spacings, unordered(layer, other.unwrap_or(layer)), spacing);
+                    let pair = unordered(layer, other.unwrap_or(layer));
+                    keep_strictest(&mut rules.spacings, pair, spacing);
+                    if overlap == Permission::Forbidden {
+                        rules.no_overlap.entry(pair).or_default().push(&rule.id);
+                    }
                 }
-                DesignRule::MinEnclosure { inner, outer, enclosure } => {
+                DesignRule::MinEnclosure { inner, outer, inner_beside_outer, enclosure } => {
                     let enclosure = length(enclosure)?;
                     keep_strictest(&mut rules.enclosures, (inner, outer), enclosure);
+                    if inner_beside_outer == Permission::Forbidden {
+                        rules.no_inner_beside.entry((inner, outer)).or_default().push(&rule.id);
+                    }
                 }
                 DesignRule::MinExtension { layer, over, extension } => {
                     let extension = length(extension)?;
@@ -155,6 +168,26 @@ impl<'a> Rules<'a> {
         self.enclosures.get(&(inner, outer)).copied().max(self.extension(outer, inner))
     }
 
+    /// The IDs of all rules that forbid two layers to overlap.
+    fn forbids_overlap(&self, a: LayerId, b: LayerId) -> &[&'a str] {
+        self.no_overlap.get(&unordered(a, b)).map_or(&[], Vec::as_slice)
+    }
+
+    /// The IDs of all rules that forbid a shape of `inner` that shares no area with `outer`.
+    fn forbids_beside(&self, inner: LayerId, outer: LayerId) -> &[&'a str] {
+        self.no_inner_beside.get(&(inner, outer)).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether a via of the cell with this cut layer starts on this layer.
+    pub fn cut_starts_on(&self, cut: LayerId, bottom: LayerId) -> bool {
+        self.vias.iter().any(|via| via.cut == cut && via.bottom == bottom)
+    }
+
+    /// Whether a via of the cell with this cut layer starts on another layer, beside this one.
+    pub fn cut_starts_beside(&self, cut: LayerId, bottom: LayerId) -> bool {
+        self.vias.iter().any(|via| via.cut == cut && via.bottom != bottom)
+    }
+
     pub fn extension(&self, layer: LayerId, over: LayerId) -> Option<i128> {
         self.extensions.get(&(layer, over)).copied()
     }
@@ -183,24 +216,34 @@ impl<'a> Rules<'a> {
     }
 }
 
-/// Reads the rules a cell can't be drawn without. It notes every missing one, so a single refusal
-/// names them all. A value it returns for a missing rule is never used: call [`Needs::finish`] first.
+/// Reads the rules a cell can't be drawn without. It notes every rule that is missing or forbids what the cell
+/// has to do, so a single refusal names them all. A value it returns for a missing rule is never used: call
+/// [`Needs::finish`] first.
 pub(crate) struct Needs<'r, 'a> {
     rules: &'r Rules<'a>,
     missing: Vec<String>,
     /// Rules declared as 0 where parts of the cell would touch.
     zero: Vec<String>,
+    /// Rules without a permission that the cell needs.
+    forbidding: Vec<String>,
+}
+
+fn note(list: &mut Vec<String>, entry: String) {
+    if !list.contains(&entry) {
+        list.push(entry);
+    }
 }
 
 impl<'r, 'a> Needs<'r, 'a> {
     pub fn new(rules: &'r Rules<'a>) -> Self {
-        Self { rules, missing: Vec::new(), zero: Vec::new() }
+        Self { rules, missing: Vec::new(), zero: Vec::new(), forbidding: Vec::new() }
     }
 
     fn take(&mut self, value: Option<i128>, may_be_zero: bool, name: String) -> i128 {
-        let list = if value.is_none() { &mut self.missing } else { &mut self.zero };
-        if (value.is_none() || (value == Some(0) && !may_be_zero)) && !list.contains(&name) {
-            list.push(name);
+        match value {
+            None => note(&mut self.missing, name),
+            Some(0) if !may_be_zero => note(&mut self.zero, name),
+            Some(_) => {}
         }
         value.unwrap_or(0)
     }
@@ -209,14 +252,16 @@ impl<'r, 'a> Needs<'r, 'a> {
         self.take(self.rules.width(layer), false, format!("min_width of {}", self.rules.name(layer)))
     }
 
-    /// A spacing between implants, which may be 0.
-    pub fn spacing(&mut self, a: LayerId, b: LayerId) -> i128 {
-        self.any_spacing(a, b, true)
+    /// A spacing of an implant, which may be 0. `overlaps` says whether the cell itself draws the two layers over
+    /// each other.
+    pub fn spacing(&mut self, a: LayerId, b: LayerId, overlaps: bool) -> i128 {
+        self.any_spacing(a, b, overlaps, true)
     }
 
-    /// A spacing between conductors or cuts, where 0 would let two nets touch.
-    pub fn clearance(&mut self, a: LayerId, b: LayerId) -> i128 {
-        self.any_spacing(a, b, false)
+    /// A spacing between conductors or cuts, where 0 would let two nets touch. `overlaps` is the same as in
+    /// [`Self::spacing`].
+    pub fn clearance(&mut self, a: LayerId, b: LayerId, overlaps: bool) -> i128 {
+        self.any_spacing(a, b, overlaps, false)
     }
 
     /// The gap between two cuts. The vias of the cell always give a value. Cuts that abut would merge
@@ -225,19 +270,35 @@ impl<'r, 'a> Needs<'r, 'a> {
         self.take(self.rules.spacing(cut, cut), false, format!("the spacing of cuts on {}", self.rules.name(cut)))
     }
 
-    fn any_spacing(&mut self, a: LayerId, b: LayerId, may_be_zero: bool) -> i128 {
+    fn any_spacing(&mut self, a: LayerId, b: LayerId, overlaps: bool, may_be_zero: bool) -> i128 {
+        let rules = self.rules;
+        for id in rules.forbids_overlap(a, b).iter().filter(|_| overlaps) {
+            let entry = format!("rule {id:?} doesn't say overlap = \"allowed\", but the cell needs {} to overlap {}", rules.name(a), rules.name(b));
+            note(&mut self.forbidding, entry);
+        }
         let (a, b) = unordered(a, b);
-        let name = if a == b {
-            format!("min_spacing of {}", self.rules.name(a))
-        } else {
-            format!("min_spacing of {} to {}", self.rules.name(a), self.rules.name(b))
-        };
-        self.take(self.rules.spacing(a, b), may_be_zero, name)
+        let mut name = format!("min_spacing of {}", rules.name(a));
+        if a != b {
+            name += &format!(" to {}", rules.name(b));
+        }
+        if overlaps {
+            name += " with overlap = \"allowed\"";
+        }
+        self.take(rules.spacing(a, b), may_be_zero, name)
     }
 
-    pub fn enclosure(&mut self, inner: LayerId, outer: LayerId) -> i128 {
-        let name = format!("min_enclosure of {} in {}", self.rules.name(inner), self.rules.name(outer));
-        self.take(self.rules.enclosure(inner, outer), true, name)
+    /// `beside` says whether the cell also has shapes of `inner` that share no area with `outer`.
+    pub fn enclosure(&mut self, inner: LayerId, outer: LayerId, beside: bool) -> i128 {
+        let rules = self.rules;
+        for id in rules.forbids_beside(inner, outer).iter().filter(|_| beside) {
+            let layers = format!("{} beside {}", rules.name(inner), rules.name(outer));
+            note(&mut self.forbidding, format!("rule {id:?} doesn't say inner_beside_outer = \"allowed\", but the cell also needs {layers}"));
+        }
+        let mut name = format!("min_enclosure of {} in {}", rules.name(inner), rules.name(outer));
+        if beside {
+            name += " with inner_beside_outer = \"allowed\"";
+        }
+        self.take(rules.enclosure(inner, outer), true, name)
     }
 
     /// How far a gate must pass the diffusion. A gate that ends flush with it does not separate the
@@ -248,20 +309,21 @@ impl<'r, 'a> Needs<'r, 'a> {
     }
 
     pub fn finish(self) -> Result<()> {
-        let what = self.rules.what;
+        let mut reasons = Vec::new();
         if !self.missing.is_empty() {
-            let reason = format!(
+            reasons.push(format!(
                 "the package doesn't declare {} the cell depends on: {}. Declare 0 for a spacing, an enclosure or an extension only if the process has no such limit",
                 if self.missing.len() == 1 { "a rule" } else { "rules" },
                 self.missing.join("; ")
-            );
-            return Err(Refusal::unsupported(what, reason));
+            ));
         }
         if !self.zero.is_empty() {
-            let reason =
-                format!("the package declares 0 for {}, but only a positive distance keeps those parts of the cell apart", self.zero.join("; "));
-            return Err(Refusal::unsupported(what, reason));
+            let zero = self.zero.join("; ");
+            reasons.push(format!("the package declares 0 for {zero}, but only a positive distance keeps those parts of the cell apart"));
         }
-        Ok(())
+        if !self.forbidding.is_empty() {
+            reasons.push(format!("{}. Add the field if that is what the process means", self.forbidding.join("; ")));
+        }
+        if reasons.is_empty() { Ok(()) } else { Err(Refusal::unsupported(self.rules.what, reasons.join(". "))) }
     }
 }

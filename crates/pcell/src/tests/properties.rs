@@ -1,4 +1,4 @@
-//! Random processes and sizes. Every cell has to pass the independent checker, and its pins have to
+//! Random processes and sizes. Every cell has to pass native DRC and the independent checker, and its pins have to
 //! name the nets that a flood fill finds.
 
 use std::cell::Cell;
@@ -7,16 +7,16 @@ use std::collections::BTreeSet;
 use proptest::prelude::*;
 use proptest::test_runner::TestRunner;
 use siliconcraft_geometry::Rect;
-use siliconcraft_pdk::{DeviceDef, DeviceKind, LayerId, Technology};
+use siliconcraft_pdk::{DesignRule, DeviceDef, DeviceKind, LayerId, Technology};
 
-use super::checker::{Checker, faults};
+use super::checker::Checker;
 use super::connect::Nets;
 use super::deck::*;
-use super::{on_layer, rect, rectangles};
-use crate::{Allowed, GeneratedCell, Generator, MosParams, Nmos, ParamValue, Pmos, Refusal, nmos, pmos};
+use super::{faults, on_layer, rect, rectangles};
+use crate::{Allowed, GeneratedCell, Generator, MosParams, Nmos, ParamValue, Pmos, Refusal, ViaArray, nmos, pmos, via_array};
 
 pub fn rolls() -> impl Strategy<Value = Vec<u32>> {
-    prop::collection::vec(0..1_000_000_u32, 220)
+    prop::collection::vec(0..1_000_000_u32, 260)
 }
 
 /// The device of a random deck, and its generator.
@@ -100,26 +100,67 @@ fn check_pins(technology: &Technology, cell: &GeneratedCell, params: &MosParams)
     }
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(700))]
+/// Run a property on 700 random decks. A failure shows the smallest one that it can find.
+pub fn on_decks(property: impl Fn(Dice) -> Result<(), TestCaseError>) {
+    let mut runner = TestRunner::new(ProptestConfig { cases: 700, failure_persistence: None, ..ProptestConfig::default() });
+    runner.run(&rolls(), |rolls| property(Dice::new(rolls))).unwrap();
+}
 
-    /// A complete ordinary rule deck always gives a cell, and the cell is legal. A mistake in the
-    /// drawing can only show up here as a refusal by the final measurement.
-    #[test]
-    fn ordinary_decks_always_give_a_legal_transistor(rolls in rolls()) {
-        let mut dice = Dice::new(rolls);
-        let technology = random_deck(&mut dice);
+/// Draw a cell that a deck has to permit. DRC and the independent checker find nothing wrong with it. The report
+/// lists every rule once, and `counts` adds up how many rules of each meaning the cells met.
+pub fn legal_cell(
+    technology: &Technology,
+    counts: &Cell<[usize; 4]>,
+    draw: impl FnOnce() -> crate::Result<GeneratedCell>,
+) -> Result<GeneratedCell, TestCaseError> {
+    let cell = draw().map_err(|refusal| TestCaseError::fail(refusal.to_string()))?;
+    prop_assert_eq!(faults(technology, &rectangles(&cell)), Vec::<String>::new());
+    let unchecked: Vec<_> = cell.rules.unchecked.iter().map(|rule| rule.id.as_str()).collect();
+    prop_assert_eq!(unchecked, ["antenna", "fill"]);
+    prop_assert_eq!(cell.rules.measured.len() + cell.rules.not_drawn.len() + 2, technology.rules.len());
+    let (before, met) = (counts.get(), meanings(technology, &cell.rules.measured));
+    counts.set(std::array::from_fn(|index| before[index] + met[index]));
+    Ok(cell)
+}
+
+/// A complete ordinary rule deck always gives a cell, and the cell is legal. A mistake in the drawing can only show
+/// up here as a refusal by the final check.
+#[test]
+fn ordinary_decks_always_give_a_legal_transistor() {
+    let counts = Cell::default();
+    on_decks(|mut dice| {
+        let technology = with_meanings(random_deck(&mut dice), Drawn::Transistor, &mut dice);
         let params = random_params(&mut dice, &technology);
-        let cell = match draw(&technology, &params) {
-            Ok(cell) => cell,
-            Err(refusal) => return Err(TestCaseError::fail(format!("{refusal}\n{params:?}"))),
-        };
-        prop_assert_eq!(faults(&technology, &rectangles(&cell)), Vec::<String>::new());
+        let cell = legal_cell(&technology, &counts, || draw(&technology, &params))?;
         check_channels(&cell, &params);
         check_pins(&technology, &cell, &params);
-        prop_assert!(cell.rules.unchecked.is_empty());
-        prop_assert_eq!(cell.rules.measured.len() + cell.rules.not_drawn.len(), technology.rules.len());
-    }
+        Ok(())
+    });
+    assert!(counts.get().iter().all(|&count| count > 350), "each meaning is met about 700 times or more: {counts:?}");
+}
+
+#[test]
+fn ordinary_decks_always_give_a_legal_array_of_each_via() {
+    let counts = Cell::default();
+    on_decks(|mut dice| {
+        let deck = random_deck(&mut dice);
+        for name in ["sd", "g", "t"] {
+            let technology = with_meanings(deck.clone(), Drawn::Array(name), &mut dice);
+            let values = [("via".to_owned(), ParamValue::Text(name.to_owned()))];
+            let Allowed::Length { min, step, .. } = ViaArray.parameters(&technology, &values)?[1].allowed else { panic!("a length") };
+            // Large enough for the minimum area of metal.
+            let mut side = || min.max(25 * step) + dice.roll(0, 30) * step;
+            let area = rect(-3 * step, 0, side() - 3 * step, side());
+            let cell = legal_cell(&technology, &counts, || via_array(&technology, name, area))?;
+            let via = technology.via(name)?;
+            prop_assert_eq!([via.bottom, via.top].map(|layer| on_layer(&cell, layer)), [[area], [area]]);
+            prop_assert!(!on_layer(&cell, via.cut).is_empty());
+        }
+        Ok(())
+    });
+    // Every two layers of an array overlap, so no rule can forbid that.
+    let [apart, rest @ ..] = counts.get();
+    assert!(apart == 0 && rest.iter().all(|&count| count > 700), "{counts:?}");
 }
 
 /// Rules that the construction never planned for end in a legal cell or in a refusal that names one.
@@ -130,7 +171,7 @@ fn unusual_rules_give_a_legal_cell_or_a_refusal_that_names_the_rule() {
     runner
         .run(&rolls(), |rolls| {
             let mut dice = Dice::new(rolls);
-            let mut technology = random_deck(&mut dice);
+            let mut technology = with_meanings(random_deck(&mut dice), Drawn::Transistor, &mut dice);
             let params = random_params(&mut dice, &technology);
             for index in 0..dice.roll(1, 3) {
                 let odd = odd_rule(&mut dice, technology.grid);
@@ -139,14 +180,22 @@ fn unusual_rules_give_a_legal_cell_or_a_refusal_that_names_the_rule() {
             match draw(&technology, &params) {
                 Ok(cell) => {
                     drawn.set(drawn.get() + 1);
-                    prop_assert_eq!(faults(&technology, &rectangles(&cell)), Vec::<String>::new());
+                    let mut found = faults(&technology, &rectangles(&cell));
+                    // The checker's form of an extension is stricter than the page. It suits the extensions that a
+                    // deck declares, but not one like active over metal, on which native DRC has the last word.
+                    let extensions = technology.rules.iter().filter(|rule| matches!(rule.rule, DesignRule::MinExtension { .. }));
+                    let odd: Vec<_> = extensions.filter(|rule| rule.id.starts_with("odd")).map(|rule| format!("rule {}", rule.id)).collect();
+                    found.retain(|fault| !odd.contains(fault));
+                    prop_assert_eq!(found, Vec::<String>::new(), "{:?}", technology.rules);
                     check_pins(&technology, &cell, &params);
                 }
                 // A stricter enclosure can also need a wider finger than the ordinary deck did.
                 Err(Refusal::Invalid { reason, .. }) => prop_assert!(reason.contains("finger_width must be at least"), "{}", reason),
+                // An odd rule can also name a pair of layers that the drawing plans for, without the permission.
                 Err(Refusal::Unsupported { reason, .. }) => {
                     refused.set(refused.get() + 1);
-                    prop_assert!(reason.contains("the cell would break rule \""), "{}", reason);
+                    let named = ["the cell would break rule \"odd", "rule \"odd"].iter().any(|text| reason.starts_with(text));
+                    prop_assert!(named, "{}", reason);
                 }
                 Err(other) => return Err(TestCaseError::fail(other.to_string())),
             }

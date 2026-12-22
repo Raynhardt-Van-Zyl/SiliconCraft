@@ -6,7 +6,7 @@ use serde::Deserialize;
 use siliconcraft_geometry::Coord;
 
 use super::package::parse_toml;
-use super::{DesignRule, LayerDef, LayerId, Refusal, Result, Rule, ViaDef};
+use super::{DesignRule, LayerDef, LayerId, Permission, Refusal, Result, Rule, ViaDef};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -17,13 +17,41 @@ struct RuleDeck {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum RuleRecord {
-    MinWidth { layer: LayerId, width_nm: Coord },
-    MinSpacing { layer: LayerId, other: Option<LayerId>, spacing_nm: Coord },
-    MinEnclosure { inner: LayerId, outer: LayerId, enclosure_nm: Coord },
-    MinExtension { layer: LayerId, over: LayerId, extension_nm: Coord },
-    MinArea { layer: LayerId, area_nm2: AreaRecord },
-    Density { layer: LayerId, min_percent: u8, max_percent: u8, window_nm: Coord },
-    Unsupported { description: String },
+    MinWidth {
+        layer: LayerId,
+        width_nm: Coord,
+    },
+    MinSpacing {
+        layer: LayerId,
+        other: Option<LayerId>,
+        overlap: Option<Permission>,
+        spacing_nm: Coord,
+    },
+    MinEnclosure {
+        inner: LayerId,
+        outer: LayerId,
+        #[serde(default)]
+        inner_beside_outer: Permission,
+        enclosure_nm: Coord,
+    },
+    MinExtension {
+        layer: LayerId,
+        over: LayerId,
+        extension_nm: Coord,
+    },
+    MinArea {
+        layer: LayerId,
+        area_nm2: AreaRecord,
+    },
+    Density {
+        layer: LayerId,
+        min_percent: u8,
+        max_percent: u8,
+        window_nm: Coord,
+    },
+    Unsupported {
+        description: String,
+    },
 }
 
 #[derive(Deserialize)]
@@ -44,9 +72,14 @@ impl RuleRecord {
         };
         let rule = match self {
             Self::MinWidth { layer, width_nm } => DesignRule::MinWidth { layer, width: positive(width_nm, "width_nm")? },
-            Self::MinSpacing { layer, other, spacing_nm } => DesignRule::MinSpacing { layer, other, spacing: nonnegative(spacing_nm, "spacing_nm")? },
-            Self::MinEnclosure { inner, outer, enclosure_nm } => {
-                DesignRule::MinEnclosure { inner, outer, enclosure: nonnegative(enclosure_nm, "enclosure_nm")? }
+            Self::MinSpacing { layer, other, overlap, spacing_nm } => {
+                if overlap.is_some() && other.is_none_or(|other| other == layer) {
+                    return Err(invalid("has the field overlap, which needs another layer in the field other"));
+                }
+                DesignRule::MinSpacing { layer, other, overlap: overlap.unwrap_or_default(), spacing: nonnegative(spacing_nm, "spacing_nm")? }
+            }
+            Self::MinEnclosure { inner, outer, inner_beside_outer, enclosure_nm } => {
+                DesignRule::MinEnclosure { inner, outer, inner_beside_outer, enclosure: nonnegative(enclosure_nm, "enclosure_nm")? }
             }
             Self::MinExtension { layer, over, extension_nm } => {
                 DesignRule::MinExtension { layer, over, extension: nonnegative(extension_nm, "extension_nm")? }
@@ -283,14 +316,22 @@ cut_spacing_nm = 12
         );
     }
 
+    fn spacing(other: Option<LayerId>, overlap: Permission, spacing: Coord) -> DesignRule {
+        DesignRule::MinSpacing { layer: LayerId(1), other, overlap, spacing }
+    }
+
+    fn enclosure(inner_beside_outer: Permission) -> DesignRule {
+        DesignRule::MinEnclosure { inner: LayerId(2), outer: LayerId(1), inner_beside_outer, enclosure: 0 }
+    }
+
     #[test]
     fn parses_all_rule_kinds_in_authored_order() -> Result<()> {
         let rules = parse_rules(WHAT, RULES)?;
         let expected = [
             ("M1.width", DesignRule::MinWidth { layer: LayerId(1), width: 10 }),
-            ("M1.space", DesignRule::MinSpacing { layer: LayerId(1), other: Some(LayerId(3)), spacing: 0 }),
-            ("M1.local", DesignRule::MinSpacing { layer: LayerId(1), other: None, spacing: 15 }),
-            ("M1.enclosure", DesignRule::MinEnclosure { inner: LayerId(2), outer: LayerId(1), enclosure: 0 }),
+            ("M1.space", spacing(Some(LayerId(3)), Permission::Forbidden, 0)),
+            ("M1.local", spacing(None, Permission::Forbidden, 15)),
+            ("M1.enclosure", enclosure(Permission::Forbidden)),
             ("M2.extension", DesignRule::MinExtension { layer: LayerId(3), over: LayerId(2), extension: 0 }),
             ("M2.area", DesignRule::MinArea { layer: LayerId(3), area_nm2: i128::MAX }),
             ("M2.density", DesignRule::Density { layer: LayerId(3), min_percent: 20, max_percent: 100, window: 1000 }),
@@ -327,6 +368,35 @@ cut_spacing_nm = 12
         assert_invalid(parse_rules(WHAT, &RULES.replace("M1.local", "M1.space")), &["duplicate rule ID", "M1.space"]);
         assert_invalid(parse_rules(WHAT, &RULES.replace("M1.local", " ")), &["invalid id"]);
         assert_invalid(parse_rules(WHAT, "rules = []\nextra = true"), &["rules.toml", "extra"]);
+    }
+
+    /// Both positions are forbidden unless the package allows them, as before the fields existed.
+    #[test]
+    fn a_rule_says_whether_its_layers_may_overlap_or_lie_apart() -> Result<()> {
+        for (text, permission) in [("forbidden", Permission::Forbidden), ("allowed", Permission::Allowed)] {
+            let rules = parse_rules(WHAT, &RULES.replace("other = 3", &format!("other = 3\noverlap = \"{text}\"")))?;
+            assert_eq!(rules[1].rule, spacing(Some(LayerId(3)), permission, 0));
+            let rules = parse_rules(WHAT, &RULES.replace("inner = 2", &format!("inner = 2\ninner_beside_outer = \"{text}\"")))?;
+            assert_eq!(rules[3].rule, enclosure(permission));
+
+            // Without another layer there is nothing to permit, so either value is a mistake.
+            for other in ["", "\nother = 1"] {
+                let alone = RULES.replace("layer = 1\nspacing_nm = 15", &format!("layer = 1{other}\noverlap = \"{text}\"\nspacing_nm = 15"));
+                assert_invalid(parse_rules(WHAT, &alone), &["M1.local", "overlap", "another layer"]);
+            }
+        }
+        for (original, field, id) in [
+            ("other = 3", "overlap = \"permitted\"", "M1.space"),
+            ("other = 3", "overlap = true", "M1.space"),
+            ("other = 3", "inner_beside_outer = \"allowed\"", "M1.space"),
+            ("inner = 2", "inner_beside_outer = \"Allowed\"", "M1.enclosure"),
+            ("inner = 2", "overlap = \"allowed\"", "M1.enclosure"),
+            ("over = 2", "overlap = \"allowed\"", "M2.extension"),
+            ("width_nm = 10", "overlap = \"allowed\"", "M1.width"),
+        ] {
+            assert_invalid(parse_rules(WHAT, &RULES.replace(original, &format!("{original}\n{field}"))), &["rules.toml", id]);
+        }
+        Ok(())
     }
 
     #[test]

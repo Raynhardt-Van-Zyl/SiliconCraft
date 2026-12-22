@@ -10,7 +10,7 @@
 
 use siliconcraft_geometry::{Coord, Rect, Region};
 
-use crate::facing::{BESIDE, Mirror, Solids, UPPER_RIGHT, across, bounds, find_corners, near, quadrants, refuse_negative, uncovered};
+use crate::facing::{BESIDE, Mirror, Solids, UPPER_RIGHT, across, bounds, find_corners, near, refuse_negative, uncovered};
 use crate::places::{Fault, Findings, Groups, MAX_MARKERS, Search, Step};
 use crate::scan::{Cover, Find, Row, Span, scan};
 use crate::{Refusal, Result};
@@ -67,7 +67,7 @@ pub(crate) fn find_extension(layer: &[Rect], over: &[Rect], min: Coord, search: 
     find_corners(over, notches, &Mirror::ALL, true, min, search, |search, mirror, corner, at_notch| {
         // `layer` covers the quadrants around the corner. It is a corner of `over` alone if no `over`
         // shape covers the other three, except under a notch that starts right there.
-        let around = shapes.near(Rect { min: corner, max: corner }, mirror, search)?.fold(0, |all, (shape, _)| all | quadrants(&shape, corner));
+        let around = shapes.around(corner, mirror, search)?;
         Ok(around & BESIDE == 0 && (at_notch || around & UPPER_RIGHT == 0))
     })
 }

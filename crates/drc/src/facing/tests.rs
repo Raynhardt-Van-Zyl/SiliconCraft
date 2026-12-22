@@ -25,6 +25,30 @@ fn expect_enclosure(inner: &Region, outer: &Region, min: Coord, places: &[Place]
     expect([inner, outer], places, |[inner, outer]| check_enclosure(inner, outer, min))
 }
 
+fn expect_where_met(inner: &[Rect], outer: &[Rect], min: Coord, places: &[Place]) -> Result<()> {
+    expect([&region(inner)?, &region(outer)?], places, |[inner, outer]| check_enclosure_where_met(inner, outer, min))
+}
+
+fn expect_crossing(a: &Region, b: &Region, min: Coord, places: &[Place]) -> Result<()> {
+    expect([a, b], places, |[a, b]| check_crossing_spacing(a, b, min))?;
+    expect([b, a], places, |[a, b]| check_crossing_spacing(a, b, min))
+}
+
+/// Two layers that pass a limit as long as their distance and fail the next one, at this place only.
+fn expect_apart(a: &Region, b: &Region, place: Place) -> Result<()> {
+    let Fault::Distance { dx, dy } = place.fault else { panic!("{place:?} is not a distance") };
+    let distance = (0..).find(|limit| limit * limit >= dx * dx + dy * dy).unwrap();
+    expect_crossing(a, b, distance, &[])?;
+    expect_crossing(a, b, distance + 1, &[place])
+}
+
+/// Two layers in which nothing faces, so that no limit is broken.
+fn expect_no_distance(a: &Region, b: &Region) -> Result<()> {
+    expect_crossing(a, b, 1000, &[])?;
+    assert_eq!(check_crossing_spacing(a, b, HI)?, Findings::default());
+    Ok(())
+}
+
 #[test]
 fn a_shape_as_wide_as_the_limit_passes() -> Result<()> {
     let bar = region(&[rect(0, 0, 30, 5)])?;
@@ -148,6 +172,150 @@ fn two_layers_may_touch_only_at_limit_zero_and_never_overlap() -> Result<()> {
     expect_between(&pair, &pair, 0, &[fault(Fault::Overlap, &[rect(0, 0, 10, 5)]), fault(Fault::Overlap, &[rect(11, 0, 20, 5)])])
 }
 
+const ACTIVE: Rect = Rect { min: Point { x: 0, y: 0 }, max: Point { x: 100, y: 60 } };
+/// A gate over [`ACTIVE`].
+const GATE: Rect = Rect { min: Point { x: 40, y: -20 }, max: Point { x: 50, y: 75 } };
+
+#[test]
+fn a_gate_may_cross_active_and_bend_on_it_but_not_close_beside_it() -> Result<()> {
+    let active = region(&[ACTIVE])?;
+    expect_no_distance(&active, &region(&[GATE])?)?;
+    let bent = |arm: Rect| region(&[GATE, arm]);
+    expect_apart(&active, &bent(rect(50, 65, 90, 75))?, gap(0, 5, &[rect(50, 60, 90, 65)]))?;
+    // Flush with active, and then across its edge.
+    expect_apart(&active, &bent(rect(50, 60, 90, 70))?, gap(0, 0, &[rect(50, 59, 90, 61)]))?;
+    expect_no_distance(&active, &bent(rect(50, 50, 90, 70))?)?;
+    // A bend on active whose arm leaves it on the right.
+    expect_no_distance(&active, &region(&[rect(40, -20, 50, 30), rect(40, 20, 120, 30)])?)
+}
+
+#[test]
+fn a_gate_that_comes_back_beside_active_is_measured_like_any_other() -> Result<()> {
+    let active = region(&[ACTIVE])?;
+    let hook = region(&[rect(90, -20, 100, 80), rect(90, 70, 130, 80), rect(120, 30, 130, 80)])?;
+    expect_apart(&active, &hook, gap(20, 0, &[rect(100, 30, 120, 60)]))?;
+    // The hook's corner is level with the corner of active, which the gate covers.
+    let level = region(&[rect(0, 30, 10, 60), rect(0, 50, 50, 60), rect(40, 40, 50, 50)])?;
+    expect_apart(&region(&[rect(0, 0, 10, 40)])?, &level, gap(30, 0, &[rect(10, 39, 40, 41)]))?;
+    // The base of a U above active, and its second leg beside another one.
+    let around = region(&[rect(20, -20, 30, 75), rect(60, -20, 70, 75), rect(20, 75, 70, 85)])?;
+    expect_apart(&active, &around, gap(0, 15, &[rect(30, 60, 60, 75)]))?;
+    let beside = region(&[rect(100, -50, 140, 150), rect(100, 150, 380, 190), rect(340, -50, 380, 150)])?;
+    expect_apart(&region(&[rect(0, 0, 300, 100)])?, &beside, gap(40, 0, &[rect(300, 0, 340, 100)]))?;
+    // A U that turns back on active is no matter of distance, but it doesn't cross active.
+    let turned = region(&[rect(20, -20, 30, 50), rect(60, -20, 70, 50), rect(20, 40, 70, 50)])?;
+    expect_no_distance(&active, &turned)?;
+    assert!(matches!(crate::check_extension(&turned, &active, 0)?.places[..], [Place { fault: Fault::Ends, .. }]));
+    Ok(())
+}
+
+#[test]
+fn steps_and_notches_beside_a_crossing_count() -> Result<()> {
+    let gate = region(&[GATE])?;
+    expect_apart(&region(&[ACTIVE, rect(0, 60, 30, 100)])?, &gate, gap(10, 0, &[rect(30, 60, 40, 75)]))?;
+    let wider = region(&[ACTIVE, rect(100, 0, 200, 100)])?;
+    expect_apart(&wider, &region(&[rect(60, -20, 80, 120)])?, gap(20, 0, &[rect(80, 60, 100, 100)]))?;
+    let notched = minus(&[ACTIVE], &[rect(30, 40, 70, 60)])?;
+    expect_apart(&notched, &region(&[rect(-20, 50, 120, 55)])?, gap(0, 10, &[rect(30, 40, 70, 50)]))?;
+    // A notch in the gate right above active.
+    let gate = minus(&[rect(40, -20, 60, 75)], &[rect(50, 60, 60, 65)])?;
+    expect_apart(&region(&[ACTIVE])?, &gate, gap(0, 5, &[rect(50, 60, 60, 65)]))
+}
+
+#[test]
+fn corners_face_each_other_even_if_the_other_layer_covers_them() -> Result<()> {
+    let active = region(&[ACTIVE])?;
+    expect_apart(&active, &region(&[rect(-30, -40, -3, -4)])?, gap(3, 4, &[rect(-3, -4, 0, 0)]))?;
+    let near = rect(103, 64, 120, 90);
+    for gates in [&[near][..], &[near, rect(95, -20, 101, 62)]] {
+        expect_apart(&active, &region(gates)?, gap(3, 4, &[rect(100, 60, 103, 64)]))?;
+    }
+    expect_apart(&active, &region(&[rect(100, 0, 120, 60)])?, gap(0, 0, &[rect(99, 0, 101, 60)]))?;
+    expect_apart(&active, &region(&[rect(100, 60, 110, 80)])?, gap(0, 0, &[rect(99, 59, 101, 61)]))
+}
+
+/// From the end of one layer to the start of the other, the first can start and the second end again. The span only
+/// begins where the second one gets another shape, far from the end where it starts.
+#[test]
+fn a_distance_can_begin_where_only_its_far_end_changes() -> Result<()> {
+    let a = region(&[rect(0, 0, 1, 2), rect(2, 0, 6, 2)])?;
+    let b = region(&[rect(0, 0, 3, 2), rect(4, 1, 6, 2)])?;
+    expect_apart(&a, &b, gap(3, 0, &[rect(1, 1, 4, 2)]))
+}
+
+/// A third corner between two others is nearer to one of them. The result is the same whichever layer it is on
+/// and whichever layer comes first, because `expect_crossing` exchanges the two.
+#[test]
+fn only_a_nearer_corner_replaces_a_pair_of_corners() -> Result<()> {
+    let one = region(&[rect(0, 0, 10, 10)])?;
+    let far = rect(20, 20, 30, 30);
+    let expect_nearest = |others: &[Rect], places: &[Place]| expect_crossing(&one, &region(others)?, 15, places);
+    let between = rect(10, 10, 20, 20);
+    expect_nearest(&[far], &[gap(10, 10, &[between])])?;
+    expect_nearest(&[far, rect(15, 16, 17, 18)], &[gap(5, 6, &[rect(10, 10, 15, 16)])])?;
+    // This one lies in the box too, but no corner of it points back.
+    expect_nearest(&[far, rect(14, -9, 16, 15)], &[gap(4, 0, &[rect(10, 0, 14, 10), between])])
+}
+
+#[test]
+fn a_contact_is_measured_to_the_next_gate_and_not_to_its_own() -> Result<()> {
+    let contact = region(&[rect(5, 5, 55, 55)])?;
+    let own = rect(0, 0, 60, 60);
+    expect_no_distance(&contact, &region(&[own])?)?;
+    let next = gap(15, 0, &[rect(55, 5, 70, 55)]);
+    expect_apart(&contact, &region(&[own, rect(70, 0, 130, 60)])?, next.clone())?;
+    // Nets play no part: the other arm of the same gate counts as well, and so does the far side of a hole.
+    let arms = region(&[rect(0, 0, 60, 100), rect(70, 0, 130, 100), rect(0, 100, 130, 160)])?;
+    expect_apart(&contact, &arms, next)?;
+    let frame = minus(&[own], &[rect(20, 20, 40, 40)])?;
+    expect_apart(&region(&[rect(5, 20, 15, 30)])?, &frame, gap(25, 0, &[rect(15, 20, 40, 30)]))?;
+    // Half on a gate is no matter of distance. The enclosure sees it, whichever meaning the rule has.
+    let half = rect(50, 5, 100, 55);
+    expect_no_distance(&region(&[half])?, &region(&[own])?)?;
+    let outside = [fault(Fault::Outside, &[rect(60, 5, 100, 55)])];
+    expect_where_met(&[half], &[own], 0, &outside)?;
+    expect_enclosure(&region(&[half])?, &region(&[own])?, 0, &outside)
+}
+
+#[test]
+fn an_inner_shape_is_judged_only_if_it_shares_area_with_the_outer_layer() -> Result<()> {
+    let outer = rect(0, 0, 15, 20);
+    let sides = [gap(0, 5, &[rect(5, 0, 10, 5)]), gap(5, 0, &[rect(0, 5, 5, 10)]), gap(5, 0, &[rect(10, 5, 15, 10)])];
+    // Another inner shape lies apart, touches an edge or touches a corner.
+    for beside in [rect(30, 5, 35, 10), rect(15, 5, 20, 10), rect(15, 20, 20, 25)] {
+        expect_where_met(&[rect(5, 5, 10, 10), beside], &[outer], 5, &[])?;
+        expect_where_met(&[rect(5, 5, 10, 10), beside], &[outer], 6, &sides)?;
+    }
+    expect_apart(&region(&[rect(15, 5, 20, 10)])?, &region(&[outer])?, gap(0, 0, &[rect(14, 5, 16, 10)]))?;
+    expect_where_met(&[rect(13, 5, 18, 10)], &[outer], 0, &[fault(Fault::Outside, &[rect(15, 5, 18, 10)])])?;
+    // On two outer shapes there is uncovered area in between, unless they share an edge.
+    let on_two = [rect(12, 5, 20, 10)];
+    expect_where_met(&on_two, &[outer, rect(17, 0, 30, 20)], 0, &[fault(Fault::Outside, &[rect(15, 5, 17, 10)])])?;
+    expect_where_met(&on_two, &[outer, rect(15, 0, 30, 20)], 5, &[])?;
+    // In a hole, with and without room around it.
+    let frame = minus(&[rect(0, 0, 40, 40)], &[rect(10, 10, 30, 30)])?;
+    for inside in [rect(15, 15, 20, 20), rect(10, 10, 30, 30)] {
+        assert_eq!(check_enclosure_where_met(&region(&[inside])?, &frame, 9)?, Findings::default());
+    }
+    // Without any outer shape nothing meets it. The rule that forbids this position reports the shape.
+    expect_where_met(&[outer], &[], 5, &[])?;
+    expect_enclosure(&region(&[outer])?, &Region::default(), 5, &[fault(Fault::Outside, &[outer])])
+}
+
+#[test]
+fn an_inner_shape_that_meets_the_outer_layer_is_judged_as_a_whole() -> Result<()> {
+    let outer = [rect(0, 0, 15, 20)];
+    // The upper part has no outer layer below it at all, but it belongs to the covered part.
+    expect_where_met(&[rect(5, 12, 10, 20), rect(7, 20, 9, 25)], &outer, 0, &[fault(Fault::Outside, &[rect(7, 20, 9, 25)])])?;
+    // Two shapes that touch at a point are two.
+    expect_where_met(&[rect(5, 12, 10, 20), rect(10, 20, 12, 25)], &outer, 0, &[])?;
+    // Shapes 1 nm wide.
+    expect_where_met(&[rect(15, 5, 16, 6), rect(14, 21, 15, 22)], &outer, 5, &[])?;
+    expect_where_met(&[rect(14, 5, 16, 6)], &outer, 0, &[fault(Fault::Outside, &[rect(15, 5, 16, 6)])])?;
+    expect_where_met(&[rect(14, 19, 15, 20)], &outer, 0, &[])?;
+    expect_where_met(&[rect(14, 19, 15, 20)], &outer, 1, &[gap(0, 0, &[rect(14, 19, 16, 20), rect(14, 19, 15, 21)])])
+}
+
 #[test]
 fn enclosure_holds_on_every_side_and_at_corners() -> Result<()> {
     let inner = region(&[rect(5, 5, 10, 10)])?;
@@ -220,6 +388,28 @@ fn the_edges_of_the_coordinate_range_are_real_edges() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn crossing_and_met_layers_are_measured_over_the_full_coordinate_range() -> Result<()> {
+    let everything = region(&[rect(LO, LO, HI, HI)])?;
+    let ends = region(&[rect(LO, LO, LO + 5, LO + 5), rect(HI - 5, HI - 5, HI, HI)])?;
+    for (a, b) in [(&everything, &ends), (&ends, &everything), (&ends, &ends)] {
+        assert_eq!(check_crossing_spacing(a, b, HI)?, Findings::default());
+        assert_eq!(check_enclosure_where_met(a, b, 0)?.places.is_empty(), a != &everything);
+    }
+    // Both ends of the range are 0 nm from the edge of the outer layer.
+    assert_eq!(check_enclosure_where_met(&ends, &everything, 1)?.places.len(), 2);
+    let (low, high) = (region(&[rect(LO, 0, LO + 5, 1)])?, region(&[rect(HI - 5, 0, HI, 1)])?);
+    assert_eq!(check_crossing_spacing(&low, &high, HI)?, Findings::default(), "the distance is longer than any limit");
+    let middle = region(&[rect(-1, 0, 0, 1)])?;
+    assert_eq!(check_crossing_spacing(&middle, &high, HI - 5)?, Findings::default());
+    for (a, b) in [(&middle, &high), (&high, &middle)] {
+        assert_eq!(check_crossing_spacing(a, b, HI - 4)?.places, [gap(HI - 5, 0, &[rect(0, 0, HI - 5, 1)])]);
+    }
+    let diagonal = region(&[rect(HI - 2, HI - 2, HI, HI)])?;
+    assert_eq!(check_crossing_spacing(&region(&[rect(-1, -1, 0, 0)])?, &diagonal, HI)?, Findings::default());
+    Ok(())
+}
+
 /// Looking for a shape that could end the distance is work too, even if there is none.
 #[test]
 fn corners_without_a_counterpart_nearby_count_as_work() {
@@ -240,6 +430,10 @@ fn senseless_limits_are_refused() -> Result<()> {
         assert!(matches!(check_spacing(&square, None, min), Err(Refusal::Invalid { what: "drc::check_spacing", .. })));
         assert!(matches!(check_spacing(&square, Some(&square), min), Err(Refusal::Invalid { what: "drc::check_spacing", .. })));
         assert!(matches!(check_enclosure(&square, &square, min), Err(Refusal::Invalid { what: "drc::check_enclosure", .. })));
+        let refused = check_crossing_spacing(&square, &square, min);
+        assert!(matches!(refused, Err(Refusal::Invalid { what: "drc::check_crossing_spacing", .. })));
+        let refused = check_enclosure_where_met(&square, &square, min);
+        assert!(matches!(refused, Err(Refusal::Invalid { what: "drc::check_enclosure_where_met", .. })));
     }
     Ok(())
 }
@@ -295,6 +489,72 @@ fn defined_enclosure(inner: &Cells, outer: &Cells, min: Coord) -> Findings {
     let mut found = defined(min, from, |cell| !covered(cell), |cell| covered(cell) && !inside(cell), |_, other| !covered(other) && !inside(other));
     found.extend(inner.difference(outer).map(|&(x, y)| (Fault::Outside, rect(x, y, x + 1, y + 1))));
     grouped(found)
+}
+
+/// Two layers of any form, or two that both change little from row to row.
+fn layers() -> impl Strategy<Value = (Cells, Cells)> {
+    prop_oneof![(cells(), cells()), (drifting(), drifting())]
+}
+
+/// The nearest facing sides, tried cell by cell, and the opposite outward corners that no other corner of the two
+/// kinds lies between, from a comparison of all pairs.
+fn defined_crossing(a: &Cells, b: &Cells, min: Coord) -> Findings {
+    let (in_a, in_b) = (|cell: Cell| a.contains(&cell), |cell: Cell| b.contains(&cell));
+    let mut found = strips(true, |at, x, y| {
+        let ends = |x: Coord| in_a(at(x - 1, y)) && !in_a(at(x, y));
+        let starts = |x: Coord| !in_b(at(x - 1, y)) && in_b(at(x, y));
+        let length = (0..min).find(|&length| starts(x + length))?;
+        (ends(x) && !(1..=length).any(|length| ends(x + length))).then_some(length)
+    });
+    for direction in FLIPS {
+        let has = |layer: &Cells, x: Coord, y: Coord| layer.contains(&flip((x, y), direction));
+        // The cell right of a point and above it has the same coordinates as the point.
+        let corners = |layer: &Cells, own: Coord, beside: Coord| -> Vec<(Coord, Coord)> {
+            let plane = (-SIDE..=SIDE).flat_map(|x| (-SIDE..=SIDE).map(move |y| (x, y)));
+            plane.filter(|&(x, y)| has(layer, x + own, y + own) && !has(layer, x + beside, y + own) && !has(layer, x + own, y + beside)).collect()
+        };
+        let (from, to) = (corners(a, -1, 0), corners(b, 0, -1));
+        for &(px, py) in &from {
+            for &(qx, qy) in to.iter().filter(|&&(qx, qy)| px <= qx && py <= qy) {
+                let within = |&(x, y): &(Coord, Coord)| px <= x && x <= qx && py <= y && y <= qy;
+                let alone = from.iter().filter(|&point| within(point)).count() + to.iter().filter(|&point| within(point)).count() == 2;
+                let (dx, dy) = (qx - px, qy - py);
+                if alone && dx * dx + dy * dy < min * min {
+                    found.push((Fault::Distance { dx, dy }, flipped_box((px, py), (dx, dy), direction)));
+                }
+            }
+        }
+    }
+    grouped(found)
+}
+
+/// The distance between two layers that may overlap, squared, by a rule that knows nothing about sides and
+/// corners. Take a cell of each layer and the smallest box of cells around both. They are joined if a flood through
+/// one layer from the first cell and a flood through the other layer from the second, both inside the box, reach a
+/// common cell. The distance is the smallest one of a pair that isn't joined.
+fn crossing_distance(a: &Cells, b: &Cells) -> Option<Coord> {
+    // One bit for each cell. The eighth column stays free, so that a step to the side never reaches the next row.
+    let bit = |(x, y): Cell| 1_u64 << (8 * y + x);
+    let mask = |cells: &mut dyn Iterator<Item = Cell>| cells.fold(0, |mask, cell| mask | bit(cell));
+    let (in_a, in_b) = (mask(&mut a.iter().copied()), mask(&mut b.iter().copied()));
+    let flood = |layer: u64, from: Cell| {
+        let mut reached = bit(from);
+        loop {
+            let next = (reached | reached << 1 | reached >> 1 | reached << 8 | reached >> 8) & layer;
+            if next == reached {
+                return reached;
+            }
+            reached = next;
+        }
+    };
+    let joined = |p: Cell, q: Cell| {
+        let around = rect(p.0.min(q.0), p.1.min(q.1), p.0.max(q.0) + 1, p.1.max(q.1) + 1);
+        let around = mask(&mut block(around).into_iter());
+        flood(in_a & around, p) & flood(in_b & around, q) != 0
+    };
+    let mut pairs: Vec<_> = a.iter().flat_map(|&p| b.iter().map(move |&q| (distance(p, q), p, q))).collect();
+    pairs.sort_unstable();
+    pairs.into_iter().find(|&(_, p, q)| !joined(p, q)).map(|(distance, ..)| distance)
 }
 
 /// Compare findings with the model. Area faults are compared as cells, because the model marks single cells.
@@ -370,6 +630,45 @@ proptest! {
         if inner.is_subset(&outer) {
             prop_assert_eq!(smallest(&found), nearest);
         }
+    }
+
+    #[test]
+    fn crossing_layers_match_the_definition((a, b) in layers(), min in 0..8i64) {
+        agree(&check_crossing_spacing(&region_of(&a)?, &region_of(&b)?, min)?, &defined_crossing(&a, &b, min))?;
+    }
+
+    /// This works in both directions: a layout passes exactly if the model has no pair that is too close.
+    #[test]
+    fn crossing_layers_are_as_far_apart_as_their_closest_cells_that_are_not_joined((a, b) in layers(), min in 0..8i64) {
+        let found = check_crossing_spacing(&region_of(&a)?, &region_of(&b)?, min)?;
+        let nearest = crossing_distance(&a, &b).filter(|&squared| squared < min * min);
+        prop_assert_eq!(smallest(&found), nearest);
+        prop_assert_eq!(found.places.is_empty(), nearest.is_none());
+        prop_assert_eq!(&check_crossing_spacing(&region_of(&b)?, &region_of(&a)?, min)?, &found, "the order of the layers plays no part");
+    }
+
+    #[test]
+    fn layers_that_share_no_area_have_one_distance_whatever_the_rule_allows(a in cells(), b in cells(), min in 0..8i64) {
+        let (a, b) = (region_of(&a)?, region_of(&b.difference(&a).copied().collect())?);
+        let (crossing, apart) = (check_crossing_spacing(&a, &b, min)?, check_spacing(&a, Some(&b), min)?);
+        prop_assert_eq!(crossing.places.is_empty(), apart.places.is_empty());
+        prop_assert_eq!(smallest(&crossing), smallest(&apart));
+    }
+
+    /// Any two shapes that share no area keep their distance, even if both cross other shapes.
+    #[test]
+    fn shapes_that_do_not_meet_are_apart_at_every_point(a in cells(), b in cells(), min in 0..8i64) {
+        let passes = check_crossing_spacing(&region_of(&a)?, &region_of(&b)?, min)?.places.is_empty();
+        let strangers = components(&a).into_iter().flat_map(|one| components(&b).into_iter().map(move |other| (one.clone(), other)));
+        let nearest = strangers.filter(|(one, other)| one.is_disjoint(other)).filter_map(|(one, other)| closest(&one, &other)).min();
+        prop_assert!(!passes || nearest.is_none_or(|squared| squared >= min * min));
+    }
+
+    #[test]
+    fn enclosure_where_met_is_the_enclosure_of_the_shapes_that_meet((inner, outer) in pairs(), min in 0..7i64) {
+        let met: Cells = components(&inner).into_iter().filter(|shape| !shape.is_disjoint(&outer)).flatten().collect();
+        let outer = region_of(&outer)?;
+        prop_assert_eq!(check_enclosure_where_met(&region_of(&inner)?, &outer, min)?, check_enclosure(&region_of(&met)?, &outer, min)?);
     }
 
     #[test]

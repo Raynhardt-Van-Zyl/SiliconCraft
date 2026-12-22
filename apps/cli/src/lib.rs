@@ -33,7 +33,8 @@ GDSII export requires a new output file and a mapping for every native layer in 
 The GDSII library name defaults to the selected native library name.
 Use --library=<name> for a native library name that starts with --.
 DRC checks width, spacing, enclosure, extension and area rules, and names every declared rule it
-could not check, with the reason.
+could not check, with the reason. A rule of the package can allow its two layers to overlap or to
+lie apart. DRC then doesn't judge that, and says so.
 DRC exits with 0 when all checked rules pass, 2 when a rule is broken or no rule could be checked,
 and 1 when the check could not run.
 ";
@@ -288,11 +289,13 @@ fn drc_json(library: &str, cell: &str, report: &DrcReport) -> String {
         .collect();
     let unsupported = &report.coverage.unsupported;
     let reasons: BTreeMap<_, _> = unsupported.iter().map(|rule| (&rule.rule_id, &rule.reason)).collect();
+    let exemptions: BTreeMap<_, _> = report.coverage.exempt.iter().map(|exemption| (&exemption.rule_id, &exemption.what)).collect();
     serde_json::json!({
         "library": library,
         "cell": cell,
         "status": drc_status(report.status()),
         "checked_rules": report.coverage.checked,
+        "exemptions": exemptions,
         "unsupported_rules": unsupported.iter().map(|rule| &rule.rule_id).collect::<Vec<_>>(),
         "unsupported_reasons": reasons,
         "truncated_rules": report.truncated,
@@ -320,8 +323,10 @@ fn drc_text(library: &str, cell: &str, report: &DrcReport) -> String {
         format!("DRC of cell {cell:?} in library {library:?} at revision {}", provenance.revision.0),
         verdict,
         format!("Checked rules {}", rules(coverage.checked.iter().map(String::as_str).collect())),
-        format!("Unsupported rules {}", rules(coverage.unsupported.iter().map(|rule| rule.rule_id.as_str()).collect())),
     ];
+    // What the package allows, so a pass says nothing about it.
+    lines.extend(coverage.exempt.iter().map(|exemption| format!("  {}: {}", exemption.rule_id, exemption.what)));
+    lines.push(format!("Unsupported rules {}", rules(coverage.unsupported.iter().map(|rule| rule.rule_id.as_str()).collect())));
     // A reason can be a description from the package, with line breaks or terminal commands of its own.
     let plain = |text: &str| text.replace(char::is_control, " ");
     let line = |text: &str| plain(text).split_whitespace().collect::<Vec<_>>().join(" ");

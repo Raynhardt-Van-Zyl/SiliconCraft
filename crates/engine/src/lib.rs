@@ -16,7 +16,7 @@ use siliconcraft_commands::{AuditEntry, ChangeSet, History, LayoutDefinition, La
 pub use siliconcraft_commands::{Command, Origin, Transaction};
 use siliconcraft_database::{CellId, Database, Geometry, Library, Revision, SCHEMA_VERSION, ViewId, ViewKind};
 use siliconcraft_drc as drc;
-pub use siliconcraft_drc::{DrcReport, RuleCoverage, Status as DrcStatus, UnsupportedRule, Violation};
+pub use siliconcraft_drc::{DrcReport, Exemption, RuleCoverage, Status as DrcStatus, UnsupportedRule, Violation};
 use siliconcraft_formats::{GdsOptions, encode_gds, read_gds};
 use siliconcraft_layout::boolean_layers;
 pub use siliconcraft_layout::{BooleanOp, HierarchySpatialIndex, PlacedShapeBounds, ViewSpatialIndex};
@@ -245,6 +245,12 @@ impl Session {
     /// The report names the rules it could not check and the revision it describes.
     pub fn run_drc(&self, view: ViewId) -> Result<DrcReport> {
         drc::run(&self.database, view, self.technology()?, drc::Engine::Native)
+    }
+
+    /// Which rules of the verified technology [`Self::run_drc`] checks, what those leave out because the package allows
+    /// it, and why it doesn't check the others. Every report has the same coverage. This needs no layout.
+    pub fn drc_coverage(&self) -> Result<RuleCoverage> {
+        Ok(drc::coverage(self.technology()?))
     }
 
     /// Summarise the current design and its recorded technology lock.

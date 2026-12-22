@@ -617,14 +617,17 @@ fn binds_and_verifies_an_installed_package_from_the_cli() {
 }
 
 /// A project bound to a package with the given rules. `AMP` places two 50 nm by 40 nm `LEAF`
-/// squares on layer 11, and `SLANTED` holds a diagonal polygon on the same layer.
+/// squares on layer 11, and `SLANTED` holds a diagonal polygon on the same layer. In `CROSS`, a bar on layer 12
+/// crosses a square on layer 11 and a second bar lies beside it.
 fn project_with_rules(sandbox: &Sandbox, rules: &str) {
     let package = sandbox.0.join("process");
     fs::create_dir(&package).unwrap();
     let metadata = "schema = 1\nname = 'example'\nversion = '1.0'\nprocess = 'Test process'\ngrid_nm = 5\nrules_file = 'rules.toml'\n";
     fs::write(package.join("pdk.toml"), metadata).unwrap();
-    let layers = "[[layers]]\nid = 11\nname = 'metal1'\ngds_layer = 5\ngds_datatype = 0\npurpose = 'drawing'\nconducting = true\n";
-    fs::write(package.join("layers.toml"), layers).unwrap();
+    let layer = |id, name, gds| {
+        format!("[[layers]]\nid = {id}\nname = '{name}'\ngds_layer = {gds}\ngds_datatype = 0\npurpose = 'drawing'\nconducting = true\n")
+    };
+    fs::write(package.join("layers.toml"), layer(11, "metal1", 5) + &layer(12, "metal2", 6)).unwrap();
     fs::write(package.join("rules.toml"), rules).unwrap();
     stdout(&sandbox.cli().args(["new", "amplifier", "--pdk", "process"]).output().unwrap());
 
@@ -635,6 +638,11 @@ fn project_with_rules(sandbox: &Sandbox, rules: &str) {
         (cell, database.add_view(cell, ViewKind::Layout).unwrap())
     };
     let ((leaf, leaf_view), (_, top_view), (_, slanted_view)) = (layout("LEAF"), layout("AMP"), layout("SLANTED"));
+    let (_, cross_view) = layout("CROSS");
+    for (layer, x0, y0, x1, y1) in [(11, 0, 0, 100, 60), (12, 40, -20, 50, 80), (12, 130, 0, 140, 60)] {
+        let bar = Rect { min: Point { x: x0, y: y0 }, max: Point { x: x1, y: y1 } };
+        database.insert_shape(cross_view, LayerId(layer), Geometry::Rect(bar)).unwrap();
+    }
     let square = Rect { min: Point { x: 0, y: 0 }, max: Point { x: 50, y: 40 } };
     database.insert_shape(leaf_view, LayerId(11), Geometry::Rect(square)).unwrap();
     let array = ArraySpec { columns: 2, rows: 1, column_pitch: Point { x: 100, y: 0 }, row_pitch: Point { x: 0, y: 0 } };
@@ -681,6 +689,7 @@ fn drc_reports_each_violation_with_markers_coverage_and_provenance() {
             "cell": "AMP",
             "status": "failed",
             "checked_rules": ["M1.width", "M1.area"],
+            "exemptions": {},
             "unsupported_rules": ["M1.density"],
             "unsupported_reasons": {"M1.density": DENSITY_REASON},
             "truncated_rules": [],
@@ -716,6 +725,44 @@ fn drc_passes_only_the_rules_it_checked() {
     let output = drc(&unchecked, "AMP", &["--json"]);
     assert_eq!(output.status.code(), Some(2), "a run that checked nothing is not a pass");
     assert_eq!(serde_json::from_slice::<Value>(&output.stdout).unwrap()["status"], "not_verified");
+}
+
+/// The same layout with and without the permissions of the package.
+#[test]
+fn drc_passes_an_overlap_only_if_the_package_allows_it_and_says_so() {
+    let rules = |overlap: &str, beside: &str| {
+        let space = format!("[[rules]]\nid = 'M2.M1.space'\nkind = 'min_spacing'\nlayer = 12\nother = 11\n{overlap}spacing_nm = 30\n");
+        format!("{space}[[rules]]\nid = 'M2.on.M1'\nkind = 'min_enclosure'\ninner = 12\nouter = 11\n{beside}enclosure_nm = 0\n")
+    };
+    let sandbox = Sandbox::new();
+    project_with_rules(&sandbox, &rules("overlap = 'allowed'\n", "inner_beside_outer = 'allowed'\n"));
+    let output = drc(&sandbox, "CROSS", &["--json"]);
+    assert_eq!(output.status.code(), Some(2), "the bar that crosses is only partly on layer 11");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let exemptions = json!({
+        "M2.M1.space": "area that layers 12 and 11 share is not judged",
+        "M2.on.M1": "a shape of layer 12 that shares no area with layer 11 is not judged",
+    });
+    assert_eq!((&report["exemptions"], &report["checked_rules"]), (&exemptions, &json!(["M2.M1.space", "M2.on.M1"])));
+    let partly = "layer 12 is only partly covered by layer 11, which must enclose it by 0 nm where the two meet";
+    let broken: Vec<_> = report["violations"].as_array().unwrap().iter().map(|violation| (&violation["rule"], &violation["message"])).collect();
+    assert_eq!(broken, [(&json!("M2.on.M1"), &json!(partly)); 2]);
+
+    let spacing_only = |overlap: &str| rules(overlap, "").split("[[rules]]").nth(1).map(|rule| format!("[[rules]]{rule}")).unwrap();
+    let allowed = Sandbox::new();
+    project_with_rules(&allowed, &spacing_only("overlap = 'allowed'\n"));
+    let output = drc(&allowed, "CROSS", &[]);
+    let text = stdout(&output);
+    let expected = "Checked rules M2.M1.space\n  M2.M1.space: area that layers 12 and 11 share is not judged\nUnsupported rules none\n";
+    assert!(text.contains("Passed the checked rules only") && text.contains(expected), "{text}");
+
+    let silent = Sandbox::new();
+    project_with_rules(&silent, &spacing_only(""));
+    let output = drc(&silent, "CROSS", &[]);
+    assert_eq!(output.status.code(), Some(2));
+    let text = String::from_utf8(output.stdout).unwrap();
+    let overlap = "M2.M1.space: layers 12 and 11 overlap, which this rule forbids; they must be 30 nm apart";
+    assert!(text.contains("Failed: 1 violation(s)") && text.contains(overlap) && !text.contains("not judged"), "{text}");
 }
 
 #[test]
@@ -778,6 +825,7 @@ fn shows_help_and_refuses_invalid_usage() {
     assert!(stdout(&help).contains("siliconcraft-cli export-gds <dir> <cell> <file> --library <name>"));
     assert!(stdout(&help).contains("siliconcraft-cli drc <dir> <cell> --library <name> --pdk <dir>"));
     assert!(stdout(&help).contains("DRC checks width, spacing, enclosure, extension and area rules, and names every declared rule"));
+    assert!(stdout(&help).contains("can allow its two layers to overlap or to\nlie apart"));
 
     let missing_path = sandbox.cli().args(["info", "--json"]).output().unwrap();
     assert!(stderr(&missing_path).contains("a project folder is required"));

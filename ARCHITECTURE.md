@@ -54,10 +54,10 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `netlist` | §12.2 | M2 | 1 | units | SPICE and CDL netlist parsing, writing and flattening, SPICE numbers. Parameter expressions are planned. |
 | `schematic` | §4.1 | M2 | 7 | database, geometry, netlist | Symbols, wires, nets, ERC, netlisting |
 | `connectivity` | §6.2 | M2 | 5 | database, geometry, pdk, spatial | Extracted connectivity, shorts, opens |
-| `pcell` | §9 | M2 | 3 | database, geometry, pdk | MOS transistors, via arrays and guard rings drawn from the declared rules and measured against them. Resistors, capacitors and scripted generators are planned. |
+| `pcell` | §9 | M2 | 3 | database, drc, geometry, pdk | MOS transistors, via arrays and guard rings drawn from the declared rules and checked against them by native DRC. Resistors, capacitors and scripted generators are planned. |
 | `waveform` | §4.3 | M3 | 2 | | ngspice raw files, four-state VCD, measurements, run comparison and display decimation. FST and derived signals are planned. |
 | `adapters` | §15 | M3 | 9 | netlist, waveform | ngspice, KLayout, Netgen, Magic, Yosys, OpenROAD, OpenSTA |
-| `drc` | §4.4 | M3 | 1 | database, geometry, layout, pdk | Native width, spacing, enclosure, extension, area and density checks, rule coverage and report comparison. Antenna checks are planned. |
+| `drc` | §4.4 | M3 | 1 | database, geometry, layout, pdk | Native width, spacing, enclosure, extension, area and density checks, the one implementation of what a declared rule means, rule coverage and report comparison. Antenna checks are planned. |
 | `lvs` | §4.4 | M3 | 3 | database, netlist, pdk, connectivity | Layout versus schematic |
 | `pex` | §4.4 | M3-M5 | 4 | database, netlist, pdk, connectivity | Parasitic extraction, SPEF |
 | `spice` | §10 | M3-M5 | 7 | netlist, waveform | Analyses and the native simulator |

@@ -15,7 +15,7 @@ mod tests;
 /// Most shapes that a node lists without splitting them again.
 const LEAF: usize = 8;
 
-/// A binary tree over shapes that all have a positive area.
+/// A binary tree over shapes. A shape may have no extent, such as a corner.
 #[derive(Debug)]
 pub(crate) struct Index {
     /// The shapes in tree order, with their positions in the input.

@@ -66,6 +66,15 @@ pub struct ViaDef {
     pub cut_spacing: Coord,
 }
 
+/// Whether a rule permits a position of its two layers. A rule that doesn't say forbids it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Permission {
+    #[default]
+    Forbidden,
+    Allowed,
+}
+
 /// The kinds of rule a package can declare. A PDK rule outside this set is kept as `Unsupported` so
 /// coverage reports name it (DESIGN_SPEC.md §4.4).
 ///
@@ -78,16 +87,20 @@ pub enum DesignRule {
         layer: LayerId,
         width: Coord,
     },
-    /// Between and within the shapes of one layer, or from one layer to another that it must not overlap.
+    /// Between and within the shapes of one layer, or from one layer to another.
     MinSpacing {
         layer: LayerId,
         other: Option<LayerId>,
+        /// Whether the two layers may share area. It has no effect without another layer.
+        overlap: Permission,
         spacing: Coord,
     },
     /// From every point of `inner` to the nearest area without `outer`.
     MinEnclosure {
         inner: LayerId,
         outer: LayerId,
+        /// Whether a shape of `inner` may share no area with `outer`.
+        inner_beside_outer: Permission,
         enclosure: Coord,
     },
     /// How far `layer` goes on past `over`. It must cross `over` completely.

@@ -10,10 +10,11 @@
 //! [`scripted`], which needs `craft-script`.
 //!
 //! Every dimension comes from a parameter, a via definition or a declared rule. A generator refuses
-//! when a rule it depends on isn't declared, and names every missing one. It then measures the finished
-//! rectangles: a [`GeneratedCell`] meets every declared width, spacing, enclosure, extension and area
-//! rule on its own shapes, as docs/pdk-package-format.md defines them. [`RuleReport`] names the rules
-//! nobody checked. Nothing here checks the distance between a cell and its neighbours.
+//! when a rule it depends on isn't declared or forbids what the cell has to do, such as a gate over active,
+//! and names every such rule. It then has native DRC check the finished rectangles, rule by rule: a
+//! [`GeneratedCell`] meets every declared width, spacing, enclosure, extension and area rule on its own
+//! shapes, as docs/pdk-package-format.md defines them. [`RuleReport`] names the rules nobody checked. Nothing
+//! here checks the distance between a cell and its neighbours.
 
 use siliconcraft_database::Geometry;
 use siliconcraft_geometry::{Coord, Rect};
@@ -147,7 +148,8 @@ pub struct RuleReport {
     /// Width, spacing, enclosure, extension and area rules that the shapes of this cell meet on their
     /// own.
     pub measured: Vec<String>,
-    /// Rules that name a layer on which this cell has no shape.
+    /// Rules that hold because this cell has no shape on a layer they name. A `min_enclosure` whose outer
+    /// layer is missing doesn't hold unless it allows a shape beside that layer.
     pub not_drawn: Vec<String>,
     /// Density rules, and rules that the package gives only as text.
     pub unchecked: Vec<UncheckedRule>,

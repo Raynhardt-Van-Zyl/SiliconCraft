@@ -51,7 +51,22 @@ pub(crate) fn cells() -> impl Strategy<Value = Cells> {
         }
         cells
     });
-    prop_oneof![shapes, noise(0..SIDE)]
+    prop_oneof![shapes, noise(0..SIDE), drifting()]
+}
+
+/// Rows that differ from the one below in two cells at most. A sweep has to notice what such a small change does to
+/// distances that start and end elsewhere in the row.
+pub(crate) fn drifting() -> impl Strategy<Value = Cells> {
+    let row = prop::collection::vec(any::<bool>(), SIDE as usize);
+    let changes = prop::collection::vec(prop::collection::vec(0..SIDE as usize, 0..3), SIDE as usize);
+    (row, changes).prop_map(|(mut row, changes)| {
+        let mut cells = Cells::new();
+        for (y, changes) in (0..).zip(changes) {
+            changes.into_iter().for_each(|x| row[x] = !row[x]);
+            cells.extend((0..).zip(&row).filter(|(_, covered)| **covered).map(|(x, _)| (x, y)));
+        }
+        cells
+    })
 }
 
 /// Every cell of a square on its own, at one of several fill levels.
@@ -102,7 +117,7 @@ pub(crate) fn flip((x, y): Cell, (mirror_x, mirror_y): (bool, bool)) -> Cell {
 }
 
 /// The box between two points of the flipped plane, in the original plane.
-fn flipped_box((px, py): (Coord, Coord), (dx, dy): (Coord, Coord), (mirror_x, mirror_y): (bool, bool)) -> Rect {
+pub(crate) fn flipped_box((px, py): (Coord, Coord), (dx, dy): (Coord, Coord), (mirror_x, mirror_y): (bool, bool)) -> Rect {
     let side = |from: Coord, length: Coord, mirror: bool| if mirror { (-from - length, -from) } else { (from, from + length) };
     let ((x0, x1), (y0, y1)) = (side(px, dx, mirror_x), side(py, dy, mirror_y));
     rect(x0, y0, x1, y1)

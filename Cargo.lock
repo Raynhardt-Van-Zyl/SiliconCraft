@@ -481,6 +481,7 @@ version = "0.0.1"
 dependencies = [
  "proptest",
  "siliconcraft-database",
+ "siliconcraft-drc",
  "siliconcraft-geometry",
  "siliconcraft-pdk",
  "siliconcraft-refusal",

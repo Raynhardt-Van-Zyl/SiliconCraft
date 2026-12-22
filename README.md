@@ -100,11 +100,12 @@ Check a layout cell and its placed hierarchy against the project's installed pac
 cargo run -p siliconcraft-cli -- drc ./amplifier Amp --library analog --pdk ./pdks/example/1.0.0 --json
 ```
 
-Width, spacing, enclosure, extension and area rules are checked. [What each kind of rule
-means](docs/pdk-package-format.md#what-native-drc-checks) is part of the package format. Density, antenna and
-other rules are not. The report lists the checked rule IDs and the declared rules it could not check, with
-the reason. Every violation has marker polygons in nanometres and, for a distance, the measured value. A rule
-lists at most 10,000 markers, and the report names every rule that has more.
+Width, spacing, enclosure, extension and area rules are checked. Density, antenna and other rules are not. [What
+each kind of rule means](docs/pdk-package-format.md#what-each-rule-kind-means) is part of the package format. A rule on
+two layers forbids them to overlap, or a shape of the inner layer to lie beside the outer one, unless the package says
+that it is allowed. The report lists the checked rule IDs, what a rule leaves out because of such a permission, and the
+declared rules it could not check, with the reason. Every violation has marker polygons in nanometres and, for a
+distance, the measured value. A rule lists at most 10,000 markers, and the report names every rule that has more.
 
 A pass covers the checked rules only and is not a manufacturing signoff. The results have not been compared
 with a reference tool yet. The whole check stops with an error if a layer of a checked rule has a sloped edge

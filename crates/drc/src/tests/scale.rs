@@ -1,7 +1,7 @@
 //! Layouts with 100,000 rectangles on a layer. The tests bound the counted steps instead of the time.
 
 use crate::extension::find_extension;
-use crate::facing::{find_enclosure, find_spacing, find_spacing_between, find_width};
+use crate::facing::{find_crossing_spacing, find_enclosure, find_enclosure_where_met, find_spacing, find_spacing_between, find_width};
 use crate::places::{Search, Step};
 use crate::test_cells::*;
 use crate::*;
@@ -82,6 +82,42 @@ fn spacing_of_many_shapes() -> Result<()> {
 }
 
 #[test]
+fn crossing_spacing_of_many_shapes() -> Result<()> {
+    for plates in [grid(), wires()] {
+        // Each shape is crossed from left to right, and the next bar or shape is at least 21 nm away.
+        let mut bars = grown(&plates, 20, -10);
+        let mut places = Vec::new();
+        for index in PLANTED {
+            // A sliver 3 nm above a shape.
+            let below = plates[index];
+            bars.push(rect(below.min.x, below.max.y + 3, below.max.x, below.max.y + 4));
+            places.push(gap(0, 3, &[rect(below.min.x, below.max.y, below.max.x, below.max.y + 3)]));
+        }
+        for layers in [[&plates[..], &bars], [&bars, &plates]] {
+            expect_places(&layers, &places, |layers, search| find_crossing_spacing(layers[0], layers[1], 20, search))?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn enclosure_where_many_shapes_meet() -> Result<()> {
+    for inner in [grid(), wires()] {
+        // Every other shape has nothing around it.
+        let mut outer = grown(&inner, 10, 10);
+        let mut places = Vec::new();
+        for index in PLANTED {
+            outer[index].min.x += 1;
+            places.push(gap(9, 0, &[rect(outer[index].min.x, inner[index].min.y, inner[index].min.x, inner[index].max.y)]));
+        }
+        let outer: Vec<_> =
+            outer.into_iter().enumerate().filter(|(index, _)| index % 2 == 1 || PLANTED.contains(index)).map(|(_, shape)| shape).collect();
+        expect_places(&[&inner, &outer], &places, |layers, search| find_enclosure_where_met(&region(layers[0])?, &region(layers[1])?, 10, search))?;
+    }
+    Ok(())
+}
+
+#[test]
 fn enclosure_of_many_shapes() -> Result<()> {
     for inner in [grid(), wires()] {
         let mut outer = grown(&inner, 10, 10);
@@ -105,6 +141,11 @@ fn a_limit_much_longer_than_the_pitch_of_a_dense_layer() -> Result<()> {
     let far = [rect(-5_100, 0, -5_000, 30_000), rect(33_000, 34_000, 34_000, 35_000)];
     for layers in [[&contacts[..], &far], [&far, &contacts]] {
         expect_places(&layers, &[], |layers, search| find_spacing_between(layers[0], layers[1], 5_000, search))?;
+    }
+    for other in [&plate[..], &far] {
+        for layers in [[&contacts[..], other], [other, &contacts]] {
+            expect_places(&layers, &[], |layers, search| find_crossing_spacing(layers[0], layers[1], 5_000, search))?;
+        }
     }
     Ok(())
 }
