@@ -51,6 +51,27 @@ fn a_wide_contact_spacing_moves_the_whole_ring_out() -> TestResult {
     Ok(())
 }
 
+/// The contacts inside the ring may be cuts of another via on the same layer, with a wider spacing than
+/// the tap's own.
+#[test]
+fn the_cut_spacing_of_every_via_on_the_layer_moves_the_ring_out() -> TestResult {
+    let mut technology = page_deck();
+    technology.vias.push(via("sparse_contact", [ACTIVE, CONTACT, METAL1], 50, 398));
+    technology.devices[0].layout.as_mut().unwrap().source_drain_via = "sparse_contact".to_owned();
+    let around = rect(0, 0, 1000, 600);
+    let ring = guard_ring(&technology, "nmos_core", around, 100)?;
+    let nearest = on_layer(&ring, CONTACT).iter().map(|cut| gap(&around, cut)).min().unwrap();
+    assert_eq!(nearest, 400, "398 nm is drawn as 400 nm");
+    assert_eq!(on_layer(&ring, ACTIVE)[0], rect(-475, -475, 1475, -375));
+    assert_eq!(faults(&technology, &rectangles(&ring)), Vec::<String>::new());
+    let transistor = nmos(&technology, &nmos_params(300, 100, 1, 1, false))?;
+    let ring_cuts = on_layer(&guard_ring(&technology, "nmos_core", transistor.bounding_box()?, 100)?, CONTACT);
+    assert!(on_layer(&transistor, CONTACT).iter().all(|inside| ring_cuts.iter().all(|cut| gap(inside, cut) >= 398)));
+    // The ring's own contacts keep the pitch of the tap's via.
+    assert_eq!(on_layer(&ring, CONTACT)[2].min.x - on_layer(&ring, CONTACT)[1].max.x, 60);
+    Ok(())
+}
+
 #[test]
 fn a_ring_around_a_transistor_keeps_every_rule() -> TestResult {
     let technology = page_deck();
@@ -121,12 +142,15 @@ proptest! {
 
     #[test]
     fn rings_are_closed_contacted_in_the_corners_and_clear_of_their_content(
-        rolls in rolls(), sides in (0..60_i64, 0..60_i64), extra in 0..25_i64, corner in (-90..90_i64, -90..90_i64)
+        rolls in rolls(), sides in (0..60_i64, 0..60_i64), extra in 0..25_i64, corner in (-90..90_i64, -90..90_i64), sparse in 1..300_i64
     ) {
         let mut technology = random_deck(&mut Dice::new(rolls));
         // Judged on their own below: a ring too small for these is refused, and rightly so.
         technology.rules.retain(|rule| !matches!(rule.rule, DesignRule::MinArea { .. }));
         let grid = technology.grid;
+        // A contact that the area inside may hold, on the cut layer of the tap.
+        let tap_cut = technology.via("t")?.cut;
+        technology.vias.push(via("sparse", [ACTIVE, tap_cut, METAL1], 2 * grid, sparse));
         let values = [("device".to_owned(), ParamValue::Text("x".to_owned()))];
         let Allowed::Length { min, step, .. } = GuardRing.parameters(&technology, &values)?[3].allowed else { panic!("a length") };
         let width = min + extra * step;
@@ -165,7 +189,8 @@ proptest! {
         // Whatever fills the area inside keeps its distance on every layer, except to the well.
         for (layer, shape) in rectangles(&ring).iter().filter(|(layer, _)| *layer != NWELL) {
             for other in &technology.layers {
-                let least = declared(&technology, other.id, *layer);
+                let cuts = technology.vias.iter().filter(|via| [via.cut; 2] == [other.id, *layer]).map(|via| via.cut_spacing).max();
+                let least = declared(&technology, other.id, *layer).max(cuts.unwrap_or(0));
                 prop_assert!(gap(&around, shape) >= least, "{} is {} from {layer:?}, less than {least}", other.name, gap(&around, shape));
             }
         }

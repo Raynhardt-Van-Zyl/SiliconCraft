@@ -528,6 +528,11 @@ implants can. `cut_spacing_nm` applies beside any `min_spacing` of the cut layer
 `cut_size_nm` that is a multiple of the manufacturing grid and layers with the purpose `drawing` for every via
 they draw.
 
+Declare any other spacing or enclosure that the process has, because a generator can't tell that one is missing.
+Without a `min_spacing` between them, the tap's `implant` may touch the end of the gate, although it never overlaps
+it. A marker always covers the whole gate, but without a `min_enclosure` of `gate` in the marker their edges may
+coincide.
+
 ## Process corners
 
 ```toml

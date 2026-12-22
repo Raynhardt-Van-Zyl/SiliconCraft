@@ -106,8 +106,8 @@ pub(crate) struct CutRow {
 }
 
 impl CutRow {
-    /// `None` if not even one cut keeps the margin at both ends. Everything but the span's ends must
-    /// be on the grid, and `size` and `gap` positive.
+    /// `None` if not even one cut keeps the margin at both ends. The low end of the span, `margin`,
+    /// `size` and `gap` must be on the grid, and `size` and `gap` positive.
     pub fn fit(band: Span, margin: i128, size: i128, gap: i128, rules: &Rules) -> Option<Self> {
         let pitch = size + gap;
         let spare = band.length() - 2 * margin - size;

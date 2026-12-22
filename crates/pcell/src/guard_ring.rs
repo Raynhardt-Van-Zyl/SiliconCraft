@@ -91,14 +91,17 @@ pub(crate) fn draw(
     let inset = across.first.min(width - across.span().hi);
 
     // Whatever is inside may reach the edge of `around` on any layer, so each layer of the ring keeps
-    // the widest spacing that names it.
+    // the widest spacing that names it. For the cuts that includes the spacing of every via on their
+    // layer, because the contacts inside need not be the tap's via.
+    let other_cuts = technology.vias.iter().filter(|other| other.cut == cut).map(|other| rules.up(i128::from(other.cut_spacing)));
+    let cut_distance = other_cuts.fold(rules.widest_spacing(cut), i128::max) - inset;
     let implant_margin = tap.implant.map_or(0, |implant| {
         let metal_margin = rules.enclosure(metal, implant).unwrap_or(0);
         let cut_margin = rules.enclosure(cut, implant).unwrap_or(0) - inset;
         implant_margin.max(metal_margin).max(cut_margin)
     });
     let implant_distance = tap.implant.map_or(0, |implant| rules.widest_spacing(implant) + implant_margin);
-    let distance = rules.widest_spacing(tap.active).max(rules.widest_spacing(metal)).max(rules.widest_spacing(cut) - inset).max(implant_distance);
+    let distance = rules.widest_spacing(tap.active).max(rules.widest_spacing(metal)).max(cut_distance).max(implant_distance);
     let inner = around.grown(distance);
     let outer = inner.grown(width);
     let mut blocks = Vec::new();

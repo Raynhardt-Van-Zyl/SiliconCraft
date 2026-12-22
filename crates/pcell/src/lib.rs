@@ -256,8 +256,9 @@ pub fn via_array(technology: &Technology, via: &str, area: Rect) -> Result<Gener
 ///
 /// An NMOS device gives a p-type ring and a PMOS device an n-type ring. The ring keeps the widest
 /// declared spacing of each of its layers to `around`, so shapes on any layer may reach the edge of that
-/// area. If the device has a well, the ring fills its opening with it. The function sees only a
-/// rectangle: put only devices of the same kind inside, or the well covers a device it must not.
+/// area. For its contacts that includes the cut spacing of every via on the same cut layer. If the
+/// device has a well, the ring fills its opening with it. The function sees only a rectangle: put only
+/// devices of the same kind inside, or the well covers a device it must not.
 pub fn guard_ring(technology: &Technology, device: &str, around: Rect, ring_width: Coord) -> Result<GeneratedCell> {
     params::draw_ring(technology, device, &around, ring_width)
 }
