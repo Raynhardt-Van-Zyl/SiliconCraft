@@ -500,11 +500,13 @@ dependencies = [
 name = "siliconcraft-pex"
 version = "0.0.1"
 dependencies = [
+ "proptest",
  "siliconcraft-connectivity",
  "siliconcraft-database",
  "siliconcraft-netlist",
  "siliconcraft-pdk",
  "siliconcraft-refusal",
+ "siliconcraft-units",
 ]
 
 [[package]]
