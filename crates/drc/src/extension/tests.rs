@@ -143,6 +143,20 @@ fn bends_that_leave_the_other_layer_are_complete_crossings() -> Result<()> {
 }
 
 #[test]
+fn a_turn_back_on_the_other_layer_is_reported_although_every_arm_leaves_it() -> Result<()> {
+    let active = region(&[rect(0, 0, 20, 12)])?;
+    let legs = [rect(8, -4, 10, 8), rect(14, -4, 16, 8)];
+    let turn = region(&[legs[0], legs[1], rect(8, 8, 16, 10)])?;
+    expect_extension(&turn, &active, 4, &[ends(&[rect(8, 0, 10, 8), rect(14, 0, 16, 8), rect(8, 8, 16, 10)])])?;
+    // Two gates that are joined past the active cross it completely.
+    expect_extension(&region(&[rect(8, -4, 10, 16), rect(14, -4, 16, 16), rect(8, 16, 16, 18)])?, &active, 4, &[])?;
+    // A covered corner is reported, unless a slot splits the cover into two arms around a bend.
+    let cover = rect(12, 6, 24, 16);
+    expect_extension(&region(&[cover])?, &active, 4, &[ends(&[rect(12, 6, 20, 12)])])?;
+    expect_extension(&minus(&[cover], &[rect(15, 8, 16, 16)])?, &active, 4, &[])
+}
+
+#[test]
 fn islands_that_touch_at_a_point_are_judged_on_their_own() -> Result<()> {
     let active = region(&[rect(0, 0, 20, 20)])?;
     // Two arms that meet at (10, 10). Each has a free corner there and a covered end beside it.

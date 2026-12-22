@@ -273,7 +273,7 @@ fn every_kind_of_rule_is_checked_through_the_placed_hierarchy() -> Result<()> {
     assert_eq!(count("enclose", "layer 12 is not covered by layer 11, which must enclose it by 2 nm"), 2);
     assert_eq!(count("enclose", "enclosure 1 nm is below the minimum 2 nm"), 2);
     assert_eq!(count("extend", "extension 5 nm is below the minimum 6 nm"), 2);
-    assert_eq!(count("extend", "layer 12 ends on layer 11 instead of crossing it"), 2);
+    assert_eq!(count("extend", "layer 12 ends or turns back on layer 11 instead of crossing it"), 2);
     assert_eq!(count("area", "area 24 nm^2 is below the minimum 30 nm^2"), 2);
     let order: Vec<_> = report.violations.iter().map(|violation| violation.rule_id.as_str()).collect();
     let mut sorted = order.clone();

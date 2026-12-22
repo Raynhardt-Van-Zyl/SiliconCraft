@@ -1,6 +1,7 @@
 //! What a check reports, how much work it may do, and how markers become places.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 
 use siliconcraft_geometry::{Coord, Point, Rect, Region};
 
@@ -32,7 +33,7 @@ pub enum Fault {
     Overlap,
     /// This area of the inner layer has no outer layer on it.
     Outside,
-    /// The layer ends on the other layer instead of crossing it.
+    /// The layer ends or turns back on the other layer instead of crossing it.
     Ends,
 }
 
@@ -102,13 +103,15 @@ pub(crate) struct Search {
     what: &'static str,
     /// Most markers to keep, at least 1.
     cap: usize,
-    found: Vec<(Fault, Rect)>,
+    /// By kind of fault and then in marker order. A marker that is found again, such as a square that is too
+    /// narrow in x and in y, counts once and keeps its smallest distance.
+    found: BTreeMap<(u8, [Coord; 4]), (Fault, Rect)>,
     steps: usize,
 }
 
 impl Search {
     pub(crate) fn new(what: &'static str, cap: usize) -> Self {
-        Self { what, cap: cap.max(1), found: Vec::new(), steps: 0 }
+        Self { what, cap: cap.max(1), found: BTreeMap::new(), steps: 0 }
     }
 
     /// Run a check of at most [`MAX_RECTANGLES`] and group what it found.
@@ -125,7 +128,7 @@ impl Search {
             Err(Stop::Full) => true,
             Err(Stop::Refused(refusal)) => return Err(refusal),
         };
-        Ok(Findings { places: group(self.found), truncated })
+        Ok(Findings { places: group(self.found.into_values().collect()), truncated })
     }
 
     pub(crate) fn what(&self) -> &'static str {
@@ -150,12 +153,20 @@ impl Search {
     /// Record one marker. A marker without width or height is widened by 1 nm on both sides, as far
     /// as the coordinate range goes.
     pub(crate) fn found(&mut self, fault: Fault, marker: Rect) -> Step {
-        if self.found.len() == self.cap {
-            return Err(Stop::Full);
-        }
         let widen = |low: Coord, high: Coord| if low == high { (low.saturating_sub(1), high.saturating_add(1)) } else { (low, high) };
         let ((left, right), (bottom, top)) = (widen(marker.min.x, marker.max.x), widen(marker.min.y, marker.max.y));
-        self.found.push((fault, Rect { min: Point { x: left, y: bottom }, max: Point { x: right, y: top } }));
+        let marker = Rect { min: Point { x: left, y: bottom }, max: Point { x: right, y: top } };
+        let full = self.found.len() == self.cap;
+        match self.found.entry((fault.kind(), order(&marker))) {
+            Entry::Occupied(mut same) if fault.measure() < same.get().0.measure() => {
+                same.insert((fault, marker));
+            }
+            Entry::Occupied(_) => {}
+            Entry::Vacant(_) if full => return Err(Stop::Full),
+            Entry::Vacant(new) => {
+                new.insert((fault, marker));
+            }
+        }
         Ok(())
     }
 }
@@ -181,11 +192,8 @@ fn joined(a: &Rect, b: &Rect) -> bool {
     left <= right && bottom <= top && (left < right || bottom < top)
 }
 
-fn group(mut found: Vec<(Fault, Rect)>) -> Vec<Place> {
-    found.sort_unstable_by_key(|(fault, marker)| (fault.kind(), order(marker), fault.measure()));
-    // Of equal markers the one with the smallest distance comes first and stays.
-    found.dedup_by_key(|(fault, marker)| (fault.kind(), *marker));
-
+/// Join markers into places. They are sorted by kind of fault and then in marker order, without repeats.
+fn group(found: Vec<(Fault, Rect)>) -> Vec<Place> {
     let index = Index::new(found.iter().map(|&(_, marker)| marker));
     let mut near = Vec::new();
     let mut groups = Groups::new(found.len());

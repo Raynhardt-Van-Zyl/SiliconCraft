@@ -223,8 +223,13 @@ parts:
   `over` shape on the way changes nothing. From a corner of `over` that `layer` covers all around, the distance
   to the nearest notch in `layer` counts in the same way.
 - `layer` crosses `over` completely. It is a violation at every limit, even 0, if `layer` ends on `over`, has a stub
-  on it or covers just one of its corners. Bends and steps on `over` pass if every arm leaves `over`. So does a
-  `layer` shape that covers one end of `over` or all of it.
+  on it, turns back on it like a U or a ring, or covers just one of its corners. Other bends and steps on `over`
+  pass if every arm leaves `over`. So does a `layer` shape that covers one end of `over` or all of it.
+
+The exact test for the second part counts the corners of `layer` that have `over` across both of their edges. A shared
+area is a violation if one of its edges has outward corners at both ends, or if one of its outlines, outer or around
+a hole, has more outward than inward corners. So a covered corner of `over` passes if a slot in `layer` splits the
+cover into two arms.
 
 Nothing is checked where the two layers share no area. A gate that stops just before active is not reported.
 
@@ -247,7 +252,7 @@ Declare a rule as `unsupported` if
 - `inner` needs `outer` only where the two meet, such as a contact that may be on active or on gate;
 - its limit depends on the width, the parallel length or the net of a shape, or is different for notches;
 - it asks for enclosure on two sides only, or reads a combination of layers;
-- it forbids bends of `layer` on `over`.
+- it forbids bends of `layer` on `over`, or allows it to turn back there, such as a U-shaped gate.
 
 Native DRC doesn't check the manufacturing grid or the sizes in `vias.toml`.
 

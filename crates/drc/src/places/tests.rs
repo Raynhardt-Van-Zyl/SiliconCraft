@@ -20,6 +20,20 @@ fn a_rule_lists_as_many_markers_as_the_limit_and_says_when_there_are_more() -> R
 }
 
 #[test]
+fn a_marker_found_along_both_axes_counts_once_towards_the_limit() -> Result<()> {
+    // Each square is too narrow in x and in y, and both strips are the square itself.
+    let squares =
+        |count: Coord| region(&(0..count).map(|i| rect(20 * (i % 100), 20 * (i / 100), 20 * (i % 100) + 5, 20 * (i / 100) + 5)).collect::<Vec<_>>());
+    for count in [MAX_MARKERS / 2 + 1, MAX_MARKERS] {
+        let found = check_width(&squares(count as Coord)?, 6)?;
+        assert_eq!((found.places.len(), found.truncated), (count, false));
+    }
+    let more = check_width(&squares(MAX_MARKERS as Coord + 1)?, 6)?;
+    assert_eq!((more.places.len(), more.truncated), (MAX_MARKERS, true));
+    Ok(())
+}
+
+#[test]
 fn a_truncated_check_always_lists_a_place() -> Result<()> {
     for cap in [0, 1] {
         let cut = crate::facing::width(&bars(2)?, 5, cap)?;
@@ -30,7 +44,7 @@ fn a_truncated_check_always_lists_a_place() -> Result<()> {
 }
 
 #[test]
-fn places_join_markers_that_share_an_edge_but_not_those_that_meet_at_a_point() {
+fn places_join_markers_that_share_an_edge_but_not_those_that_meet_at_a_point() -> Result<()> {
     let distance = |dx, dy| Fault::Distance { dx, dy };
     let found = vec![
         (distance(5, 0), rect(10, 0, 15, 5)),
@@ -45,15 +59,21 @@ fn places_join_markers_that_share_an_edge_but_not_those_that_meet_at_a_point() {
     ];
     let mut backwards = found.clone();
     backwards.reverse();
-    let places = group(found);
-    let expected = [
+    let places = |found: Vec<(Fault, Rect)>| {
+        let mut search = Search::new("test", 6);
+        let outcome = found.into_iter().try_for_each(|(fault, marker)| search.found(fault, marker));
+        search.finish(outcome)
+    };
+    let expected = vec![
         gap(3, 3, &[rect(5, 0, 10, 5), rect(10, 0, 15, 5)]),
         fault(Fault::Outside, &[rect(5, 0, 15, 5)]),
         gap(4, 0, &[rect(15, 5, 19, 9)]),
         gap(8, 1, &[rect(0, 100, 9, 110), rect(5, 105, 13, 106)]),
     ];
-    assert_eq!(places, expected);
-    assert_eq!(group(backwards), expected);
+    let expected = Findings { places: expected, truncated: false };
+    assert_eq!(places(found)?, expected);
+    assert_eq!(places(backwards)?, expected);
+    Ok(())
 }
 
 #[test]
@@ -63,8 +83,8 @@ fn markers_without_width_are_widened_inside_the_coordinate_range() {
     for marker in [rect(5, 0, 5, 9), rect(lo, 7, lo, 7), rect(hi, hi, hi, hi), rect(0, 0, 1, 1)] {
         assert!(search.found(Fault::Ends, marker).is_ok());
     }
-    let markers: Vec<_> = search.found.iter().map(|&(_, marker)| marker).collect();
-    assert_eq!(markers, [rect(4, 0, 6, 9), rect(lo, 6, lo + 1, 8), rect(hi - 1, hi - 1, hi, hi), rect(0, 0, 1, 1)]);
+    let markers: Vec<_> = search.found.values().map(|&(_, marker)| marker).collect();
+    assert_eq!(markers, [rect(0, 0, 1, 1), rect(4, 0, 6, 9), rect(lo, 6, lo + 1, 8), rect(hi - 1, hi - 1, hi, hi)]);
 }
 
 #[test]

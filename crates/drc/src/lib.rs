@@ -43,7 +43,8 @@ pub const MAX_RUN_MARKERS: usize = 1 << 18;
 
 /// One place where a rule is broken, or one undersized island. The markers are in the coordinates of the
 /// checked `cell`. Markers of an area rule have disjoint interiors and together cover the island,
-/// excluding its holes. Markers of a distance rule may overlap ([`Place`]).
+/// excluding its holes, unless the report names the rule as truncated. Markers of a distance rule may
+/// overlap ([`Place`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Violation {
     pub rule_id: String,
@@ -179,7 +180,7 @@ impl Check {
             Fault::Distance { dx, dy } => format!("{name} between corners {dx} nm apart in x and {dy} nm in y is below the minimum {min} nm"),
             Fault::Overlap => format!("layers {first} and {second} overlap, but must be {min} nm apart"),
             Fault::Outside => format!("layer {first} is not covered by layer {second}, which must enclose it by {min} nm"),
-            Fault::Ends => format!("layer {first} ends on layer {second} instead of crossing it"),
+            Fault::Ends => format!("layer {first} ends or turns back on layer {second} instead of crossing it"),
         }
     }
 
