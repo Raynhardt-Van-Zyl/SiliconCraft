@@ -1,25 +1,26 @@
 //! Segment intersection and polygon distance (DESIGN_SPEC.md §7.2).
 
-use crate::arith::{cross, distance_squared, within_box};
+use std::cmp::Ordering;
+
+use crate::arith::{distance_squared, turn, within_box};
 use crate::polygon::{polygon_edges, polygons_touch};
 use crate::{AngleClass, Point, Polygon, Refusal, Result};
 
 /// Whether two closed segments share any point, using exact orientation tests. Touching at an end,
-/// overlapping along a line and zero-length segments are all handled.
+/// overlapping along a line and zero-length segments are all handled, over the full coordinate range.
 pub fn segments_intersect(a: (Point, Point), b: (Point, Point)) -> Result<bool> {
-    const WHAT: &str = "geometry::segments_intersect";
-    let side = |o: Point, d: Point, p: Point| cross(WHAT, o, d, p).map(i128::signum);
-    let (a_b0, a_b1) = (side(a.0, a.1, b.0)?, side(a.0, a.1, b.1)?);
-    let (b_a0, b_a1) = (side(b.0, b.1, a.0)?, side(b.0, b.1, a.1)?);
+    let (a_b0, a_b1) = (turn(a.0, a.1, b.0), turn(a.0, a.1, b.1));
+    let (b_a0, b_a1) = (turn(b.0, b.1, a.0), turn(b.0, b.1, a.1));
+    let opposite = |s: Ordering, t: Ordering| s != Ordering::Equal && s == t.reverse();
     // Each segment's ends lie strictly on opposite sides of the other: a proper crossing.
-    if a_b0 * a_b1 < 0 && b_a0 * b_a1 < 0 {
+    if opposite(a_b0, a_b1) && opposite(b_a0, b_a1) {
         return Ok(true);
     }
     // Otherwise they meet only if an endpoint lies on the other segment.
-    Ok((a_b0 == 0 && within_box(b.0, a.0, a.1))
-        || (a_b1 == 0 && within_box(b.1, a.0, a.1))
-        || (b_a0 == 0 && within_box(a.0, b.0, b.1))
-        || (b_a1 == 0 && within_box(a.1, b.0, b.1)))
+    Ok((a_b0 == Ordering::Equal && within_box(b.0, a.0, a.1))
+        || (a_b1 == Ordering::Equal && within_box(b.1, a.0, a.1))
+        || (b_a0 == Ordering::Equal && within_box(a.0, b.0, b.1))
+        || (b_a1 == Ordering::Equal && within_box(a.1, b.0, b.1)))
 }
 
 /// The nearest point to `p` on an axis-parallel segment is `p` clamped to the segment's box.
@@ -61,6 +62,8 @@ pub fn min_distance_squared(a: &Polygon, b: &Polygon) -> Result<i128> {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     const fn p(x: i64, y: i64) -> Point {
@@ -87,6 +90,32 @@ mod tests {
         for (a, b, expected, name) in cases {
             assert_eq!(segments_intersect(a, b), Ok(expected), "{name}");
             assert_eq!(segments_intersect(b, a), Ok(expected), "{name}, swapped");
+        }
+    }
+
+    /// Solve the two line equations instead of testing sides: the segments meet where both parameters
+    /// lie between 0 and 1. Parallel segments meet if one holds an end of the other.
+    fn segments_meet(a: (Point, Point), b: (Point, Point)) -> bool {
+        let vector = |from: Point, to: Point| (to.x - from.x, to.y - from.y);
+        let cross = |u: (i64, i64), v: (i64, i64)| u.0 * v.1 - u.1 * v.0;
+        let (r, s, gap) = (vector(a.0, a.1), vector(b.0, b.1), vector(a.0, b.0));
+        let scale = cross(r, s);
+        if scale != 0 {
+            return [cross(gap, s), cross(gap, r)].iter().all(|t| (0..=scale.abs()).contains(&(t * scale.signum())));
+        }
+        let holds = |(from, to): (Point, Point), point: Point| cross(vector(from, to), vector(from, point)) == 0 && within_box(point, from, to);
+        holds(a, b.0) || holds(a, b.1) || holds(b, a.0) || holds(b, a.1)
+    }
+
+    proptest! {
+        #[test]
+        fn intersection_matches_solving_the_lines_at_every_scale(ends in prop::array::uniform4((-8i64..=8, -8i64..=8))) {
+            let [a0, a1, b0, b1] = ends.map(|(x, y)| p(x, y));
+            let expected = segments_meet((a0, a1), (b0, b1));
+            prop_assert_eq!(segments_intersect((a0, a1), (b0, b1)), Ok(expected));
+            // Up to the coordinate limits, where products need more than 127 bits.
+            let [a0, a1, b0, b1] = ends.map(|(x, y)| p(x * (i64::MAX / 8), y * (i64::MAX / 8)));
+            prop_assert_eq!(segments_intersect((a0, a1), (b0, b1)), Ok(expected));
         }
     }
 
