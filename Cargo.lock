@@ -469,6 +469,7 @@ dependencies = [
 name = "siliconcraft-optimisation"
 version = "0.0.1"
 dependencies = [
+ "proptest",
  "siliconcraft-refusal",
 ]
 
