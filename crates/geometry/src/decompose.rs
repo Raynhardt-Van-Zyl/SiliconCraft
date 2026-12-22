@@ -13,30 +13,49 @@ fn toggle(crossings: &mut BTreeSet<Coord>, x: Coord) {
     }
 }
 
+/// The most rectangles in one result, which take 256 MiB. Crossing shapes make far more rectangles than
+/// there are shapes: n horizontal and n vertical wires make about n^2.
+pub(crate) const MAX_RECTANGLES: usize = 1 << 23;
+
 /// Output rectangles accumulated from successive horizontal slabs with sorted, disjoint spans.
-#[derive(Default)]
 pub(crate) struct RectangleSlabs {
+    what: &'static str,
+    limit: usize,
     rectangles: Vec<Rect>,
-    previous: BTreeMap<(Coord, Coord), usize>,
+    /// The spans of the last slab from left to right, each with the index of its rectangle.
+    previous: Vec<(Coord, Coord, usize)>,
 }
 
 impl RectangleSlabs {
-    pub(crate) fn push(&mut self, bottom: Coord, top: Coord, spans: impl IntoIterator<Item = (Coord, Coord)>) {
-        let mut current = BTreeMap::new();
+    /// Collect at most `limit` rectangles for the operation `what`.
+    pub(crate) fn new(what: &'static str, limit: usize) -> Self {
+        Self { what, limit, rectangles: Vec::new(), previous: Vec::new() }
+    }
+
+    pub(crate) fn push(&mut self, bottom: Coord, top: Coord, spans: impl IntoIterator<Item = (Coord, Coord)>) -> Result<()> {
+        let mut current = Vec::with_capacity(self.previous.len());
+        let mut below = self.previous.iter().peekable();
         for (left, right) in spans {
-            let span = (left, right);
-            let index = if let Some(&index) = self.previous.get(&span) {
-                self.rectangles[index].max.y = top;
-                index
-            } else {
-                let index = self.rectangles.len();
-                self.rectangles.push(Rect { min: Point { x: left, y: bottom }, max: Point { x: right, y: top } });
-                index
+            while below.next_if(|&&(start, ..)| start < left).is_some() {}
+            let index = match below.peek() {
+                Some(&&(start, end, index)) if (start, end) == (left, right) => {
+                    self.rectangles[index].max.y = top;
+                    index
+                }
+                _ => {
+                    let index = self.rectangles.len();
+                    if index >= self.limit {
+                        return Err(Refusal::unsupported(self.what, format!("the result has more than the limit of {} rectangles", self.limit)));
+                    }
+                    self.rectangles.push(Rect { min: Point { x: left, y: bottom }, max: Point { x: right, y: top } });
+                    index
+                }
             };
-            current.insert(span, index);
+            current.push((left, right, index));
         }
         // Keep only this slab's spans so an interval cannot bridge a gap.
         self.previous = current;
+        Ok(())
     }
 
     pub(crate) fn into_rectangles(self) -> Vec<Rect> {
@@ -69,7 +88,7 @@ pub fn decompose_rectangles(polygon: &Polygon) -> Result<Vec<Rect>> {
     levels.retain(|_, changes| !changes.is_empty());
     let mut levels = levels.into_iter().peekable();
     let mut active = BTreeSet::new();
-    let mut slabs = RectangleSlabs::default();
+    let mut slabs = RectangleSlabs::new(WHAT, MAX_RECTANGLES);
     while let Some((bottom, changes)) = levels.next() {
         for x in changes {
             toggle(&mut active, x);
@@ -83,7 +102,7 @@ pub fn decompose_rectangles(polygon: &Polygon) -> Result<Vec<Rect>> {
             return Err(Refusal::invalid(WHAT, format!("an unpaired boundary crossing above y={bottom}")));
         }
         let mut crossings = active.iter().copied();
-        slabs.push(bottom, top, std::iter::from_fn(|| crossings.next().zip(crossings.next())));
+        slabs.push(bottom, top, std::iter::from_fn(|| crossings.next().zip(crossings.next())))?;
     }
     let rectangles = slabs.into_rectangles();
     if !active.is_empty() || rectangles.is_empty() {
