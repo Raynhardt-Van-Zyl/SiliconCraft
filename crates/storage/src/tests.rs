@@ -3,7 +3,7 @@ use std::sync::Barrier;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
-use siliconcraft_database::{DatabaseParts, Geometry, ViewKind};
+use siliconcraft_database::{ArraySpec, CellId, DatabaseParts, Geometry, NetId, PortDirection, ShapeId, ViewId, ViewKind};
 use siliconcraft_geometry::{Point, Rect, Rotation, Transform};
 use siliconcraft_pdk::LayerId;
 
@@ -325,6 +325,127 @@ fn identical_designs_save_to_identical_bytes() -> Result<()> {
     save(a.path(), &design()?)?;
     assert_eq!(snapshot(a.path()), files);
     assert!(files.iter().all(|(_, bytes)| bytes.ends_with(b"\n") && !bytes.contains(&b'\r')));
+    Ok(())
+}
+
+/// The files of a one-cell design as the first version of the format wrote them.
+const EARLIER_FILES: [(&str, &str); 3] = [
+    ("design.json", "{\n  \"format\": \"siliconcraft-design/1\",\n  \"next_id\": 6,\n  \"revision\": 6\n}\n"),
+    (
+        "libraries/L1.json",
+        r#"{
+  "library": {
+    "id": 1,
+    "name": "analog",
+    "cells": [
+      2
+    ],
+    "read_only": false
+  },
+  "cells": [
+    {
+      "id": 2,
+      "library": 1,
+      "name": "amp",
+      "views": [
+        3
+      ]
+    }
+  ]
+}
+"#,
+    ),
+    (
+        "layouts/V3.json",
+        r#"{
+  "id": 3,
+  "cell": 2,
+  "kind": "layout",
+  "shapes": [
+    {
+      "id": 4,
+      "layer": 11,
+      "geometry": {
+        "rect": {
+          "min": {
+            "x": 0,
+            "y": -5
+          },
+          "max": {
+            "x": 52,
+            "y": 40
+          }
+        }
+      },
+      "net": 5
+    }
+  ],
+  "instances": [],
+  "nets": [
+    {
+      "id": 5,
+      "name": "out",
+      "global": false
+    }
+  ],
+  "ports": []
+}
+"#,
+    ),
+];
+
+#[test]
+fn earlier_files_load_and_save_to_the_same_bytes_and_then_take_edits() -> Result<()> {
+    let dir = Scratch::new();
+    create(dir.path(), &manifest())?;
+    for (name, text) in EARLIER_FILES {
+        let path = dir.path().join(name);
+        fs::create_dir_all(path.parent().unwrap_or(dir.path())).map_err(|e| folder::io_error("test", &path, e))?;
+        write(&path, text)?;
+    }
+    let earlier = snapshot(dir.path());
+    let mut db = load(dir.path())?.1;
+    let (view, shape, net) = (ViewId(3), ShapeId(4), NetId(5));
+    assert_eq!(db.view(view)?.shapes[&shape].net, Some(net));
+    save(dir.path(), &db)?;
+    assert_eq!(snapshot(dir.path()), earlier);
+
+    db.set_shape_geometry(view, shape, rect(50, 40))?;
+    db.set_shape_layer(view, shape, LayerId(12))?;
+    db.create_port(view, "out", net, PortDirection::Output)?;
+    save(dir.path(), &db)?;
+    assert_eq!(load(dir.path())?.1, db);
+    let changed: Vec<_> = snapshot(dir.path()).into_iter().filter(|file| !earlier.contains(file)).map(|(name, _)| name).collect();
+    assert_eq!(changed, ["design.json", "layouts/V3.json"], "an edit in one cell touches only its own files");
+    Ok(())
+}
+
+#[test]
+fn ports_arrays_and_changed_shapes_reopen_identical_with_identical_bytes() -> Result<()> {
+    let edited = || -> Result<Database> {
+        let mut db = design()?;
+        let library = db.libraries().next().map(|library| library.id).ok_or_else(|| Refusal::invalid("test", "no library"))?;
+        let (nfet, amp): (CellId, CellId) = (db.find_cell(library, "nfet")?, db.find_cell(library, "amp")?);
+        let layout = db.find_view(amp, ViewKind::Layout)?.ok_or_else(|| Refusal::invalid("test", "no layout"))?;
+        let schematic = db.find_view(amp, ViewKind::Schematic)?.ok_or_else(|| Refusal::invalid("test", "no schematic"))?;
+        let array = ArraySpec { columns: 3, rows: u32::MAX, column_pitch: Point { x: i64::MIN, y: 0 }, row_pitch: Point { x: 0, y: i64::MAX } };
+        db.place_array_instance(layout, nfet, "array", Transform::default(), array)?;
+        let (&label, _) = db.view(layout)?.shapes.first_key_value().ok_or_else(|| Refusal::invalid("test", "no label"))?;
+        db.set_shape_geometry(layout, label, Geometry::Label { at: Point { x: i64::MIN, y: i64::MAX }, text: "out \u{3a9}".into() })?;
+        let directions = [PortDirection::Input, PortDirection::Output, PortDirection::InOut, PortDirection::Supply, PortDirection::Ground];
+        for (index, direction) in directions.into_iter().enumerate() {
+            let net = db.create_net(schematic, &format!("n{index}"))?;
+            db.create_port(schematic, &format!("p{index}"), net, direction)?;
+        }
+        Ok(db)
+    };
+    let (a, b) = (Scratch::new(), Scratch::new());
+    for dir in [&a, &b] {
+        create(dir.path(), &manifest())?;
+        save(dir.path(), &edited()?)?;
+    }
+    assert_eq!(snapshot(a.path()), snapshot(b.path()));
+    assert_eq!(load(a.path())?.1, edited()?);
     Ok(())
 }
 

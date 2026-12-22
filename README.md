@@ -126,6 +126,35 @@ more than 2^24 placed outline corners (about four million rectangles), stops the
 The exit code is 0 when every checked rule passes, 2 when a rule is broken or no rule could be
 checked, and 1 when the check could not run.
 
+## Editing shapes
+
+List a layout cell's shapes with their IDs, check them against the manufacturing grid of the project's
+installed package, and snap them to it:
+
+```sh
+cargo run -p siliconcraft-cli -- shapes ./amplifier Amp --library analog
+cargo run -p siliconcraft-cli -- off-grid ./amplifier Amp --library analog --pdk ./pdks/example/1.0.0
+cargo run -p siliconcraft-cli -- snap ./amplifier Amp --library analog --pdk ./pdks/example/1.0.0 --shape 42
+```
+
+`shapes` prints each shape's ID, layer, kind and bounds in nanometres. `--layer` limits it to one native
+layer. `snap` moves the shapes given with `--shape`, or without it every shape that `off-grid` reports,
+and saves the project. Snapped shapes keep their ID, layer and net. If one of them cannot be snapped,
+the command names it and changes nothing.
+
+These commands cover the cell's own shapes. Run them on the cells placed in it too: the shapes and
+positions of placed cells are not checked, and neither are labels. `off-grid` exits with 0 when no
+shape is off the grid, 2 when one is, and 1 when the check could not run. A path whose outline is
+unsupported, for example one with round ends, can stop `off-grid` and a `snap` without `--shape`. The
+error names it, and the other shapes can still be snapped with `--shape`. `--json` works for all three.
+
+Undo lasts as long as an open session, so a finished CLI command can't be undone. Keep the project
+folder in Git to go back.
+
+The shared Rust session makes the same edits with undo and redo. It can also align shapes on an edge or
+centre line, change a shape's geometry or layer, place arrays, remove instances, and create or remove
+ports. GDSII export refuses a layout with nets or ports.
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md).
