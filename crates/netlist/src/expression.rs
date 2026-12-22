@@ -25,7 +25,8 @@ pub(crate) struct Expression {
 enum Step {
     Number(Rational),
     Name(Symbol),
-    Negate(usize),
+    /// A value after signs, with whether they negate it. `+kind` is a calculation too, so a word is refused there.
+    Signed(bool, usize),
     Binary(Operator, usize, usize),
 }
 
@@ -70,9 +71,9 @@ impl Expression {
         }
     }
 
-    /// Whether this is more than the name of a parameter, so that its value can only be a number.
-    pub(crate) fn is_calculation(&self) -> bool {
-        !matches!(self.steps[..], [Step::Name(_)])
+    /// The parameter, if this is only the name of one. The value of any other expression is a number.
+    pub(crate) fn name(&self) -> Option<Symbol> {
+        if let [Step::Name(symbol)] = self.steps[..] { Some(symbol) } else { None }
     }
 
     pub(crate) fn symbols(&self) -> impl Iterator<Item = Symbol> {
@@ -87,7 +88,7 @@ impl Expression {
         find: impl Fn(Symbol) -> std::result::Result<Meaning<'a>, E>,
         refuse: impl Fn(Refusal) -> E,
     ) -> std::result::Result<Meaning<'a>, E> {
-        if let [Step::Name(symbol)] = self.steps[..] {
+        if let Some(symbol) = self.name() {
             return find(symbol);
         }
         let mut results: Vec<Rational> = Vec::with_capacity(self.steps.len());
@@ -98,7 +99,7 @@ impl Expression {
                     Meaning::Varies => return Ok(Meaning::Varies),
                     meaning => found_number(meaning),
                 },
-                Step::Negate(operand) => Ok(results[operand].negated()),
+                Step::Signed(negative, operand) => Ok(if negative { results[operand].negated() } else { results[operand] }),
                 Step::Binary(operator, left, right) => {
                     let (left, right) = (results[left], results[right]);
                     match operator {
@@ -151,9 +152,9 @@ impl<'t> Reader<'t> {
     fn signed(&mut self) -> Result<usize> {
         let (minuses, base) = (self.signs(), self.atom()?);
         if self.operator()? != Some(Operator::Power) {
-            return Ok(self.negate_if(minuses % 2 == 1, base));
+            return Ok(self.with_signs(minuses, base));
         }
-        if minuses > 0 {
+        if minuses.is_some_and(|minuses| minuses > 0) {
             return Err(self.ambiguous("a minus sign before a power, which some simulators apply first and others last"));
         }
         self.at += 2;
@@ -161,16 +162,16 @@ impl<'t> Reader<'t> {
         if self.operator()? == Some(Operator::Power) {
             return Err(self.ambiguous("a power of a power, which some simulators read from the left and others from the right"));
         }
-        let exponent = self.negate_if(minuses % 2 == 1, exponent);
+        let exponent = self.with_signs(minuses, exponent);
         Ok(self.push(Step::Binary(Operator::Power, base, exponent)))
     }
 
-    /// Skip signs, and count the minus signs among them.
-    fn signs(&mut self) -> usize {
-        let mut minuses = 0;
+    /// Skip signs. Returns how many of them are minus signs, or nothing if there are no signs.
+    fn signs(&mut self) -> Option<usize> {
+        let mut minuses = None;
         while let Some(sign @ ('+' | '-')) = self.peek() {
             self.at += 1;
-            minuses += usize::from(sign == '-');
+            minuses = Some(minuses.unwrap_or(0) + usize::from(sign == '-'));
         }
         minuses
     }
@@ -249,8 +250,8 @@ impl<'t> Reader<'t> {
         self.steps.len() - 1
     }
 
-    fn negate_if(&mut self, negate: bool, operand: usize) -> usize {
-        if negate { self.push(Step::Negate(operand)) } else { operand }
+    fn with_signs(&mut self, minuses: Option<usize>, operand: usize) -> usize {
+        minuses.map_or(operand, |minuses| self.push(Step::Signed(minuses % 2 == 1, operand)))
     }
 
     fn ambiguous(&self, construct: &str) -> Refusal {

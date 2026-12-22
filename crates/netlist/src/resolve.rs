@@ -36,8 +36,8 @@ const WHAT: &str = "netlist::resolve_parameters";
 ///
 /// Unlike `flatten`, this looks at the whole netlist, and refuses a fault in any value in it, used or
 /// not: an undefined name, parameters that depend on each other in a circle, a division by zero, a
-/// result without an exact decimal. A fault that only shows with the parameters of some instances,
-/// such as `1/(n-2)`, is left for `flatten` to refuse. A subcircuit that contains itself is refused.
+/// result without an exact decimal. A fault in a value that differs between instances, such as
+/// `1/(n-2)`, is left for `flatten` to refuse. A subcircuit that contains itself is refused.
 pub fn resolve_parameters(netlist: &Netlist) -> Result<Netlist> {
     let Netlist { parameters, devices, instances, subcircuits, .. } = netlist;
     let main = Circuit::read(Source { name: None, defaults: &[], definitions: parameters, devices, instances }, None)?;

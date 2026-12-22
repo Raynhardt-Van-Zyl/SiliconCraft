@@ -256,6 +256,58 @@ fn words_are_handed_on() -> Result<()> {
     Ok(())
 }
 
+/// A word given to a parameter that is a number by default is most likely a misspelt name, however the
+/// default says that it is a number.
+#[test]
+fn a_misspelt_name_on_an_instance_is_refused() -> Result<()> {
+    let text = |defaults: &str| format!(".param wu=1u\n.subckt s p {defaults}\nR1 p 0 1 note={{wn}}\n.ends\n.subckt top\nX1 a s wn=wnn\n.ends");
+    for defaults in ["wn=1u", "wn={2*wu}", "wn=wu", "wn={wu}", "wn=w w=1u", "wn=w w={l} l=wu", "wn=+w w=nch", "wn=l\n.param l=1u"] {
+        refused(
+            &text(defaults),
+            "\"wn\" of \"X1\" in subcircuit \"top\": \"wnn\": \"wnn\" is not a number, and the default in subcircuit \"s\" is one",
+        );
+    }
+    refused(&text("wn={int(wu)}"), "\"wnn\" is not a number, and the default in subcircuit \"s\" cannot be read to see whether it is one");
+    for defaults in ["wn=nch", "wn=w w=nch", "wn={w} w=l l=nch"] {
+        assert_eq!(cards(flatten(&netlist(&text(defaults)), "top")?)[1], "R.X1.R1 a 0 1 note=wnn");
+    }
+    Ok(())
+}
+
+/// Nothing decides the value of a sign before a word, though leaving the sign out would look right.
+#[test]
+fn a_word_with_a_sign_is_refused() {
+    for value in ["{+kind}", "+kind", "{--kind}", "-kind", "'+(kind)'"] {
+        let text = format!(".subckt s p kind=nch\nR1 p 0 1 note={value}\n.ends\n.subckt top\nX1 a s\n.ends");
+        refused(&text, "a parameter in it is the word \"nch\", not a number");
+    }
+}
+
+/// In some simulators `m` inside a subcircuit is the multiplier of the instance, and hides an outer `m`.
+#[test]
+fn an_outer_m_inside_a_subcircuit_is_refused() -> Result<()> {
+    let text = |cards: &str| format!(".param m=5\n.subckt s p\n{cards}\n.ends\n.subckt top\nX1 a s m=2\n.ends");
+    for card in ["R1 p 0 {1k*m}", "R1 p 0 1 m=M", ".param k={m}\nR1 p 0 {k}"] {
+        refused(&text(card), "subcircuit \"s\" uses \"m\" from outside the subcircuits, but some simulators give it the multiplier of its instance");
+    }
+    assert_eq!(cards(flatten(&netlist(&text("R1 p 0 1k m=3")), "top")?)[1], "R.X1.R1 a 0 1k m=6");
+    // Its own `m` can only mean one thing.
+    let own = ".param m=5\n.subckt s p m=3\nR1 p 0 {m} m=m\n.ends\n.subckt top\nX1 a s\n.ends";
+    assert_eq!(cards(flatten(&netlist(own), "top")?)[1], "R.X1.R1 a 0 3 m=3");
+    Ok(())
+}
+
+/// Whether an instance breaks the circle cannot depend on which definition comes first.
+#[test]
+fn a_circle_is_refused_in_any_order_of_definition() {
+    for defaults in ["w={x} x={w}", "x={w} w={x}"] {
+        for given in ["w=1", "x=1", "w=1 x=1"] {
+            let text = format!(".subckt s p {defaults}\nR1 p 0 {{w*x}}\n.ends\n.subckt top\nX1 a s {given}\n.ends");
+            refused(&text, "in subcircuit \"s\" depends on itself: ");
+        }
+    }
+}
+
 #[test]
 fn a_value_that_cannot_be_worked_out_is_refused_with_its_instance() {
     let text = |card: &str| {

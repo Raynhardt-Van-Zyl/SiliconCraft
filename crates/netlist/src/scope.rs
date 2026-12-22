@@ -162,12 +162,15 @@ impl<'a> Value<'a> {
         product.map_err(|refusal| blame(self.place, self.text, refusal))
     }
 
-    /// Whether this is a number or a calculation, which no name in it can turn into a word.
-    fn is_numeric(&self) -> bool {
-        match &self.form {
-            Form::Plain(_) => number::split(self.text).is_ok(),
-            Form::Expression(expression) => expression.is_calculation(),
-        }
+    /// Whether this can only be a number: it is one, a calculation, or the name of a parameter that can
+    /// only be one. `own` says that of the parameters of the circuit. Those outside every subcircuit
+    /// are all numbers.
+    fn is_numeric(&self, own: &[bool]) -> bool {
+        self.numeric
+            || match &self.form {
+                Form::Plain(_) => number::split(self.text).is_ok(),
+                Form::Expression(expression) => !matches!(expression.name(), Some(Symbol::Own(at)) if !own[at]),
+            }
     }
 
     fn symbols(&self) -> impl Iterator<Item = Symbol> {
@@ -214,6 +217,10 @@ pub(crate) struct Circuit<'a> {
     /// The parameters: the defaults, then the `.param` definitions.
     parameters: Vec<(&'a str, std::result::Result<Value<'a>, Rc<Refusal>>)>,
     positions: HashMap<String, usize>,
+    /// Whether each parameter can only be a number by its definition, or has one that cannot be read.
+    numeric: Vec<bool>,
+    /// The refusal for parameters that depend on themselves, if there are any.
+    circle: Option<Rc<Refusal>>,
     /// How many of the parameters an instance can set.
     settable: usize,
     /// The parameters, each after those it depends on.
@@ -251,6 +258,7 @@ impl<'a> Circuit<'a> {
             uses.push(value.iter().flat_map(Value::symbols).filter_map(own).collect::<Vec<_>>());
             parameters.push((name.as_str(), value.map_err(Rc::new)));
         }
+        let mut circle = None;
         let order = dependencies_first(&uses, |cycle| {
             // The last parameter closes the cycle. Whatever uses it, or the others, shares the fault.
             if let (Some(&first), Some(&last)) = (cycle.first(), cycle.last()) {
@@ -258,9 +266,17 @@ impl<'a> Circuit<'a> {
                 let shown = cycle.iter().take(8).map(|&at| brief(parameters[at].0) + " -> ").collect::<String>();
                 let more = if cycle.len() > 8 { format!("{} more -> ", cycle.len() - 8) } else { String::new() };
                 let reason = format!("{place} depends on itself: {shown}{more}{}", brief(parameters[first].0));
-                parameters[last].1 = Err(Rc::new(Refusal::invalid(WHAT, reason)));
+                let refusal = Rc::new(Refusal::invalid(WHAT, reason));
+                circle.get_or_insert_with(|| Rc::clone(&refusal));
+                parameters[last].1 = Err(refusal);
             }
         });
+        let mut numeric = vec![true; parameters.len()];
+        for &at in &order {
+            if let Ok(value) = &parameters[at].1 {
+                numeric[at] = value.is_numeric(&numeric);
+            }
+        }
 
         let devices = devices.iter().map(|device| read_device(device, names, circuit)).collect::<Result<Vec<_>>>()?;
         let read_instance = |instance: &'a SubcircuitInstance| {
@@ -271,7 +287,13 @@ impl<'a> Circuit<'a> {
         let on_cards = devices.iter().chain(&instances).flatten().map(|value| value.text);
         let texts = defaults.iter().chain(definitions).map(|(_, text)| text.as_str()).chain(on_cards);
         let work = texts.map(|text| text.len() + VALUE_WORK).sum();
-        Ok(Self { name: circuit, parameters, positions, settable: defaults.len(), order, devices, instances, work })
+        Ok(Self { name: circuit, parameters, positions, numeric, circle, settable: defaults.len(), order, devices, instances, work })
+    }
+
+    /// Refuse parameters that depend on themselves, even if the instances break the circle: which of
+    /// them an instance has to set for that would depend on the order of the definitions.
+    pub(crate) fn refuse_circle(&self) -> Result<()> {
+        self.circle.as_ref().map_or(Ok(()), |refusal| Err(Refusal::clone(refusal)))
     }
 
     /// What each parameter means. `settle` gets the position of each parameter and what its own
@@ -295,7 +317,7 @@ impl<'a> Circuit<'a> {
     }
 
     /// What the parameter `value` of an instance of this circuit sets. A word is refused for a
-    /// parameter whose default is a number, because it is most likely a misspelt name.
+    /// parameter that is a number by default, because it is most likely a misspelt name.
     pub(crate) fn target(&self, value: &Value<'a>, meaning: Meaning<'a>) -> Result<Target> {
         let name = value.place.field.unwrap_or_default();
         let position = self.positions.get(&folded(name)).copied();
@@ -307,9 +329,10 @@ impl<'a> Circuit<'a> {
                 let reason = "would be both the multiplier of the instance and a parameter, and simulators differ on what that means";
                 Err(Refusal::unsupported(WHAT, format!("{place} {reason}; rename the parameter of subcircuit {circuit}")))
             }
-            Some(at) if at < self.settable => match (meaning, &self.parameters[at].1) {
-                (Meaning::Text(word), Ok(default)) if number::split(word).is_err() && default.is_numeric() => {
-                    let reason = format!("{} is not a number, and the default in subcircuit {circuit} is one", brief(word));
+            Some(at) if at < self.settable => match meaning {
+                Meaning::Text(word) if number::split(word).is_err() && self.numeric[at] => {
+                    let is_one = if self.parameters[at].1.is_ok() { "is one" } else { "cannot be read to see whether it is one" };
+                    let reason = format!("{} is not a number, and the default in subcircuit {circuit} {is_one}", brief(word));
                     Err(blame(place, value.text, Refusal::invalid(WHAT, reason)))
                 }
                 _ => Ok(Target::Parameter(at)),
@@ -368,7 +391,8 @@ fn read_parameters<'a>(
 
 /// Refuse a subcircuit that uses a parameter from outside every subcircuit when a subcircuit above
 /// it has a parameter of that name. Some simulators look a name up in the circuits above the
-/// instance first, and others go straight to the outermost ones, so the value would be a guess.
+/// instance first, and others go straight to the outermost ones, so the value would be a guess. The
+/// same goes for `m`, which in some simulators every subcircuit has from its instance.
 ///
 /// `uses` has the subcircuits each one contains, and `users_first` lists them after those that
 /// contain them.
@@ -376,6 +400,12 @@ pub(crate) fn refuse_captured(main: &Circuit<'_>, circuits: &[&Circuit<'_>], use
     let global = |symbol| if let Symbol::Global(at) = symbol { Some(at) } else { None };
     let reads: Vec<Vec<usize>> = circuits.iter().map(|circuit| circuit.symbols().filter_map(global).collect()).collect();
     let position = |name: &String| main.positions.get(name).copied();
+    let multiplier = main.positions.get("m").and_then(|m| reads.iter().position(|reads| reads.contains(m)));
+    if let Some(at) = multiplier {
+        let circuit = brief(circuits[at].name.unwrap_or_default());
+        let reason = "from outside the subcircuits, but some simulators give it the multiplier of its instance; use another name";
+        return Err(Refusal::unsupported(WHAT, format!("subcircuit {circuit} uses \"m\" {reason}")));
+    }
     let hides: Vec<Vec<usize>> = circuits.iter().map(|circuit| circuit.positions.keys().filter_map(position).collect()).collect();
     let hidden: HashSet<usize> = hides.iter().flatten().copied().collect();
     let mut contested: Vec<usize> = reads.iter().flatten().copied().filter(|at| hidden.contains(at)).collect();

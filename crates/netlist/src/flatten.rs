@@ -53,6 +53,8 @@ const ITEM_BYTES: usize = 64;
 ///   names the value and the instance it is in. A definition of a parameter with such a fault is
 ///   refused only if something under `top` uses the parameter;
 ///   [`resolve_parameters`](crate::resolve_parameters) checks them all.
+/// - Parameters of a subcircuit under `top` that depend on each other in a circle, even if an instance
+///   sets one of them.
 /// - A parameter on an instance that the subcircuit does not have, or sets with `.param`.
 /// - A net below `top` named `gnd`, or ending in `!`, that is not a port. Some tools make it global.
 /// - A hierarchy that needs more than 1 GiB, counting 64 bytes on top of each word: room for about a
@@ -259,6 +261,7 @@ fn reachable<'a>(netlist: &'a Netlist, top: &str, main: &Circuit<'a>) -> Result<
     while let Some(&circuit) = found.get(definitions.len()) {
         let below_top = !definitions.is_empty();
         let values = Circuit::read(circuit.into(), Some(main)).map_err(|refusal| locate(refusal, WHAT, ""))?;
+        values.refuse_circle().map_err(|refusal| locate(refusal, WHAT, ""))?;
 
         let mut nets = Nets::default();
         for port in &circuit.ports {

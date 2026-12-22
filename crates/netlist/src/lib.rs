@@ -39,8 +39,8 @@
 //! 4. Anything else is a word, such as the name of a model, and is kept. That makes a misspelt name a
 //!    word too, so a word is refused where only a number will do: in a `.param` definition, as the
 //!    value of a device, for the common numeric parameters of a device (`w`, `l`, `m`, `nf`, `ad` and
-//!    so on), for `m` on an instance, for a parameter of an instance whose default is a number or a
-//!    calculation, and in an expression.
+//!    so on), for `m` on an instance, for a parameter of an instance whose default is a number, a
+//!    calculation or the name of a parameter that is one, and in an expression.
 //!
 //! The model in `R1 a b rval` is refused if `rval` is a parameter, because some simulators take it as
 //! the value.
@@ -91,7 +91,9 @@
 //! so a name that could mean one of those or one outside every subcircuit is refused.
 //!
 //! `m` on an instance is not a parameter but the number of parallel copies, a whole number above zero.
-//! It multiplies the `m` of every device inside, or gives one to a device without.
+//! It multiplies the `m` of every device inside, or gives one to a device without. Some simulators show
+//! it to the subcircuit as a parameter, so a subcircuit that uses an `m` from outside every subcircuit
+//! is refused.
 
 mod card;
 mod expression;

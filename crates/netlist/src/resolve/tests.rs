@@ -99,6 +99,17 @@ fn words_and_numbers_outside_the_limits_stay_as_they_are_written() {
     refused(".subckt s p kind=nch\nR1 p 0 1 w=kind\n.ends", "\"w\" of \"R1\" in subcircuit \"s\": \"kind\": a parameter in it is the word \"nch\"");
 }
 
+/// The number that replaces the name of a parameter must not change which words an instance can give.
+#[test]
+fn a_replaced_default_takes_the_same_words() -> Result<()> {
+    let text = |defaults: &str| format!(".param wu=1u\n.subckt s p {defaults}\nR1 p 0 1 note={{wn}}\n.ends\n.subckt top\nX1 a s wn=wnn\n.ends");
+    refused(&text("wn=wu"), "\"wnn\" is not a number, and the default in subcircuit \"s\" is one");
+    refused(&text("w=1u wn=w"), "\"wnn\" is not a number, and the default in subcircuit \"s\" is one");
+    let words = netlist(&text("wn=w w=nch"));
+    assert_eq!(resolve_parameters(&words)?, words);
+    Ok(())
+}
+
 #[test]
 fn a_misspelt_name_is_refused_wherever_a_number_belongs() {
     let undefined = "is not defined";
@@ -180,6 +191,8 @@ fn a_name_that_could_come_from_a_calling_circuit_is_refused() {
     assert!(resolve_parameters(&netlist(&format!("{low}{beside}"))).is_ok());
     let own = ".param l=1\n.subckt low p l=1\nR1 p 0 {l}\n.ends\n.subckt mid p l=2\nX1 p low l={l}\n.ends";
     assert!(resolve_parameters(&netlist(own)).is_ok());
+
+    refused(".param m=1\n.subckt s p\nR1 p 0 {m}\n.ends", "some simulators give it the multiplier of its instance");
 
     // More names than one pass over the hierarchy takes.
     let mut text = String::from(".subckt low p\n");
