@@ -442,6 +442,7 @@ dependencies = [
 name = "siliconcraft-lvs"
 version = "0.0.1"
 dependencies = [
+ "proptest",
  "siliconcraft-connectivity",
  "siliconcraft-database",
  "siliconcraft-netlist",

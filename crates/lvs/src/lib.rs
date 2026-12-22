@@ -1,47 +1,75 @@
 //! Layout versus schematic: device extraction, netlist reduction and graph comparison
 //!
-//! - Design: DESIGN_SPEC.md §4.4
-//! - Milestone: M3
+//! - Design: DESIGN_SPEC.md §4.4, §16.1 and §16.3
+//! - Milestones: M3 and M5
 //!
-//! **Status: architectural skeleton.** The types below are the proposed design. Every function
-//! returns [`Refusal::NotImplemented`] until someone implements it: pick one, read its spec
-//! section, and send a PR with tests (CONTRIBUTING.md, "Finding work").
-#![allow(unused_variables)] // Stub parameters. Remove once this crate's functions are implemented.
+//! **Status: partly implemented.** Working, with tests: [`compare`] and [`reduce`].
+//! [`extract_netlist`] returns [`Refusal::NotImplemented`]: send a PR with tests (CONTRIBUTING.md,
+//! "Finding work"). Results have not been compared with a reference tool.
+//!
+//! # What a match means
+//!
+//! [`Verdict::Matched`] carries a one-to-one [`Mapping`] of devices and nets. A separate check walks
+//! every device under that mapping before it is reported. A match covers what the two netlists say, not
+//! the layout they came from, and the [`LvsReport`] holds the options it depends on.
+//!
+//! # What corresponds
+//!
+//! - Names of devices and of nets inside the circuit are free. Names, models and words used as values
+//!   are compared without regard to ASCII case.
+//! - Ports correspond by name, in any order. So do nets named `0`, `gnd` or ending in `!`, which some
+//!   tools make global. A name that only one side has is a mismatch, and so is a side without ports when
+//!   the other has some. If neither side has ports, connections alone decide.
+//! - The source and drain of an `M` are interchangeable, and so are the two ends of an `R` or `C`. When a
+//!   transistor is turned around, `ad`, `pd` and `nrd` are compared with `as`, `ps` and `nrs`. A device with
+//!   `ic`, `vc1`, `geomod`, `rgeomod` or `min` is not turned around, because these tell its ends apart. Every
+//!   other terminal has its own role, including both ends of an `L` or `D`.
+//! - The bulk of an `M` is a terminal like any other: it has to be on the corresponding net. So does the
+//!   substrate of a `Q`, and one with a substrate terminal does not match one without.
+//!
+//! # Parameters
+//!
+//! - Numbers are read by [`parse_spice_number`](siliconcraft_netlist::parse_spice_number) and are equal
+//!   when their exact decimals are, or within the tolerance of a [`ParameterRule`].
+//! - A word that is not a number, such as `region=sat` or `10A`, is compared as text, and
+//!   [`LvsReport::text_parameters`] lists it.
+//! - A value given by position is the parameter `r`, `c` or `l` of an `R`, `C` or `L`, and `area` of a `Q`
+//!   or `D`.
+//! - `m` is 1 when it is not given, and so is the `area` of a `Q` or `D`. Any other parameter that only one
+//!   side gives is a mismatch.
 
-use siliconcraft_database::{Database, Provenance, ViewId};
+mod align;
+mod circuit;
+mod compare;
+mod explain;
+mod partition;
+mod problem;
+mod reduce;
+mod report;
+mod search;
+mod verify;
+
+use siliconcraft_database::{Database, ViewId};
 use siliconcraft_netlist::Netlist;
 use siliconcraft_pdk::Technology;
+
+pub use compare::compare;
+pub use reduce::{Merge, ParallelTransistors, Reduced, Reduction, reduce};
+pub use report::{
+    Check, CompareOptions, DesignRevision, LvsReport, Mapping, Mismatch, NetRef, Pair, ParameterRule, Side, Terminal, TextParameter, Verdict,
+};
 pub use siliconcraft_refusal::{Refusal, Result};
 
-/// One difference between layout and schematic.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Mismatch {
-    MissingDevice { name: String },
-    ExtraDevice { name: String },
-    Net { schematic: String, layout: String },
-    Parameter { device: String, parameter: String, schematic: String, layout: String },
-    Port { name: String },
+/// The circuit to read: one subcircuit of a netlist, with everything under it.
+#[derive(Debug, Clone, Copy)]
+pub struct Source<'a> {
+    pub netlist: &'a Netlist,
+    /// The name of the subcircuit. The two sides of a comparison may use different names.
+    pub top: &'a str,
 }
 
-/// The result of an LVS run.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LvsReport {
-    pub matched: bool,
-    pub mismatches: Vec<Mismatch>,
-    pub provenance: Provenance,
-}
-
-/// TODO(M3): Recognise devices in layout geometry and netlist them.
+/// TODO(M5): Recognise devices in layout geometry and netlist them.
+#[allow(unused_variables)] // Stub parameters.
 pub fn extract_netlist(database: &Database, view: ViewId, technology: &Technology) -> Result<Netlist> {
     Err(Refusal::not_implemented("lvs::extract_netlist", "§4.4"))
-}
-
-/// TODO(M3): Merge parallel and series devices the way the PDK's LVS rules allow.
-pub fn reduce(netlist: &Netlist, technology: &Technology) -> Result<Netlist> {
-    Err(Refusal::not_implemented("lvs::reduce", "§4.4"))
-}
-
-/// TODO(M3): Compare two netlists by graph isomorphism, with parameter tolerances.
-pub fn compare(layout: &Netlist, schematic: &Netlist, top: &str) -> Result<LvsReport> {
-    Err(Refusal::not_implemented("lvs::compare", "§4.4"))
 }
