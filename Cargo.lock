@@ -557,10 +557,13 @@ dependencies = [
 name = "siliconcraft-schematic"
 version = "0.0.1"
 dependencies = [
+ "proptest",
  "siliconcraft-database",
  "siliconcraft-geometry",
  "siliconcraft-netlist",
+ "siliconcraft-pdk",
  "siliconcraft-refusal",
+ "siliconcraft-storage",
 ]
 
 [[package]]

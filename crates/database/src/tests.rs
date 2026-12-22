@@ -289,6 +289,36 @@ fn array_placement_refusals_leave_identifiers_and_revision_intact() -> Result<()
 }
 
 #[test]
+fn a_schematic_draws_the_symbols_it_places_and_descends_into_schematics() -> Result<()> {
+    let mut db = Database::new()?;
+    let lib = db.create_library("lib")?;
+    let device = db.create_cell(lib, "nch")?;
+    let device_symbol = db.add_view(device, ViewKind::Symbol)?;
+    db.insert_shape(device_symbol, METAL1, rect(-1, -1, 1, 1))?;
+    let child = db.create_cell(lib, "inv")?;
+    let schematic = db.add_view(child, ViewKind::Schematic)?;
+    db.insert_shape(schematic, METAL1, rect(-9000, -9000, 9000, 9000))?;
+    db.place_instance(schematic, device, "M1", Transform::default())?;
+    let top = db.create_cell(lib, "top")?;
+    let top_view = db.add_view(top, ViewKind::Schematic)?;
+    let instance = db.place_instance(top_view, child, "X1", at(1000, 0))?;
+    for refused in [db.flatten(top_view).map(|_| ()), db.bounding_box(top_view).map(|_| ())] {
+        assert!(
+            matches!(&refused, Err(Refusal::Invalid { reason, .. }) if reason.contains("\"inv\" is placed but has no Symbol view")),
+            "{refused:?}"
+        );
+    }
+
+    let symbol = db.add_view(child, ViewKind::Symbol)?;
+    let body = db.insert_shape(symbol, METAL1, rect(0, 0, 400, 300))?;
+    let flat: Vec<_> = db.flatten(top_view)?.into_iter().map(|f| (f.path, f.shape.id, f.shape.geometry)).collect();
+    assert_eq!(flat, [(vec![PathStep { instance, column: 0, row: 0 }], body, rect(1000, 0, 1400, 300))]);
+    assert_eq!(db.bounding_box(top_view)?, bounds(1000, 0, 1400, 300));
+    assert_eq!(db.hierarchy(top_view)?, vec![(top, 0), (child, 1), (device, 2)]);
+    Ok(())
+}
+
+#[test]
 fn what_cannot_be_measured_is_refused() -> Result<()> {
     let mut db = Database::new()?;
     let lib = db.create_library("lib")?;
