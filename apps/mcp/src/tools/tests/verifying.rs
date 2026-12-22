@@ -76,8 +76,10 @@ fn an_agent_cannot_mark_a_design_as_verified() {
         let schema = tool.definition()["inputSchema"]["properties"].clone();
         assert_eq!(schema.as_object().unwrap().keys().collect::<Vec<_>>(), ["first", "limit", "view_id"]);
     }
-    // A check that is refused leaves no result either.
-    assert_eq!(client.refused("verification.run_drc", json!({"view_id": sample.view.0})).0, "unsupported");
+    // A check that is refused names the shape to change, and leaves no result either.
+    let (kind, message) = client.refused("verification.run_drc", json!({"view_id": sample.view.0}));
+    let slanted = format!("rule \"M1.A\" on layer 11: {:?} in cell \"TOP\": ", sample.shapes[2]);
+    assert!(kind == "unsupported" && message.contains(&slanted), "{message}");
     assert_eq!(client.call("verification.get_coverage", json!({"view_id": sample.view.0}))["status"], "not_verified");
     assert_eq!(client.refused("verification.run_drc", json!({"view_id": 999})).0, "invalid");
     assert_eq!(client.refused("verification.get_coverage", json!({"view_id": 999})).0, "invalid");
@@ -121,6 +123,34 @@ fn many_violations_and_markers_come_in_pages() {
     assert_eq!(island["bounds"], json!({"min_nm": [0, 1000], "max_nm": [41, 1040]}), "the bounds cover the markers that are not listed");
 }
 
+/// The names of very many rules do not take the room of the violations. The coverage has them all.
+#[test]
+fn violations_are_shown_beside_very_many_rules() {
+    let scratch = Scratch::new();
+    let id = |kind: &str, index: usize| format!("{kind}.{index:03}.{}", "x".repeat(100));
+    let area = |index: usize| format!("[[rules]]\nid = '{}'\nkind = 'min_area'\nlayer = 11\narea_nm2 = 26\n", id("A", index));
+    let other = |index: usize| format!("[[rules]]\nid = '{}'\nkind = 'unsupported'\ndescription = 'later'\n", id("U", index));
+    fs::write(scratch.0.join("package/rules.toml"), (0..300).map(area).chain((0..300).map(other)).collect::<String>()).unwrap();
+    let (database, _, view) = layout_of([rect(0, 0, 5, 5)]);
+    scratch.save(&database);
+    let client = scratch.serve(Permission::ReadOnly);
+    let report = client.call("verification.run_drc", json!({"view_id": view.0}));
+    for kind in ["checked", "unsupported"] {
+        assert_eq!(report[format!("{kind}_rule_count")], 300);
+        assert!((1..300).contains(&report[format!("{kind}_rules")].as_array().unwrap().len()), "{report}");
+    }
+    let found = pages(&client, "verification.run_drc", &json!({"view_id": view.0}), "violations").concat();
+    assert_eq!(
+        found.iter().map(|violation| violation["rule_id"].clone()).collect::<Vec<_>>(),
+        (0..300).map(|i| json!(id("A", i))).collect::<Vec<_>>()
+    );
+    let rules = pages(&client, "verification.get_coverage", &json!({"view_id": view.0}), "rules").concat();
+    assert_eq!(
+        (rules.len(), &rules[299], &rules[300]),
+        (600, &json!({"rule_id": id("A", 299), "checked": true}), &json!({"rule_id": id("U", 0), "checked": false}))
+    );
+}
+
 fn exports(scratch: &Scratch) -> Vec<String> {
     let mut names: Vec<_> = fs::read_dir(scratch.0.join("exports")).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
     names.sort();
@@ -157,7 +187,7 @@ fn an_export_is_a_new_file_in_the_export_folder() {
     let (kind, message) = client.refused("export.write_gds", arguments("kept.gds", &layers));
     assert!(kind == "invalid" && message.contains("already exists"), "{message}");
     assert_eq!(fs::read(scratch.0.join("exports/kept.gds")).unwrap(), b"precious");
-    let twice = json!([layers[0], layers[0]]);
+    let twice = json!([layers[0], layers[1], {"layer_id": 11, "gds_layer": 9, "gds_datatype": 9}]);
     let missing = json!([layers[0]]);
     let high = json!([{"layer_id": 11, "gds_layer": 64, "gds_datatype": 0}, layers[1]]);
     for (layers, reason) in [(twice, "mapped more than once"), (missing, "unmapped layer"), (high, "0..=63")] {

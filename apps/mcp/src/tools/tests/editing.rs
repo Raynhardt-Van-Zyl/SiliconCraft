@@ -299,6 +299,8 @@ fn a_shape_is_untied_from_its_net_with_null() {
     let (_scratch, sample, client) = sample_client(Permission::Edit);
     let (view, shape) = (sample.view.0, sample.shapes[0].0);
     let net = created(&client.edit("net.create", json!({"view_id": view, "name": "vdd"})), "net");
+    let counts = client.call("cell.inspect", json!({"cell_id": sample.top.0}))["views"][0].clone();
+    assert_eq!((&counts["net_count"], &counts["port_count"]), (&json!(1), &json!(0)));
     let port = created(&client.edit("port.create", json!({"view_id": view, "name": "supply", "net_id": net, "direction": "supply"})), "port");
     assert_eq!(client.call("net.list", json!({"view_id": view}))["nets"], json!([{"net_id": net, "name": "vdd", "global": false}]));
     let ports = json!([{"port_id": port, "name": "supply", "net_id": net, "direction": "supply"}]);
@@ -329,7 +331,8 @@ fn a_transaction_is_all_or_nothing_and_one_undo_step() {
 
     let bad = json!([square(0), {"layout.remove_shape": {"view_id": view, "shape_id": 999}}]);
     for tool in ["transaction.commit", "transaction.preview"] {
-        assert_eq!(client.refused_edit(tool, json!({"label": "x", "commands": bad})).0, "invalid");
+        let (kind, message) = client.refused_edit(tool, json!({"label": "x", "commands": bad}));
+        assert!(kind == "invalid" && message.contains("command 2 of 2 (layout.remove_shape): no shape ShapeId(999)"), "{message}");
     }
     assert_eq!(client.content(), before);
     let unchanged = json!([{"layout.set_shape_layer": {"view_id": view, "shape_id": sample.shapes[0].0, "layer_id": 11}}]);
@@ -337,12 +340,35 @@ fn a_transaction_is_all_or_nothing_and_one_undo_step() {
     assert!(preview["warnings"][0].as_str().unwrap().contains("changes nothing"), "{preview}");
     assert_eq!(client.edit("transaction.commit", json!({"label": "x", "commands": unchanged}))["changed"], false);
 
-    // The largest transaction still names everything it created, with IDs as long as they get.
     let many = |count: usize| json!({"label": "many", "commands": (0..count).map(|x| square(x as i64)).collect::<Vec<_>>()});
-    let answer = client.edit("transaction.commit", many(500));
-    assert_eq!((&answer["created_count"], answer["created"].as_array().unwrap().len()), (&json!(500), 500));
     let (kind, message) = client.refused_edit("transaction.commit", many(501));
     assert!(kind == "invalid_arguments" && message.contains("at most 500"), "{message}");
+}
+
+/// The largest transaction still names everything it created, with IDs as long as they get and with every
+/// object in another cell. The lists of the cells and views it changed are cut for that.
+#[test]
+fn the_largest_transaction_names_all_it_created() {
+    let scratch = Scratch::new();
+    let limit = crate::tools::MAX_COUNTER;
+    scratch.save(&Database::from_parts(DatabaseParts { next_id: limit, ..Database::new().unwrap().to_parts() }).unwrap());
+    let client = scratch.serve(Permission::Edit);
+    let library = created(&client.edit("library.create", json!({"name": "a"})), "library");
+    let commit = |commands: Vec<Value>| {
+        let answer = client.edit("transaction.commit", json!({"label": "many", "commands": commands}));
+        let created = answer["created"].as_array().unwrap().iter().map(|entry| entry["id"].as_u64().unwrap()).collect::<Vec<_>>();
+        assert_eq!((&answer["created_count"], created.len()), (&json!(commands.len()), commands.len()));
+        (created, answer)
+    };
+    let (leaf, _) = commit(vec![json!({"library.create_cell": {"library_id": library, "name": "LEAF"}})]);
+    let (cells, _) = commit((0..500).map(|index| json!({"library.create_cell": {"library_id": library, "name": format!("C{index}")}})).collect());
+    let (views, _) = commit(cells.iter().map(|cell| json!({"cell.add_view": {"cell_id": cell, "kind": "layout"}})).collect());
+    let place = |view: &u64| json!({"cell.place_instance": {"view_id": view, "master_cell_id": leaf[0], "name": "u", "offset_nm": [0, 0]}});
+    let (_, answer) = commit(views.iter().map(place).collect());
+    assert_eq!((&answer["created"][0]["kind"], &answer["created"][499]["id"]), (&json!("instance"), &json!(limit + 1501)));
+    for (count, list, all) in [("changed_cell_count", "changed_cell_ids", cells), ("changed_view_count", "changed_view_ids", views)] {
+        assert_eq!((&answer[count], &answer[list]), (&json!(500), &json!(all[..200])));
+    }
 }
 
 #[test]

@@ -175,8 +175,8 @@ this form:
 The agent can read the design and run DRC, and change nothing. You decide what else it may do:
 
 - `--edit` lets it change the design and save it. Its edits stay in memory until it calls `project.save`,
-  and edits that are not saved are lost when it disconnects. Undo takes back the last 200 edits since the
-  server started.
+  and edits that are not saved are lost when it disconnects. Undo takes back up to 200 edits since the
+  server started, and fewer when the design is very large.
 - `--export-dir <dir>` lets it write new GDSII files in that folder. It never replaces a file.
 
 `--pdk` loads the project's installed package, which DRC, grid snapping and the layer list need. The

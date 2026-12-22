@@ -126,7 +126,9 @@ fn an_agent_draws_saves_and_exports_a_cell() {
     let tools = agent.request("tools/list", json!({}));
     assert!(tools["result"]["tools"].as_array().unwrap().iter().any(|tool| tool["name"] == "layout.create_shape"));
 
-    let mut revision = agent.call("project.inspect", json!({}))["revision"].clone();
+    let project = agent.call("project.inspect", json!({}));
+    assert_eq!((&project["edits_allowed"], &project["exports_allowed"]), (&json!(true), &json!(true)));
+    let mut revision = project["revision"].clone();
     let mut edit = |tool: &str, mut arguments: Value| {
         arguments["base_revision"] = revision.clone();
         let answer = agent.call(tool, arguments);
@@ -182,7 +184,8 @@ fn a_server_is_read_only_unless_it_is_started_for_editing() {
     agent.initialize();
     let answer = agent.call("library.create", json!({"name": "draft", "base_revision": 0}));
     assert_eq!(answer["error"]["kind"], "not_permitted");
-    assert_eq!(agent.call("project.inspect", json!({}))["edits_allowed"], false);
+    let project = agent.call("project.inspect", json!({}));
+    assert_eq!((&project["edits_allowed"], &project["exports_allowed"]), (&json!(false), &json!(false)));
     assert_eq!(agent.disconnect(), "");
     assert!(sandbox.saved_libraries().is_empty());
 }
@@ -226,13 +229,14 @@ fn hostile_input_is_answered_and_the_server_goes_on() {
 fn a_bad_command_line_or_project_is_refused_before_serving() {
     let sandbox = Sandbox::new();
     fs::write(sandbox.0.join("file"), "").unwrap();
-    let cases: [(&[&str], &str); 11] = [
+    let cases: [(&[&str], &str); 12] = [
         (&[], "a project folder is required"),
         (&["--edit"], "a project folder is required"),
         (&["chip", "chip"], "a server has one project"),
         (&["chip", "--eddit"], "unknown option"),
         (&["chip", "--pdk"], "needs a folder"),
         (&["chip", "--export-dir", "--edit"], "needs a folder"),
+        (&["chip", "--export-dir", ""], "needs a folder"),
         (&["chip", "--export-dir", "out", "--export-dir", "out"], "more than once"),
         (&["chip", "--export-dir", "missing"], "missing"),
         (&["chip", "--export-dir", "file"], "is not a folder"),
@@ -245,7 +249,9 @@ fn a_bad_command_line_or_project_is_refused_before_serving() {
         assert!(!output.status.success() && message.contains(reason), "{args:?}: {message}");
         assert!(output.stdout.is_empty());
     }
-    let help = sandbox.run(&["chip", "--help"]);
-    assert!(help.status.success() && help.stdout.is_empty());
-    assert!(String::from_utf8(help.stderr).unwrap().contains("--export-dir"));
+    for option in ["--help", "-h"] {
+        let help = sandbox.run(&["chip", option]);
+        assert!(help.status.success() && help.stdout.is_empty());
+        assert!(String::from_utf8(help.stderr).unwrap().contains("--export-dir"));
+    }
 }

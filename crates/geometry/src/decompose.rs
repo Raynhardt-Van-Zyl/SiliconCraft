@@ -22,31 +22,36 @@ pub(crate) struct RectangleSlabs {
     what: &'static str,
     limit: usize,
     rectangles: Vec<Rect>,
-    previous: BTreeMap<(Coord, Coord), usize>,
+    /// The spans of the last slab from left to right, each with the index of its rectangle.
+    previous: Vec<(Coord, Coord, usize)>,
 }
 
 impl RectangleSlabs {
     /// Collect at most `limit` rectangles for the operation `what`.
     pub(crate) fn new(what: &'static str, limit: usize) -> Self {
-        Self { what, limit, rectangles: Vec::new(), previous: BTreeMap::new() }
+        Self { what, limit, rectangles: Vec::new(), previous: Vec::new() }
     }
 
     pub(crate) fn push(&mut self, bottom: Coord, top: Coord, spans: impl IntoIterator<Item = (Coord, Coord)>) -> Result<()> {
-        let mut current = BTreeMap::new();
+        let mut current = Vec::with_capacity(self.previous.len());
+        let mut below = self.previous.iter().peekable();
         for (left, right) in spans {
-            let span = (left, right);
-            let index = if let Some(&index) = self.previous.get(&span) {
-                self.rectangles[index].max.y = top;
-                index
-            } else {
-                let index = self.rectangles.len();
-                if index >= self.limit {
-                    return Err(Refusal::unsupported(self.what, format!("the result has more than the limit of {} rectangles", self.limit)));
+            while below.next_if(|&&(start, ..)| start < left).is_some() {}
+            let index = match below.peek() {
+                Some(&&(start, end, index)) if (start, end) == (left, right) => {
+                    self.rectangles[index].max.y = top;
+                    index
                 }
-                self.rectangles.push(Rect { min: Point { x: left, y: bottom }, max: Point { x: right, y: top } });
-                index
+                _ => {
+                    let index = self.rectangles.len();
+                    if index >= self.limit {
+                        return Err(Refusal::unsupported(self.what, format!("the result has more than the limit of {} rectangles", self.limit)));
+                    }
+                    self.rectangles.push(Rect { min: Point { x: left, y: bottom }, max: Point { x: right, y: top } });
+                    index
+                }
             };
-            current.insert(span, index);
+            current.push((left, right, index));
         }
         // Keep only this slab's spans so an interval cannot bridge a gap.
         self.previous = current;

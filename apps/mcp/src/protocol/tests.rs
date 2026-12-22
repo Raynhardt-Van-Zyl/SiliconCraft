@@ -125,6 +125,8 @@ fn tools_need_one_initialize_with_a_client_name() {
     let no_name = [INVALID_PARAMS; 5];
     assert_eq!(codes(&replies), [&[INVALID_REQUEST; 2][..], &no_name, &[0, 0, INVALID_REQUEST, 0]].concat(), "{replies:?}");
     assert_eq!(server.tools().clients, ["tester"], "the name in the audit log cannot change later");
+    let longest = "é".repeat(100);
+    assert_eq!(serve(&[nameless(json!({"clientInfo": {"name": longest}}))]).0.tools().clients, [longest]);
     assert_eq!(server.tools().calls, [json!({"name": "level", "arguments": {}})]);
 }
 

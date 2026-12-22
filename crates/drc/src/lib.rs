@@ -20,6 +20,9 @@ pub use siliconcraft_refusal::{Refusal, Result};
 #[cfg(test)]
 mod tests;
 
+/// The most marker polygons in one report, which takes about 400 MiB with one marker per violation.
+const MAX_MARKERS: usize = 1 << 20;
+
 /// One place where a rule is broken. The markers are in the coordinates of the checked `cell`.
 /// They have disjoint interiors and together cover the offending geometry, excluding its holes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,9 +80,14 @@ impl DrcReport {
 /// The native engine checks minimum-area rules, and the coverage names every other declared rule
 /// as unsupported. Rules run in declared order. Geometry that cannot be measured exactly on a
 /// checked layer refuses the whole run, and so does a hierarchy larger than the limit of
-/// [`merged_layer`]. Labels and rectangles without width or height have no area and are not
-/// reported. Layers without a checked rule are not read.
+/// [`merged_layer`]. A report of more than 2^20 markers is refused too: one small cell in an array can
+/// break a rule millions of times. Labels and rectangles without width or height have no area and are
+/// not reported. Layers without a checked rule are not read.
 pub fn run(database: &Database, view: ViewId, technology: &Technology, engine: Engine) -> Result<DrcReport> {
+    run_within(MAX_MARKERS, database, view, technology, engine)
+}
+
+fn run_within(limit: usize, database: &Database, view: ViewId, technology: &Technology, engine: Engine) -> Result<DrcReport> {
     const WHAT: &str = "drc::run";
     if engine != Engine::Native {
         return Err(Refusal::unsupported(WHAT, format!("the {engine:?} engine is not connected yet")));
@@ -91,8 +99,9 @@ pub fn run(database: &Database, view: ViewId, technology: &Technology, engine: E
     let cell = layout.cell;
     let mut coverage = RuleCoverage::default();
     let mut violations = Vec::new();
+    let mut markers = 0;
     let mut regions: BTreeMap<LayerId, Region> = BTreeMap::new();
-    for rule in &technology.rules {
+    for (index, rule) in technology.rules.iter().enumerate() {
         let DesignRule::MinArea { layer, area_nm2 } = rule.rule else {
             coverage.unsupported.push(rule.id.clone());
             continue;
@@ -102,7 +111,17 @@ pub fn run(database: &Database, view: ViewId, technology: &Technology, engine: E
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => entry.insert(merged_layer(database, view, layer).map_err(explain)?),
         };
-        for island in check_area(region, area_nm2).map_err(explain)? {
+        let islands = check_area(region, area_nm2).map_err(explain)?;
+        markers += islands.iter().map(|island| island.rectangles().len()).sum::<usize>();
+        if markers > limit {
+            let reason = format!("the rules are broken in so many places that the report needs {markers} markers, more than the limit of {limit}");
+            return Err(explain(Refusal::unsupported(WHAT, format!("{reason}. Check the placed cells first"))));
+        }
+        // A region can take as much memory as the whole report. Keep it only for the rules that still need it.
+        if !technology.rules[index + 1..].iter().any(|later| matches!(later.rule, DesignRule::MinArea { layer: next, .. } if next == layer)) {
+            regions.remove(&layer);
+        }
+        for island in islands {
             violations.push(Violation {
                 rule_id: rule.id.clone(),
                 message: format!("area {} nm^2 is below the minimum {area_nm2} nm^2", island.area()?),

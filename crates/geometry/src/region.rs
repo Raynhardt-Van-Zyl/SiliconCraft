@@ -17,7 +17,9 @@ pub use size::size;
 /// Region booleans use positive-area coverage, so an edge or point alone creates no rectangle.
 ///
 /// Merging and the booleans refuse a result of more than 2^23 rectangles. A few crossing arrays of
-/// wires can ask for more than any memory holds.
+/// wires can ask for more than any memory holds. They also refuse input that would keep them busy for
+/// a very long time: more than 2^35 steps, counting every rectangle at each height where one starts or
+/// ends. Two arrays of wires side by side can ask for weeks of work.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Region {
     rectangles: Vec<Rect>,
@@ -32,7 +34,7 @@ impl Region {
         for polygon in polygons {
             rectangles.extend(decompose_rectangles(&polygon)?);
         }
-        sweep(WHAT, MAX_RECTANGLES, &rectangles, &[], |covered, _| covered)
+        sweep(WHAT, LIMITS, &rectangles, &[], |covered, _| covered)
     }
 
     /// Merge rectangles into a region. Zero-area rectangles contribute no coverage. Inverted
@@ -43,7 +45,7 @@ impl Region {
             return Err(Refusal::invalid(WHAT, format!("inverted rectangle {rectangle:?}")));
         }
         rectangles.retain(|r| r.min.x < r.max.x && r.min.y < r.max.y);
-        sweep(WHAT, MAX_RECTANGLES, &rectangles, &[], |covered, _| covered)
+        sweep(WHAT, LIMITS, &rectangles, &[], |covered, _| covered)
     }
 
     /// The region's positive-area pieces, ordered by increasing bottom coordinate, then left.
@@ -131,23 +133,33 @@ fn root(parents: &mut [usize], mut index: usize) -> usize {
 
 /// All positive-area coverage in either region.
 pub fn union(a: &Region, b: &Region) -> Result<Region> {
-    sweep("geometry::union", MAX_RECTANGLES, a.rectangles(), b.rectangles(), |left, right| left || right)
+    sweep("geometry::union", LIMITS, a.rectangles(), b.rectangles(), |left, right| left || right)
 }
 
 /// The positive-area coverage shared by both regions. Edge or point contact gives no overlap.
 pub fn intersection(a: &Region, b: &Region) -> Result<Region> {
-    sweep("geometry::intersection", MAX_RECTANGLES, a.rectangles(), b.rectangles(), |left, right| left && right)
+    sweep("geometry::intersection", LIMITS, a.rectangles(), b.rectangles(), |left, right| left && right)
 }
 
 /// The positive-area coverage in `a` left after removing the coverage in `b`.
 pub fn difference(a: &Region, b: &Region) -> Result<Region> {
-    sweep("geometry::difference", MAX_RECTANGLES, a.rectangles(), b.rectangles(), |left, right| left && !right)
+    sweep("geometry::difference", LIMITS, a.rectangles(), b.rectangles(), |left, right| left && !right)
 }
 
 /// The positive-area coverage in exactly one of the regions.
 pub fn xor(a: &Region, b: &Region) -> Result<Region> {
-    sweep("geometry::xor", MAX_RECTANGLES, a.rectangles(), b.rectangles(), |left, right| left ^ right)
+    sweep("geometry::xor", LIMITS, a.rectangles(), b.rectangles(), |left, right| left ^ right)
 }
+
+/// How large a sweep may get.
+#[derive(Clone, Copy)]
+struct Limits {
+    rectangles: usize,
+    /// Rectangles visited, summed over the slabs. The limit is about 20 minutes of work.
+    steps: u64,
+}
+
+const LIMITS: Limits = Limits { rectangles: MAX_RECTANGLES, steps: 1 << 35 };
 
 /// A horizontal interval that starts or ends at one sweep height.
 struct IntervalChange {
@@ -159,9 +171,9 @@ struct IntervalChange {
 
 /// Sweep positive-area rectangles using counts of each operand's coverage. Only coordinate
 /// ordering is needed. Every y event and x crossing is grouped before making coverage decisions.
-/// The sweep visits every active x crossing in each slab. It stops with a refusal when the result has
-/// more than `limit` rectangles.
-fn sweep(what: &'static str, limit: usize, a: &[Rect], b: &[Rect], select: impl Fn(bool, bool) -> bool) -> Result<Region> {
+/// The sweep visits every active x crossing in each slab. It counts them first and refuses to start
+/// beyond the limit, and it stops with a refusal when the result has too many rectangles.
+fn sweep(what: &'static str, limits: Limits, a: &[Rect], b: &[Rect], select: impl Fn(bool, bool) -> bool) -> Result<Region> {
     let mut levels: BTreeMap<Coord, Vec<IntervalChange>> = BTreeMap::new();
     for (operand, rectangles) in [a, b].into_iter().enumerate() {
         for rect in rectangles {
@@ -171,10 +183,23 @@ fn sweep(what: &'static str, limit: usize, a: &[Rect], b: &[Rect], select: impl 
         }
     }
 
+    let (mut live, mut steps) = (0_u64, 0_u64);
+    for changes in levels.values() {
+        // No rectangle ends before it starts, so `live` stays above zero until the last level.
+        let starting = changes.iter().filter(|change| change.delta > 0).count() as u64;
+        live = live.saturating_add(starting).saturating_sub(changes.len() as u64 - starting);
+        steps = steps.saturating_add(live);
+    }
+    if steps > limits.steps {
+        let reason =
+            format!("combining the shapes takes {steps} steps, more than the limit of {}: work on a smaller part of the layout", limits.steps);
+        return Err(Refusal::unsupported(what, reason));
+    }
+
     // Each operand has at most isize::MAX rectangles. Its deltas and live counts fit in isize.
     let mut active: BTreeMap<Coord, [isize; 2]> = BTreeMap::new();
     let mut levels = levels.into_iter().peekable();
-    let mut slabs = RectangleSlabs::new(what, limit);
+    let mut slabs = RectangleSlabs::new(what, limits.rectangles);
     while let Some((bottom, changes)) = levels.next() {
         for change in changes {
             for (x, delta) in [(change.left, change.delta), (change.right, -change.delta)] {

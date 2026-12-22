@@ -121,7 +121,7 @@ fn get_coverage(project: &mut Project, args: Args) -> Result<Reply> {
     reply.set("view_id", json!(view.0));
     let (Some(outcome), Some((_, report))) = (project.checks.runs.get(&view), &project.checks.last) else {
         reply.set("status", json!("not_verified"));
-        reply.set("reason", json!("no check of this view has run since the server started"));
+        reply.set("reason", json!("no check of this view has finished since the server started"));
         return Ok(reply);
     };
     let last = status_name(outcome.status);

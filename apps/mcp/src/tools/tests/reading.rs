@@ -1,6 +1,8 @@
 //! Reading the design, the technology and the audit log.
 
 use super::*;
+use crate::protocol::MAX_EXACT;
+use crate::tools::reply::Reply;
 
 #[test]
 fn the_project_and_its_hierarchy_are_described_by_id() {
@@ -164,6 +166,20 @@ fn long_lists_come_in_complete_pages_of_a_limited_size() {
     assert_eq!(message.chars().count(), 2000 + "... [cut after 2000 characters]".len());
     let shape = &client.call("layout.list_shapes", json!({"view_id": view.0, "limit": 1}))["shapes"][0];
     assert_eq!(shape["geometry"]["path"]["points_nm"][0], json!(["-9223372036854775808", "-9223372036854775808"]));
+}
+
+/// A page that is full to the last byte still has room to say where the next one starts.
+#[test]
+fn a_full_page_has_room_for_the_place_where_it_continues() {
+    for width in 1..40 {
+        let mut reply = Reply::new();
+        reply.set("revision", json!(MAX_EXACT));
+        let page = reply.list("entries", usize::MAX, MAX_REPLY_BYTES, std::iter::repeat("x".repeat(width)), |text| json!(text));
+        assert!(page.more && page.last.is_some());
+        reply.set("next_after_id", json!(MAX_EXACT));
+        let bytes = reply.into_text().len();
+        assert!((MAX_REPLY_BYTES - 512..=MAX_REPLY_BYTES).contains(&bytes), "{bytes} bytes with entries of {width}");
+    }
 }
 
 /// A project file can list the cells of a library in any order. Pages need them in ID order.
