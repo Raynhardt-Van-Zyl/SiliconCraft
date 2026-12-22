@@ -100,6 +100,9 @@ fn unconnected_pin() -> Result<()> {
     top.row(0)?;
     top.name("n", 10, 0)?;
     assert_eq!(top.found(RULE)?, [(vec![open], Some(p(0, 0)))]);
+    // Many instances have a pin of the same name.
+    let message = erc(&top.db, top.view)?.violations.remove(0).message;
+    assert_eq!(message, "pin \"p\" of instance \"I1\" connects to no other pin or port");
     let without_port = top.bench.clone();
     top.port("n", InOut)?;
     assert_eq!(top.found(RULE)?, []);
@@ -151,6 +154,12 @@ fn floating_input() -> Result<()> {
         top.pin(driver, 5, 0)?;
         assert_eq!(top.found(RULE)?, []);
     }
+    // One pin and one port are two members too.
+    let mut top = Drawing::new()?;
+    let input = top.pin(top.input, 0, 0)?;
+    top.name("n", 0, 0)?;
+    let port = top.port("n", Output)?;
+    assert_eq!(top.found(RULE)?, [(vec![input, port], Some(p(0, 0)))]);
     Ok(())
 }
 
@@ -167,6 +176,12 @@ fn undriven_supply() -> Result<()> {
     assert_eq!(top.found(RULE)?, [(vec![first, second], Some(p(0, 0)))]);
     top.port("VDD", Supply)?;
     assert_eq!(top.found(RULE)?, []);
+
+    let mut top = Drawing::new()?;
+    let ground = top.pin(top.ground, 0, 0)?;
+    top.name("n", 0, 0)?;
+    top.port("n", Output)?;
+    assert_eq!(top.found(RULE)?, [(vec![ground], Some(p(0, 0)))]);
     Ok(())
 }
 
@@ -207,6 +222,13 @@ fn supply_short() -> Result<()> {
     top.bench = clean;
     let port = top.port("n", Ground)?;
     assert_eq!(top.found(RULE)?, [(vec![supply, port], Some(p(0, 0)))]);
+
+    // The ground pin of a cell on the supply port of the sheet.
+    let mut top = Drawing::new()?;
+    let ground = top.pin(top.ground, 0, 0)?;
+    top.name("VDD", 0, 0)?;
+    let port = top.port("VDD", Supply)?;
+    assert_eq!(top.found(RULE)?, [(vec![ground, port], Some(p(0, 0)))]);
     Ok(())
 }
 
@@ -411,6 +433,13 @@ fn stale_symbol() -> Result<()> {
     assert_eq!(found(&bench, view, RULE)?, expected);
     let message = erc(&bench.db, view)?.violations.remove(0).message;
     assert!(message.ends_with("only in the symbol: []; only in the schematic: [EN (Input)]"), "{message}");
+
+    // The lists are in one order, whatever the port order.
+    for name in ["C", "E", "B", "D", "F"] {
+        bench.port(inverter.view, name, Input)?;
+    }
+    let message = erc(&bench.db, view)?.violations.remove(0).message;
+    assert!(message.ends_with("only in the schematic: [B (Input), C (Input), D (Input), E (Input), EN (Input), F (Input)]"), "{message}");
 
     bench = clean;
     bench.change(|parts| {

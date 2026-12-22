@@ -83,16 +83,12 @@ fn port_records_are_checked() -> Result<()> {
     refused(|view| view.ports.values_mut().for_each(|port| port.name = "_a".into()), "starts with _")?;
     refused(|view| view.ports.values_mut().for_each(|port| port.name = "a[0]".into()), "write d3")?;
 
-    // Two ports of one name share the one net record that can have it.
-    bench.db = clean.db;
-    bench.change(|parts| {
-        let id = siliconcraft_database::PortId(parts.next_id);
-        parts.next_id += 1;
-        let ports = &mut parts.views.iter_mut().find(|found| found.id == view).unwrap().ports;
-        let twin = siliconcraft_database::Port { id, ..ports[&port].clone() };
-        ports.insert(id, twin);
-    })?;
-    assert!(refusal(nets(&bench.db, view), NETS).contains("both named \"a\""));
+    // Two ports of one name share the one net record that can have it. The record is changed outside the
+    // database, which is free to refuse it first.
+    let mut twins = clean.db.view(view)?.clone();
+    let id = siliconcraft_database::PortId(u64::MAX);
+    twins.ports.insert(id, siliconcraft_database::Port { id, ..twins.ports[&port].clone() });
+    assert!(refusal(check_ports(&twins, NETS), NETS).contains("both named \"a\""));
     Ok(())
 }
 
@@ -118,7 +114,7 @@ fn pins_are_counted_before_any_is_placed() -> Result<()> {
     }
     let read = |limit| Sheet::read(&bench.db, view, &mut Masters::default(), limit, "test").map(|sheet| sheet.pins.len());
     assert!(refusal(read(5), "test").contains("6 instance pins, more than the limit of 5"));
-    assert_eq!(read(6), Err(Refusal::overflow("test")));
+    assert!(refusal(read(6), "test").contains("pin \"b\" of instance \"I2\" would be outside the coordinate range"));
     bench.db.remove_instance(view, bench.db.view(view)?.instances.keys().copied().last().unwrap())?;
     let read = |limit| Sheet::read(&bench.db, view, &mut Masters::default(), limit, "test").map(|sheet| sheet.pins.len());
     assert_eq!((read(4), read(5)), (Ok(4), Ok(4)));

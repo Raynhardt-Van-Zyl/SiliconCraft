@@ -26,6 +26,10 @@ fn a_stored_symbol_reads_back_in_port_order() -> Result<()> {
     Ok(())
 }
 
+fn change_nets(bench: &mut Bench, change: fn(&mut siliconcraft_database::Net)) -> Result<()> {
+    bench.change(|parts| parts.views.iter_mut().flat_map(|view| view.nets.values_mut()).for_each(change))
+}
+
 #[test]
 fn a_symbol_that_does_not_match_its_ports_is_refused() -> Result<()> {
     let mut bench = Bench::new()?;
@@ -44,6 +48,8 @@ fn a_symbol_that_does_not_match_its_ports_is_refused() -> Result<()> {
     refused(|bench, view| bench.add(view, Item::Pin { at: p(5, 0), name: "a".into() }).map(|_| ()), "two pins \"a\"")?;
     refused(|bench, view| bench.add(view, Item::Pin { at: p(0, 0), name: "b".into() }).map(|_| ()), "are both at")?;
     refused(|bench, view| bench.wire(view, (0, 0), (5, 0)).map(|_| ()), "has no meaning there")?;
+    refused(|bench, _| change_nets(bench, |net| net.global = true), "net \"a\" is global")?;
+    refused(|bench, _| change_nets(bench, |net| net.name = "z".into()), "port \"a\" is on the net record Some(\"z\")")?;
     refused(
         |bench, view| {
             let other = bench.device("other", &[])?;

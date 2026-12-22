@@ -275,7 +275,9 @@ fn a_device_table_that_makes_no_sense_is_refused() {
         (device(element(Element::M, Some("nch"), Some("w")), "d g s b", &[]), "M elements take no value"),
         (device(element(Element::M, Some("nch"), None), "d g s", &[]), "M elements have [4] terminals"),
         (device(element(Element::Q, Some("npn"), None), "c b", &[]), "Q elements have [3, 4] terminals"),
+        (device(element(Element::Q, Some("npn"), Some("area")), "c b e", &[]), "Q elements take no value"),
         (device(element(Element::D, None, None), "a c", &[]), "D elements need a model"),
+        (device(element(Element::D, Some("dio"), Some("area")), "a c", &[]), "D elements take no value"),
         (device(element(Element::R, None, None), "a b", &[]), "R elements need a model or a value"),
         (device(element(Element::R, Some("m"), None), "a b c", &[]), "R elements have [2] terminals"),
         (device(element(Element::R, None, Some("r")), "a b", &["R"]), "by position and by name"),
@@ -320,12 +322,14 @@ fn values_have_one_meaning_or_are_refused() -> Result<()> {
         ("1e-12F", "ambiguous"),
         ("2 um", "not a SPICE number"),
         ("wn", "not a SPICE number"),
-        ("{2*w}", "resolve_parameters"),
+        ("{2*w}", "\"{2*w}\" is an expression, and an instance parameter must be a number"),
+        ("'2*w'", "\"'2*w'\" is an expression"),
         ("", "not a SPICE number"),
         ("1u\nR2 a b 1", "not a SPICE number"),
     ] {
         let reason = refusal(single(&resistor, "R1", &[("r", value)]), WHAT);
         assert!(reason.starts_with("cell \"top\": instance \"R1\": parameter \"r\": ") && reason.contains(expected), "{value:?} gave {reason}");
+        assert_eq!(reason.contains("expression"), value.contains("2*w"), "{value:?} gave {reason}");
     }
     Ok(())
 }
@@ -548,8 +552,32 @@ fn all_connections_are_counted_before_any_pin_is_placed() -> Result<()> {
     assert!(within(&bench, 17).is_ok());
     assert!(refusal(within(&bench, 15), WHAT).contains("16 instance pins, more than the limit of 15"));
     bench.db.move_instance(view, second, at(i64::MAX, 0))?;
-    assert_eq!(within(&bench, 16), Err(Refusal::overflow(WHAT)));
+    let outside = "cell \"buf\": pin \"Y\" of instance \"X2\" would be outside the coordinate range";
+    assert_eq!(refusal(within(&bench, 16), WHAT), outside);
     assert!(refusal(within(&bench, 15), WHAT).contains("more than the limit"));
+    Ok(())
+}
+
+/// Each view here is within the limit for one view.
+#[test]
+fn a_hierarchy_with_too_many_connections_is_refused() -> Result<()> {
+    const PINS: usize = 512;
+    let mut bench = Bench::new()?;
+    let names: Vec<String> = (0..PINS).map(|index| format!("p{index}")).collect();
+    let pins: Vec<_> = names.iter().zip(0..).map(|(name, y)| (name.as_str(), (0, y), InOut)).collect();
+    let wide = bench.device("wide", &pins)?;
+    let (top, view) = bench.schematic("top")?;
+    for number in 0..=MAX_CONNECTIONS / MAX_PINS_PER_VIEW {
+        let (cell, inner) = bench.schematic(&format!("c{number}"))?;
+        bench.symbol(cell, &[])?;
+        let count = if number == 0 { 1 } else { MAX_PINS_PER_VIEW / PINS };
+        for index in 0..count {
+            bench.place(inner, wide, &format!("X{index}"), index as i64, 0)?;
+        }
+        bench.place(view, cell, &format!("X{number}"), 0, 0)?;
+    }
+    let device = Device { cell: "wide".into(), line: DeviceLine::Subcircuit { name: "library".into() }, terminals: names, parameters: Vec::new() };
+    refused(&bench, top, &[device], &["the hierarchy has 1049088 instance pins, more than the limit of 1048576"]);
     Ok(())
 }
 

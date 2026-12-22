@@ -96,23 +96,25 @@ pub struct Device {
 ///
 /// # Refusals
 ///
-/// Each names the cell and the object, except that a pin outside the coordinate range is only
-/// [`Refusal::Overflow`].
+/// Each names the cell and the object, except the limit on the whole hierarchy.
 ///
 /// - A view that [`nets`](crate::nets()) refuses, a net with two names, and a label or dot that does
 ///   nothing. Other rules of [`erc`](crate::erc()) are not checked here: run it too.
 /// - A net named `0` or `gnd`, and names that differ only in case, among the nets or the element names of
 ///   one cell or among the subcircuits.
+/// - A cell whose name is outside the rule in the crate documentation.
 /// - A cell that has neither a schematic nor an entry in `devices`, or both; a cell with two entries; and a
 ///   top cell without a schematic.
+/// - An entry that cannot give a line, such as a transistor without a model or a name SPICE cannot
+///   read, and one for a library subcircuit that has the name of a cell in the result.
 /// - A schematic with no instances, because its empty subcircuit would look finished.
 /// - A symbol whose pins are not exactly the ports of the cell's schematic, or the terminals of its
 ///   device.
 /// - A parameter that is missing or not declared, and any parameter for a cell with a schematic, because
 ///   such cells declare none.
-/// - A value that is not a plain SPICE number, or that SPICE and SI read differently: `1M`, `5P` and
-///   `10F` are milli, pico and femto in SPICE. `K` and `m` are accepted and are always kilo and milli, so
-///   `10K` is not ten kelvin and `1m` is not a metre.
+/// - A value that is not a plain SPICE number, expressions included, or that SPICE and SI read
+///   differently: `1M`, `5P` and `10F` are milli, pico and femto in SPICE. `K` and `m` are accepted and are
+///   always kilo and milli, so `10K` is not ten kelvin and `1m` is not a metre.
 /// - More than [`MAX_PINS_PER_VIEW`] pins in one view or [`MAX_CONNECTIONS`] in all.
 pub fn to_netlist(database: &Database, top: CellId, devices: &[Device]) -> Result<Netlist> {
     to_netlist_within(database, top, devices, MAX_CONNECTIONS)
@@ -406,12 +408,15 @@ fn device_parameters(device: &Device, instance: &Instance) -> Result<Parameters>
 /// A value must be a number that SPICE and SI read alike, or one of them would be wrong by a factor of up
 /// to 10^27 with nothing to show it.
 fn check_value(value: &str) -> Result<()> {
+    if value.starts_with(['{', '\'']) {
+        return Err(Refusal::unsupported(WHAT, format!("{value:?} is an expression, and an instance parameter must be a number")));
+    }
     if let Err(refusal) = parse_spice_number(value) {
         let reason = match refusal {
             Refusal::Unsupported { reason, .. } | Refusal::Invalid { reason, .. } => reason,
             other => other.to_string(),
         };
-        return Err(Refusal::unsupported(WHAT, format!("{reason}; expressions need netlist::resolve_parameters")));
+        return Err(Refusal::unsupported(WHAT, reason));
     }
     // What follows the digits and the exponent. No scale factor or unit starts with an E.
     let suffix = value.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | 'e' | 'E'));

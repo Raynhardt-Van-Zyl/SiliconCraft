@@ -205,7 +205,9 @@ impl Report<'_> {
         };
 
         if let ([pin], []) = (net.pins.as_slice(), net.ports.as_slice()) {
-            self.add(ErcRule::UnconnectedPin, vec![ErcObject::Pin(pin.pin.clone())], at, format!("pin {:?} connects to nothing", pin.pin.pin));
+            let instance = self.instance_names(&[pin.pin.instance]).concat();
+            let message = format!("pin {:?} of instance {instance:?} connects to no other pin or port", pin.pin.pin);
+            self.add(ErcRule::UnconnectedPin, vec![ErcObject::Pin(pin.pin.clone())], at, message);
         }
         if net.pins.is_empty() {
             for port in &ports {

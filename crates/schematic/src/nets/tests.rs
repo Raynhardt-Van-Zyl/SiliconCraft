@@ -51,11 +51,12 @@ impl Drawing {
         let mut bench = Bench::new()?;
         let cell = bench.device("one", &[("p", (0, 0), InOut)])?;
         let (_, view) = bench.schematic("top")?;
+        // Not the order in which `nets` reads them, so that a result in reading order is not in id order.
         let ports = self.ports.iter().map(|name| bench.port(view, name, InOut)).collect::<Result<_>>()?;
-        let wires = self.wires.iter().map(|&wire| bench.add(view, Item::Wire(wire))).collect::<Result<_>>()?;
+        let dots = self.dots.iter().map(|at| bench.dot(view, at.x, at.y)).collect::<Result<_>>()?;
         let labels = self.labels.iter().map(|&(at, name)| bench.label(view, name, at.x, at.y)).collect::<Result<_>>()?;
         let pins = (0..).zip(&self.pins).map(|(n, at)| bench.place(view, cell, &format!("I{n}"), at.x, at.y)).collect::<Result<_>>()?;
-        let dots = self.dots.iter().map(|at| bench.dot(view, at.x, at.y)).collect::<Result<_>>()?;
+        let wires = self.wires.iter().map(|&wire| bench.add(view, Item::Wire(wire))).collect::<Result<_>>()?;
         Ok(Stored { bench, view, wires, dots, pins, labels, ports })
     }
 
@@ -169,7 +170,7 @@ fn a_label_that_could_mean_two_things_names_neither() -> Result<()> {
     let nothing = Drawing::new(&[across], &[(3, 3)], &[], &[("x", 5, 1), ("x", 3, 3)]);
     let ids = nothing.store()?;
     let expected =
-        [(ids.labels[0], LooseReason::LabelOnNothing), (ids.labels[1], LooseReason::LabelOnNothing), (ids.dots[0], LooseReason::DotJoinsNothing)];
+        [(ids.dots[0], LooseReason::DotJoinsNothing), (ids.labels[0], LooseReason::LabelOnNothing), (ids.labels[1], LooseReason::LabelOnNothing)];
     assert_eq!(loose(&nothing)?, expected);
     Ok(())
 }
@@ -290,14 +291,40 @@ fn pins_follow_all_eight_orientations() -> Result<()> {
 }
 
 #[test]
-fn a_pin_outside_the_coordinate_range_is_refused() -> Result<()> {
+fn a_pin_outside_the_coordinate_range_is_refused_by_name() -> Result<()> {
     let mut bench = Bench::new()?;
     let cell = bench.device("one", &[("p", (1, 0), InOut)])?;
     let (_, view) = bench.schematic("top")?;
-    let instance = bench.place(view, cell, "I", i64::MAX - 1, i64::MIN)?;
-    assert_eq!(nets(&bench.db, view)?.nets[0].pins[0].at, p(i64::MAX, i64::MIN));
+    bench.place(view, cell, "I1", 0, 0)?;
+    let instance = bench.place(view, cell, "I2", i64::MAX - 1, i64::MIN)?;
+    assert_eq!(nets(&bench.db, view)?.nets[1].pins[0].at, p(i64::MAX, i64::MIN));
     bench.db.move_instance(view, instance, at(i64::MAX, 0))?;
-    assert_eq!(nets(&bench.db, view), Err(Refusal::overflow("schematic::nets")));
+    assert_eq!(refusal(nets(&bench.db, view), "schematic::nets"), "pin \"p\" of instance \"I2\" would be outside the coordinate range");
+    Ok(())
+}
+
+/// The limit is there for symbols with many pins, which are small in a file however often they are placed.
+#[test]
+fn a_view_with_too_many_pins_is_refused_by_every_reader() -> Result<()> {
+    const PINS: usize = 512;
+    let mut bench = Bench::new()?;
+    let names: Vec<String> = (0..PINS).map(|index| format!("p{index}")).collect();
+    let pins: Vec<_> = names.iter().zip(0..).map(|(name, y)| (name.as_str(), (0, y), InOut)).collect();
+    let cell = bench.device("wide", &pins)?;
+    let (top, view) = bench.schematic("top")?;
+    for index in 0..=MAX_PINS_PER_VIEW / PINS {
+        bench.place(view, cell, &format!("X{index}"), index as i64, 0)?;
+    }
+    let line = crate::DeviceLine::Subcircuit { name: "library".into() };
+    let device = crate::Device { cell: "wide".into(), line, terminals: names, parameters: Vec::new() };
+    let refusals = [
+        refusal(nets(&bench.db, view), "schematic::nets"),
+        refusal(crate::erc(&bench.db, view), "schematic::erc"),
+        refusal(crate::to_netlist(&bench.db, top, &[device]), "schematic::to_netlist"),
+    ];
+    for reason in refusals {
+        assert!(reason.contains(&format!("{view:?} has 262656 instance pins, more than the limit of 262144")), "{reason}");
+    }
     Ok(())
 }
 

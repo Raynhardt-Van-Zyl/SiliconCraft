@@ -90,7 +90,8 @@ and the parameters are not stored in the design. They come from a table that the
 - A layout tool must check the view kind before it reads a layer number. The layout, DRC and GDSII code
   does.
 - Moving the pins of a symbol opens nets in the schematics that place it, without an edit there.
-- Wires within 5 units of the coordinate limits connect exactly, but their drawn width does not fit, so
+- Wires closer than 5 units to the coordinate limits connect exactly, but their drawn width does not fit, so
   bounding boxes of such a view are refused.
 - Still to be decided: buses and arrays, a marker for pins that are open on purpose, global nets, sources
-  for testbenches, and a link from schematic instances to layout shapes.
+  for testbenches, a link from schematic instances to layout shapes, and which parameters of a device an
+  instance must set, because a PDK package lists their names only.

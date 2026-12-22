@@ -54,7 +54,11 @@ impl<'a> Sheet<'a> {
         sheet.pins.reserve_exact(count);
         for instance in view.instances.values() {
             for pin in masters.0.get(&instance.master).map(|symbol| symbol.pins.as_slice()).unwrap_or_default() {
-                let at = instance.transform.apply(pin.at).map_err(|_| Refusal::overflow(what))?;
+                // The transform refuses nothing but overflow, which has no room for the name.
+                let at = instance.transform.apply(pin.at).map_err(|_| {
+                    let reason = format!("pin {:?} of instance {:?} would be outside the coordinate range", pin.name, instance.name);
+                    Refusal::unsupported(what, reason)
+                })?;
                 sheet.pins.push(PlacedPin { pin: PinRef { instance: instance.id, pin: pin.name.clone() }, at, direction: pin.direction });
             }
         }
