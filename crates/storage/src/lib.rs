@@ -23,10 +23,13 @@
 //! other file in the folder alone. The names `.siliconcraft-create`, `.siliconcraft-save`,
 //! `.siliconcraft-save-retired-*`, `.siliconcraft-stage-*` and `*.siliconcraft-tmp` are reserved
 //! for project creation and saving.
+//!
+//! On Windows another program, such as a virus scanner, can block a file for a moment. File operations
+//! that fail this way are repeated for up to two seconds per call before the error is reported.
 #![allow(unused_variables)] // Stub parameters. Remove once this crate's functions are implemented.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -37,11 +40,13 @@ pub use siliconcraft_refusal::{Refusal, Result};
 mod documents;
 mod export;
 mod folder;
+mod retry;
 #[cfg(test)]
 mod tests;
 
 pub use documents::DESIGN_FORMAT;
 pub use export::publish_export;
+use retry::{Look, Patience, Step};
 
 /// The project manifest file.
 pub const PROJECT_FILE: &str = "project.toml";
@@ -153,26 +158,28 @@ enum ProjectLock {
 
 /// Hold the manifest open and locked until the caller finishes accessing the project. No storage
 /// operation replaces the manifest once it has been published.
-fn lock_project(what: &'static str, dir: &Path, mode: ProjectLock) -> Result<(File, ProjectManifest)> {
+fn lock_project(what: &'static str, dir: &Path, mode: ProjectLock, patience: &mut Patience) -> Result<(File, ProjectManifest)> {
     let path = dir.join(PROJECT_FILE);
-    let regular_file = match fs::metadata(&path) {
-        Ok(metadata) => metadata.is_file(),
-        Err(e) if e.kind() == ErrorKind::NotFound => false,
-        Err(e) => return Err(folder::io_error(what, &path, e)),
+    let is_regular_file = || match fs::metadata(&path) {
+        Ok(metadata) => Ok(metadata.is_file()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
     };
+    let regular_file = patience.retry(Step::Read, &path, is_regular_file).map_err(|e| folder::io_error(what, &path, e))?;
     if !regular_file {
         return Err(Refusal::invalid(what, format!("{} is not a SiliconCraft project: it has no {PROJECT_FILE}", dir.display())));
     }
-    let mut file = match mode {
+    let open = || match mode {
         ProjectLock::Shared => File::open(&path),
         ProjectLock::Exclusive => match OpenOptions::new().read(true).write(true).open(&path) {
             // Some filesystems require write access to acquire an exclusive lock. Locally a
             // read-only manifest can still serve as the lock when the project folder is writable.
+            // Falling back at once keeps saves of such a project from waiting.
             Err(e) if matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem) => File::open(&path),
             result => result,
         },
-    }
-    .map_err(|e| folder::io_error(what, &path, e))?;
+    };
+    let mut file = patience.retry(Step::Read, &path, open).map_err(|e| folder::io_error(what, &path, e))?;
     match mode {
         ProjectLock::Shared => file.lock_shared(),
         ProjectLock::Exclusive => file.lock(),
@@ -198,16 +205,16 @@ fn lock_project(what: &'static str, dir: &Path, mode: ProjectLock) -> Result<(Fi
 /// manifest is published, it can leave temporary files or an empty design. Retry in a new or empty
 /// folder.
 pub fn create(dir: &Path, manifest: &ProjectManifest) -> Result<()> {
-    create_project("storage::create", dir, manifest, None)
+    create_project("storage::create", dir, manifest, None, &mut Patience::new())
 }
 
 /// Create a project with an empty design and a pinned technology in a new or empty folder. The
 /// manifest is published after the design and lock are durable.
 pub fn create_with_technology(dir: &Path, manifest: &ProjectManifest, lock: &PdkLock) -> Result<()> {
-    create_project("storage::create_with_technology", dir, manifest, Some(lock))
+    create_project("storage::create_with_technology", dir, manifest, Some(lock), &mut Patience::new())
 }
 
-fn create_project(what: &'static str, dir: &Path, manifest: &ProjectManifest, technology: Option<&PdkLock>) -> Result<()> {
+fn create_project(what: &'static str, dir: &Path, manifest: &ProjectManifest, technology: Option<&PdkLock>, patience: &mut Patience) -> Result<()> {
     if manifest.name.trim().is_empty() {
         return Err(Refusal::invalid(what, "the project needs a name"));
     }
@@ -215,96 +222,122 @@ fn create_project(what: &'static str, dir: &Path, manifest: &ProjectManifest, te
         return Err(Refusal::invalid(what, format!("new projects use schema {SCHEMA_VERSION}, not {}", manifest.schema_version)));
     }
     let text = toml::to_string(manifest).map_err(|e| Refusal::invalid(what, e.to_string()))?;
-    fs::create_dir_all(dir).map_err(|e| folder::io_error(what, dir, e))?;
+    patience.retry(Step::CreateFolders, dir, || fs::create_dir_all(dir)).map_err(|e| folder::io_error(what, dir, e))?;
     let nonempty = || Refusal::invalid(what, format!("{} is not empty; choose a new or empty folder", dir.display()));
     let pending = dir.join(CREATE_FILE);
-    let mut file = OpenOptions::new().write(true).create_new(true).open(&pending).map_err(|e| match e.kind() {
+    let reserve = || OpenOptions::new().write(true).create_new(true).open(&pending);
+    // After a denied try, a file that is there now may belong to another program, so it is not taken over.
+    let mut file = patience.retry(Step::Reserve, &pending, reserve).map_err(|e| match e.kind() {
         ErrorKind::AlreadyExists => nonempty(),
         _ => folder::io_error(what, &pending, e),
     })?;
+    let checked = patience.waits();
     let result = (|| {
-        for entry in fs::read_dir(dir).map_err(|e| folder::io_error(what, dir, e))? {
+        for entry in patience.retry(Step::Read, dir, || fs::read_dir(dir)).map_err(|e| folder::io_error(what, dir, e))? {
             if entry.map_err(|e| folder::io_error(what, dir, e))?.file_name() != CREATE_FILE {
                 return Err(nonempty());
             }
         }
-        file.write_all(text.as_bytes()).and_then(|()| file.sync_all()).map_err(|e| folder::io_error(what, &pending, e))?;
-        folder::save(dir, &folder::Documents::new(), &documents::to_documents(&Database::new()?)?, &mut |_| Ok(()))?;
+        let write = || {
+            // A denied try may have written a part.
+            file.rewind()?;
+            file.set_len(0)?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()
+        };
+        patience.retry(Step::Write, &pending, write).map_err(|e| folder::io_error(what, &pending, e))?;
+        folder::save(dir, &folder::Documents::new(), &documents::to_documents(&Database::new()?)?, patience, &mut |_| Ok(()))?;
         if let Some(technology) = technology {
-            write_technology_lock(what, dir, technology)?;
+            write_technology_lock(what, dir, technology, patience)?;
         }
         Ok(())
     })();
     drop(file);
     if let Err(err) = result {
-        let _ = fs::remove_file(&pending);
+        patience.discard(&pending, || fs::remove_file(&pending));
         return Err(err);
     }
+    let published = dir.join(PROJECT_FILE);
+    let look = || {
+        Ok(match folder::read_regular(&published)? {
+            None => Look::Ready,
+            Some(bytes) if bytes == text.as_bytes() => Look::Done(()),
+            // Another program put a manifest here during a wait.
+            Some(_) => Look::Refuse(nonempty()),
+        })
+    };
     // Other operations can only open the project after its design and optional lock are ready.
-    folder::publish_file(what, &pending, &dir.join(PROJECT_FILE))
+    folder::publish_file(what, &pending, &published, patience, checked, look)
 }
 
 /// Load a project, first completing any save that was interrupted. Refuses a newer schema, an older
 /// one (until migrations exist) and any design that is inconsistent.
 pub fn load(dir: &Path) -> Result<(ProjectManifest, Database)> {
-    let (_lock, manifest, database) = load_project(dir)?;
+    let (_lock, manifest, database) = load_project(dir, &mut Patience::new())?;
     Ok((manifest, database))
 }
 
 /// Load the project identity, design and optional technology lock as one snapshot. A present lock
 /// must be readable and valid.
 pub fn load_with_technology(dir: &Path) -> Result<(ProjectIdentity, Database, Option<PdkLock>)> {
-    let (lock, manifest, database) = load_project(dir)?;
-    let technology = read_optional_lock(dir)?;
+    let patience = &mut Patience::new();
+    let (lock, manifest, database) = load_project(dir, patience)?;
+    let technology = read_technology_lock(READ_LOCK, dir, patience)?;
     let project = ProjectIdentity::from_locked_file(manifest, technology.clone(), lock)
         .map_err(|e| folder::io_error("storage::load", &dir.join(PROJECT_FILE), e))?;
     Ok((project, database, technology))
 }
 
-fn load_project(dir: &Path) -> Result<(File, ProjectManifest, Database)> {
+fn load_project(dir: &Path, patience: &mut Patience) -> Result<(File, ProjectManifest, Database)> {
     const WHAT: &str = "storage::load";
-    let (lock, manifest) = lock_project(WHAT, dir, ProjectLock::Shared)?;
-    let (lock, manifest) = if folder::has_journal(dir)? {
+    let (lock, manifest) = lock_project(WHAT, dir, ProjectLock::Shared, patience)?;
+    let (lock, manifest) = if folder::has_journal(dir, patience)? {
         drop(lock);
-        let locked = lock_project(WHAT, dir, ProjectLock::Exclusive)?;
-        folder::recover(dir, &mut |_| Ok(()))?;
+        let locked = lock_project(WHAT, dir, ProjectLock::Exclusive, patience)?;
+        folder::recover(dir, patience, &mut |_| Ok(()))?;
         locked
     } else {
         (lock, manifest)
     };
-    let database = documents::from_documents(&folder::read_documents(dir)?)?;
+    let database = documents::from_documents(&folder::read_documents(dir, patience)?)?;
     Ok((lock, manifest, database))
 }
 
 /// Save the design, crash-safely, with byte-identical output for identical designs (DB-009). Returns
 /// the revision saved.
 pub fn save(dir: &Path, database: &Database) -> Result<Revision> {
-    save_with(dir, None, database, &mut |_| Ok(()))
+    save_with(dir, None, database, &mut Patience::new(), &mut |_| Ok(()))
 }
 
 /// Save only if the manifest's identity and contents and the technology lock match the opened project
 /// and the design matches `base`. A retry succeeds if the project still matches and the requested
 /// design is already on disk.
 pub fn save_checked(dir: &Path, project: &ProjectIdentity, base: &Database, database: &Database) -> Result<Revision> {
-    save_with(dir, Some((project, base)), database, &mut |_| Ok(()))
+    save_with(dir, Some((project, base)), database, &mut Patience::new(), &mut |_| Ok(()))
 }
 
-fn save_with(dir: &Path, base: Option<(&ProjectIdentity, &Database)>, database: &Database, checkpoint: folder::Checkpoint<'_>) -> Result<Revision> {
+fn save_with(
+    dir: &Path,
+    base: Option<(&ProjectIdentity, &Database)>,
+    database: &Database,
+    patience: &mut Patience,
+    checkpoint: folder::Checkpoint<'_>,
+) -> Result<Revision> {
     let what = if base.is_some() { "storage::save_checked" } else { "storage::save" };
-    let (lock, manifest) = lock_project(what, dir, ProjectLock::Exclusive)?;
+    let (lock, manifest) = lock_project(what, dir, ProjectLock::Exclusive, patience)?;
     if let Some((project, _)) = base {
         let path = dir.join(PROJECT_FILE);
         let same_file = project.matches_file(&lock).map_err(|e| folder::io_error(what, &path, e))?;
         if !same_file || manifest != *project.manifest() {
             return Err(Refusal::conflict(what, format!("the project manifest at {} changed or was replaced since opening", path.display())));
         }
-        if read_technology_lock(what, dir)? != project.technology {
+        if read_technology_lock(what, dir, patience)? != project.technology {
             let path = dir.join(TECHNOLOGY_LOCK);
             return Err(Refusal::conflict(what, format!("the technology lock at {} changed since opening", path.display())));
         }
     }
-    folder::recover(dir, &mut |_| Ok(()))?;
-    let baseline = folder::read_documents(dir)?;
+    folder::recover(dir, patience, &mut |_| Ok(()))?;
+    let baseline = folder::read_documents(dir, patience)?;
     if let Some((_, base)) = base {
         let current = documents::from_documents(&baseline)?;
         if current == *database {
@@ -321,47 +354,59 @@ fn save_with(dir: &Path, base: Option<(&ProjectIdentity, &Database)>, database: 
             ));
         }
     }
-    folder::save(dir, &baseline, &documents::to_documents(database)?, checkpoint)?;
+    folder::save(dir, &baseline, &documents::to_documents(database)?, patience, checkpoint)?;
     database.revision()
 }
 
 /// Write `technology.lock`.
 pub fn write_lock(dir: &Path, lock: &PdkLock) -> Result<()> {
-    const WHAT: &str = "storage::write_lock";
-    let (_lock, _) = lock_project(WHAT, dir, ProjectLock::Exclusive)?;
-    write_technology_lock(WHAT, dir, lock)
+    write_lock_with(dir, lock, &mut Patience::new())
 }
 
-fn write_technology_lock(what: &'static str, dir: &Path, lock: &PdkLock) -> Result<()> {
-    let text = toml::to_string(lock).map_err(|e| Refusal::invalid(what, e.to_string()))?;
-    folder::write_atomic(what, &dir.join(TECHNOLOGY_LOCK), text.as_bytes())
+fn write_lock_with(dir: &Path, lock: &PdkLock, patience: &mut Patience) -> Result<()> {
+    const WHAT: &str = "storage::write_lock";
+    let (_lock, _) = lock_project(WHAT, dir, ProjectLock::Exclusive, patience)?;
+    write_technology_lock(WHAT, dir, lock, patience)
 }
+
+fn write_technology_lock(what: &'static str, dir: &Path, lock: &PdkLock, patience: &mut Patience) -> Result<()> {
+    let text = toml::to_string(lock).map_err(|e| Refusal::invalid(what, e.to_string()))?;
+    let path = dir.join(TECHNOLOGY_LOCK);
+    // The new lock replaces whatever is there, so only a finished rename stops another try.
+    let look = || Ok(if fs::read(&path).is_ok_and(|now| now == text.as_bytes()) { Look::Done(()) } else { Look::Ready });
+    let since = patience.waits();
+    folder::write_atomic(what, &path, text.as_bytes(), patience, since, look)
+}
+
+const READ_LOCK: &str = "storage::read_lock";
 
 /// Read `technology.lock`.
 pub fn read_lock(dir: &Path) -> Result<PdkLock> {
-    const WHAT: &str = "storage::read_lock";
     let path = dir.join(TECHNOLOGY_LOCK);
-    read_optional_lock(dir)?.ok_or_else(|| folder::io_error(WHAT, &path, std::io::Error::from(ErrorKind::NotFound)))
+    read_optional_lock(dir)?.ok_or_else(|| folder::io_error(READ_LOCK, &path, std::io::Error::from(ErrorKind::NotFound)))
 }
 
 /// Read `technology.lock`, distinguishing an absent lock from an unreadable or malformed one.
 pub fn read_optional_lock(dir: &Path) -> Result<Option<PdkLock>> {
-    read_technology_lock("storage::read_lock", dir)
+    read_technology_lock(READ_LOCK, dir, &mut Patience::new())
 }
 
-fn read_technology_lock(what: &'static str, dir: &Path) -> Result<Option<PdkLock>> {
+fn read_technology_lock(what: &'static str, dir: &Path, patience: &mut Patience) -> Result<Option<PdkLock>> {
     let path = dir.join(TECHNOLOGY_LOCK);
-    let metadata = match fs::symlink_metadata(&path) {
-        Ok(metadata) => metadata,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(folder::io_error(what, &path, e)),
+    let read = || {
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let metadata = if metadata.is_symlink() { fs::metadata(&path)? } else { metadata };
+        if !metadata.is_file() {
+            return Err(io::Error::other("not a regular file"));
+        }
+        fs::read_to_string(&path).map(Some)
     };
-    let metadata = if metadata.is_symlink() { fs::metadata(&path).map_err(|e| folder::io_error(what, &path, e))? } else { metadata };
-    if !metadata.is_file() {
-        return Err(folder::io_error(what, &path, "not a regular file"));
-    }
-    let text = fs::read_to_string(&path).map_err(|e| folder::io_error(what, &path, e))?;
-    parse_toml(what, &path, &text).map(Some)
+    let text = patience.retry(Step::Read, &path, read).map_err(|e| folder::io_error(what, &path, e))?;
+    text.map(|text| parse_toml(what, &path, &text)).transpose()
 }
 
 /// TODO(M0): Autosaves newer than the last save.

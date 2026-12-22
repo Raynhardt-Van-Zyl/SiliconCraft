@@ -10,6 +10,8 @@ use siliconcraft_pdk::LayerId;
 use super::*;
 use crate::folder::{JOURNAL_DIR, RETIRED_PREFIX};
 
+mod denials;
+
 /// A fresh, empty scratch folder, removed when dropped.
 struct Scratch(PathBuf);
 
@@ -243,7 +245,7 @@ fn a_checked_save_can_retry_an_interrupted_commit() -> Result<()> {
         let mut next = base.clone();
         next.create_library("extra")?;
         let mut crash = |at: &str| if at == step { Err(Refusal::io("test", "simulated crash")) } else { Ok(()) };
-        assert!(save_with(dir.path(), Some((&identity, &base)), &next, &mut crash).is_err());
+        assert!(save_with(dir.path(), Some((&identity, &base)), &next, &mut Patience::new(), &mut crash).is_err());
         let entries = fs::read_dir(dir.path()).map_err(|e| folder::io_error("test", dir.path(), e))?;
         let retired = entries.flatten().find(|entry| entry.file_name().to_string_lossy().starts_with(RETIRED_PREFIX));
         if step == "retirement-synced" {
@@ -291,7 +293,7 @@ fn a_save_error_before_publication_cleans_up_its_staging_data() -> Result<()> {
 
     for step in ["payload", "staged"] {
         let mut fail = |at: &str| if at == step { Err(Refusal::io("test", "simulated write error")) } else { Ok(()) };
-        assert!(save_with(dir.path(), None, &next, &mut fail).is_err());
+        assert!(save_with(dir.path(), None, &next, &mut Patience::new(), &mut fail).is_err());
         assert_eq!(snapshot(dir.path()), before);
     }
     assert_eq!(save(dir.path(), &next)?, next.revision()?);
@@ -370,7 +372,7 @@ fn an_interrupted_save_leaves_the_old_or_the_new_design() -> Result<()> {
             calls += 1;
             if calls > crash_at { Err(Refusal::io("test", "simulated crash")) } else { Ok(()) }
         };
-        let finished = save_with(dir.path(), None, &new, &mut crash).is_ok();
+        let finished = save_with(dir.path(), None, &new, &mut Patience::new(), &mut crash).is_ok();
         let (_, loaded) = load(dir.path())?;
         assert!(loaded == old || loaded == new, "crash after {crash_at} steps left a mixed design");
         assert!(!dir.path().join(JOURNAL_DIR).exists(), "loading completed or discarded the journal");
@@ -396,7 +398,7 @@ fn recovery_stops_when_another_program_changed_a_file() -> Result<()> {
     let mut new = old.clone();
     new.create_library("extra")?;
     let mut crash = |step: &str| if step == "journal" { Err(Refusal::io("test", "simulated crash")) } else { Ok(()) };
-    assert!(save_with(dir.path(), None, &new, &mut crash).is_err());
+    assert!(save_with(dir.path(), None, &new, &mut Patience::new(), &mut crash).is_err());
     write(&dir.path().join("design.json"), "{}")?;
     assert!(matches!(load(dir.path()), Err(Refusal::Conflict { .. })));
     assert!(dir.path().join(JOURNAL_DIR).exists(), "the journal is kept for a person to look at");
