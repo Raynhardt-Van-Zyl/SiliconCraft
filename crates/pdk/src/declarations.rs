@@ -176,7 +176,7 @@ pub(super) fn parse_vias(what: &'static str, text: &str, layers: &[LayerDef]) ->
         .collect()
 }
 
-fn identifier(what: &'static str, fields: &mut toml::Table, key: &str, entry: &str) -> Result<String> {
+pub(super) fn identifier(what: &'static str, fields: &mut toml::Table, key: &str, entry: &str) -> Result<String> {
     let Some(toml::Value::String(name)) = fields.remove(key) else {
         return Err(Refusal::invalid(what, format!("{entry} requires a string {key}")));
     };

@@ -4,17 +4,18 @@
 //! - Milestone: M0-M1
 //! - Reuse: Nothing ported: PCBCraft's `pcbcraft-geometry` is floating-point B-rep through solidcore, and IC layout needs exact integer booleans. Differential-test against KLayout as a black box (AGENTS.md).
 //!
-//! **Status: partly implemented.** Working, with tests: grid checks and snapping, checked point
+//! **Status: implemented for M0-M1.** Working, with tests: grid checks and snapping, checked point
 //! arithmetic, [`Rect`], [`Transform`], the [`Polygon`] predicates and measurements,
 //! [`segments_intersect`], [`min_distance_squared`] (Manhattan) and Manhattan path lengths and
 //! outlines ([`Path::length`], [`Path::to_polygon`]), Manhattan rectangle decomposition
-//! ([`decompose_rectangles`]) and exact Manhattan region booleans.
-//! Every other function returns [`Refusal::NotImplemented`] until someone implements it: pick one,
-//! read its spec section, and send a PR with tests (CONTRIBUTING.md, "Finding work").
+//! ([`decompose_rectangles`]), exact Manhattan region booleans and sizing with square corners
+//! ([`size`]), trapezoid decomposition with integer vertices ([`decompose_trapezoids`]) and
+//! triangulation of any simple polygon ([`triangulate`]). Regions, paths and distances are
+//! Manhattan only. Other input to them is refused, as are round path ends and sloped or round corners
+//! when sizing.
 //!
 //! All arithmetic is exact: coordinates widen to `i128`, and a result that does not fit is a
 //! [`Refusal::Overflow`], never a wrap.
-#![allow(unused_variables)] // Stub parameters. Remove once this crate's functions are implemented.
 
 use serde::{Deserialize, Serialize};
 pub use siliconcraft_refusal::{Refusal, Result};
@@ -27,12 +28,18 @@ mod polygon;
 mod rect;
 mod region;
 mod segment;
+#[cfg(test)]
+mod test_polygons;
 mod transform;
+mod trapezoids;
+mod triangulate;
 
 pub use decompose::decompose_rectangles;
 pub use grid::{checked_add, is_on_grid, snap_to_grid};
-pub use region::{Region, difference, intersection, union, xor};
+pub use region::{Region, difference, intersection, size, union, xor};
 pub use segment::{min_distance_squared, segments_intersect};
+pub use trapezoids::decompose_trapezoids;
+pub use triangulate::triangulate;
 
 /// A coordinate in database units: whole nanometres (`siliconcraft-units`).
 pub type Coord = i64;
@@ -107,20 +114,10 @@ pub enum AngleClass {
     Any,
 }
 
-/// Corner treatment when sizing a region.
+/// Corner treatment when sizing a region. Only square corners are supported ([`size`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CornerStyle {
     Square,
     Octagonal,
     Round,
-}
-
-/// TODO(M0-M1): Grow (positive) or shrink (negative) a region by `delta` nanometres.
-pub fn size(region: &Region, delta: Coord, corners: CornerStyle) -> Result<Region> {
-    Err(Refusal::not_implemented("geometry::size", "§7.2"))
-}
-
-/// TODO(M0-M1): Decompose any polygon into trapezoids (for rendering and some rule checks).
-pub fn decompose_trapezoids(polygon: &Polygon) -> Result<Vec<Polygon>> {
-    Err(Refusal::not_implemented("geometry::decompose_trapezoids", "§7.2"))
 }

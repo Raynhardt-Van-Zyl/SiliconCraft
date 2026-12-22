@@ -1,0 +1,226 @@
+//! Lines to cards, and cards to a netlist.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::card::{BLANKS, Card, comment_markers};
+use crate::{Dialect, Netlist, Refusal, Result, Subcircuit, folded, locate};
+
+const WHAT: &str = "netlist::parse";
+
+/// Read a netlist. Refusals name the line, and nothing but comments and blank lines is skipped.
+///
+/// - The first line of a SPICE netlist is its title, whatever it says. A first line that starts
+///   with `.` is refused, because reading a file without a title would lose that card.
+/// - A line starting with `+` continues the card on the line above. After a comment, a blank line
+///   or the title it is refused, because the card it belongs to is not certain.
+/// - `.end` may be missing, as it is from files made to be included. No card may follow it.
+/// - `.include` files are recorded and not opened, so an instance may name a subcircuit that is not
+///   in the result. An `.include` inside a subcircuit is refused.
+/// - Two elements in one circuit, or two subcircuits, may not share a name.
+///
+/// The crate documentation describes names and values, and [`Dialect`] what differs between dialects.
+pub fn parse(text: &str, dialect: Dialect) -> Result<Netlist> {
+    let mut reader = Reader { builder: Builder::new(dialect), card: None, opened: 0 };
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    for (number, line) in (1..).zip(text.split('\n')) {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if number == 1 && dialect != Dialect::Cdl {
+            reader.builder.title(line).map_err(|refusal| locate(refusal, WHAT, "line 1"))?;
+            continue;
+        }
+        let comment = comment_markers(line).find(|&at| dialect == Dialect::Ngspice && (at == 0 || line[..at].ends_with(BLANKS)));
+        let line = line[..comment.unwrap_or(line.len())].trim_matches(BLANKS);
+        if let Some(rest) = line.strip_prefix('+') {
+            let Some(card) = &mut reader.card else {
+                return Err(Refusal::invalid(WHAT, format!("line {number}: a + line must come straight after the card it continues")));
+            };
+            card.last = number;
+            card.text.push(' ');
+            card.text.push_str(rest);
+            continue;
+        }
+        reader.flush()?;
+        if dialect == Dialect::Cdl && line.strip_prefix("*.").is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_alphabetic())) {
+            return Err(Refusal::unsupported(WHAT, format!("line {number}: the CDL directive {line:?}")));
+        }
+        if dialect != Dialect::Cdl && line.strip_prefix("*#").is_some_and(|rest| rest.contains(char::is_alphanumeric)) {
+            return Err(Refusal::unsupported(WHAT, format!("line {number}: {line:?} is a simulator command, because it starts with *#")));
+        }
+        if !line.is_empty() && !line.starts_with('*') {
+            reader.card = Some(Lines { first: number, last: number, text: line.to_owned() });
+        }
+    }
+    reader.flush()?;
+    let opened = reader.opened;
+    reader.builder.finish().map_err(|refusal| locate(refusal, WHAT, &format!("line {opened}")))
+}
+
+struct Reader {
+    builder: Builder,
+    /// The card being read, which the next line may continue.
+    card: Option<Lines>,
+    /// The line of the last `.subckt`.
+    opened: usize,
+}
+
+struct Lines {
+    first: usize,
+    last: usize,
+    text: String,
+}
+
+impl Reader {
+    fn flush(&mut self) -> Result<()> {
+        let Some(Lines { first, last, text }) = self.card.take() else {
+            return Ok(());
+        };
+        let added = Card::read(&text, self.builder.dialect).and_then(|card| {
+            if matches!(card, Card::Subckt(_)) {
+                self.opened = first;
+            }
+            self.builder.add(card)
+        });
+        let place = if first == last { format!("line {first}") } else { format!("lines {first} to {last}") };
+        added.map_err(|refusal| locate(refusal, WHAT, &place))
+    }
+}
+
+/// Assembles cards into a netlist and applies the rules that span cards. `parse` and `write` share
+/// it, so `write` accepts only what `parse` would.
+pub(crate) struct Builder {
+    dialect: Dialect,
+    netlist: Netlist,
+    /// The names used outside every subcircuit.
+    main: Names,
+    /// The subcircuit being defined.
+    open: Option<(Subcircuit, Names)>,
+    defined: HashSet<String>,
+    subcircuits: Spellings,
+    ended: bool,
+}
+
+/// The names in one circuit.
+#[derive(Default)]
+struct Names {
+    elements: HashSet<String>,
+    nets: Spellings,
+}
+
+/// The first spelling of each name, kept for CDL only.
+#[derive(Default)]
+struct Spellings(HashMap<String, String>);
+
+impl Spellings {
+    fn check(&mut self, dialect: Dialect, name: &str) -> Result<()> {
+        if dialect != Dialect::Cdl {
+            return Ok(());
+        }
+        let first = self.0.entry(folded(name)).or_insert_with(|| name.to_owned());
+        if first == name {
+            return Ok(());
+        }
+        Err(Refusal::unsupported(WHAT, format!("{first:?} and {name:?} differ only in case, and CDL tools disagree on whether they are one name")))
+    }
+}
+
+impl Builder {
+    pub(crate) fn new(dialect: Dialect) -> Self {
+        Self {
+            dialect,
+            netlist: Netlist::default(),
+            main: Names::default(),
+            open: None,
+            defined: HashSet::new(),
+            subcircuits: Spellings::default(),
+            ended: false,
+        }
+    }
+
+    /// Set the title, as it stands on the first line.
+    pub(crate) fn title(&mut self, title: &str) -> Result<()> {
+        if title.trim_start_matches(BLANKS).starts_with('.') {
+            let reason = format!("SPICE reads the first line as the title, which would lose {title:?}; put a title line before it");
+            return Err(Refusal::invalid(WHAT, reason));
+        }
+        if title.starts_with('\u{feff}') || title.contains(|c: char| c.is_control() && c != '\t') {
+            return Err(Refusal::invalid(WHAT, "the title has a control character"));
+        }
+        title.clone_into(&mut self.netlist.title);
+        Ok(())
+    }
+
+    pub(crate) fn add(&mut self, card: Card) -> Result<()> {
+        if self.ended {
+            return Err(Refusal::invalid(WHAT, "a card after .end"));
+        }
+        if let Some((circuit, _)) = &self.open {
+            let outside = match card {
+                Card::Include(_) => ".include",
+                Card::Subckt(_) => ".subckt",
+                Card::End => ".end",
+                _ => "",
+            };
+            if !outside.is_empty() {
+                return Err(Refusal::unsupported(WHAT, format!("{outside} inside subcircuit {:?}", circuit.name)));
+            }
+        }
+        let dialect = self.dialect;
+        let (devices, instances, names) = match &mut self.open {
+            Some((circuit, names)) => (&mut circuit.devices, &mut circuit.instances, names),
+            None => (&mut self.netlist.devices, &mut self.netlist.instances, &mut self.main),
+        };
+        match card {
+            Card::Device(device) => {
+                names.element(&device.name)?;
+                device.terminals.iter().try_for_each(|net| names.nets.check(dialect, net))?;
+                devices.push(device);
+            }
+            Card::Instance(instance) => {
+                names.element(&instance.name)?;
+                self.subcircuits.check(dialect, &instance.subcircuit)?;
+                instance.connections.iter().try_for_each(|net| names.nets.check(dialect, net))?;
+                instances.push(instance);
+            }
+            Card::Ends(name) => {
+                let Some((circuit, _)) = self.open.take() else {
+                    return Err(Refusal::invalid(WHAT, ".ends has no .subckt before it"));
+                };
+                if let Some(name) = name {
+                    if !name.eq_ignore_ascii_case(&circuit.name) {
+                        return Err(Refusal::invalid(WHAT, format!(".ends names {name:?} but the open subcircuit is {:?}", circuit.name)));
+                    }
+                    self.subcircuits.check(dialect, &name)?;
+                }
+                self.netlist.subcircuits.push(circuit);
+            }
+            Card::Include(path) => self.netlist.includes.push(path),
+            Card::Subckt(circuit) => {
+                if !self.defined.insert(folded(&circuit.name)) {
+                    return Err(Refusal::invalid(WHAT, format!("subcircuit {:?} is defined twice", circuit.name)));
+                }
+                self.subcircuits.check(dialect, &circuit.name)?;
+                let mut names = Names::default();
+                circuit.ports.iter().try_for_each(|net| names.nets.check(dialect, net))?;
+                self.open = Some((circuit, names));
+            }
+            Card::End => self.ended = true,
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> Result<Netlist> {
+        match self.open {
+            Some((circuit, _)) => Err(Refusal::invalid(WHAT, format!("subcircuit {:?} has no .ends", circuit.name))),
+            None => Ok(self.netlist),
+        }
+    }
+}
+
+impl Names {
+    fn element(&mut self, name: &str) -> Result<()> {
+        if self.elements.insert(folded(name)) { Ok(()) } else { Err(Refusal::invalid(WHAT, format!("the element name {name:?} is used twice"))) }
+    }
+}
+
+#[cfg(test)]
+mod tests;
