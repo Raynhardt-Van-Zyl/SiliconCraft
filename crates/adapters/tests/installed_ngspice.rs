@@ -5,6 +5,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use siliconcraft_adapters::{Analysis, ModelFile, NgspiceJob, Refusal, Result, RunOptions, Tool, detect, run_ngspice};
 use siliconcraft_netlist::{Dialect, Netlist, parse};
@@ -12,14 +13,18 @@ use siliconcraft_waveform::{Values, WaveformSet};
 
 /// Simulate the main circuit `netlist` with the given testbench and models.
 fn simulate_with(netlist: &str, testbench: &str, models: &[ModelFile], analysis: &Analysis) -> Result<WaveformSet> {
+    // A run that never ends writes without a limit until it is stopped, so keep that small.
+    let options = RunOptions { max_output_bytes: 32 << 20, ..RunOptions::default() };
+    simulate_within(&options, netlist, testbench, models, analysis)
+}
+
+fn simulate_within(options: &RunOptions, netlist: &str, testbench: &str, models: &[ModelFile], analysis: &Analysis) -> Result<WaveformSet> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let number = NEXT.fetch_add(1, Ordering::Relaxed);
     let workdir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("ngspice {} {number} \u{b5}", std::process::id()));
     let netlist: Netlist = parse(&format!("title\n{netlist}\n"), Dialect::Ngspice).expect("a netlist");
     let tool = detect(Tool::Ngspice, None, &RunOptions::default()).expect("an installed ngspice");
-    // A run that never ends writes without a limit until it is stopped, so keep that small.
-    let options = RunOptions { max_output_bytes: 32 << 20, ..RunOptions::default() };
-    let result = run_ngspice(&tool, &NgspiceJob { netlist: &netlist, testbench, models, analysis }, &workdir, &options);
+    let result = run_ngspice(&tool, &NgspiceJob { netlist: &netlist, testbench, models, analysis }, &workdir, options);
     let _ = fs::remove_dir_all(workdir);
     result.map(|(waveforms, _)| waveforms)
 }
@@ -152,4 +157,14 @@ fn a_circuit_that_cannot_be_simulated_is_refused() {
             other => panic!("{netlist:?} gave {other:?}"),
         }
     }
+}
+
+/// ngspice writes out a function wherever it is used, so its text doubles with every level.
+#[test]
+#[ignore = "needs an installed ngspice"]
+fn a_small_circuit_cannot_take_all_the_memory() {
+    let options = RunOptions { timeout: Duration::from_secs(10), max_memory_bytes: 100 << 20, ..RunOptions::default() };
+    let testbench = format!(".func f(x) {{x*x}}\nB1 a 0 I={}v(a){}", "f(".repeat(22), ")".repeat(22));
+    let refused = simulate_within(&options, "R1 a 0 1k", &testbench, &[], &Analysis::OperatingPoint);
+    assert!(matches!(&refused, Err(Refusal::Tool { reason, .. }) if reason.contains("bytes of memory")), "{refused:?}");
 }

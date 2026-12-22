@@ -21,13 +21,14 @@
 //! - It runs in a directory that is new or empty. Its standard input is empty, and it gets no console
 //!   window.
 //! - It gets none of the caller's environment. `PATH` holds only the directories of the system, and
-//!   the home and temporary directories are the run's own directory, so settings of the user do not
-//!   change a result. Windows tools also get the variables that say where Windows is, and others an
+//!   the variables for the home and temporary directories name the run's own directory, so that
+//!   settings of the user do not change a result. A program can still ask the system where the home
+//!   directory is. Windows tools also get the variables that say where Windows is, and others an
 //!   `LC_CTYPE` for UTF-8. A tool that needs more, such as `LD_LIBRARY_PATH`, gets it from
 //!   [`RunOptions::environment`].
 //! - Its output is read all the time, so it never waits for a reader, and kept up to a limit.
-//! - It is ended, with the processes it started, when it takes too long, writes too large a result or
-//!   is cancelled ([`Cancel`]). That is a refusal, whatever it wrote before.
+//! - It is ended, with the processes it started, when it takes too long or too much memory, writes too
+//!   large a result or is cancelled ([`Cancel`]). That is a refusal, whatever it wrote before.
 //!
 //! On Unix, ending a run reaches every process that stays in the tool's process group. On Windows it
 //! reaches every process whose chain of parents up to the tool is still running. A process that
@@ -46,6 +47,7 @@ mod detect;
 mod files;
 mod klayout;
 mod log;
+mod memory;
 mod ngspice;
 mod process;
 mod record;

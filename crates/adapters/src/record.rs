@@ -1,6 +1,7 @@
 //! One run of a tool, from the files it is given to the record that is kept with its result.
 
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use crate::files::{self, FileRecord, Workdir};
 use crate::log::{Classify, Log, shown};
@@ -25,8 +26,9 @@ pub struct ToolVersion {
 
 /// A record of one run, kept with the result it produced.
 ///
-/// There is no duration in it, so that equal runs have equal records. ngspice writes the date into
-/// its raw file, so the hash of that output differs between runs all the same.
+/// Two runs of the same job have the same `tool`, `arguments` and hashes of `inputs`. The rest can
+/// differ: `environment` names the working directory, and ngspice writes the date into its raw file
+/// and the time and memory that it took into its log. To compare results, compare the waveforms.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolRun {
     pub tool: ToolVersion,
@@ -35,7 +37,8 @@ pub struct ToolRun {
     pub workdir: PathBuf,
     /// The whole environment, including what the caller added.
     pub environment: Vec<(String, String)>,
-    /// The files that the tool was given. A file that it finds by itself is not listed.
+    /// The files that the tool was given, and those that they were copied from. A file that the tool
+    /// finds by itself is not listed.
     pub inputs: Vec<FileRecord>,
     /// The files that the result comes from.
     pub outputs: Vec<FileRecord>,
@@ -85,8 +88,9 @@ impl ToolVersion {
     }
 }
 
-/// Check the variables that the caller adds to the environment.
+/// Check the options of a run before its directory is made.
 pub(crate) fn check_options(what: &'static str, options: &RunOptions) -> Result<()> {
+    process::deadline(what, Instant::now(), options)?;
     for (index, (name, value)) in options.environment.iter().enumerate() {
         if name.is_empty() || name.contains(['=', '\0']) || value.contains('\0') {
             return Err(Refusal::invalid(what, format!("the environment variable {name:?} cannot be set")));
@@ -196,12 +200,25 @@ impl Job<'_> {
     }
 }
 
-/// What happened to a tool, with the lines of its log that tell why.
+impl ToolRun {
+    /// Refuse the result of a run that went well by what the tool itself says.
+    pub(crate) fn refuse(&self, what: &'static str, happened: &str) -> Refusal {
+        let log = Log { text: self.log.clone(), warnings: self.warnings.clone(), ..Log::default() };
+        Refusal::tool(what, explain(self.tool.tool, happened, &log, &self.workdir.join(files::LOG)))
+    }
+}
+
+/// What happened to a tool, with the lines of its log that tell why: the problems it reports, or else
+/// its warnings and the end of the log.
 pub(crate) fn explain(tool: Tool, happened: &str, log: &Log, log_path: &Path) -> String {
     let mut lines: Vec<String> = log.problems.iter().take(QUOTED).cloned().collect();
     if lines.is_empty() {
-        lines = log.text.lines().rev().map(shown).filter(|line| !line.is_empty()).take(QUOTED).collect();
-        lines.reverse();
+        lines.extend(log.warnings.iter().take(QUOTED / 2).cloned());
+        // A progress line is written over and over. A terminal shows what was written last.
+        let last = |line: &str| line.rsplit('\r').map(shown).find(|text| !text.is_empty());
+        let end = log.text.lines().rev().filter_map(last).filter(|line| !lines.contains(line)).take(QUOTED - lines.len());
+        let end: Vec<String> = end.collect();
+        lines.extend(end.into_iter().rev());
     }
     let lines: String = lines.iter().map(|line| format!("\n  {line}")).collect();
     format!("{} {happened}; its output is in {}{lines}", tool.name(), log_path.display())
@@ -244,6 +261,11 @@ mod tests {
         let quoted = explain(Tool::Ngspice, "exited with code 1", &log, Path::new("tool.log"));
         assert!(quoted.starts_with("ngspice exited with code 1; its output is in tool.log\n  line 11\n"), "{quoted}");
         assert!(quoted.ends_with("\n  line 20"), "{quoted}");
+        // A terminal shows only the last of the lines that end with a carriage return.
+        log.text = "start\r\n time 1\r time 2\r time 3\r".to_owned();
+        log.warnings = vec!["Warning: odd".to_owned()];
+        let quoted = explain(Tool::Ngspice, "timed out", &log, Path::new("tool.log"));
+        assert_eq!(quoted, "ngspice timed out; its output is in tool.log\n  Warning: odd\n  start\n  time 3");
         log.problems = vec!["Error: no such model".to_owned()];
         let quoted = explain(Tool::Ngspice, "stopped", &log, Path::new("tool.log"));
         assert_eq!(quoted, "ngspice stopped; its output is in tool.log\n  Error: no such model");

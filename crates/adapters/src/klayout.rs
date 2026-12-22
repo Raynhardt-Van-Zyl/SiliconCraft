@@ -67,6 +67,10 @@ pub fn run_klayout_drc(tool: &ToolVersion, job: &DrcJob, workdir: &Path, options
         }
     }
 
+    if let Some((name, _)) = job.variables.iter().find(|(_, value)| value.contains('\0')) {
+        return Err(Refusal::invalid(WHAT, format!("the value of the variable {name:?} has a NUL character, which no program can be given")));
+    }
+
     let (_, gds) = files::absolute(WHAT, job.gds)?;
     let (_, deck) = files::absolute(WHAT, job.deck)?;
     let mut inputs = Vec::new();

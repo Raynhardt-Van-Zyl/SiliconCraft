@@ -184,6 +184,9 @@ fn models_with_sections_need_one_of_them() -> Result<()> {
     assert_eq!(include(&model(None), b".model d1 d", "models-1.spice")?, ".include models-1.spice\n");
     let unnamed = include(&model(None), sections, "m").expect_err("no section is named").to_string();
     assert!(unnamed.contains("the sections tt, ss"), "{unnamed}");
+    let many: String = (0..5000).map(|number| format!(".lib corner{number}\n.endl\n")).collect();
+    let unnamed = include(&model(None), many.as_bytes(), "m").expect_err("no section is named").to_string();
+    assert!(unnamed.contains("corner0, corner1, ") && unnamed.contains(" and 4980 more; name one") && unnamed.len() < 1000, "{unnamed}");
     for section in ["ff", "", "tt ss", "tt\n.control"] {
         assert!(include(&model(Some(section)), sections, "m").is_err_and(|refusal| refusal.to_string().contains("no section")), "{section:?}");
     }

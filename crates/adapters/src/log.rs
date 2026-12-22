@@ -135,7 +135,13 @@ pub(crate) fn shown(line: &str) -> String {
     }
 }
 
-/// A thread that empties a tool's output pipe, so that the tool never waits for a reader.
+/// A word from an input as a refusal quotes it: in quotes, and short.
+pub(crate) fn quoted(word: &str) -> String {
+    format!("{:?}", shown(word))
+}
+
+/// A thread that empties a tool's output pipe, so that the tool never waits for a reader. It ends with
+/// the output, or with the first output after this is dropped.
 pub(crate) struct Reader {
     capture: Arc<Mutex<Capture>>,
     /// Nothing is sent. The sender is dropped when the thread ends.
@@ -146,17 +152,20 @@ impl Reader {
     pub(crate) fn start(mut source: impl Read + Send + 'static, limit: usize, classify: Classify) -> io::Result<Self> {
         let capture = Arc::new(Mutex::new(Capture::new(limit, classify)));
         let (sender, done) = mpsc::channel();
-        let shared = Arc::clone(&capture);
+        let shared = Arc::downgrade(&capture);
         thread::Builder::new().name("tool output".to_owned()).spawn(move || {
             let _until_the_end = sender;
             let mut buffer = vec![0; 64 * 1024];
             loop {
-                match source.read(&mut buffer) {
+                let read = source.read(&mut buffer);
+                // The run is over, but a process that it left behind goes on printing.
+                let Some(capture) = shared.upgrade() else { break };
+                match read {
                     Ok(0) => break,
-                    Ok(count) => lock(&shared).push(&buffer[..count]),
+                    Ok(count) => lock(&capture).push(&buffer[..count]),
                     Err(error) if error.kind() == ErrorKind::Interrupted => {}
                     Err(error) => {
-                        add(&mut lock(&shared).problems, &format!("the rest of the output could not be read: {error}"));
+                        add(&mut lock(&capture).problems, &format!("the rest of the output could not be read: {error}"));
                         break;
                     }
                 }
@@ -242,6 +251,27 @@ mod tests {
         assert_eq!(shown("  Error:\t\u{1b}[31mred\u{7}  "), "Error:  [31mred");
         assert_eq!(shown(&"é".repeat(SHOWN + 1)), format!("{}...", "é".repeat(SHOWN)));
         assert_eq!(shown(&"é".repeat(SHOWN)), "é".repeat(SHOWN));
+    }
+
+    /// A process that outlives its run can hold the pipe open and go on printing.
+    #[test]
+    fn nobody_reads_on_when_the_run_is_over() {
+        struct Endless(mpsc::Sender<()>);
+        impl Read for Endless {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                self.0.send(()).map_err(|_| io::Error::other("the test is over"))?;
+                thread::sleep(Duration::from_millis(1));
+                buffer.fill(b'x');
+                Ok(buffer.len())
+            }
+        }
+        let (sender, reads) = mpsc::channel();
+        let reader = Reader::start(Endless(sender), 100, classify).expect("a thread");
+        assert!(!reader.wait(Duration::from_millis(20)));
+        drop(reader);
+        // The sender goes away with the pipe.
+        let ended = (0..10_000).any(|_| reads.recv_timeout(Duration::from_secs(10)) == Err(RecvTimeoutError::Disconnected));
+        assert!(ended, "the pipe is still read");
     }
 
     #[test]

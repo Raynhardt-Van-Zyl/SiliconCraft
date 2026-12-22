@@ -9,6 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::log::{Classify, Log, Reader};
+use crate::memory::Watch;
 use crate::{Refusal, Result};
 
 /// How long to wait for what should take no time: the last output of a program that has exited, or
@@ -49,6 +50,14 @@ pub struct RunOptions {
     /// How large the result file may grow, in bytes. The tool is stopped beyond that. The default is
     /// 512 MiB. Other files a tool writes have no limit.
     pub max_output_bytes: u64,
+    /// How much memory the tool may take, in bytes. The tool is stopped beyond that. The default is
+    /// 4 GiB. A rule check of a large layout can need more. A few lines of SPICE can ask for more than
+    /// any computer has, because subcircuits and functions multiply at every level.
+    ///
+    /// The tool can pass this limit for a moment, since its memory is looked at about once a second
+    /// (on Linux, ten times). Processes that it starts are not counted. If the system does not tell how
+    /// much memory a process has, there is no limit.
+    pub max_memory_bytes: u64,
     /// Environment variables for the tool, besides the few it always gets (see the crate
     /// documentation). They can change which code the tool loads, so never take them from a design.
     /// The record of the run lists them.
@@ -62,6 +71,7 @@ impl Default for RunOptions {
             timeout: Duration::from_secs(600),
             max_log_bytes: 16 << 20,
             max_output_bytes: 512 << 20,
+            max_memory_bytes: 4 << 30,
             environment: Vec::new(),
             cancel: Cancel::default(),
         }
@@ -108,17 +118,23 @@ pub(crate) enum End {
     Stopped(String),
 }
 
+/// When a run that starts at `start` has to be over.
+pub(crate) fn deadline(what: &'static str, start: Instant, options: &RunOptions) -> Result<Instant> {
+    start.checked_add(options.timeout).ok_or_else(|| Refusal::invalid(what, "the timeout is out of range"))
+}
+
 /// Run a program to its end, or end it.
 ///
 /// This returns soon after the program exits, the timeout passes or the run is cancelled, whatever
 /// the program and the processes it started do with their output.
 pub(crate) fn run(program: &Program, options: &RunOptions) -> Result<(End, Log)> {
-    let failed = |action: &str, error: io::Error| Refusal::io(program.what, format!("{action} {}: {error}", program.executable.display()));
+    let (executable, directory) = (program.executable.display(), program.directory.display());
+    let failed = |action: &str, error: io::Error| Refusal::io(program.what, format!("could not {action} {executable} in {directory}: {error}"));
     if options.cancel.is_cancelled() {
         return Ok((End::Stopped("was cancelled before it started".to_owned()), Log::default()));
     }
     let started = Instant::now();
-    let deadline = started.checked_add(options.timeout).ok_or_else(|| Refusal::invalid(program.what, "the timeout is out of range"))?;
+    let deadline = deadline(program.what, started, options)?;
 
     let mut command = Command::new(program.executable);
     command.args(program.arguments).current_dir(program.directory);
@@ -131,13 +147,14 @@ pub(crate) fn run(program: &Program, options: &RunOptions) -> Result<(End, Log)>
     let (mut child, reader) = {
         let _guard = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
         let pipe = io::pipe().and_then(|(source, sink)| Ok((source, sink.try_clone()?, sink)));
-        let (source, stdout, stderr) = pipe.map_err(|error| failed("could not read the output of", error))?;
+        let (source, stdout, stderr) = pipe.map_err(|error| failed("read the output of", error))?;
         command.stdout(stdout).stderr(stderr);
-        let reader = Reader::start(source, options.max_log_bytes, program.classify).map_err(|error| failed("could not read the output of", error))?;
-        (command.spawn().map_err(|error| failed("could not start", error))?, reader)
+        let reader = Reader::start(source, options.max_log_bytes, program.classify).map_err(|error| failed("read the output of", error))?;
+        (command.spawn().map_err(|error| failed("start", error))?, reader)
     };
     // It holds this process's copies of the pipe, which would keep the reader waiting.
     drop(command);
+    let watch = Watch::start(child.id(), options.max_memory_bytes);
 
     let mut pause = Duration::from_millis(1);
     let ended = loop {
@@ -156,6 +173,13 @@ pub(crate) fn run(program: &Program, options: &RunOptions) -> Result<(End, Log)>
             && path.metadata().is_ok_and(|file| file.len() > options.max_output_bytes)
         {
             break Err(format!("was stopped, because {} grew beyond {} bytes", path.display(), options.max_output_bytes));
+        }
+        match &watch {
+            Ok(watch) if watch.exceeded() => {
+                break Err(format!("was stopped, because it took more than {} bytes of memory", options.max_memory_bytes));
+            }
+            Ok(_) => {}
+            Err(error) => break Err(format!("was stopped, because its memory could not be watched: {error}")),
         }
         thread::sleep(pause);
         pause = (pause * 2).min(LONGEST_PAUSE);
@@ -204,16 +228,34 @@ fn kill_descendants(id: u32) {
 /// parent has exited. A job object would not, but it takes unsafe code, which this project forbids.
 #[cfg(windows)]
 fn kill_descendants(id: u32) {
-    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-    let mut command = Command::new(Path::new(&root).join(r"System32\taskkill.exe"));
+    let mut command = system_command("taskkill.exe");
     command.args(["/F", "/T", "/PID", &id.to_string()]);
-    hide_window(&mut command);
     run_briefly(command);
 }
 
 /// Other platforms cannot start a program in the first place.
 #[cfg(not(any(unix, windows)))]
 fn kill_descendants(_: u32) {}
+
+/// A program that comes with Windows.
+#[cfg(windows)]
+pub(crate) fn system_command(name: &str) -> Command {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let mut command = Command::new(Path::new(&root).join("System32").join(name));
+    hide_window(&mut command);
+    command
+}
+
+/// What a system command prints. This waits until it ends.
+#[cfg(any(windows, all(unix, not(target_os = "linux"))))]
+pub(crate) fn answer(mut command: Command) -> Option<String> {
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let child = {
+        let _guard = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
+        command.spawn().ok()?
+    };
+    Some(String::from_utf8_lossy(&child.wait_with_output().ok()?.stdout).into_owned())
+}
 
 #[cfg(windows)]
 fn hide_window(command: &mut Command) {

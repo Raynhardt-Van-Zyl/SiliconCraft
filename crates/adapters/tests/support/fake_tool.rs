@@ -41,6 +41,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
             }
             "hang" => thread::sleep(HANG),
+            "pause" => thread::sleep(Duration::from_millis(rest.parse()?)),
+            // Take this many bytes of memory and keep them.
+            "fill" => std::mem::forget(std::hint::black_box(vec![1_u8; rest.parse()?])),
             // A process that shares the output of this one and outlives it.
             "spawn" => drop(Command::new(&program).args(["heartbeat", rest]).spawn()?),
             // Copy a file from beside the program into the current directory.

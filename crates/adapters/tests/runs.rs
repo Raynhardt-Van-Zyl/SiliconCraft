@@ -2,8 +2,9 @@
 #![allow(clippy::expect_used, clippy::panic)] // The helpers are test code, but Clippy only sees that in a #[test].
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -242,6 +243,21 @@ fn the_variable_and_the_search_path_find_a_tool_but_the_current_directory_does_n
 }
 
 #[test]
+fn a_tool_does_not_read_what_the_user_types() {
+    let bench = Bench::ngspice("");
+    let seen = bench.folder.join("seen.txt");
+    bench.beside("ngspice.version", &format!("describe {}\n{BANNER}", seen.display()));
+    let mut command = Command::new(std::env::current_exe().expect("this test"));
+    command.args(["--exact", "detect_and_print", "--ignored", "--nocapture"]).env("SILICONCRAFT_NGSPICE", bench.executable());
+    let mut caller = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("the caller");
+    caller.stdin.take().expect("its input").write_all(b"quit").expect("some input");
+    let output = String::from_utf8_lossy(&caller.wait_with_output().expect("its output").stdout).into_owned();
+    assert!(output.contains("found "), "{output}");
+    let seen = fs::read_to_string(seen).expect("the description");
+    assert!(seen.starts_with("stdin 0\n"), "{seen}");
+}
+
+#[test]
 fn a_simulation_comes_back_with_a_full_record() -> Result<()> {
     let bench = Bench::ngspice("describe seen.txt\nsay Note: Starting source stepping\ncomplain Doing analysis at TEMP = 27.0\ncopy result.raw");
     let corners = bench.beside("corners é.lib", ".lib tt\n.model d1 d\n.endl\n");
@@ -317,6 +333,64 @@ fn a_run_that_went_wrong_is_never_a_result() {
         assert!(reason.contains(expected), "{script:?}: {reason}");
         fs::remove_dir_all(bench.workdir()).expect("the run's folder");
     }
+}
+
+#[test]
+fn a_refused_result_comes_with_the_log() {
+    // The end of a real log is about the time and memory that ngspice took.
+    let bench = Bench::ngspice("say Warning: v1: something odd\nflood 2000\nsay Total DRAM available = 1 MB\ncopy result.raw");
+    bench.beside("result.raw", &raw(&[0.0, 5e-9]));
+    let reason = bench.refusal(&seconds(60));
+    assert!(reason.contains("covers 0e0 to 5e-9"), "{reason}");
+    assert!(reason.contains(&format!("its output is in {}\n  Warning: v1: something odd\n", bench.workdir().join("tool.log").display())), "{reason}");
+    assert!(reason.ends_with("\n  Total DRAM available = 1 MB"), "{reason}");
+}
+
+#[test]
+fn a_run_that_cannot_start_leaves_no_folder_behind() -> Result<()> {
+    let variables = vec![("A=B".to_owned(), "1".to_owned())];
+    let wrong = [
+        (RunOptions { timeout: Duration::MAX, ..RunOptions::default() }, "timeout"),
+        (RunOptions { environment: variables, ..RunOptions::default() }, "\"A=B\""),
+    ];
+    for (options, expected) in &wrong {
+        let named = |refusal: Option<Refusal>| match refusal {
+            Some(Refusal::Invalid { reason, .. }) => assert!(reason.contains(expected), "{reason}"),
+            other => panic!("expected invalid options, not {other:?}"),
+        };
+        let bench = Bench::ngspice("copy result.raw");
+        named(detect(Tool::Ngspice, Some(&bench.executable()), options).err());
+        named(bench.simulate(options).err());
+        assert!(!bench.workdir().exists(), "it would be in the way of the next run");
+        let bench = Bench::klayout("report report");
+        named(bench.check(options).err());
+        assert!(!bench.workdir().exists(), "it would be in the way of the next run");
+    }
+
+    let bench = Bench::klayout("report report");
+    let tool = bench.detect(Tool::KLayout)?;
+    let (gds, deck) = (bench.folder.join("inverter 1.gds"), bench.folder.join("rules.drc"));
+    let variables = [("threads".to_owned(), "1\u{0}2".to_owned())];
+    let job = DrcJob { gds: &gds, deck: &deck, gds_variable: "input", report_variable: "report", variables: &variables, deck_files: &[] };
+    let refused = run_klayout_drc(&tool, &job, &bench.workdir(), &RunOptions::default());
+    assert!(matches!(&refused, Err(Refusal::Invalid { reason, .. }) if reason.contains("\"threads\"")), "{refused:?}");
+    assert!(!bench.workdir().exists());
+    Ok(())
+}
+
+/// Windows does not start a program in a folder with such a long path.
+#[cfg(windows)]
+#[test]
+fn a_folder_that_a_program_cannot_run_in_is_named() -> Result<()> {
+    let bench = Bench::ngspice("copy result.raw");
+    let deep = bench.folder.join("d".repeat(100)).join("e".repeat(100));
+    fs::create_dir_all(&deep).expect("a deep folder");
+    let netlist = divider();
+    let job = NgspiceJob { netlist: &netlist, testbench: "", models: &[], analysis: &transient() };
+    let refused = run_ngspice(&bench.detect(Tool::Ngspice)?, &job, &deep.join("run"), &seconds(60));
+    let folder = deep.join("run").display().to_string();
+    assert!(matches!(&refused, Err(Refusal::Io { reason, .. }) if reason.contains(&folder)), "{refused:?}");
+    Ok(())
 }
 
 #[test]
@@ -438,6 +512,19 @@ fn a_result_that_grows_too_large_ends_the_run() {
     let bench = Bench::ngspice("copy result.raw");
     let reason = bench.refusal(&RunOptions { max_output_bytes: 10, ..seconds(60) });
     assert!(reason.contains("10 bytes"), "{reason}");
+}
+
+#[test]
+fn a_tool_that_takes_too_much_memory_is_ended() -> Result<()> {
+    let bench = Bench::ngspice("copy result.raw\nfill 200000000\nhang");
+    let start = Instant::now();
+    let reason = bench.refusal(&RunOptions { max_memory_bytes: 100_000_000, ..seconds(60) });
+    assert!(reason.contains("ngspice was stopped, because it took more than 100000000 bytes of memory"), "{reason}");
+    assert!(start.elapsed() < SOON, "{:?}", start.elapsed());
+    // Less than the limit is no reason to stop.
+    let bench = Bench::ngspice("copy result.raw\npause 2500");
+    bench.simulate(&RunOptions { max_memory_bytes: 100_000_000, ..seconds(60) })?;
+    Ok(())
 }
 
 #[test]

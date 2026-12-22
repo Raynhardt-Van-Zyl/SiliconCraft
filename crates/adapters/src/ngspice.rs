@@ -8,7 +8,7 @@ use siliconcraft_waveform::{Quantity, Values, WaveformSet, read_ngspice_raw};
 
 use crate::cards::{self, Role};
 use crate::files::{self, FileRecord, Workdir};
-use crate::log::Notice;
+use crate::log::{Notice, quoted, shown};
 use crate::record::{self, Job};
 use crate::{Refusal, Result, RunOptions, Tool, ToolRun, ToolVersion};
 
@@ -19,6 +19,8 @@ const CIRCUIT: &str = "circuit.cir";
 const RAW: &str = "result.raw";
 /// The most bytes that are read from all files of models together.
 const MODELS_LIMIT: u64 = 256 << 20;
+/// The most sections of a file of models that a refusal lists.
+const SECTIONS_SHOWN: usize = 20;
 
 /// One analysis. Values are SPICE numbers in base units, such as `10n` or `1e-8`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,6 +87,9 @@ pub struct NgspiceJob<'a> {
 /// code models, numerical models, compiled Verilog-A and any card not on the list are refused with
 /// their line number. So are files of models that name further files.
 ///
+/// A few lines can still ask for more time, memory and disk space than there is. The limits in
+/// [`RunOptions`] end such a run.
+///
 /// This is not a sandbox. ngspice itself, the start-up file of its installation, `tool` and
 /// [`RunOptions::environment`] are trusted, and so is the caller's choice of `models`.
 ///
@@ -100,6 +105,12 @@ pub struct NgspiceJob<'a> {
 ///   from its first to its last point, or one with a value that is not a finite number;
 /// - has no value for a signal that a `.save` card names. ngspice leaves it out without a word, or
 ///   writes zeros for a device that does not exist.
+///
+/// # Random values
+///
+/// A circuit with random values, such as `agauss` in a `.param`, gives another result in every run
+/// unless `.options seed=<number>` is set. One with a `trnoise` source does so even then, as tried
+/// with ngspice 42. The record of the run does not say so.
 pub fn run_ngspice(tool: &ToolVersion, job: &NgspiceJob, workdir: &Path, options: &RunOptions) -> Result<(WaveformSet, ToolRun)> {
     tool.check(WHAT, Tool::Ngspice)?;
     record::check_options(WHAT, options)?;
@@ -130,7 +141,7 @@ pub fn run_ngspice(tool: &ToolVersion, job: &NgspiceJob, workdir: &Path, options
     run.inputs.extend(originals);
 
     let bytes = files::read(WHAT, &raw, options.max_output_bytes)?;
-    let refuse = |reason: String| Refusal::tool(WHAT, format!("ngspice exited normally, but {} {reason}", raw.display()));
+    let refuse = |reason: String| run.refuse(WHAT, &format!("exited normally, but {} {reason}", raw.display()));
     let mut plots = read_ngspice_raw(&bytes).map_err(|refusal| refuse(format!("cannot be used: {refusal}")))?;
     let count = plots.len();
     let Some(mut waveforms) = plots.pop().filter(|_| count == 1) else {
@@ -138,7 +149,7 @@ pub fn run_ngspice(tool: &ToolVersion, job: &NgspiceJob, workdir: &Path, options
     };
     plan.check(&waveforms).map_err(refuse)?;
     if let Some(name) = missing_signal(&saved, &waveforms) {
-        return Err(refuse(format!("lacks {name:?}, which a .save card asks for")));
+        return Err(refuse(format!("lacks {}, which a .save card asks for", quoted(name))));
     }
     waveforms.title.clone_from(title);
     run.outputs.push(FileRecord { path: raw, sha256: files::sha256(&bytes) });
@@ -151,7 +162,13 @@ fn include(model: &ModelFile, bytes: &[u8], name: &str) -> Result<String> {
     let sections = cards::check(bytes, Role::Models, &place)?;
     match &model.section {
         None if sections.is_empty() => Ok(format!(".include {name}\n")),
-        None => Err(Refusal::invalid(WHAT, format!("{place} has the sections {}; name one", sections.join(", ")))),
+        None => {
+            let mut names = sections.iter().take(SECTIONS_SHOWN).map(|name| shown(name)).collect::<Vec<_>>().join(", ");
+            if sections.len() > SECTIONS_SHOWN {
+                names.push_str(&format!(" and {} more", sections.len() - SECTIONS_SHOWN));
+            }
+            Err(Refusal::invalid(WHAT, format!("{place} has the sections {names}; name one")))
+        }
         Some(section) if sections.contains(&section.to_ascii_lowercase()) => Ok(format!(".lib {name} {section}\n")),
         Some(section) => Err(Refusal::invalid(WHAT, format!("{place} has no section {section:?}"))),
     }
@@ -160,7 +177,7 @@ fn include(model: &ModelFile, bytes: &[u8], name: &str) -> Result<String> {
 /// The text of the circuit file, and the signals that it asks for by name.
 fn circuit(job: &NgspiceJob, models: &str, analysis: &str) -> Result<(String, Vec<String>)> {
     if let Some(path) = job.netlist.includes.first() {
-        let reason = format!("the netlist includes {path:?}; pass the file in `models` instead, once you know that the design may read it");
+        let reason = format!("the netlist includes {}; pass the file in `models` instead, once you know that the design may read it", quoted(path));
         return Err(Refusal::unsupported(WHAT, reason));
     }
     let netlist = write(job.netlist, Dialect::Ngspice)?;

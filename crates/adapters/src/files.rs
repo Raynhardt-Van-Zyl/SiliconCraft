@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use crate::{Refusal, Result};
 
 /// The file in the working directory that holds the tool's output.
-const LOG: &str = "tool.log";
+pub(crate) const LOG: &str = "tool.log";
 
 /// A file and what it held when the run used it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,11 +69,20 @@ pub(crate) fn hash(what: &'static str, path: &Path) -> Result<FileRecord> {
 
 /// Read a file of at most `limit` bytes.
 pub(crate) fn read(what: &'static str, path: &Path, limit: u64) -> Result<Vec<u8>> {
+    let file = open(what, path)?;
+    let too_large = || Refusal::unsupported(what, format!("{} has more than the {limit} bytes that are read", path.display()));
+    let size = file.metadata().map_err(|error| io_error(what, path, error))?.len();
+    if size > limit {
+        return Err(too_large());
+    }
     let mut bytes = Vec::new();
-    // One byte more than allowed tells a full file from one that is too large.
-    open(what, path)?.take(limit.saturating_add(1)).read_to_end(&mut bytes).map_err(|error| io_error(what, path, error))?;
+    // One byte more than allowed tells a full file from one that has grown too large since.
+    let room = usize::try_from(size.saturating_add(1)).unwrap_or(usize::MAX);
+    let reserved = bytes.try_reserve_exact(room).map_err(io::Error::from);
+    let read = reserved.and_then(|()| file.take(limit.saturating_add(1)).read_to_end(&mut bytes));
+    read.map_err(|error| io_error(what, path, error))?;
     if bytes.len() as u64 > limit {
-        return Err(Refusal::unsupported(what, format!("{} has more than the {limit} bytes that are read", path.display())));
+        return Err(too_large());
     }
     Ok(bytes)
 }
@@ -171,6 +180,8 @@ mod tests {
         assert_eq!(sha256(b"abc"), expected);
         assert_eq!(read(WHAT, &path, 3)?, b"abc");
         assert!(matches!(read(WHAT, &path, 2), Err(Refusal::Unsupported { reason, .. }) if reason.contains("more than the 2 bytes")));
+        // The buffer for a large file does not double as it is read.
+        assert!(read(WHAT, &path, u64::MAX)?.capacity() <= 8);
         for refused in [hash(WHAT, &scratch.0).err(), read(WHAT, &scratch.0, 9).err()] {
             assert!(matches!(refused, Some(Refusal::Invalid { reason, .. }) if reason.contains("not a regular file")));
         }

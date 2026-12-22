@@ -89,6 +89,24 @@ fn refuses_whatever_could_run_or_read_something() {
     assert!(refusal(".save v(out) > /tmp/x", Role::Circuit).contains("only names of signals"));
 }
 
+/// The names come from somebody else's file. A person or an agent reads the refusal.
+#[test]
+fn a_refusal_quotes_only_the_start_of_a_long_name() {
+    let long = "x".repeat(100_000);
+    for text in [
+        format!(".model {long}, nmos"),
+        format!(".model m {long}"),
+        format!(".options {long}"),
+        format!(".options temp={long}"),
+        format!(".{long}"),
+        format!("a{long}"),
+        format!("n{long}"),
+    ] {
+        let refusal = refusal(&text, Role::Models);
+        assert!(refusal.len() < 1000 && refusal.contains("line 1 of the text"), "{} bytes: {}", refusal.len(), &refusal[..200]);
+    }
+}
+
 #[test]
 fn refuses_bytes_that_readers_disagree_on() {
     for text in [&b"* a\r.control"[..], b"* a\x0c.control", b"r1 1 0 1k\0", b"* a\x1a", b"\x0c.control", b"r1 1 0 1k\r\r\n"] {

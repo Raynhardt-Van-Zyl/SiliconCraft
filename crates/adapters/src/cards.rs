@@ -9,6 +9,7 @@
 //! The check is a list of what may stand in the text, not of what may not: a card that this file
 //! does not name is refused, so what ngspice adds in a later version is refused as well.
 
+use crate::log::quoted;
 use crate::ngspice::WHAT;
 use crate::{Refusal, Result};
 
@@ -160,19 +161,19 @@ fn check_card(card: &str, role: Role) -> std::result::Result<Vec<String>, String
     if !head.starts_with('.') {
         return match head.bytes().next() {
             Some(element) if ELEMENTS.contains(&element) => Ok(Vec::new()),
-            Some(b'a') => Err(format!("{head:?} is a code model, which can run programs and read files")),
-            _ => Err(format!("{head:?} is not an element that this adapter passes on")),
+            Some(b'a') => Err(format!("{} is a code model, which can run programs and read files", quoted(head))),
+            _ => Err(format!("{} is not an element that this adapter passes on", quoted(head))),
         };
     }
     match (head, role) {
         (".model", _) => {
             let name = words.next().unwrap_or_default();
             if !is_plain(name) {
-                return Err(format!("the model name {name:?} has characters that could hide the type of the model"));
+                return Err(format!("the model name {} has characters that could hide the type of the model", quoted(name)));
             }
             let kind = words.flat_map(|word| word.split(SEPARATORS)).find(|field| !field.is_empty()).unwrap_or_default();
             if !MODEL_TYPES.contains(&kind) {
-                return Err(format!("the model type {kind:?} is not one that this adapter passes on"));
+                return Err(format!("the model type {} is not one that this adapter passes on", quoted(kind)));
             }
         }
         (".option" | ".options", _) => check_options(&card[head.len()..])?,
@@ -198,7 +199,7 @@ fn check_card(card: &str, role: Role) -> std::result::Result<Vec<String>, String
         }
         (".end", _) => return Err(".end would cut off the cards after it".to_owned()),
         (card, _) if CARDS.contains(&card) => {}
-        _ => return Err(format!("{head} is not a card that this adapter passes on")),
+        _ => return Err(format!("{} is not a card that this adapter passes on", quoted(head))),
     }
     Ok(Vec::new())
 }
@@ -235,7 +236,7 @@ fn check_options(text: &str) -> std::result::Result<(), String> {
     let mut words = text.split_ascii_whitespace().peekable();
     while let Some(name) = words.next() {
         if !OPTIONS.contains(&name) {
-            return Err(format!("the option {name:?} is not one that this adapter passes on"));
+            return Err(format!("the option {} is not one that this adapter passes on", quoted(name)));
         }
         if words.next_if_eq(&"=").is_some() {
             let value = words.next().unwrap_or_default();
@@ -246,7 +247,8 @@ fn check_options(text: &str) -> std::result::Result<(), String> {
             });
             // ngspice reads the word after an option without a value as another option.
             if !number && !expression && !OPTION_VALUES.contains(&value) {
-                return Err(format!("the value {value:?} of the option {name:?} is neither a number nor an expression that this adapter passes on"));
+                let value = quoted(value);
+                return Err(format!("the value {value} of the option {name:?} is neither a number nor an expression that this adapter passes on"));
             }
         }
     }
