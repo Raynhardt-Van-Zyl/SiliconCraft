@@ -663,6 +663,6 @@ fn generated_transistors_become_cells_that_can_be_placed_saved_and_exported() ->
     let report = reopened.run_drc(view)?;
     assert_eq!((report.status(), report.coverage.native.as_slice()), (DrcStatus::PassedCoveredRules, &["M1.area".to_owned()][..]));
     let layer_map: BTreeMap<_, _> = reopened.technology()?.layers.iter().map(|layer| (layer.id, layer.gds)).collect();
-    assert!(!reopened.export_gds("analog", "INV", "INVERTER", layer_map)?.is_empty());
+    assert!(!reopened.export_gds("analog", "INV", "INVERTER", layer_map, GdsLimits::default())?.is_empty());
     Ok(())
 }
