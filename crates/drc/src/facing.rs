@@ -19,7 +19,7 @@ use siliconcraft_geometry::{Coord, Point, Rect, Region};
 
 use crate::index::Index;
 use crate::places::{Fault, Findings, MAX_MARKERS, Search, Step};
-use crate::scan::{Cover, Find, Row, Span, scan};
+use crate::scan::{Cover, Find, Row, Span, near, scan, scan_sides};
 use crate::{Refusal, Result};
 
 #[cfg(test)]
@@ -140,10 +140,11 @@ pub(crate) fn find_crossing_spacing(a: &[Rect], b: &[Rect], min: Coord, search: 
     if min == 0 {
         return Ok(());
     }
-    let from_a = |row: &Row, left: Coord, cover: Cover| facing(row, left, cover, min, |cover| cover.0, |cover| cover.1);
-    let from_b = |row: &Row, left: Coord, cover: Cover| facing(row, left, cover, min, |cover| cover.1, |cover| cover.0);
     for exchanged in [false, true] {
-        scan(a, b, exchanged, &[&from_a, &from_b], search, &mut |search, _, strip, _| search.found(across(strip, exchanged), strip))?;
+        let ([a_ends, a_starts], [b_ends, b_starts]) = (sides(a, exchanged, search)?, sides(b, exchanged, search)?);
+        for (from, to) in [(a_ends, b_starts), (b_ends, a_starts)] {
+            scan_sides(&from, &to, exchanged, min, search, &mut |search, strip| search.found(across(strip, exchanged), strip))?;
+        }
     }
     let (from, to) = (outward_corners(a, search)?, outward_corners(b, search)?);
     // The opposite of a direction has the same place from the other end of the list.
@@ -153,22 +154,17 @@ pub(crate) fn find_crossing_spacing(a: &[Rect], b: &[Rect], min: Coord, search: 
     Ok(())
 }
 
-/// The span from an end of `one` at `left` to the first start of `two`, whatever covers the area between. If
-/// `one` ends again before that, or right there, that end is nearer and has a span of its own.
-fn facing(row: &Row, left: Coord, cover: Cover, min: Coord, one: fn(Cover) -> bool, two: fn(Cover) -> bool) -> Option<Span> {
-    let (mut at, mut before, mut after) = (left, row.left_of(left), cover);
-    if !one(before) || one(after) {
-        return None;
-    }
-    // Until the span ends, `one` can start once and `two` can end once, so it has at most two changes inside.
-    while two(before) || !two(after) {
-        before = after;
-        (at, after) = row.after(at)?;
-        if one(before) && !one(after) {
-            return None;
-        }
-    }
-    near(left, at, min)
+/// The places where one layer ends and where it starts, going right, or going up if `exchanged`: its right and
+/// left sides, or its upper and lower ones. Each is as long as it can be, as a rectangle without width.
+fn sides(layer: &[Rect], exchanged: bool, search: &mut Search) -> Step<[Vec<Rect>; 2]> {
+    let ends = |row: &Row, x: Coord, cover: Cover| (row.left_of(x).0 && !cover.0).then_some(Span { right: x, tag: 0 });
+    let starts = |row: &Row, x: Coord, cover: Cover| (!row.left_of(x).0 && cover.0).then_some(Span { right: x, tag: 0 });
+    let mut sides = [const { Vec::new() }; 2];
+    scan(layer, &[], exchanged, &[&ends, &starts], search, &mut |_, kind, side, _| {
+        sides[kind].push(side);
+        Ok(())
+    })?;
+    Ok(sides)
 }
 
 /// The outward corners of one layer for each direction of [`Mirror::ALL`], as rectangles without extent. The
@@ -297,11 +293,6 @@ impl Sides {
         };
         near(left, right, min)
     }
-}
-
-/// The span between two places, if they are less than `min` apart.
-pub(crate) fn near(left: Coord, right: Coord, min: Coord) -> Option<Span> {
-    (i128::from(right) - i128::from(left) < i128::from(min)).then_some(Span { right, tag: 0 })
 }
 
 /// Report facing edges along both axes, and the area with the given cover as a fault.

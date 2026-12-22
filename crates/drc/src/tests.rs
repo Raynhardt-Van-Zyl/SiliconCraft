@@ -388,6 +388,19 @@ fn one_rule_can_be_checked_on_its_own() -> Result<()> {
 }
 
 #[test]
+fn one_rule_on_its_own_says_when_its_list_is_not_complete() -> Result<()> {
+    let dots = |count: usize| region(&(0..count as Coord).map(|i| rect(2 * i, 0, 2 * i + 1, 1)).collect::<Vec<_>>()).map(Rc::new);
+    for (count, more) in [(MAX_MARKERS, false), (MAX_MARKERS + 1, true)] {
+        let dots = dots(count)?;
+        for declared in [DesignRule::MinWidth { layer: METAL, width: 2 }, DesignRule::MinArea { layer: METAL, area_nm2: 2 }] {
+            let RuleCheck::Checked { breaches, truncated } = check_rule(&declared, |_| Ok(Rc::clone(&dots)))? else { panic!("{declared:?}") };
+            assert_eq!((breaches.len(), truncated), (MAX_MARKERS, more), "{declared:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn rules_with_a_permission_list_a_limited_number_of_markers_too() -> Result<()> {
     let mut db = Database::new()?;
     let library = db.create_library("lib")?;

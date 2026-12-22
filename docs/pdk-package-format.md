@@ -703,8 +703,8 @@ to `active`, `gate` and `implant`, and of the tap's `implant` to `active` and `i
 
 An array of vias needs `min_width` of both layers and `min_enclosure` of the cut in both.
 
-Some of these rules have to allow what the cell does. A silent rule is refused there. Every other rule may have either
-meaning.
+Some of these rules have to allow what the cell does. A silent rule is refused there. Every other rule named above may
+have either meaning.
 
 | Field | Rule | Needed if |
 | --- | --- | --- |

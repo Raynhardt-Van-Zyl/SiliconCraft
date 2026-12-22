@@ -10,9 +10,9 @@
 
 use siliconcraft_geometry::{Coord, Rect, Region};
 
-use crate::facing::{BESIDE, Mirror, Solids, UPPER_RIGHT, across, bounds, find_corners, near, refuse_negative, uncovered};
+use crate::facing::{BESIDE, Mirror, Solids, UPPER_RIGHT, across, bounds, find_corners, refuse_negative, uncovered};
 use crate::places::{Fault, Findings, Groups, MAX_MARKERS, Search, Step};
-use crate::scan::{Cover, Find, Row, Span, scan};
+use crate::scan::{Cover, Find, Row, Span, near, scan};
 use crate::{Refusal, Result};
 
 #[cfg(test)]

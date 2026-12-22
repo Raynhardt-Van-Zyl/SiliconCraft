@@ -78,8 +78,8 @@ pub enum Status {
     PassedCoveredRules,
 }
 
-/// Which rules of a technology an engine checks. Every declared rule is in exactly one of the lists,
-/// in declared order.
+/// Which rules of a technology an engine checks, in declared order. Every declared rule is either in `checked` or in
+/// `unsupported`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RuleCoverage {
     /// Rules checked by the engine that made the report.
@@ -181,6 +181,9 @@ pub struct Breach {
 /// Check one rule on merged layers, exactly as [`run`] does. `layer` gives the geometry of a layer that the rule
 /// names, and an empty region for a layer without shapes. That is not a reason to pass: a shape has to be
 /// enclosed even if the enclosing layer has no shapes.
+///
+/// The result doesn't say what the rule leaves out. [`coverage`] does, and it also names the rules that a run skips
+/// because their ID is too long.
 pub fn check_rule(rule: &DesignRule, layer: impl FnMut(LayerId) -> Result<Rc<Region>>) -> Result<RuleCheck> {
     match Check::new(rule) {
         Ok(check) => {

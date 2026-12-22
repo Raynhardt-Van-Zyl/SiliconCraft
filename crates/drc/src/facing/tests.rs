@@ -3,6 +3,7 @@ use proptest::test_runner::TestCaseResult;
 
 use super::*;
 use crate::Place;
+use crate::scan::scan_sides;
 use crate::test_cells::*;
 
 const LO: Coord = Coord::MIN;
@@ -418,6 +419,28 @@ fn corners_without_a_counterpart_nearby_count_as_work() {
     let solids = Solids::new(&[(&alone, false), (&far, true)]);
     assert!(find_corners(&alone, solids, &Mirror::ALL, false, 5, &mut search, |_, _, _, _| Ok(true)).is_ok());
     assert_eq!(search.steps(), 4, "one node for each of the four corners");
+}
+
+#[test]
+fn sides_without_a_counterpart_nearby_count_as_work() {
+    let (from, to) = ([rect(0, 0, 0, 5)], [rect(100, 2, 100, 7)]);
+    let mut search = Search::new("test", 9);
+    assert!(scan_sides(&from, &to, false, 5, &mut search, &mut |_, strip| panic!("{strip:?}")).is_ok());
+    assert_eq!(search.steps(), 4, "both ends of each side");
+}
+
+#[test]
+fn looking_for_the_outer_layer_of_a_shape_counts_as_work() -> Result<()> {
+    let (inner, outer) = (region(&[rect(0, 0, 1, 1)])?, region(&[rect(100, 100, 101, 101)])?);
+    let steps = |check: &dyn Fn(&mut Search) -> Step| {
+        let mut search = Search::new("test", 9);
+        assert!(check(&mut search).is_ok());
+        search.steps()
+    };
+    // Nothing is left to judge, so the rest of the work is that of an empty layer.
+    let empty = steps(&|search| find_enclosure(&[], outer.rectangles(), 5, search));
+    assert_eq!(steps(&|search| find_enclosure_where_met(&inner, &outer, 5, search)), empty + 1, "one node for the shape");
+    Ok(())
 }
 
 #[test]

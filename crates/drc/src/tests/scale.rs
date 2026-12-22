@@ -100,6 +100,23 @@ fn crossing_spacing_of_many_shapes() -> Result<()> {
     Ok(())
 }
 
+/// A few long bars of one layer over a few of the other cross in a million places. Those are no reason to take long.
+#[test]
+fn crossing_spacing_of_a_grid_of_bars() -> Result<()> {
+    let bars = |start: Coord| (0..1000).map(move |i| rect(100 * i, start, 100 * i + 40, 100_100)).collect::<Vec<_>>();
+    let turned = |bars: Vec<Rect>| bars.into_iter().map(|bar| rect(bar.min.y, bar.min.x, bar.max.y, bar.max.x)).collect::<Vec<_>>();
+    let (gates, mut rows) = (bars(-100), turned(bars(-100)));
+    // The last row is cut 3 nm to the right of a gate.
+    let last = rows.len() - 1;
+    rows.push(rect(50_043, rows[last].min.y, rows[last].max.x, rows[last].max.y));
+    rows[last].max.x = 50_020;
+    let places = [gap(3, 0, &[rect(50_040, rows[last].min.y, 50_043, rows[last].max.y)])];
+    for layers in [[&gates[..], &rows], [&rows, &gates]] {
+        expect_places(&layers, &places, |layers, search| find_crossing_spacing(layers[0], layers[1], 20, search))?;
+    }
+    Ok(())
+}
+
 #[test]
 fn enclosure_where_many_shapes_meet() -> Result<()> {
     for inner in [grid(), wires()] {
