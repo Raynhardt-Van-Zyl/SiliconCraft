@@ -11,8 +11,8 @@
 //! revision it was written against, and a transaction written against an older revision is refused as
 //! a [`Refusal::Conflict`]. One that changes nothing, such as moving an instance to where it already is,
 //! leaves the revision, the history and the audit log as they were. [`History`] keeps undo and redo as
-//! snapshots of the whole database, which is simple and exact; sharing structure between snapshots is a
-//! later optimisation.
+//! snapshots of the whole database, which is simple and exact. Snapshots share the cells and views that
+//! did not change between them. An edited view is copied whole.
 
 use std::collections::BTreeSet;
 

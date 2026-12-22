@@ -329,6 +329,18 @@ fn hierarchy_lists_each_cell_at_its_deepest_level() -> Result<()> {
     let mut db = Database::new()?;
     let (top_view, top, mid, leaf) = three_levels(&mut db)?;
     assert_eq!(db.hierarchy(top_view)?, vec![(top, 0), (mid, 1), (leaf, 2)]);
+
+    // A short and a long way down to `leaf`, whichever of the two starts with the older cell.
+    for (short, long) in [(0, 1), (1, 0)] {
+        let lib = db.create_library(&format!("lib{short}"))?;
+        let sides = [layout_cell(&mut db, lib, "a")?, layout_cell(&mut db, lib, "b")?];
+        let (below, below_view) = layout_cell(&mut db, lib, "below")?;
+        let (top, top_view) = layout_cell(&mut db, lib, "top")?;
+        for (view, master) in [(top_view, sides[0].0), (top_view, sides[1].0), (sides[long].1, below), (below_view, leaf), (sides[short].1, leaf)] {
+            db.place_instance(view, master, &format!("i{}", master.0), Transform::default())?;
+        }
+        assert_eq!(db.hierarchy(top_view)?, vec![(top, 0), (sides[0].0, 1), (sides[1].0, 1), (below, 2), (leaf, 3)]);
+    }
     Ok(())
 }
 
@@ -456,15 +468,27 @@ fn dangling_references_are_reported() -> Result<()> {
     let mut db = Database::new()?;
     let (top_view, _, mid, _) = three_levels(&mut db)?;
     assert!(db.dangling_references()?.is_empty());
-    db.cells.remove(&mid);
-    let found = db.dangling_references()?;
+    let mut parts = db.to_parts();
+    parts.cells.retain(|cell| cell.id != mid);
+    let found = Database::unchecked(parts.clone()).dangling_references()?;
     assert!(found.iter().any(|f| f.contains("places missing cell")), "{found:?}");
     assert!(found.iter().any(|f| f.contains("lists cell")), "{found:?}");
     let net = NetId(12345);
-    if let Some(shape) = db.views.get_mut(&top_view).and_then(|v| v.shapes.values_mut().next()) {
+    if let Some(shape) = parts.views.iter_mut().find(|view| view.id == top_view).and_then(|v| v.shapes.values_mut().next()) {
         shape.net = Some(net);
     }
-    assert!(db.dangling_references()?.iter().any(|f| f.contains("missing net")));
+    assert!(Database::unchecked(parts).dangling_references()?.iter().any(|f| f.contains("missing net")));
+
+    // A cell that its library does not list, and a view that its cell does not list.
+    let mut parts = db.to_parts();
+    let (library, view) = (parts.libraries[0].id, parts.cells[0].views[0]);
+    let unlisted = parts.libraries[0].cells.remove(0);
+    parts.cells[0].views.clear();
+    let expected = [
+        format!("cell \"leaf\" names library {library:?}, which does not list it"),
+        format!("view {view:?} names cell {unlisted:?}, which does not list it"),
+    ];
+    assert_eq!(Database::unchecked(parts).dangling_references()?, expected);
     Ok(())
 }
 

@@ -3,12 +3,13 @@
 //! Setting a value an object already has changes nothing, so the revision stays and results derived
 //! from the design stay valid. That holds for every method here that replaces a value.
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::btree_map::Entry;
 
 use siliconcraft_geometry::Transform;
 use siliconcraft_pdk::LayerId;
 
+use crate::tables::ViewRecord;
 use crate::{
     ArraySpec, Cell, CellId, CellView, Database, Geometry, Instance, InstanceId, Library, LibraryId, Net, NetId, Port, PortDirection, PortId,
     Refusal, Result, Revision, Shape, ShapeId, ViewId, ViewKind,
@@ -73,36 +74,38 @@ impl Database {
 
     /// Every library, in creation order.
     pub fn libraries(&self) -> impl Iterator<Item = &Library> {
-        self.libraries.values()
+        self.tables.libraries().values().map(|library| &***library)
     }
 
     /// A library by id.
     pub fn library(&self, id: LibraryId) -> Result<&Library> {
-        self.libraries.get(&id).ok_or_else(|| Refusal::invalid("database::Database::library", format!("no library {id:?}")))
+        let library =
+            self.tables.libraries().get(&id).ok_or_else(|| Refusal::invalid("database::Database::library", format!("no library {id:?}")))?;
+        Ok(library)
     }
 
     /// A cell by id.
     pub fn cell(&self, id: CellId) -> Result<&Cell> {
-        self.cells.get(&id).ok_or_else(|| Refusal::invalid("database::Database::cell", format!("no cell {id:?}")))
+        let cell = self.tables.cells().get(&id).ok_or_else(|| Refusal::invalid("database::Database::cell", format!("no cell {id:?}")))?;
+        Ok(cell)
     }
 
     /// A view by id.
     pub fn view(&self, id: ViewId) -> Result<&CellView> {
-        self.views.get(&id).ok_or_else(|| Refusal::invalid("database::Database::view", format!("no view {id:?}")))
+        let view = self.tables.views().get(&id).ok_or_else(|| Refusal::invalid("database::Database::view", format!("no view {id:?}")))?;
+        Ok(view)
     }
 
     /// A cell's view of one kind, if it has one.
     pub fn find_view(&self, cell: CellId, kind: ViewKind) -> Result<Option<ViewId>> {
-        Ok(self.cell(cell)?.views.iter().copied().find(|v| self.views.get(v).is_some_and(|view| view.kind == kind)))
+        Ok(self.cell(cell)?.views.iter().copied().find(|v| self.tables.views().get(v).is_some_and(|view| view.kind == kind)))
     }
 
     /// A cell by library and name.
     pub fn find_cell(&self, library: LibraryId, name: &str) -> Result<CellId> {
-        self.library(library)?
-            .cells
-            .iter()
-            .copied()
-            .find(|c| self.cells.get(c).is_some_and(|cell| cell.name == name))
+        self.library(library)?;
+        self.tables
+            .find_cell(library, name)
             .ok_or_else(|| Refusal::invalid("database::Database::find_cell", format!("no cell named {name:?} in {library:?}")))
     }
 
@@ -110,25 +113,25 @@ impl Database {
     pub fn create_library(&mut self, name: &str) -> Result<LibraryId> {
         const WHAT: &str = "database::Database::create_library";
         check_name(WHAT, name)?;
-        if self.libraries.values().any(|l| l.name == name) {
+        if self.libraries().any(|l| l.name == name) {
             return Err(Refusal::invalid(WHAT, format!("a library named {name:?} already exists")));
         }
         let id = LibraryId(self.allocate(WHAT)?);
-        self.libraries.insert(id, Library { id, name: name.to_string(), cells: Vec::new(), read_only: false });
+        self.tables.add_library(id, name.to_string());
         Ok(id)
     }
 
     /// Mark a library read-only (PDK and IP libraries) or editable again.
     pub fn set_read_only(&mut self, library: LibraryId, read_only: bool) -> Result<()> {
         const WHAT: &str = "database::Database::set_read_only";
-        let entry = self.libraries.get_mut(&library).ok_or_else(|| Refusal::invalid(WHAT, format!("no library {library:?}")))?;
-        self.revision = replace(WHAT, self.revision, &mut entry.read_only, read_only)?.1;
+        let entry = self.tables.read_only_mut(library).ok_or_else(|| Refusal::invalid(WHAT, format!("no library {library:?}")))?;
+        self.revision = replace(WHAT, self.revision, entry, read_only)?.1;
         Ok(())
     }
 
     /// Refuses changes inside a read-only library.
     fn editable_library(&self, what: &'static str, library: LibraryId) -> Result<()> {
-        let entry = self.libraries.get(&library).ok_or_else(|| Refusal::invalid(what, format!("no library {library:?}")))?;
+        let entry = self.tables.libraries().get(&library).ok_or_else(|| Refusal::invalid(what, format!("no library {library:?}")))?;
         if entry.read_only {
             return Err(Refusal::invalid(what, format!("library {:?} is read-only", entry.name)));
         }
@@ -136,11 +139,17 @@ impl Database {
     }
 
     /// The view, checked to exist and to belong to an editable library.
-    fn editable_view(&mut self, what: &'static str, view: ViewId) -> Result<&mut CellView> {
-        let cell = self.views.get(&view).ok_or_else(|| Refusal::invalid(what, format!("no view {view:?}")))?.cell;
-        let library = self.cells.get(&cell).ok_or_else(|| Refusal::invalid(what, format!("view {view:?} has no cell")))?.library;
-        self.editable_library(what, library)?;
-        self.views.get_mut(&view).ok_or_else(|| Refusal::invalid(what, format!("no view {view:?}")))
+    fn editable_view(&self, what: &'static str, view: ViewId) -> Result<&ViewRecord> {
+        let record = self.tables.views().get(&view).ok_or_else(|| Refusal::invalid(what, format!("no view {view:?}")))?;
+        let cell = self.tables.cells().get(&record.cell).ok_or_else(|| Refusal::invalid(what, format!("view {view:?} has no cell")))?;
+        self.editable_library(what, cell.library)?;
+        Ok(record)
+    }
+
+    /// The view to change, checked in the same way.
+    fn view_to_edit(&mut self, what: &'static str, view: ViewId) -> Result<&mut ViewRecord> {
+        self.editable_view(what, view)?;
+        self.tables.view_mut(view).ok_or_else(|| Refusal::invalid(what, format!("no view {view:?}")))
     }
 
     /// Create a cell in a library. Names are unique per library.
@@ -152,10 +161,7 @@ impl Database {
             return Err(Refusal::invalid(WHAT, format!("a cell named {name:?} already exists in this library")));
         }
         let id = CellId(self.allocate(WHAT)?);
-        self.cells.insert(id, Cell { id, library, name: name.to_string(), views: Vec::new() });
-        if let Some(entry) = self.libraries.get_mut(&library) {
-            entry.cells.push(id);
-        }
+        self.tables.add_cell(id, library, name.to_string());
         Ok(id)
     }
 
@@ -168,13 +174,7 @@ impl Database {
             return Err(Refusal::invalid(WHAT, format!("the cell already has a {kind:?} view")));
         }
         let id = ViewId(self.allocate(WHAT)?);
-        self.views.insert(
-            id,
-            CellView { id, cell, kind, shapes: BTreeMap::new(), instances: BTreeMap::new(), nets: BTreeMap::new(), ports: BTreeMap::new() },
-        );
-        if let Some(entry) = self.cells.get_mut(&cell) {
-            entry.views.push(id);
-        }
+        self.tables.add_view(id, cell, kind);
         Ok(id)
     }
 
@@ -185,7 +185,7 @@ impl Database {
         check_geometry(WHAT, &geometry)?;
         self.editable_view(WHAT, view)?;
         let id = ShapeId(self.allocate(WHAT)?);
-        self.editable_view(WHAT, view)?.shapes.insert(id, Shape { id, layer, geometry, net: None });
+        self.view_to_edit(WHAT, view)?.shapes_mut().insert(id, Shape { id, layer, geometry, net: None });
         Ok(id)
     }
 
@@ -210,7 +210,7 @@ impl Database {
     }
 
     fn editable_shape(&mut self, what: &'static str, view: ViewId, shape: ShapeId) -> Result<&mut Shape> {
-        let shapes = &mut self.editable_view(what, view)?.shapes;
+        let shapes = self.view_to_edit(what, view)?.shapes_mut();
         shapes.get_mut(&shape).ok_or_else(|| Refusal::invalid(what, format!("no shape {shape:?} in {view:?}")))
     }
 
@@ -218,7 +218,7 @@ impl Database {
     pub fn remove_shape(&mut self, view: ViewId, shape: ShapeId) -> Result<Shape> {
         const WHAT: &str = "database::Database::remove_shape";
         let revision = self.revision;
-        let Entry::Occupied(entry) = self.editable_view(WHAT, view)?.shapes.entry(shape) else {
+        let Entry::Occupied(entry) = self.view_to_edit(WHAT, view)?.shapes_mut().entry(shape) else {
             return Err(Refusal::invalid(WHAT, format!("no shape {shape:?} in {view:?}")));
         };
         let next_revision = revision.next(WHAT)?;
@@ -255,48 +255,28 @@ impl Database {
         check_name(what, name)?;
         self.cell(master)?;
         let parent = self.view(view)?.cell;
-        if self.reaches(master, parent) {
+        let Some(allowed) = self.tables.allow_placement(parent, master) else {
             return Err(Refusal::invalid(what, format!("placing {master:?} in {parent:?} would make the hierarchy cyclic")));
-        }
-        if self.editable_view(what, view)?.instances.values().any(|i| i.name == name) {
+        };
+        if self.editable_view(what, view)?.has_instance_named(name) {
             return Err(Refusal::invalid(what, format!("an instance named {name:?} already exists in this view")));
         }
         let id = InstanceId(self.allocate(what)?);
         let instance = Instance { id, name: name.to_string(), master, transform, array, parameters: Vec::new() };
-        self.editable_view(what, view)?.instances.insert(id, instance);
+        self.tables.add_instance(view, instance, allowed);
         Ok(id)
-    }
-
-    /// Whether `to` is `from` or is placed anywhere under it, through instances in any view.
-    pub(crate) fn reaches(&self, from: CellId, to: CellId) -> bool {
-        let mut stack = vec![from];
-        let mut seen = std::collections::BTreeSet::new();
-        while let Some(cell) = stack.pop() {
-            if cell == to {
-                return true;
-            }
-            if !seen.insert(cell) {
-                continue;
-            }
-            for view in self.cells.get(&cell).map(|c| c.views.as_slice()).unwrap_or_default() {
-                if let Some(view) = self.views.get(view) {
-                    stack.extend(view.instances.values().map(|i| i.master));
-                }
-            }
-        }
-        false
     }
 
     /// Remove an instance, returning it.
     pub fn remove_instance(&mut self, view: ViewId, instance: InstanceId) -> Result<Instance> {
         const WHAT: &str = "database::Database::remove_instance";
-        let revision = self.revision;
-        let Entry::Occupied(entry) = self.editable_view(WHAT, view)?.instances.entry(instance) else {
-            return Err(Refusal::invalid(WHAT, format!("no instance {instance:?} in {view:?}")));
-        };
-        let next_revision = revision.next(WHAT)?;
-        let removed = entry.remove();
-        self.revision = next_revision;
+        let missing = || Refusal::invalid(WHAT, format!("no instance {instance:?} in {view:?}"));
+        if !self.editable_view(WHAT, view)?.instances.contains_key(&instance) {
+            return Err(missing());
+        }
+        let revision = self.revision.next(WHAT)?;
+        let removed = self.tables.remove_instance(view, instance).ok_or_else(missing)?;
+        self.revision = revision;
         Ok(removed)
     }
 
@@ -305,11 +285,10 @@ impl Database {
         const WHAT: &str = "database::Database::move_instance";
         let revision = self.revision;
         let entry = self
-            .editable_view(WHAT, view)?
-            .instances
-            .get_mut(&instance)
+            .view_to_edit(WHAT, view)?
+            .transform_mut(instance)
             .ok_or_else(|| Refusal::invalid(WHAT, format!("no instance {instance:?} in {view:?}")))?;
-        let (old, revision) = replace(WHAT, revision, &mut entry.transform, transform)?;
+        let (old, revision) = replace(WHAT, revision, entry, transform)?;
         self.revision = revision;
         Ok(old)
     }
@@ -320,19 +299,18 @@ impl Database {
         const WHAT: &str = "database::Database::set_parameter";
         check_name(WHAT, name)?;
         let revision = self.revision;
-        let entry = self
-            .editable_view(WHAT, view)?
-            .instances
-            .get_mut(&instance)
+        let parameters = self
+            .view_to_edit(WHAT, view)?
+            .parameters_mut(instance)
             .ok_or_else(|| Refusal::invalid(WHAT, format!("no instance {instance:?} in {view:?}")))?;
-        let (old, revision) = match entry.parameters.iter_mut().find(|(n, _)| n == name) {
+        let (old, revision) = match parameters.iter_mut().find(|(n, _)| n == name) {
             Some((_, existing)) => {
                 let (old, revision) = replace(WHAT, revision, existing, value.to_string())?;
                 (Some(old), revision)
             }
             None => {
                 let revision = revision.next(WHAT)?;
-                entry.parameters.push((name.to_string(), value.to_string()));
+                parameters.push((name.to_string(), value.to_string()));
                 (None, revision)
             }
         };
@@ -344,11 +322,11 @@ impl Database {
     pub fn assign_net(&mut self, view: ViewId, shape: ShapeId, net: Option<NetId>) -> Result<Option<NetId>> {
         const WHAT: &str = "database::Database::assign_net";
         let revision = self.revision;
-        let here = self.editable_view(WHAT, view)?;
+        let here = self.view_to_edit(WHAT, view)?;
         if let Some(net) = net.filter(|n| !here.nets.contains_key(n)) {
             return Err(Refusal::invalid(WHAT, format!("no net {net:?} in {view:?}")));
         }
-        let entry = here.shapes.get_mut(&shape).ok_or_else(|| Refusal::invalid(WHAT, format!("no shape {shape:?} in {view:?}")))?;
+        let entry = here.shapes_mut().get_mut(&shape).ok_or_else(|| Refusal::invalid(WHAT, format!("no shape {shape:?} in {view:?}")))?;
         let (old, revision) = replace(WHAT, revision, &mut entry.net, net)?;
         self.revision = revision;
         Ok(old)
@@ -367,11 +345,11 @@ impl Database {
     pub fn create_net(&mut self, view: ViewId, name: &str) -> Result<NetId> {
         const WHAT: &str = "database::Database::create_net";
         check_name(WHAT, name)?;
-        if self.editable_view(WHAT, view)?.nets.values().any(|n| n.name == name) {
+        if self.editable_view(WHAT, view)?.has_net_named(name) {
             return Err(Refusal::invalid(WHAT, format!("a net named {name:?} already exists in this view")));
         }
         let id = NetId(self.allocate(WHAT)?);
-        self.editable_view(WHAT, view)?.nets.insert(id, Net { id, name: name.to_string(), global: false });
+        self.view_to_edit(WHAT, view)?.add_net(Net { id, name: name.to_string(), global: false });
         Ok(id)
     }
 
@@ -384,54 +362,57 @@ impl Database {
         if !here.nets.contains_key(&net) {
             return Err(Refusal::invalid(WHAT, format!("no net {net:?} in {view:?}")));
         }
-        if here.ports.values().any(|p| p.name == name) {
+        if here.has_port_named(name) {
             return Err(Refusal::invalid(WHAT, format!("a port named {name:?} already exists in this view")));
         }
         let id = PortId(self.allocate(WHAT)?);
-        self.editable_view(WHAT, view)?.ports.insert(id, Port { id, name: name.to_string(), net, direction });
+        self.view_to_edit(WHAT, view)?.add_port(Port { id, name: name.to_string(), net, direction });
         Ok(id)
     }
 
     /// Remove a port, returning it. The net it was on stays.
     pub fn remove_port(&mut self, view: ViewId, port: PortId) -> Result<Port> {
         const WHAT: &str = "database::Database::remove_port";
-        let revision = self.revision;
-        let Entry::Occupied(entry) = self.editable_view(WHAT, view)?.ports.entry(port) else {
-            return Err(Refusal::invalid(WHAT, format!("no port {port:?} in {view:?}")));
-        };
-        let next_revision = revision.next(WHAT)?;
-        let removed = entry.remove();
-        self.revision = next_revision;
+        let missing = || Refusal::invalid(WHAT, format!("no port {port:?} in {view:?}"));
+        if !self.editable_view(WHAT, view)?.ports.contains_key(&port) {
+            return Err(missing());
+        }
+        let revision = self.revision.next(WHAT)?;
+        let removed = self.view_to_edit(WHAT, view)?.remove_port(port).ok_or_else(missing)?;
+        self.revision = revision;
         Ok(removed)
     }
 
     /// Every reference that points at nothing; empty when the database is consistent (DB-005).
     /// The editing methods cannot create one, so this guards data read from disk or another tool.
     pub fn dangling_references(&self) -> Result<Vec<String>> {
+        let (libraries, cells, views) = (self.tables.libraries(), self.tables.cells(), self.tables.views());
+        let listed_cells: BTreeSet<_> = libraries.values().flat_map(|l| l.cells.iter().map(|&cell| (l.id, cell))).collect();
+        let listed_views: BTreeSet<_> = cells.values().flat_map(|c| c.views.iter().map(|&view| (c.id, view))).collect();
         let mut found = Vec::new();
-        for library in self.libraries.values() {
+        for library in libraries.values() {
             for cell in &library.cells {
-                if self.cells.get(cell).is_none_or(|c| c.library != library.id) {
+                if cells.get(cell).is_none_or(|c| c.library != library.id) {
                     found.push(format!("library {:?} lists cell {cell:?}, which is not in it", library.name));
                 }
             }
         }
-        for cell in self.cells.values() {
-            if self.libraries.get(&cell.library).is_none_or(|l| !l.cells.contains(&cell.id)) {
+        for cell in cells.values() {
+            if !listed_cells.contains(&(cell.library, cell.id)) {
                 found.push(format!("cell {:?} names library {:?}, which does not list it", cell.name, cell.library));
             }
             for view in &cell.views {
-                if self.views.get(view).is_none_or(|v| v.cell != cell.id) {
+                if views.get(view).is_none_or(|v| v.cell != cell.id) {
                     found.push(format!("cell {:?} lists view {view:?}, which is not its own", cell.name));
                 }
             }
         }
-        for view in self.views.values() {
-            if self.cells.get(&view.cell).is_none_or(|c| !c.views.contains(&view.id)) {
+        for view in views.values() {
+            if !listed_views.contains(&(view.cell, view.id)) {
                 found.push(format!("view {:?} names cell {:?}, which does not list it", view.id, view.cell));
             }
             for instance in view.instances.values() {
-                if !self.cells.contains_key(&instance.master) {
+                if !cells.contains_key(&instance.master) {
                     found.push(format!("instance {:?} in view {:?} places missing cell {:?}", instance.name, view.id, instance.master));
                 }
             }
@@ -444,11 +425,10 @@ impl Database {
                 found.push(format!("port {:?} in view {:?} is on missing net {:?}", port.name, view.id, port.net));
             }
         }
-        let in_views = self.views.values().flat_map(|v| {
+        let in_views = views.values().flat_map(|v| {
             v.shapes.keys().map(|i| i.0).chain(v.instances.keys().map(|i| i.0)).chain(v.nets.keys().map(|i| i.0)).chain(v.ports.keys().map(|i| i.0))
         });
-        let highest =
-            self.libraries.keys().map(|i| i.0).chain(self.cells.keys().map(|i| i.0)).chain(self.views.keys().map(|i| i.0)).chain(in_views).max();
+        let highest = libraries.keys().map(|i| i.0).chain(cells.keys().map(|i| i.0)).chain(views.keys().map(|i| i.0)).chain(in_views).max();
         if highest.is_some_and(|h| h >= self.next_id) {
             found.push(format!("the identifier counter {} is not above every identifier in use", self.next_id));
         }

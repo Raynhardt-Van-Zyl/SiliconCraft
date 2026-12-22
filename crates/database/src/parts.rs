@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::store::{check_geometry, check_name};
+use crate::tables::Tables;
 use crate::{Cell, CellView, Database, Library, Refusal, Result, Revision};
 
 fn with_record_context(error: Refusal, record: fmt::Arguments<'_>) -> Refusal {
@@ -33,9 +34,9 @@ impl Database {
         DatabaseParts {
             next_id: self.next_id,
             revision: self.revision,
-            libraries: self.libraries.values().cloned().collect(),
-            cells: self.cells.values().cloned().collect(),
-            views: self.views.values().cloned().collect(),
+            libraries: self.tables.libraries().values().map(|library| Library::clone(library)).collect(),
+            cells: self.tables.cells().values().map(|cell| Cell::clone(cell)).collect(),
+            views: self.tables.views().values().map(|view| CellView::clone(view)).collect(),
         }
     }
 
@@ -87,52 +88,48 @@ impl Database {
             }
         }
 
-        let database = Database {
-            libraries: parts.libraries.into_iter().map(|l| (l.id, l)).collect(),
-            cells: parts.cells.into_iter().map(|c| (c.id, c)).collect(),
-            views: parts.views.into_iter().map(|v| (v.id, v)).collect(),
-            next_id: parts.next_id,
-            revision: parts.revision,
-        };
+        let database = Database::unchecked(parts);
         if let Some(first) = database.dangling_references()?.first() {
             return Err(invalid(first.clone()));
         }
         database.check_names(WHAT)?;
-        for view in database.views.values() {
-            for instance in view.instances.values() {
-                if database.reaches(instance.master, view.cell) {
-                    return Err(invalid(format!("instance {:?} makes the hierarchy cyclic", instance.name)));
-                }
-            }
+        if let Some(instance) = database.tables.cyclic_instance() {
+            return Err(invalid(format!("instance {:?} makes the hierarchy cyclic", instance.name)));
         }
         Ok(database)
+    }
+
+    /// The database of some records, whether they fit together or not.
+    pub(crate) fn unchecked(parts: DatabaseParts) -> Database {
+        let DatabaseParts { next_id, revision, libraries, cells, views } = parts;
+        Database { tables: Tables::new(libraries, cells, views), next_id, revision }
     }
 
     /// Editable names valid and unique in their scope, and one view of each kind per cell.
     fn check_names(&self, what: &'static str) -> Result<()> {
         let duplicate = |kind: &str, name: &str| Refusal::invalid(what, format!("two {kind} are named {name:?}"));
         let mut libraries = BTreeSet::new();
-        for library in self.libraries.values() {
+        for library in self.tables.libraries().values() {
             check_name(what, &library.name).map_err(|error| with_record_context(error, format_args!("library {:?}", library.id)))?;
             if !libraries.insert(library.name.as_str()) {
                 return Err(duplicate("libraries", &library.name));
             }
         }
         let mut cells = BTreeSet::new();
-        for cell in self.cells.values() {
+        for cell in self.tables.cells().values() {
             check_name(what, &cell.name)
                 .map_err(|error| with_record_context(error, format_args!("cell {:?} in library {:?}", cell.id, cell.library)))?;
             if !cells.insert((cell.library, cell.name.as_str())) {
                 return Err(duplicate("cells in one library", &cell.name));
             }
             let mut kinds = BTreeMap::new();
-            for view in cell.views.iter().filter_map(|v| self.views.get(v)) {
+            for view in cell.views.iter().filter_map(|v| self.tables.views().get(v)) {
                 if kinds.insert(format!("{:?}", view.kind), view.id).is_some() {
                     return Err(Refusal::invalid(what, format!("cell {:?} has two {:?} views", cell.name, view.kind)));
                 }
             }
         }
-        for view in self.views.values() {
+        for view in self.tables.views().values() {
             let mut nets = BTreeSet::new();
             for net in view.nets.values() {
                 check_name(what, &net.name).map_err(|error| with_record_context(error, format_args!("net {:?} in view {:?}", net.id, view.id)))?;

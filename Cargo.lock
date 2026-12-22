@@ -340,6 +340,7 @@ dependencies = [
 name = "siliconcraft-database"
 version = "0.0.1"
 dependencies = [
+ "proptest",
  "serde",
  "siliconcraft-geometry",
  "siliconcraft-pdk",

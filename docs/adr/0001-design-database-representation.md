@@ -34,7 +34,16 @@ instances, nets and ports, also as `BTreeMap`s keyed by id.
   Libraries, cells, views and nets are referred to, and have no removal yet.
 - **Hierarchy:** an instance in a view of one kind places the master's view of the same kind. Array
   pitches are in the parent's coordinates, as in GDSII. Bounding boxes are computed per master and
-  reused, not by flattening (DB-001); `flatten` exists but is explicit.
+  reused, not by flattening (DB-001); `flatten` exists but is explicit. It measures its result first and
+  refuses more than 1 GiB, or more than 2^24 placed instances. No walk uses recursion, so depth has no
+  limit of its own.
+- **Derived data:** to keep edits fast, the tables hold an index of names beside each library and view,
+  and beside each cell which cells it places, which cells place it, and a level that settles most cycle
+  checks without a search. One module owns the tables and changes them together with the derived data.
+  Loading works it out again. It is not in `DatabaseParts`, so it is never saved, and it takes no part
+  in comparing or printing a design.
+- **Copies:** copies of a database share their records, and an edit copies the ones it changes first.
+  An undo snapshot therefore takes a pointer for each cell and view, and a copy of what was edited.
 
 ## Alternatives considered
 
@@ -48,5 +57,12 @@ instances, nets and ports, also as `BTreeMap`s keyed by id.
 
 - Lookups are `O(log n)`. That is fine for M0; profiling at M1 scale may justify a faster map,
   as long as iteration order stays deterministic.
+- Creating a cell, adding a view or a shape and placing an instance take logarithmic time, apart from
+  the cycle check. That takes up to 256 steps, and now and then moves cells to a higher level. `n`
+  distinct placements take at most in the order of `n * (256 + n / 256)` steps in any order, and a few
+  steps each in the usual orders. The ignored tests in `crates/database/tests/scale.rs` and
+  `crates/engine/tests/scale.rs` measure this.
+- A view is the unit of sharing. A transaction that edits one shape in a view of a million shapes copies
+  the whole view, for the edit and for undo.
 - `siliconcraft-commands` needs methods that restore an object under its old id, for undo. They are
   added with the commands, not before.
