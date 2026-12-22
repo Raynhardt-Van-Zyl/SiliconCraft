@@ -29,7 +29,8 @@ mod tests;
 /// finite, or with a distance to a target or limit beyond the `f64` range.
 ///
 /// Takes time proportional to evaluations × front size × objectives, besides sorting. Ten thousand
-/// evaluations that are all on the front need fifty million comparisons, a fraction of a second.
+/// evaluations that are all on the front need fifty million comparisons, a fraction of a second. The
+/// number of evaluations is not limited, and a million that are all on the front can take hours.
 /// Memory is proportional to the input.
 pub fn pareto_front(study: &Study, evaluations: &[Evaluation]) -> Result<Vec<Evaluation>> {
     const WHAT: &str = "optimisation::pareto_front";

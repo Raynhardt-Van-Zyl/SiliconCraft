@@ -49,6 +49,8 @@ fn run_counts_outside_the_limits_are_refused_before_any_run() {
     assert!(refusal(monte_carlo(&offset(), 0, 1, unused)).contains("zero runs"));
     assert!(refusal(monte_carlo(&offset(), (1 << 20) + 1, 1, unused)).contains("1048577 results are more than the limit of 1048576"));
     assert!(refusal(monte_carlo(&offset(), u32::MAX, 1, unused)).contains("more than the limit"));
+    let many: Vec<_> = (0..65).map(|index| objective(&index.to_string(), Goal::Minimise, 1.0)).collect();
+    assert!(refusal(monte_carlo(&many, 1 << 20, 1, unused)).contains("68157440 numbers, more than the limit of 67108864"));
 }
 
 #[test]

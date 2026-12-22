@@ -16,6 +16,9 @@ const MAX_POPULATION: usize = 128;
 const CROSSOVER: f64 = 0.9;
 /// A population this close together, as a fraction of every variable's range, has converged.
 const CONVERGED: f64 = 1.0 / (1_u64 << 30) as f64;
+/// How many generations per free variable a population may go without a better best score. Numerical
+/// noise in the evaluation can keep points and scores from ever agreeing.
+const PATIENCE: usize = 20;
 
 /// The best point that [`optimise`] evaluated. A better one may exist.
 #[derive(Debug, Clone, PartialEq)]
@@ -43,17 +46,20 @@ pub struct BestFound {
 /// **How many evaluations run.** Exactly [`Study::max_evaluations`], except that the search stops
 /// - after one evaluation if every variable is fixed by equal bounds;
 /// - as soon as no better score exists, which can only happen without a weighted `Minimise` or
-///   `Maximise` objective: every constraint is met and every weighted target is hit.
+///   `Maximise` objective: every constraint is met and every weighted target is hit, or missed by so
+///   little that weight × distance rounds to zero.
 ///
 /// **How it searches.** Differential evolution (Storn and Price, 1997). It starts from a Latin
-/// hypercube of 8 to 128 points, fewer for a small budget. When the points converge or all score the
-/// same, it keeps the best one and starts again elsewhere with what is left of the budget. Points
-/// stay within the bounds and can lie exactly on them. The same study and seed always evaluate the
-/// same points in the same order.
+/// hypercube of 8 to 128 points, fewer for a small budget. When the points converge, all score the
+/// same or stop improving on the best of them, it keeps the best one and starts again elsewhere with
+/// what is left of the budget. Points stay within the bounds and can lie exactly on them. The same
+/// study and seed always evaluate the same points in the same order. Some points repeat, mostly those
+/// on a bound, so a slow evaluation may be worth caching.
 ///
 /// Refuses a study without variables, without evaluations or without an objective that can rank
 /// points, and a point whose weighted score exceeds the `f64` range. An evaluation that is refused
-/// or returns a wrong result stops the search.
+/// or returns a wrong result stops the search, and the best point so far is dropped. To search past
+/// points that cannot be evaluated, measure success as a constraint, which no failed point meets.
 pub fn optimise(study: &Study, seed: u64, evaluate: &mut dyn FnMut(&[f64]) -> Result<Vec<f64>>) -> Result<BestFound> {
     check_study(WHAT, study)?;
     check_has_variables(WHAT, study)?;
@@ -88,21 +94,21 @@ struct Score {
     cost: f64,
 }
 
-/// `None` if a sum exceeds the `f64` range.
-fn score(objectives: &[Objective], measured: &[f64]) -> Option<Score> {
+/// Fails with the name of the objective that takes a sum beyond the `f64` range.
+fn score<'a>(objectives: &'a [Objective], measured: &[f64]) -> std::result::Result<Score, &'a str> {
     let mut score = Score::default();
-    for (Objective { goal, weight, .. }, &value) in objectives.iter().zip(measured) {
+    for (Objective { name, goal, weight }, &value) in objectives.iter().zip(measured) {
         // A weight of zero removes even a distance beyond the `f64` range.
         let weighted = if *weight == 0.0 { 0.0 } else { weight * goal.distance(value)[0] };
-        if goal.is_constraint() {
-            // Not read from the weighted distance, which can round to zero.
-            score.breaks_constraint |= !goal.accepts(value);
-            score.violation += weighted;
-        } else {
-            score.cost += weighted;
+        // Not read from the weighted distance, which can round to zero.
+        score.breaks_constraint |= !goal.accepts(value);
+        let sum = if goal.is_constraint() { &mut score.violation } else { &mut score.cost };
+        *sum += weighted;
+        if !sum.is_finite() {
+            return Err(name);
         }
     }
-    (score.violation.is_finite() && score.cost.is_finite()).then_some(score)
+    Ok(score)
 }
 
 /// A point as fractions of each variable's range, zero for a fixed variable.
@@ -130,7 +136,7 @@ impl Search<'_> {
         self.used == self.budget || self.best.as_ref().is_some_and(cannot_improve)
     }
 
-    /// Evolve one population until it converges or the search is finished.
+    /// Evolve one population until it converges or stalls, or the search is finished.
     fn evolve(&mut self, size: usize) -> Result<()> {
         let mut population = Vec::new();
         for position in self.latin_hypercube(size.min((self.budget - self.used) as usize)) {
@@ -139,7 +145,9 @@ impl Search<'_> {
                 return Ok(());
             }
         }
-        while !has_converged(&population) {
+        let mut stalled = 0;
+        while stalled < PATIENCE * self.free.len() && !has_converged(&population) {
+            let record = population[best_of(&population)].score;
             for index in 0..population.len() {
                 let position = self.trial(&population, index);
                 let trial = self.evaluate(position)?;
@@ -150,6 +158,7 @@ impl Search<'_> {
                     return Ok(());
                 }
             }
+            stalled = if population[best_of(&population)].score < record { 0 } else { stalled + 1 };
         }
         Ok(())
     }
@@ -159,10 +168,10 @@ impl Search<'_> {
         self.used += 1;
         let number = u64::from(self.used);
         let evaluation = evaluate_point(WHAT, self.study, number, values, self.evaluate)?;
-        let Some(score) = score(&self.study.objectives, &evaluation.objectives) else {
+        let score = score(&self.study.objectives, &evaluation.objectives).map_err(|name| {
             let point = describe_point(&self.study.variables, number, &evaluation.values);
-            return Err(Refusal::unsupported(WHAT, format!("the weighted score is beyond the f64 range ({point})")));
-        };
+            Refusal::unsupported(WHAT, format!("objective {name:?} takes the weighted score beyond the f64 range ({point})"))
+        })?;
         if self.best.as_ref().is_none_or(|(_, best)| score < *best) {
             self.best = Some((evaluation, score));
         }
@@ -185,10 +194,9 @@ impl Search<'_> {
     /// A new point near the best or a random candidate, moved by the difference of two others and
     /// mixed with the candidate it competes with.
     fn trial(&mut self, population: &[Candidate], parent: usize) -> Vec<f64> {
-        let best = (0..population.len()).fold(0, |best, index| if population[index].score < population[best].score { index } else { best });
         let mut taken = vec![parent];
         if self.random.below(2) == 0 {
-            taken.push(best);
+            taken.push(best_of(population));
         } else {
             self.pick(population.len(), &mut taken);
         }
@@ -225,6 +233,11 @@ impl Search<'_> {
             }
         }
     }
+}
+
+/// The index of the first candidate that no other one beats.
+fn best_of(population: &[Candidate]) -> usize {
+    (0..population.len()).fold(0, |best, index| if population[index].score < population[best].score { index } else { best })
 }
 
 /// Whether evolving this population further is pointless: its points agree, or its scores do.

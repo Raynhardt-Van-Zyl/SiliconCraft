@@ -67,11 +67,29 @@ fn restarts_escape_a_local_minimum() {
 #[test]
 fn variables_without_effect_do_not_prevent_restarts() -> Result<()> {
     let variables = ["x", "unused", "idle", "spare"].map(|name| variable(name, 0.0, 1.0));
-    let basins = study(&variables, &minimise(), 20_000);
+    let basins = study(&variables, &minimise(), 10_000);
     for seed in SEEDS {
         let found = optimise(&basins, seed, &mut |v| Ok(vec![square(v[0] - 0.2).min(5e3 * square(v[0] - 0.9) - 0.1)]))?;
         assert!((found.evaluation.values[0] - 0.9).abs() < 1e-5, "seed {seed}: {found:?}");
-        assert_eq!(found.evaluations, 20_000);
+        assert_eq!(found.evaluations, 10_000);
+    }
+    Ok(())
+}
+
+/// Simulators round and iterate, so equal designs rarely measure exactly the same. Points and scores
+/// then never agree, however long the search stays in the broad basin.
+#[test]
+fn noise_in_the_evaluation_does_not_prevent_restarts() -> Result<()> {
+    let basins = study(&[variable("x", 0.0, 1.0)], &minimise(), 20_000);
+    for noise in [1e-12, 1e-6] {
+        for seed in SEEDS {
+            let found = optimise(&basins, seed, &mut |v| {
+                let exact = square(v[0] - 0.2).min(5e3 * square(v[0] - 0.9) - 0.1);
+                Ok(vec![exact + noise * SplitMix64::new(v[0].to_bits()).unit()])
+            })?;
+            assert!((found.evaluation.values[0] - 0.9).abs() < 1e-4, "noise {noise:?}, seed {seed}: {found:?}");
+            assert_eq!(found.evaluations, 20_000);
+        }
     }
     Ok(())
 }
@@ -169,11 +187,48 @@ fn a_study_of_fixed_variables_needs_one_evaluation() -> Result<()> {
 #[test]
 fn a_fixed_variable_does_not_change_the_search() -> Result<()> {
     let [x, y] = [variable("x", 0.0, 1.0), variable("y", 0.0, 1.0)];
-    let two = study(&[x.clone(), y.clone()], &minimise(), 300);
-    let three = study(&[x, variable("fixed", 4.0, 4.0), y], &minimise(), 300);
+    let two = study(&[x.clone(), y.clone()], &minimise(), 1000);
+    let three = study(&[x, variable("fixed", 4.0, 4.0), y], &minimise(), 1000);
     let found = optimise(&two, 8, &mut |v| Ok(vec![square(v[0] - 0.4) + v[1]]))?;
     let with_fixed = optimise(&three, 8, &mut |v| Ok(vec![square(v[0] - 0.4) + v[2]]))?;
     assert_eq!(with_fixed.evaluation.values, [found.evaluation.values[0], 4.0, found.evaluation.values[1]]);
+    Ok(())
+}
+
+/// The first points take each of as many equal slices of every range once: as many as the budget
+/// allows below 8, and never more than 128.
+#[test]
+fn the_first_points_cover_every_range_evenly() -> Result<()> {
+    for (variables, budget, first) in [(1, 5, 5), (3, 8, 8), (40, 5000, 128)] {
+        let ranges: Vec<_> = (0..variables).map(|index| variable(&index.to_string(), 0.0, 1.0)).collect();
+        let mut points = Vec::new();
+        optimise(&study(&ranges, &minimise(), budget), 4, &mut |v| {
+            points.push(v.to_vec());
+            Ok(vec![v[0]])
+        })?;
+        for index in 0..variables {
+            let mut slices: Vec<_> = points[..first].iter().map(|point| (point[index] * first as f64) as usize).collect();
+            slices.sort_unstable();
+            assert_eq!(slices, (0..first).collect::<Vec<_>>(), "variable {index} of {variables}");
+        }
+    }
+    Ok(())
+}
+
+/// Every measurement differs and none is better than the first, so nothing ever agrees.
+#[test]
+fn a_population_that_stops_improving_is_given_up_later_with_more_variables() -> Result<()> {
+    for free in [1, 3] {
+        let ranges: Vec<_> = (0..free).map(|index| variable(&index.to_string(), 0.0, 1.0)).collect();
+        let long = study(&ranges, &minimise(), u32::MAX);
+        let mut noise = SplitMix64::new(7);
+        let mut value = 0.0;
+        let evaluate = &mut |_: &[f64]| Ok(vec![std::mem::replace(&mut value, 1.0 + noise.unit())]);
+        let mut search =
+            Search { study: &long, evaluate, free: (0..free).collect(), budget: u32::MAX, used: 0, random: SplitMix64::new(1), best: None };
+        search.evolve(8)?;
+        assert_eq!(search.used as usize, 8 * (1 + PATIENCE * free));
+    }
     Ok(())
 }
 
@@ -212,11 +267,18 @@ fn studies_that_cannot_rank_points_are_refused() {
     let weightless = [objective("a", Goal::Minimise, 0.0), objective("b", Goal::Target(1.0), 0.0)];
     assert!(refusal(optimise(&study(&line, &weightless, 10), 1, &mut unused)).contains("weight of zero"));
 
-    // One sum overflows. The other adds two infinities of opposite sign.
-    let heavy = [objective("a", Goal::Minimise, f64::MAX), objective("b", Goal::Maximise, f64::MAX)];
-    for measured in [[2.0, 1.0], [2.0, 2.0]] {
-        let message = refusal(optimise(&study(&line, &heavy, 10), 1, &mut |_| Ok(measured.to_vec())));
-        assert!(message.contains("the weighted score is beyond the f64 range (evaluation 1 at \"x\" = 0."), "{message}");
+    // `b` alone overflows, `a` overflows before `b` does with the opposite sign, only the sum of both
+    // overflows, and `b` overflows the sum over the constraints.
+    let heavy = |a, b| study(&line, &[objective("small", Goal::Minimise, 1.0), objective("a", a, f64::MAX), objective("b", b, f64::MAX)], 10);
+    for (goals, measured, name) in [
+        (heavy(Goal::Minimise, Goal::Maximise), [1.0, 1.0, 2.0], "b"),
+        (heavy(Goal::Minimise, Goal::Maximise), [1.0, 2.0, 2.0], "a"),
+        (heavy(Goal::Minimise, Goal::Minimise), [1.0, 0.75, 0.75], "b"),
+        (heavy(Goal::Minimise, Goal::AtMost(0.0)), [1.0, 1.0, 2.0], "b"),
+    ] {
+        let message = refusal(optimise(&goals, 1, &mut |_| Ok(measured.to_vec())));
+        let expected = format!("objective {name:?} takes the weighted score beyond the f64 range (evaluation 1 at \"x\" = 0.");
+        assert!(message.contains(&expected), "{message}");
     }
 }
 

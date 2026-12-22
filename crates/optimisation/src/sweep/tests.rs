@@ -90,6 +90,12 @@ fn too_many_points_are_refused_before_any_evaluation() -> Result<()> {
     assert!(refusal(sweep(&square(u32::MAX), &[u32::MAX, 1 << 20], &mut unused)).contains("max_evaluations"));
     assert!(refusal(sweep(&square(u32::MAX), &[1025, 1024], &mut unused)).contains("1049600 results are more than the limit of 1048576"));
 
+    // A million points of 60 values and 5 measurements each.
+    let variables: Vec<_> = (0..60).map(|index| variable(&index.to_string(), 0.0, if index < 20 { 1.0 } else { 0.0 })).collect();
+    let objectives: Vec<_> = (0..5).map(|index| objective(&index.to_string(), Goal::Minimise, 1.0)).collect();
+    let wide = refusal(sweep(&study(&variables, &objectives, u32::MAX), &[2; 60], &mut unused));
+    assert!(wide.contains("1048576 results hold 68157440 numbers, more than the limit of 67108864"), "{wide}");
+
     let variables: Vec<_> = (0..4096).map(|index| variable(&index.to_string(), 0.0, 1.0)).collect();
     assert!(refusal(sweep(&study(&variables, &sum(), u32::MAX), &[u32::MAX; 4096], &mut unused)).contains("max_evaluations"));
     Ok(())
