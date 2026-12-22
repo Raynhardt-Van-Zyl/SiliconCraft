@@ -9,11 +9,23 @@ use crate::{Check, ParameterRule, Refusal, Result, Side, Source};
 /// 1 in the unit of [`Value::Number`]: 10^-18, the finest step `parse_spice_number` reads.
 pub(crate) const ONE: i128 = 1_000_000_000_000_000_000;
 
-/// Parameters of a transistor's drain and the same for its source.
-const END_PAIRS: [(&str, &str); 3] = [("ad", "as"), ("pd", "ps"), ("nrd", "nrs")];
+/// Parameters of a transistor's drain and the same for its source: areas, perimeters and squares, BSIM4's
+/// body resistances, contact resistances, BSIMSOI's body contacts, and the junctions of PSP.
+const END_PAIRS: [(&str, &str); 10] = [
+    ("ad", "as"),
+    ("pd", "ps"),
+    ("nrd", "nrs"),
+    ("rbdb", "rbsb"),
+    ("rbpd", "rbps"),
+    ("rdc", "rsc"),
+    ("pdbcp", "psbcp"),
+    ("abdrain", "absource"),
+    ("lsdrain", "lssource"),
+    ("lgdrain", "lgsource"),
+];
 /// Parameters that tell the two ends of a device apart: initial conditions, a linear voltage
-/// coefficient, and BSIM4's choice of end geometry.
-pub(crate) const POLAR: [&str; 5] = ["ic", "vc1", "geomod", "rgeomod", "min"];
+/// coefficient, and the choice of end geometry.
+pub(crate) const POLAR: [&str; 9] = ["ic", "icvds", "icvgs", "icvbs", "vc1", "geo", "geomod", "rgeomod", "min"];
 
 /// Names are compared in this form.
 pub(crate) fn folded(name: &str) -> String {
@@ -219,7 +231,7 @@ pub(crate) struct Kind {
     pub(crate) shared: Vec<Parameter>,
     /// The parameters of a transistor's drain and source, both under the name for the drain and sorted by it.
     pub(crate) ends: [Vec<Parameter>; 2],
-    /// Whether the two ends can change places.
+    /// Whether the two ends can change places. Ignored parameters do not prevent it.
     pub(crate) turnable: bool,
 }
 
@@ -242,8 +254,8 @@ impl Kind {
             given.entry("area".to_owned()).or_insert("1");
         }
 
-        let turnable = ends(element).is_some() && !POLAR.iter().any(|name| given.contains_key(*name));
-        // By name, which is the same order at both ends.
+        let polar = POLAR.iter().any(|name| given.contains_key(*name) && rules.check(element, name) != Check::Ignored);
+        let turnable = ends(element).is_some() && !polar;
         let (mut shared, mut per_end) = (Vec::new(), [Vec::new(), Vec::new()]);
         for (given_name, text) in given {
             let (name, end) = end_parameter(element, &given_name);
@@ -258,6 +270,8 @@ impl Kind {
             let parameter = Parameter { name, text: text.to_owned(), value };
             end.map_or(&mut shared, |end| &mut per_end[end]).push(parameter);
         }
+        // `given` is in the order of the names at the source, which `rbps` and `rbsb` do not share with the drain.
+        per_end.iter_mut().for_each(|end| end.sort_by(|a, b| a.name.cmp(&b.name)));
         Ok(Self { element, terminals: device.terminals.len(), model: device.model.clone(), shared, ends: per_end, turnable })
     }
 

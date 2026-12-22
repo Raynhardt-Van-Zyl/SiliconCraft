@@ -12,7 +12,8 @@ use crate::{Merge, Reduction};
 pub struct CompareOptions {
     /// How to check single parameters. A parameter without a rule has to be equal.
     pub parameters: Vec<ParameterRule>,
-    /// What to merge on both sides before comparing them.
+    /// What to merge on both sides before comparing them. This goes by the exact value of every parameter,
+    /// also of one that `parameters` ignores or gives a tolerance.
     pub reduction: Reduction,
     /// The design that both netlists were made from, for [`LvsReport::provenance`]. A netlist does not
     /// name its origin, so only the caller can know it. It stays `None` for netlist files.

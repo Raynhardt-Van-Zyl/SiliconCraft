@@ -125,6 +125,11 @@ fn take_multiplier(values: &mut BTreeMap<String, Value>) -> Option<i128> {
     }
 }
 
+/// Take `m` out of the values if it is a whole number, which can be multiplied into other values.
+fn take_whole_multiplier(values: &mut BTreeMap<String, Value>) -> Option<i128> {
+    take_multiplier(values).filter(|m| m % ONE == 0)
+}
+
 fn is_only(values: &BTreeMap<String, Value>, names: &[&str]) -> bool {
     values.iter().all(|(name, value)| names.contains(&name.as_str()) && matches!(value, Value::Number(_)))
 }
@@ -140,9 +145,6 @@ fn number(values: &BTreeMap<String, Value>, name: &str) -> Option<i128> {
 fn total(terms: impl IntoIterator<Item = (i128, i128)>) -> Option<String> {
     let mut sum = 0_i128;
     for (value, multiplier) in terms {
-        if multiplier % ONE != 0 {
-            return None;
-        }
         sum = sum.checked_add(value.checked_mul(multiplier / ONE)?)?;
     }
     decimal(sum)
@@ -167,7 +169,7 @@ fn set_value(device: &mut DeviceInstance, text: String) {
     device.value = Some(text);
 }
 
-/// A transistor in width reduction: its values, multiplier, and the ends in the order of their nets.
+/// A transistor in width reduction: its values, multiplier, and the ends in the order of their nets and values.
 struct Finger {
     device: usize,
     values: BTreeMap<String, Value>,
@@ -196,7 +198,7 @@ impl Merger {
 
     fn add_multipliers(&mut self) {
         /// The net of one end and the parameters that belong to it.
-        type End<'a> = (&'a str, Vec<(String, Value)>);
+        type End<'a> = (&'a str, BTreeMap<String, Value>);
         type Key<'a> = (Option<String>, [&'a str; 2], bool, [End<'a>; 2], BTreeMap<String, Value>);
         let mut groups: BTreeMap<Key<'_>, Vec<(usize, i128)>> = BTreeMap::new();
         for (index, device) in self.devices('M') {
@@ -204,13 +206,13 @@ impl Merger {
             let Some(multiplier) = take_multiplier(&mut values) else { continue };
             let [drain, gate, source, bulk] = [0, 1, 2, 3].map(|terminal| device.terminals[terminal].as_str());
             let turnable = !POLAR.iter().any(|name| values.contains_key(*name));
-            let mut ends = [(drain, Vec::new()), (source, Vec::new())];
+            let mut ends = [(drain, BTreeMap::new()), (source, BTreeMap::new())];
             let mut shared = BTreeMap::new();
             for (name, value) in values {
                 match end_parameter('M', &name) {
-                    (name, Some(end)) => ends[end].1.push((name, value)),
-                    (name, None) => drop(shared.insert(name, value)),
-                }
+                    (name, Some(end)) => ends[end].1.insert(name, value),
+                    (name, None) => shared.insert(name, value),
+                };
             }
             if turnable {
                 ends.sort();
@@ -233,12 +235,14 @@ impl Merger {
         let mut groups: BTreeMap<Key<'_>, Vec<Finger>> = BTreeMap::new();
         for (index, device) in self.devices('M') {
             let Some(mut values) = values(device) else { continue };
-            let Some(multiplier) = take_multiplier(&mut values) else { continue };
+            let Some(multiplier) = take_whole_multiplier(&mut values) else { continue };
             if !is_only(&values, &["w", "l", "ad", "as", "pd", "ps"]) || number(&values, "w").is_none_or(|width| width <= 0) {
                 continue;
             }
             let end = |end: usize| (device.terminals[2 * end].as_str(), values.contains_key(AREAS[end]), values.contains_key(PERIMETERS[end]));
-            let ends = if end(1) < end(0) { [1, 0] } else { [0, 1] };
+            // With both ends on one net, their values decide, so that the sums do not depend on how each is turned.
+            let order = |place: usize| (end(place), values.get(AREAS[place]), values.get(PERIMETERS[place]));
+            let ends = if order(1) < order(0) { [1, 0] } else { [0, 1] };
             let model = device.model.as_deref().map(folded);
             let key = (model, [device.terminals[1].as_str(), device.terminals[3].as_str()], ends.map(end), number(&values, "l"));
             groups.entry(key).or_default().push(Finger { device: index, values, multiplier, ends });
@@ -269,7 +273,7 @@ impl Merger {
         let mut groups: BTreeMap<[&str; 2], Vec<(usize, i128, i128)>> = BTreeMap::new();
         for (index, device) in self.devices('C').filter(|(_, device)| device.model.is_none()) {
             let Some(mut values) = values(device) else { continue };
-            let Some(multiplier) = take_multiplier(&mut values) else { continue };
+            let Some(multiplier) = take_whole_multiplier(&mut values) else { continue };
             let Some(value) = number(&values, "c").filter(|_| values.len() == 1) else { continue };
             let mut nets = [device.terminals[0].as_str(), device.terminals[1].as_str()];
             nets.sort_unstable();

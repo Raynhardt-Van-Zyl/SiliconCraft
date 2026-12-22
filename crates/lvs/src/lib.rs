@@ -20,10 +20,14 @@
 //! - Ports correspond by name, in any order. So do nets named `0`, `gnd` or ending in `!`, which some
 //!   tools make global. A name that only one side has is a mismatch, and so is a side without ports when
 //!   the other has some. If neither side has ports, connections alone decide.
-//! - The source and drain of an `M` are interchangeable, and so are the two ends of an `R` or `C`. When a
-//!   transistor is turned around, `ad`, `pd` and `nrd` are compared with `as`, `ps` and `nrs`. A device with
-//!   `ic`, `vc1`, `geomod`, `rgeomod` or `min` is not turned around, because these tell its ends apart. Every
-//!   other terminal has its own role, including both ends of an `L` or `D`.
+//! - The source and drain of an `M` are interchangeable, and so are the two ends of an `R` or `C`. Every other
+//!   terminal has its own role, including both ends of an `L` or `D`.
+//! - When a transistor is turned around, the parameters of its drain are compared with those of the source:
+//!   `ad` with `as`, `pd` with `ps`, `nrd` with `nrs`, `rbdb` with `rbsb`, `rbpd` with `rbps`, `rdc` with `rsc`,
+//!   `pdbcp` with `psbcp`, `abdrain` with `absource`, `lsdrain` with `lssource` and `lgdrain` with `lgsource`.
+//! - A device with `ic`, `icvds`, `icvgs`, `icvbs`, `vc1`, `geo`, `geomod`, `rgeomod` or `min` is not turned
+//!   around, because these tell its ends apart, unless the caller ignores them. Any other parameter is taken
+//!   to describe the whole device.
 //! - The bulk of an `M` is a terminal like any other: it has to be on the corresponding net. So does the
 //!   substrate of a `Q`, and one with a substrate terminal does not match one without.
 //!
@@ -32,7 +36,8 @@
 //! - Numbers are read by [`parse_spice_number`](siliconcraft_netlist::parse_spice_number) and are equal
 //!   when their exact decimals are, or within the tolerance of a [`ParameterRule`].
 //! - A word that is not a number, such as `region=sat` or `10A`, is compared as text, and
-//!   [`LvsReport::text_parameters`] lists it.
+//!   [`LvsReport::text_parameters`] lists it. So is a number with more than 18 decimal places, such as
+//!   `1.2345f`: it equals only the same spelling, and a tolerance does not apply to it.
 //! - A value given by position is the parameter `r`, `c` or `l` of an `R`, `C` or `L`, and `area` of a `Q`
 //!   or `D`.
 //! - `m` is 1 when it is not given, and so is the `area` of a `Q` or `D`. Any other parameter that only one

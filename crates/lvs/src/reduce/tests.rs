@@ -105,6 +105,40 @@ fn what_is_not_exact_or_needs_a_pdk_rule_stays() {
     assert_eq!(reduced("a b", "C1 a b 1\nC2 a b 1", &Reduction::default()).1, Vec::<String>::new());
 }
 
+/// A device that cannot be merged does not keep those beside it apart.
+#[test]
+fn a_multiplier_that_is_not_whole_stays_alone() {
+    let cards = "\
+M1 d g s b nch w=1u l=1u m=1.5
+M2 d g s b nch w=1u l=1u
+M3 s g d b nch w=2u l=1u
+C1 d s 1p m=0.5
+C2 d s 1p
+C3 s d 1p m=2";
+    let (after, merges) = reduced("d g s b", cards, &ALL_WIDTHS);
+    let single = ["M1 d g s b nch w=1u l=1u m=1.5", "M2 d g s b nch w=0.000003 l=1u", "C1 d s 1p m=0.5", "C2 d s 0.000000000003"];
+    assert_eq!((after, merges), (single.map(str::to_owned).to_vec(), vec!["M2: M2 M3".into(), "C2: C2 C3".into()]));
+}
+
+/// With both ends on one net, as in a gate capacitor, either end can be the drain. The sums must not depend on it.
+#[test]
+fn fingers_with_both_ends_on_one_net_add_up_whichever_way_they_turn() {
+    let fingers = |second: &str| top("g s b", &format!("M1 s g s b nch w=1u l=1u ad=1p as=2p pd=5u ps=4u\nM2 s g s b nch w=1u l=1u {second}"));
+    let (layout, schematic) = (fingers("ad=1p as=2p pd=5u ps=4u"), fingers("ad=2p as=1p pd=4u ps=5u"));
+    let options = crate::CompareOptions { reduction: ALL_WIDTHS, ..crate::CompareOptions::default() };
+    let report = crate::compare(Source { netlist: &layout, top: "top" }, Source { netlist: &schematic, top: "top" }, &options).unwrap();
+    assert!(report.matched(), "{:?}", report.verdict);
+}
+
+/// The body resistances of drain and source belong to their ends, like the areas.
+#[test]
+fn resistances_of_one_end_keep_exchanged_transistors_apart() {
+    unchanged("d g s b", "M1 d g s b nch w=1u rbdb=1 rbsb=2 rbpd=3 rbps=4\nM2 s g d b nch w=1u rbdb=1 rbsb=2 rbpd=3 rbps=4");
+    unchanged("d g s b", "M1 d g s b nch w=1u geo=1\nM2 s g d b nch w=1u geo=1");
+    let cards = "M1 d g s b nch w=1u rbdb=1 rbsb=2 rbpd=3 rbps=4\nM2 s g d b nch w=1u rbdb=2 rbsb=1 rbpd=4 rbps=3";
+    assert_eq!(reduced("d g s b", cards, &ALL_MULTIPLIERS).0, ["M1 d g s b nch w=1u rbdb=1 rbsb=2 rbpd=3 rbps=4 m=2"]);
+}
+
 #[test]
 fn unread_files_and_broken_devices_are_refused() {
     let mut netlist = top("a", "R1 a 0 1");

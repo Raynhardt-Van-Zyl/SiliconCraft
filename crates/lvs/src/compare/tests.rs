@@ -292,6 +292,49 @@ fn ignored_parameters_are_not_read_and_stay_on_record() {
     assert_eq!(report.options, options);
 }
 
+/// An ignored parameter says nothing, and that includes which end of the device is which.
+#[test]
+fn an_ignored_parameter_does_not_hold_the_ends_in_place() {
+    let ports = "a b c d";
+    let geometry = rules(vec![rule('M', "geomod", Check::Ignored)]);
+    let transistor = |card: &str| top(ports, &format!("M1 {card}"));
+    let schematic = transistor("a b c d nch geomod=1");
+    for layout in ["a b c d nch", "c b a d nch", "c b a d nch geomod=1", "c b a d nch geomod=2"] {
+        let report = with(&transistor(layout), &schematic, &geometry).unwrap();
+        assert!(report.matched(), "{layout}: {:?}", report.verdict);
+    }
+    // A second parameter that tells the ends apart still does.
+    let both = |card: &str| transistor(&format!("{card} nch geomod=1 min=1"));
+    assert!(!with(&both("c b a d"), &both("a b c d"), &geometry).unwrap().matched());
+    let charged = rules(vec![rule('C', "ic", Check::Ignored)]);
+    assert!(with(&top("a b", "C1 b a 1 ic=1"), &top("a b", "C1 a b 1 ic=2"), &charged).unwrap().matched());
+}
+
+/// Every parameter of one end moves to the other when a transistor is turned around.
+#[test]
+fn resistances_and_geometry_of_one_end_turn_with_the_transistor() {
+    let transistor = |nets: &str, parameters: &str| top("a b c d", &format!("M1 {nets} d nch {parameters}"));
+    let pairs = [
+        ("rbdb", "rbsb"),
+        ("rbpd", "rbps"),
+        ("rdc", "rsc"),
+        ("pdbcp", "psbcp"),
+        ("abdrain", "absource"),
+        ("lsdrain", "lssource"),
+        ("lgdrain", "lgsource"),
+    ];
+    for (drain, source) in pairs {
+        let schematic = transistor("a b c", &format!("{drain}=1 {source}=2"));
+        matches(&transistor("c b a", &format!("{drain}=2 {source}=1")), &schematic);
+        assert_eq!(differs(&transistor("c b a", &format!("{drain}=1 {source}=2")), &schematic).len(), 2, "{drain} and {source}");
+    }
+    // The names of the two ends do not sort alike.
+    matches(&transistor("c b a", "rbdb=2 rbsb=1 rbpd=4 rbps=3"), &transistor("a b c", "rbdb=1 rbsb=2 rbpd=3 rbps=4"));
+    for polar in ["geo", "icvds", "icvgs", "icvbs"] {
+        assert_eq!(differs(&transistor("c b a", &format!("{polar}=1")), &transistor("a b c", &format!("{polar}=1"))).len(), 2, "{polar}");
+    }
+}
+
 #[test]
 fn the_same_devices_in_another_hierarchy_match() {
     let inverter = ".subckt inv a y vdd vss\nMP y a vdd vdd pch\nMN y a vss vss nch\n.ends\n";
