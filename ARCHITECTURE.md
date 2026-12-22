@@ -54,7 +54,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `netlist` | §12.2 | M2 | 1 | units | SPICE and CDL netlist parsing, writing and flattening, SPICE numbers. Parameter expressions are planned. |
 | `schematic` | §4.1 | M2 | 7 | database, geometry, netlist | Symbols, wires, nets, ERC, netlisting |
 | `connectivity` | §6.2 | M2 | 5 | database, geometry, pdk, spatial | Extracted connectivity, shorts, opens |
-| `pcell` | §9 | M2 | 8 | database, geometry, pdk | Device generators, native and scripted |
+| `pcell` | §9 | M2 | 3 | database, geometry, pdk | MOS transistors, via arrays and guard rings drawn from the declared rules and measured against them. Resistors, capacitors and scripted generators are planned. |
 | `waveform` | §4.3 | M3 | 7 | | Simulator output, measurements, comparison |
 | `adapters` | §15 | M3 | 9 | netlist, waveform | ngspice, KLayout, Netgen, Magic, Yosys, OpenROAD, OpenSTA |
 | `drc` | §4.4 | M3 | 7 | database, geometry, layout, pdk | Native minimum-area checks with rule coverage. Other rule kinds are planned. |

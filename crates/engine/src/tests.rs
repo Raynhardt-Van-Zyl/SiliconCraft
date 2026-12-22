@@ -5,6 +5,7 @@ use std::sync::mpsc::TryRecvError;
 use siliconcraft_commands::{AuditAction, Command, Created};
 use siliconcraft_database::{ArraySpec, PathStep, ViewKind};
 use siliconcraft_geometry::{Path as WirePath, PathEnd, Point, Polygon, Rect, Rotation, Transform};
+use siliconcraft_pcell::{GeneratedCell, MosParams};
 
 use super::*;
 
@@ -539,5 +540,72 @@ fn a_successful_import_cannot_save_over_another_sessions_edit() -> std::result::
     assert!(matches!(importing.save(), Err(Refusal::Conflict { .. })));
     assert_eq!(Session::open(&scratch.0)?.database()?, existing.database()?);
     assert!(importing.undo()?.is_some());
+    Ok(())
+}
+
+/// Write the package that docs/pdk-package-format.md describes.
+fn write_documented_pdk(dir: &Path) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fs::create_dir_all(dir.join("models"))?;
+    for (fence, comment) in [("```toml\n", "# "), ("```spice\n", "* ")] {
+        for block in include_str!("../../../docs/pdk-package-format.md").split(fence).skip(1) {
+            let text = block.split("```").next().ok_or("an open block")?;
+            let name = text.lines().next().and_then(|line| line.strip_prefix(comment)).ok_or("a block without a file name")?;
+            fs::write(dir.join(name), text)?;
+        }
+    }
+    Ok(())
+}
+
+/// The devices of a CMOS inverter, from an empty project to a saved layout and a GDSII file.
+#[test]
+fn generated_transistors_become_cells_that_can_be_placed_saved_and_exported() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let scratch = Scratch::new()?;
+    let (package, project) = (scratch.0.join("package"), scratch.0.join("inverter"));
+    write_documented_pdk(&package)?;
+    let mut session = Session::create(&project, "Inverter", Some(&package))?;
+    let library = session.execute(transaction(Revision(0), vec![create_library("analog")]))?;
+    let [Created::Library(id)] = library.created[..] else { return Err("expected a library".into()) };
+
+    let nmos = MosParams { device: "nmos_core".into(), finger_width: 300, length: 150, fingers: 2, multiplier: 1, bulk_contact: true };
+    let pmos = MosParams { device: "pmos_low_vt".into(), ..nmos.clone() };
+    let cells = [siliconcraft_pcell::nmos(session.technology()?, &nmos)?, siliconcraft_pcell::pmos(session.technology()?, &pmos)?];
+    let [first, second] = &cells;
+    let define = |name: &str, cell: &GeneratedCell| LayoutDefinition { name: name.into(), shapes: cell.shapes.clone(), placements: vec![] };
+    let place = |name: &str, master, y| LayoutPlacement {
+        name: name.into(),
+        master,
+        transform: Transform { offset: Point { x: 0, y }, ..Transform::default() },
+        array: None,
+    };
+
+    // On its own in a transaction, the cell and its view come first, so a pin's shape is easy to find.
+    let layouts = vec![define("NMOS", first)];
+    let alone = session.execute(transaction(library.revision, vec![Command::AppendLayouts { library: id, layouts }]))?;
+    let view = session.find_layout("analog", "NMOS")?;
+    for island in first.pins.iter().flat_map(|pin| &pin.islands) {
+        let Created::Shape(shape) = alone.created[2 + island.shape] else { return Err("expected a shape".into()) };
+        let shape = &session.database()?.view(view)?.shapes[&shape];
+        assert_eq!((shape.layer, &shape.geometry), (island.layer, &Geometry::Rect(island.area)));
+    }
+    let undone = session.undo()?.ok_or("nothing to undo")?;
+
+    let top = LayoutDefinition { name: "INV".into(), shapes: vec![], placements: vec![place("MN", 0, 0), place("MP", 1, 3000)] };
+    let layouts = vec![define("NMOS", first), define("PMOS", second), top];
+    session.execute(transaction(undone.revision, vec![Command::AppendLayouts { library: id, layouts }]))?;
+    session.save()?;
+
+    let reopened = Session::open_with_pdk(&project, &package)?;
+    assert_eq!(reopened.database()?, session.database()?);
+    for (name, cell) in ["NMOS", "PMOS"].into_iter().zip(&cells) {
+        let view = reopened.database()?.view(reopened.find_layout("analog", name)?)?;
+        let saved: Vec<_> = view.shapes.values().map(|shape| (shape.layer, shape.geometry.clone())).collect();
+        assert_eq!(saved, cell.shapes, "{name}");
+    }
+    let view = reopened.find_layout("analog", "INV")?;
+    assert_eq!(reopened.database()?.flatten(view)?.len(), first.shapes.len() + second.shapes.len());
+    let report = reopened.run_drc(view)?;
+    assert_eq!((report.status(), report.coverage.native.as_slice()), (DrcStatus::PassedCoveredRules, &["M1.area".to_owned()][..]));
+    let layer_map: BTreeMap<_, _> = reopened.technology()?.layers.iter().map(|layer| (layer.id, layer.gds)).collect();
+    assert!(!reopened.export_gds("analog", "INV", "INVERTER", layer_map)?.is_empty());
     Ok(())
 }

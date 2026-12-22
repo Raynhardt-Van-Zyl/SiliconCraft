@@ -478,6 +478,7 @@ dependencies = [
 name = "siliconcraft-pcell"
 version = "0.0.1"
 dependencies = [
+ "proptest",
  "siliconcraft-database",
  "siliconcraft-geometry",
  "siliconcraft-pdk",
