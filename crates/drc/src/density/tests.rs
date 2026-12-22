@@ -41,6 +41,10 @@ fn a_density_equal_to_a_limit_passes() -> Result<()> {
 fn area_outside_the_extent_is_ignored() -> Result<()> {
     let around = minus(&[rect(-100, -100, 200, 200)], &[rect(0, 0, 50, 50)])?;
     assert_eq!(check_density(&around, &rect(0, 0, 50, 50), 20, 10, 0, 0)?, []);
+    // Shapes just past the extent, where the last windows are not at a whole step.
+    let past = region(&[rect(55, 0, 60, 50), rect(0, 55, 50, 60)])?;
+    let found = check_density(&past, &rect(0, 0, 50, 50), 20, 20, 1, 100)?;
+    assert_eq!(found.iter().map(|found| found.covered_nm2).collect::<Vec<_>>(), [0; 9]);
     let everything = region(&[rect(-100, -100, 200, 200)])?;
     assert_eq!(check_density(&everything, &rect(0, 0, 50, 50), 20, 10, 100, 100)?, []);
     Ok(())

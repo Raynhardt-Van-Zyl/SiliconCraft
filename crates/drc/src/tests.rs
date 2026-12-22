@@ -344,6 +344,43 @@ fn a_run_limits_its_markers_but_shows_every_broken_rule() -> Result<()> {
     Ok(())
 }
 
+/// Every violation repeats the ID of its rule, so a long one would multiply by the number of violations.
+#[test]
+fn a_rule_with_an_oversized_id_is_named_but_not_checked() -> Result<()> {
+    let mut db = Database::new()?;
+    let library = db.create_library("lib")?;
+    let (_, view) = layout(&mut db, library, "top", &[(METAL, rect(0, 0, 1, 1))])?;
+    let (longest, oversized) = ("i".repeat(256), "i".repeat(257));
+    let deck = technology(vec![area_rule(&oversized, METAL, 2), area_rule(&longest, METAL, 2)]);
+    let report = run(&db, view, &deck, Engine::Native)?;
+    assert_eq!(report.coverage, coverage(&deck));
+    assert_eq!(report.coverage.checked, std::slice::from_ref(&longest));
+    let reason = "its ID has 257 bytes, more than the limit of 256 for a checked rule".into();
+    assert_eq!(report.coverage.unsupported, [UnsupportedRule { rule_id: oversized, reason }]);
+    let broken: Vec<_> = report.violations.iter().map(|violation| &violation.rule_id).collect();
+    assert_eq!(broken, [&longest]);
+    Ok(())
+}
+
+#[test]
+fn merged_layers_are_kept_for_later_rules_up_to_a_limit() -> Result<()> {
+    let dots = |count: Coord| Ok(Rc::new(region(&(0..count).map(|i| rect(2 * i, 0, 2 * i + 1, 1)).collect::<Vec<_>>())?));
+    let kept = |limit, needed: &[u32]| -> Result<Vec<u32>> {
+        let mut regions = BTreeMap::new();
+        for (layer, count) in [(1, 4), (2, 9), (3, 3), (4, 3)] {
+            regions.insert(LayerId(layer), dots(count)?);
+        }
+        release(&mut regions, limit, |layer| needed.contains(&layer.0));
+        Ok(regions.into_keys().map(|layer| layer.0).collect())
+    };
+    assert_eq!(kept(19, &[1, 2, 3, 4])?, [1, 2, 3, 4]);
+    assert_eq!(kept(18, &[1, 2, 3, 4])?, [1, 2, 3]);
+    assert_eq!(kept(7, &[1, 2, 3, 4])?, [1, 3]);
+    assert_eq!(kept(7, &[2, 3, 4])?, [3, 4]);
+    assert_eq!(kept(0, &[1, 2, 3, 4])?, [0u32; 0]);
+    Ok(())
+}
+
 #[test]
 fn an_island_can_be_cut_off_at_the_marker_limit() -> Result<()> {
     // Three steps make one island of three rectangles.

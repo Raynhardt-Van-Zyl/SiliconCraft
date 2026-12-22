@@ -1,6 +1,6 @@
 //! Differential testing: what two reports about the same design disagree on (DESIGN_SPEC.md §16.1).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use siliconcraft_geometry::{AngleClass, Point, Polygon, Rect, decompose_rectangles, triangulate};
 
@@ -48,9 +48,10 @@ impl Comparison {
 /// Compare a native report with a reference report by rule and place.
 ///
 /// Reports about different views, revisions or PDK locks are a conflict. The digest in the lock may
-/// differ in letter case. A report is invalid if it lists a violation without markers, a marker without
-/// area on a compared rule, or a violation of a rule that it did not check. Markers may have edges at any
-/// angle, and one with more than 4,096 corners is refused.
+/// differ in letter case. All violations must name the same cell, because markers are compared in its
+/// coordinates. A report is invalid if it lists a violation without markers, a marker without area on a
+/// compared rule, or a violation of a rule that it did not check. Markers may have edges at any angle, and
+/// one with more than 4,096 corners is refused.
 pub fn compare(native: &DrcReport, reference: &DrcReport) -> Result<Comparison> {
     refuse_other_design(native, reference)?;
     let (checked, truncated) = checked_rules(native, "native")?;
@@ -68,11 +69,12 @@ pub fn compare(native: &DrcReport, reference: &DrcReport) -> Result<Comparison> 
             .collect(),
         ..Comparison::default()
     };
+    let (by_rule, reference_by_rule) = (violations_by_rule(native), violations_by_rule(reference));
     let mut unmatched = [BTreeSet::new(), BTreeSet::new()];
     for rule in &compared {
         let explain = |refusal| crate::in_rule(WHAT, rule, "", refusal);
-        let ours = Markers::of(native, rule).map_err(explain)?;
-        let theirs = Markers::of(reference, rule).map_err(explain)?;
+        let ours = Markers::of(by_rule.get(rule.as_str())).map_err(explain)?;
+        let theirs = Markers::of(reference_by_rule.get(rule.as_str())).map_err(explain)?;
         if !reference_truncated.contains(rule.as_str()) {
             unmatched[0].extend(ours.without_match(&theirs).map_err(explain)?);
         }
@@ -102,7 +104,23 @@ fn refuse_other_design(native: &DrcReport, reference: &DrcReport) -> Result<()> 
         let show = |lock: &siliconcraft_pdk::PdkLock| format!("{} {} (SHA-256 {})", lock.name, lock.version, lock.sha256);
         return conflict("PDKs", show(a), show(b));
     }
+    let mut cells = native.violations.iter().chain(&reference.violations).map(|violation| violation.cell);
+    if let Some(cell) = cells.next()
+        && let Some(other) = cells.find(|&other| other != cell)
+    {
+        let reason = format!("the reports have markers in the coordinates of cells {} and {}, but a view belongs to one cell", cell.0, other.0);
+        return Err(Refusal::invalid(WHAT, reason));
+    }
     Ok(())
+}
+
+/// The violations of each rule, with their positions in the report.
+fn violations_by_rule(report: &DrcReport) -> BTreeMap<&str, Vec<(usize, &Violation)>> {
+    let mut rules: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for (index, violation) in report.violations.iter().enumerate() {
+        rules.entry(violation.rule_id.as_str()).or_default().push((index, violation));
+    }
+    rules
 }
 
 /// The rules a report checked, and those of them it lists only in part.
@@ -191,9 +209,9 @@ fn turn(a: Point, b: Point, c: Point) -> Result<i128> {
 struct Markers(Vec<((usize, usize), Piece)>);
 
 impl Markers {
-    fn of(report: &DrcReport, rule: &str) -> Result<Self> {
+    fn of(violations: Option<&Vec<(usize, &Violation)>>) -> Result<Self> {
         let mut pieces = Vec::new();
-        for (violation, broken) in report.violations.iter().enumerate().filter(|(_, violation)| violation.rule_id == rule) {
+        for &(violation, broken) in violations.into_iter().flatten() {
             for (marker, polygon) in broken.markers.iter().enumerate() {
                 pieces.extend(split(polygon)?.into_iter().map(|piece| ((violation, marker), piece)));
             }

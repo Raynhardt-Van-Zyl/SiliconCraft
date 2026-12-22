@@ -244,6 +244,8 @@ pub(crate) fn quadrants(shape: &Rect, at: Point) -> u8 {
 pub(crate) struct Solids {
     shapes: Vec<(Rect, bool)>,
     index: Index,
+    /// The `to` shapes alone, if there are others.
+    to: Option<Index>,
     near: Vec<usize>,
 }
 
@@ -251,7 +253,20 @@ impl Solids {
     pub(crate) fn new(layers: &[(&[Rect], bool)]) -> Self {
         let shapes: Vec<_> = layers.iter().flat_map(|&(shapes, is_to)| shapes.iter().map(move |&shape| (shape, is_to))).collect();
         let index = Index::new(shapes.iter().map(|&(shape, _)| shape));
-        Self { shapes, index, near: Vec::new() }
+        let mixed = shapes.iter().any(|&(_, is_to)| !is_to);
+        let to = mixed.then(|| Index::new(shapes.iter().filter(|&&(_, is_to)| is_to).map(|&(shape, _)| shape)));
+        Self { shapes, index, to, near: Vec::new() }
+    }
+
+    /// Whether a `to` shape overlaps or touches an area seen through `mirror`. If all shapes are `to` shapes,
+    /// it is true without a look, because [`Self::near`] answers the same.
+    fn may_end(&self, area: Rect, mirror: Mirror, search: &mut Search) -> Step<bool> {
+        let Some(to) = &self.to else {
+            return Ok(true);
+        };
+        let (any, visited) = to.any(&mirror.rect(area));
+        search.step(visited)?;
+        Ok(any)
     }
 
     /// The shapes that overlap or touch an area. Both are seen through `mirror`.
@@ -289,6 +304,10 @@ pub(crate) fn find_corners(
             let p = mirror.rect(*shape).max;
             // A corner outside this window is at least `min` away.
             let window = Rect { min: p, max: Point { x: p.x.saturating_add(min - 1), y: p.y.saturating_add(min - 1) } };
+            // The window can hold thousands of shapes of a dense layer that only stand in the way.
+            if !solids.may_end(window, mirror, search)? {
+                continue;
+            }
             let (mut any, mut to) = (0, 0);
             nearest.clear();
             for (solid, is_to) in solids.near(window, mirror, search)? {

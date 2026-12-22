@@ -141,6 +141,30 @@ fn a_truncated_rule_only_reports_what_the_complete_side_lacks() -> Result<()> {
     Ok(())
 }
 
+/// One report lists its rules in turns, so the violations of one rule are not next to each other.
+#[test]
+fn violations_of_a_rule_are_found_wherever_they_are_listed() -> Result<()> {
+    let at = |rule: &str, x: Coord| violation(rule, vec![bar(x, 0, x + 1, 1)]);
+    let ours = native(vec![at("space", 0), at("width", 10), at("space", 20), at("width", 30), at("space", 40)]);
+    let theirs = reference(vec![at("width", 10), at("width", 50), at("space", 40), at("space", 0)]);
+    let found = compare(&ours, &theirs)?;
+    assert_eq!(found.only_native, [at("space", 20), at("width", 30)]);
+    assert_eq!(found.only_reference, [at("width", 50)]);
+    Ok(())
+}
+
+#[test]
+fn markers_in_the_coordinates_of_different_cells_are_refused() {
+    // The same numbers, but in a cell that may be placed anywhere.
+    let ours = native(vec![violation("space", vec![bar(0, 0, 5, 5)]), violation("space", vec![bar(9, 0, 12, 5)])]);
+    let mut theirs = reference(ours.violations.clone());
+    theirs.violations[1].cell = CellId(8);
+    for refused in [compare(&ours, &theirs), compare(&theirs, &ours), compare(&native(Vec::new()), &theirs)] {
+        let explained = |reason: &str| reason.contains("cells 3 and 8");
+        assert!(matches!(&refused, Err(Refusal::Invalid { what: WHAT, reason }) if explained(reason)), "{refused:?}");
+    }
+}
+
 #[test]
 fn reports_about_different_designs_are_a_conflict() {
     let ours = native(Vec::new());
@@ -174,6 +198,8 @@ fn malformed_reports_are_refused() {
     refused(reference(vec![violation("space", vec![bar(0, 0, 0, 5)])]), "nonzero area");
     refused(reference(vec![violation("space", vec![polygon(&[(0, 0), (5, 5), (9, 9)])])]), "space");
     refused(reference(vec![violation("space", vec![Polygon::default()])]), "space");
+    let refused_native = compare(&native(vec![violation("other", vec![bar(0, 0, 1, 1)])]), &reference(Vec::new()));
+    assert!(matches!(&refused_native, Err(Refusal::Invalid { reason, .. }) if reason.contains("native report")), "{refused_native:?}");
     let mut truncated = reference(Vec::new());
     truncated.truncated.push("other".into());
     refused(truncated, "other");

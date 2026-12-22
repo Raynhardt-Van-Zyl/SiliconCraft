@@ -220,6 +220,16 @@ fn the_edges_of_the_coordinate_range_are_real_edges() -> Result<()> {
     Ok(())
 }
 
+/// Looking for a shape that could end the distance is work too, even if there is none.
+#[test]
+fn corners_without_a_counterpart_nearby_count_as_work() {
+    let (alone, far) = ([rect(0, 0, 1, 1)], [rect(100, 100, 101, 101)]);
+    let mut search = Search::new("test", 9);
+    let solids = Solids::new(&[(&alone, false), (&far, true)]);
+    assert!(find_corners(&alone, solids, &Mirror::ALL, false, 5, &mut search, |_, _, _, _| Ok(true)).is_ok());
+    assert_eq!(search.steps(), 4, "one node for each of the four corners");
+}
+
 #[test]
 fn senseless_limits_are_refused() -> Result<()> {
     let square = region(&[rect(0, 0, 4, 4)])?;

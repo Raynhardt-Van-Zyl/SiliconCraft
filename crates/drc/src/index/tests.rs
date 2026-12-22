@@ -8,6 +8,7 @@ use crate::test_cells::rect;
 fn an_empty_index_finds_nothing() {
     let mut found = vec![7];
     assert_eq!(Index::new([]).near(&rect(0, 0, 9, 9), &mut found), 0);
+    assert_eq!(Index::new([]).any(&rect(0, 0, 9, 9)), (false, 0));
     assert!(found.is_empty());
 }
 
@@ -38,6 +39,8 @@ fn equal_and_huge_shapes_work() {
     index.near(&rect(0, 0, 0, 0), &mut found);
     found.sort_unstable();
     assert_eq!(found, (0..100).collect::<Vec<_>>());
+    let (any, visited) = index.any(&rect(0, 0, 0, 0));
+    assert!(any && visited < 20, "one shape is enough, not {visited}");
 }
 
 proptest! {
@@ -52,6 +55,7 @@ proptest! {
         Index::new(shapes.iter().copied()).near(&area, &mut found);
         found.sort_unstable();
         let expected: Vec<_> = (0..shapes.len()).filter(|&position| crate::test_cells::touch(&shapes[position], &area)).collect();
+        prop_assert_eq!(Index::new(shapes.iter().copied()).any(&area).0, !expected.is_empty());
         prop_assert_eq!(found, expected);
     }
 }

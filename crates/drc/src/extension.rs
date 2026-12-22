@@ -132,8 +132,9 @@ fn bare(row: &Row, left: Coord, cover: Cover) -> Option<Span> {
 /// An island of shared area is crossed completely if its corners say so. Only corners count that have
 /// `over` across both of their edges, because there `layer` itself turns. The island is incomplete if
 ///
-/// - one edge has convex counted corners at both ends: a stub, an end of `layer`, or a turn back like a
-///   U. The boundary near such an edge looks the same for all three, so none of them passes, or
+/// - one edge has convex counted corners at both ends and `over` across all of it: a stub, an end of
+///   `layer`, or a turn back like a U. The boundary near such an edge looks the same for all three, so none
+///   of them passes, or
 /// - one of its boundaries has more convex than concave counted corners: `layer` has a free corner on
 ///   `over` that no bend explains. Every boundary is judged on its own, because the four concave corners
 ///   of a hole in `layer` would hide a free corner on another boundary.

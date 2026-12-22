@@ -156,6 +156,27 @@ fn a_turn_back_on_the_other_layer_is_reported_although_every_arm_leaves_it() -> 
     expect_extension(&minus(&[cover], &[rect(15, 8, 16, 16)])?, &active, 4, &[])
 }
 
+/// Two free corners make an end only if the other layer lies across the whole edge between them.
+#[test]
+fn an_edge_that_leaves_the_other_layer_in_the_middle_is_not_an_end() -> Result<()> {
+    // The stem of an upside-down T ends at y = 12, right where a slot in active starts.
+    let active = |slot: Rect| minus(&[rect(0, 0, 20, 30)], &[slot]);
+    let layer = region(&[rect(-4, 2, 24, 5), rect(8, 5, 12, 12)])?;
+    expect_extension(&layer, &active(rect(9, 12, 11, 20))?, 0, &[])?;
+    // One nanometre of active above the stem makes it an end. So does a slot beside it.
+    let stem = [rect(0, 2, 20, 5), rect(8, 5, 12, 12)];
+    for slot in [rect(9, 13, 11, 20), rect(13, 12, 15, 20)] {
+        expect_extension(&layer, &active(slot)?, 0, &[ends(&stem)])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_marker_goes_on_where_the_other_layer_starts_beside_it() -> Result<()> {
+    let active = region(&[rect(8, 0, 20, 3), rect(0, 3, 20, 12)])?;
+    expect_extension(&region(&[rect(8, -4, 10, 6)])?, &active, 0, &[ends(&[rect(8, 0, 10, 6)])])
+}
+
 #[test]
 fn islands_that_touch_at_a_point_are_judged_on_their_own() -> Result<()> {
     let active = region(&[rect(0, 0, 20, 20)])?;

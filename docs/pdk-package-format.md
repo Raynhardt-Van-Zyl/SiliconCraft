@@ -192,6 +192,8 @@ Declare a rule with one of the kinds below only if it means the same in the proc
   and nothing else touches the box between them.
 - Only shapes with edges along x and y can be checked. Any other shape on a layer of a checked rule stops the
   whole run with an error, and so does a layer above the size limits.
+- Every violation repeats the ID of its rule, so a rule with an ID longer than 256 bytes is not checked. The
+  report names it with that reason.
 
 In the examples, `[x0, y0, x1, y1]` is a rectangle in nanometres.
 
@@ -227,9 +229,10 @@ parts:
   pass if every arm leaves `over`. So does a `layer` shape that covers one end of `over` or all of it.
 
 The exact test for the second part counts the corners of `layer` that have `over` across both of their edges. A shared
-area is a violation if one of its edges has outward corners at both ends, or if one of its outlines, outer or around
-a hole, has more outward than inward corners. So a covered corner of `over` passes if a slot in `layer` splits the
-cover into two arms.
+area is a violation if one of its edges has outward corners at both ends and `over` across all of it, or if one of its
+outlines, outer or around a hole, has more outward than inward corners. So a covered corner of `over` passes if a slot
+in `layer` splits the cover into two arms. An end of `layer` at the edge of a slot in `over` is not such a violation
+either, but it extends into the slot by 0 nm.
 
 Nothing is checked where the two layers share no area. A gate that stops just before active is not reported.
 

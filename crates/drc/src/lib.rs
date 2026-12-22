@@ -17,7 +17,7 @@ use std::rc::Rc;
 use siliconcraft_database::{CellId, Database, Provenance, ViewId, ViewKind};
 use siliconcraft_geometry::{Coord, Polygon, Rect, Region};
 use siliconcraft_layout::merged_layer;
-use siliconcraft_pdk::{DesignRule, LayerId, Technology};
+use siliconcraft_pdk::{DesignRule, LayerId, Rule, Technology};
 pub use siliconcraft_refusal::{Refusal, Result};
 
 mod compare;
@@ -40,6 +40,12 @@ pub use places::{Fault, Findings, MAX_MARKERS, Place};
 
 /// Most markers kept in one run. After that, each broken rule still lists one marker.
 pub const MAX_RUN_MARKERS: usize = 1 << 18;
+
+/// Longest ID of a checked rule in bytes, because every violation repeats it.
+const MAX_ID_BYTES: usize = 256;
+
+/// Most rectangles that a run keeps for later rules, which takes 256 MiB.
+const MAX_KEPT_RECTANGLES: usize = 1 << 23;
 
 /// One place where a rule is broken, or one undersized island. The markers are in the coordinates of the
 /// checked `cell`. Markers of an area rule have disjoint interiors and together cover the island,
@@ -94,7 +100,8 @@ pub struct DrcReport {
     /// The layout view that was checked, with its placed hierarchy.
     pub view: ViewId,
     pub violations: Vec<Violation>,
-    /// Checked rules that are broken in more places than `violations` lists.
+    /// Checked rules with more markers than `violations` lists. More places may be broken. It is also
+    /// possible that listed violations belong to one place, because the markers that join them are missing.
     pub truncated: Vec<String>,
     pub coverage: RuleCoverage,
     pub provenance: Provenance,
@@ -118,7 +125,7 @@ impl DrcReport {
 pub fn coverage(technology: &Technology) -> RuleCoverage {
     let mut coverage = RuleCoverage::default();
     for rule in &technology.rules {
-        match Check::new(&rule.rule) {
+        match Check::new(rule) {
             Ok(_) => coverage.checked.push(rule.id.clone()),
             Err(reason) => coverage.unsupported.push(UnsupportedRule { rule_id: rule.id.clone(), reason }),
         }
@@ -138,8 +145,12 @@ enum Check {
 
 impl Check {
     /// The check for a rule, or the reason why there is none.
-    fn new(rule: &DesignRule) -> std::result::Result<Self, String> {
-        match *rule {
+    fn new(rule: &Rule) -> std::result::Result<Self, String> {
+        let bytes = rule.id.len();
+        if bytes > MAX_ID_BYTES {
+            return Err(format!("its ID has {bytes} bytes, more than the limit of {MAX_ID_BYTES} for a checked rule"));
+        }
+        match rule.rule {
             DesignRule::MinWidth { layer, width: min } => Ok(Self::Width { layer, min }),
             DesignRule::MinSpacing { layer, other, spacing: min } => Ok(Self::Spacing { layer, other: other.filter(|&other| other != layer), min }),
             DesignRule::MinEnclosure { inner, outer, .. } if inner == outer => Err(format!("layer {} can't enclose itself", inner.0)),
@@ -205,7 +216,7 @@ impl Check {
 struct Broken {
     /// The message and the markers of each violation.
     violations: Vec<(String, Vec<Rect>)>,
-    /// Whether there are more than the violations listed.
+    /// Whether there are more markers than listed.
     truncated: bool,
 }
 
@@ -217,11 +228,14 @@ struct Broken {
 /// part. Rules run in declared order.
 ///
 /// A rule lists at most [`MAX_MARKERS`] markers, and less once the run has [`MAX_RUN_MARKERS`], but
-/// always at least one if it is broken. The report names every rule that is broken in more places.
+/// always at least one if it is broken. The report names every rule that has more.
 ///
 /// Geometry that cannot be measured exactly on a layer of a checked rule refuses the whole run, and so
 /// does a layer or a hierarchy above the size limits of the checks and of [`merged_layer`]. Layers
 /// without a checked rule are not read.
+///
+/// The checks take seconds for 100,000 rectangles, but [`merged_layer`] can take much longer: its time
+/// grows with the square of the number of shapes that lie side by side and end at different heights.
 pub fn run(database: &Database, view: ViewId, technology: &Technology, engine: Engine) -> Result<DrcReport> {
     const WHAT: &str = "drc::run";
     if engine != Engine::Native {
@@ -232,7 +246,7 @@ pub fn run(database: &Database, view: ViewId, technology: &Technology, engine: E
         return Err(Refusal::invalid(WHAT, format!("{view:?} is a {:?} view, expected a layout", layout.kind)));
     }
     let cell = layout.cell;
-    let checks: Vec<_> = technology.rules.iter().filter_map(|rule| Some((&rule.id, Check::new(&rule.rule).ok()?))).collect();
+    let checks: Vec<_> = technology.rules.iter().filter_map(|rule| Some((&rule.id, Check::new(rule).ok()?))).collect();
     // The last check that reads each layer. Its geometry is released after that.
     let mut last_use = BTreeMap::new();
     for (index, (_, check)) in checks.iter().enumerate() {
@@ -268,7 +282,7 @@ pub fn run(database: &Database, view: ViewId, technology: &Technology, engine: E
         if broken.truncated {
             truncated.push(rule.clone());
         }
-        regions.retain(|layer, _| last_use.get(layer).is_some_and(|&last| last > index));
+        release(&mut regions, MAX_KEPT_RECTANGLES, |layer| last_use.get(layer).is_some_and(|&last| last > index));
     }
     let provenance = Provenance {
         revision: database.revision()?,
@@ -277,6 +291,21 @@ pub fn run(database: &Database, view: ViewId, technology: &Technology, engine: E
         tool_version: env!("CARGO_PKG_VERSION").to_owned(),
     };
     Ok(DrcReport { engine, view, violations, truncated, coverage: coverage(technology), provenance })
+}
+
+/// Drop the merged layers that no later check needs, and those that would bring the rest above `limit`
+/// rectangles. A few arrays on many layers are enough to fill the memory. A dropped layer is merged again for
+/// the next check that reads it.
+fn release(regions: &mut BTreeMap<LayerId, Rc<Region>>, limit: usize, needed: impl Fn(&LayerId) -> bool) {
+    let mut kept = 0;
+    regions.retain(|layer, region| {
+        let count = region.rectangles().len();
+        let keep = needed(layer) && count <= limit - kept;
+        if keep {
+            kept += count;
+        }
+        keep
+    });
 }
 
 /// Say which rule and layers a refusal came from.

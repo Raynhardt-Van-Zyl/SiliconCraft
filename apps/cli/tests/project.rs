@@ -722,11 +722,12 @@ fn drc_passes_only_the_rules_it_checked() {
 fn drc_measures_distances_and_says_when_it_lists_only_part_of_the_violations() {
     let sandbox = Sandbox::new();
     let space = "[[rules]]\nid = 'M1.space'\nkind = 'min_spacing'\nlayer = 11\nspacing_nm = 60\n";
-    let note = "[[rules]]\nid = 'M1.antenna'\nkind = 'unsupported'\ndescription = \"needs\\nthe nets\"\n";
+    let note = "[[rules]]\nid = 'M1.antenna'\nkind = 'unsupported'\ndescription = \"needs\\u001b[2J\\nthe nets\"\n";
     project_with_rules(&sandbox, &format!("{space}{note}"));
     let text = String::from_utf8(drc(&sandbox, "AMP", &[]).stdout).unwrap();
     let expected = ["Failed: 1 violation(s)", "M1.space: spacing 50 nm is below the minimum 60 nm", "marker (50, 0) (100, 0) (100, 40) (50, 40) nm"];
-    assert!(expected.iter().all(|line| text.contains(line)) && text.contains("  M1.antenna: needs the nets\n"), "{text}");
+    assert!(expected.iter().all(|line| text.contains(line)) && text.contains("  M1.antenna: needs [2J the nets\n"), "{text}");
+    assert!(!text.contains(|character: char| character.is_control() && character != '\n'), "{text:?}");
 
     // An array with more gaps than a rule lists.
     let mut database = siliconcraft_storage::load(&sandbox.0.join("amplifier")).unwrap().1;
@@ -738,7 +739,10 @@ fn drc_measures_distances_and_says_when_it_lists_only_part_of_the_violations() {
     database.place_array_instance(view, leaf, "rows", Transform::default(), array).unwrap();
     siliconcraft_storage::save(&sandbox.0.join("amplifier"), &database).unwrap();
     let text = String::from_utf8(drc(&sandbox, "ROWS", &[]).stdout).unwrap();
-    assert!(text.contains("Failed: at least 10000 violation(s)") && text.contains("Not all violations are listed for M1.space"));
+    assert!(
+        text.contains("Failed: 10000 violation(s) of the checked rules listed, and the list is not complete")
+            && text.contains("Not all violations are listed for M1.space")
+    );
     let output = drc(&sandbox, "ROWS", &["--json"]);
     assert_eq!(output.status.code(), Some(2));
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();

@@ -1,6 +1,6 @@
 use super::*;
 use crate::test_cells::*;
-use crate::{check_spacing, check_width};
+use crate::{check_area, check_density, check_spacing, check_width};
 
 /// Bars 1 nm wide, 50 in a row. Each breaks a larger width in one strip.
 fn bars(count: Coord) -> Result<Region> {
@@ -40,6 +40,17 @@ fn a_truncated_check_always_lists_a_place() -> Result<()> {
         assert_eq!(cut, Findings { places: vec![gap(1, 0, &[rect(0, 0, 1, 10)])], truncated: true });
     }
     assert!(!crate::facing::width(&bars(2)?, 5, 2)?.truncated);
+    Ok(())
+}
+
+/// A staircase of bars that is too narrow everywhere is one place. The necks that join its strips are found
+/// last, so a list that is cut short shows more places than there are.
+#[test]
+fn a_truncated_check_may_list_one_place_in_parts() -> Result<()> {
+    let stairs = region(&(0..4).map(|i| rect(43 * i, 6 * i, 43 * i + 50, 6 * i + 10)).collect::<Vec<_>>())?;
+    let places = |cap| crate::facing::width(&stairs, 11, cap).map(|found| (found.places.len(), found.truncated));
+    assert_eq!(places(7)?, (1, false));
+    assert_eq!(places(4)?, (4, true));
     Ok(())
 }
 
@@ -103,5 +114,13 @@ fn work_above_the_limits_is_refused_with_the_count_and_the_limit() -> Result<()>
     let refused = check_spacing(&half, Some(&half), 0);
     let explained = |reason: &str| reason.contains("1048578 rectangles") && reason.contains("1048576");
     assert!(matches!(&refused, Err(Refusal::Unsupported { what: "drc::check_spacing", reason }) if explained(reason)), "{refused:?}");
+    // One layer above the limit. The area check has no such limit.
+    let more = dots(MAX_RECTANGLES + 1)?;
+    let refused = check_density(&more, &rect(0, 0, 9, 9), 9, 9, 0, 100);
+    assert!(
+        matches!(&refused, Err(Refusal::Unsupported { what: "drc::check_density", reason }) if reason.contains("1048577 rectangles")),
+        "{refused:?}"
+    );
+    assert_eq!(check_area(&more, 1)?, []);
     Ok(())
 }

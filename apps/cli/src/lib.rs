@@ -310,8 +310,9 @@ fn drc_text(library: &str, cell: &str, report: &DrcReport) -> String {
     let verdict = match report.status() {
         DrcStatus::NotVerified => "Not verified: no declared rule could be checked".to_owned(),
         DrcStatus::Failed => {
-            let more = if report.truncated.is_empty() { "" } else { "at least " };
-            format!("Failed: {more}{} violation(s) of the checked rules", report.violations.len())
+            // Not "at least": markers that are missing from the list may join listed violations into one.
+            let more = if report.truncated.is_empty() { "" } else { " listed, and the list is not complete" };
+            format!("Failed: {} violation(s) of the checked rules{more}", report.violations.len())
         }
         DrcStatus::PassedCoveredRules => "Passed the checked rules only".to_owned(),
     };
@@ -321,8 +322,9 @@ fn drc_text(library: &str, cell: &str, report: &DrcReport) -> String {
         format!("Checked rules {}", rules(coverage.checked.iter().map(String::as_str).collect())),
         format!("Unsupported rules {}", rules(coverage.unsupported.iter().map(|rule| rule.rule_id.as_str()).collect())),
     ];
-    // A reason can be a description from the package, with line breaks of its own.
-    let line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    // A reason can be a description from the package, with line breaks or terminal commands of its own.
+    let plain = |text: &str| text.replace(char::is_control, " ");
+    let line = |text: &str| plain(text).split_whitespace().collect::<Vec<_>>().join(" ");
     lines.extend(coverage.unsupported.iter().map(|rule| format!("  {}: {}", rule.rule_id, line(&rule.reason))));
     if !report.truncated.is_empty() {
         lines.push(format!("Not all violations are listed for {}", report.truncated.join(", ")));

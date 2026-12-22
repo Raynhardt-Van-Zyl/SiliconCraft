@@ -73,7 +73,7 @@ pub struct Place {
 ///
 /// If `truncated`, there were more markers than the check may list. The listed places are real and
 /// there is at least one, but others may be missing, and a listed place may be larger or have a smaller
-/// distance than shown.
+/// distance than shown. Two listed places may also be parts of one.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Findings {
     pub places: Vec<Place>,

@@ -96,6 +96,19 @@ fn enclosure_of_many_shapes() -> Result<()> {
     Ok(())
 }
 
+/// A limit that reaches across thousands of other shapes on one of the layers, but is kept.
+#[test]
+fn a_limit_much_longer_than_the_pitch_of_a_dense_layer() -> Result<()> {
+    let contacts: Vec<_> = (0..90_000).map(|i| (100 * (i % 300), 100 * (i / 300))).map(|(x, y)| rect(x, y, x + 50, y + 50)).collect();
+    let plate = [rect(-5_000, -5_000, 35_000, 35_000)];
+    expect_places(&[&contacts, &plate], &[], |layers, search| find_enclosure(layers[0], layers[1], 5_000, search))?;
+    let far = [rect(-5_100, 0, -5_000, 30_000), rect(33_000, 34_000, 34_000, 35_000)];
+    for layers in [[&contacts[..], &far], [&far, &contacts]] {
+        expect_places(&layers, &[], |layers, search| find_spacing_between(layers[0], layers[1], 5_000, search))?;
+    }
+    Ok(())
+}
+
 #[test]
 fn extension_of_many_shapes() -> Result<()> {
     for over in [grid(), wires()] {

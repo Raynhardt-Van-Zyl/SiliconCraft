@@ -74,6 +74,24 @@ impl Index {
     /// how many nodes and shapes it looked at.
     pub(crate) fn near(&self, area: &Rect, found: &mut Vec<usize>) -> usize {
         found.clear();
+        self.visit(area, |position| {
+            found.push(position);
+            true
+        })
+    }
+
+    /// Whether any shape overlaps or touches an area, and how many nodes and shapes it looked at.
+    pub(crate) fn any(&self, area: &Rect) -> (bool, usize) {
+        let mut any = false;
+        let visited = self.visit(area, |_| {
+            any = true;
+            false
+        });
+        (any, visited)
+    }
+
+    /// Pass on the positions of the shapes that overlap or touch an area, as long as `more` returns true.
+    fn visit(&self, area: &Rect, mut more: impl FnMut(usize) -> bool) -> usize {
         let mut visited = 0;
         let mut pending = if self.nodes.is_empty() { Vec::new() } else { vec![0] };
         while let Some(position) = pending.pop() {
@@ -84,9 +102,12 @@ impl Index {
             }
             if let Some(upper) = node.upper {
                 pending.extend([upper, position + 1]);
-            } else {
-                visited += node.shapes.len();
-                found.extend(self.shapes[node.shapes.clone()].iter().filter(|(shape, _)| touch(shape, area)).map(|&(_, position)| position));
+                continue;
+            }
+            visited += node.shapes.len();
+            let mut touching = self.shapes[node.shapes.clone()].iter().filter(|(shape, _)| touch(shape, area));
+            if !touching.all(|&(_, position)| more(position)) {
+                break;
             }
         }
         visited
