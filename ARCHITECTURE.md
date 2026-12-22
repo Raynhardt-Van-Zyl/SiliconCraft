@@ -41,9 +41,9 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | --- | --- | --- | --- | --- | --- |
 | `refusal` | §3 | M0 | done | | The error every stub and every unsupported case returns |
 | `units` | §7.1 | M0 | done | | Integer-nanometre lengths and SI quantities (ported from PCBCraft) |
-| `geometry` | §7 | M0-M1 | 2 | | Exact polygons, paths, transforms and Manhattan region booleans |
+| `geometry` | §7 | M0-M1 | done | | Exact polygons, paths, transforms, Manhattan region booleans and sizing, trapezoid decomposition and triangulation |
 | `spatial` | §7.3 | M1 | done | geometry | Balanced incremental bounds index with exact range and nearest queries |
-| `pdk` | §8 | M2 | 3 | geometry, units | Installed package locks, layer maps, native rule and via declarations. Device lookups, rule coverage and installation are planned. |
+| `pdk` | §8 | M2 | 2 | geometry, units | Installed package locks, layer maps, and native rule, via, device and corner declarations. Rule coverage and installation are planned. |
 | `database` | §6 | M0 | done | geometry, pdk | Libraries, cells, views, instances, shapes, nets, revisions |
 | `commands` | §14.2 | M0 | done | database, geometry, pdk | Commands, transactions, undo, redo, audit |
 | `storage` | §12.3 | M0 | 4 | database, pdk | Project folders, deterministic saves, recovery, archives |
@@ -55,7 +55,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `schematic` | §4.1 | M2 | 7 | database, geometry, netlist | Symbols, wires, nets, ERC, netlisting |
 | `connectivity` | §6.2 | M2 | 5 | database, geometry, pdk, spatial | Extracted connectivity, shorts, opens |
 | `pcell` | §9 | M2 | 8 | database, geometry, pdk | Device generators, native and scripted |
-| `waveform` | §4.3 | M3 | 7 | | Simulator output, measurements, comparison |
+| `waveform` | §4.3 | M3 | 2 | | ngspice raw files, four-state VCD, measurements, run comparison and display decimation. FST and derived signals are planned. |
 | `adapters` | §15 | M3 | 9 | netlist, waveform | ngspice, KLayout, Netgen, Magic, Yosys, OpenROAD, OpenSTA |
 | `drc` | §4.4 | M3 | 7 | database, geometry, layout, pdk | Native minimum-area checks with rule coverage. Other rule kinds are planned. |
 | `lvs` | §4.4 | M3-M5 | 1 | database, netlist, pdk, connectivity | Netlist comparison with a checked mapping of devices and nets, and reduction of parallel and series devices. Device extraction from a layout is planned. |
@@ -73,7 +73,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `apps/desktop` | §13 | M1 | 1 | engine, rendering | `siliconcraft` |
 | `apps/web` | §13.3 | M1 | 1 | engine, rendering | Browser build |
 
-112 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
+102 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
 dependency graph above is declared before code uses it; set it back to `warn` once the crates are
 implemented.
 
