@@ -23,8 +23,8 @@ git grep -n "Refusal::not_implemented"
 git grep -n "TODO(M0"
 ```
 
-Good first stubs are small and self-contained: `geometry::Region::bounding_box`,
-`geometry::decompose_rectangles`, or `netlist::parse_spice_number`. Start with
+Good first stubs are small and self-contained: `geometry::decompose_trapezoids`,
+`waveform::decimate`, or `optimisation::pareto_front`. Start with
 M0 and M1 work. Later milestones depend on it.
 
 To implement a stub:

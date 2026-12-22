@@ -462,7 +462,9 @@ dependencies = [
 name = "siliconcraft-netlist"
 version = "0.0.1"
 dependencies = [
+ "proptest",
  "siliconcraft-refusal",
+ "siliconcraft-units",
 ]
 
 [[package]]
@@ -486,6 +488,7 @@ dependencies = [
 name = "siliconcraft-pdk"
 version = "0.0.1"
 dependencies = [
+ "proptest",
  "serde",
  "sha2",
  "siliconcraft-geometry",
@@ -620,6 +623,7 @@ dependencies = [
 name = "siliconcraft-waveform"
 version = "0.0.1"
 dependencies = [
+ "proptest",
  "siliconcraft-refusal",
 ]
 
