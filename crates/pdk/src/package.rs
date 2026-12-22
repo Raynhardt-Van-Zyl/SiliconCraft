@@ -7,8 +7,10 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use siliconcraft_geometry::Coord;
 
+use super::corners::parse_corners;
 use super::declarations::{parse_rules, parse_vias, validate_rule_layers};
-use super::fingerprint::{DeclarationCapture, RULES, VIAS, read_package, read_package_with_declarations};
+use super::devices::parse_devices;
+use super::fingerprint::{CORNERS, DEVICES, HashedPackage, RULES, VIAS, read_package, read_package_with_declarations};
 use super::{GdsLayer, LayerDef, LayerId, LayerPurpose, PdkLock, Qualification, Refusal, Result, Technology};
 
 #[cfg(test)]
@@ -26,9 +28,21 @@ struct Manifest {
     grid_nm: Coord,
     rules_file: Option<String>,
     vias_file: Option<String>,
+    devices_file: Option<String>,
+    corners_file: Option<String>,
 }
 
 impl Manifest {
+    /// Each optional declaration setting, its value and the one file name it may have.
+    fn declarations(&self) -> [(&'static str, Option<&str>, &'static str); 4] {
+        [
+            ("rules_file", self.rules_file.as_deref(), RULES),
+            ("vias_file", self.vias_file.as_deref(), VIAS),
+            ("devices_file", self.devices_file.as_deref(), DEVICES),
+            ("corners_file", self.corners_file.as_deref(), CORNERS),
+        ]
+    }
+
     fn parse(what: &'static str, bytes: &[u8]) -> Result<Self> {
         let text = utf8(what, "pdk.toml", bytes)?;
         let manifest: Self = parse_toml(what, "pdk.toml", text)?;
@@ -44,8 +58,8 @@ impl Manifest {
         if manifest.grid_nm <= 0 {
             return Err(Refusal::invalid(what, "pdk.toml grid_nm must be positive"));
         }
-        for (field, path, supported) in [("rules_file", &manifest.rules_file, RULES), ("vias_file", &manifest.vias_file, VIAS)] {
-            if path.as_deref().is_some_and(|path| path != supported) {
+        for (field, path, supported) in manifest.declarations() {
+            if path.is_some_and(|path| path != supported) {
                 return Err(Refusal::unsupported(what, format!("pdk.toml {field} must name {supported}")));
             }
         }
@@ -53,7 +67,9 @@ impl Manifest {
     }
 }
 
-fn package_component(value: &str) -> bool {
+/// Whether a name is a single path component: no separator of any platform, and nothing at the end
+/// that Windows drops.
+pub(super) fn package_component(value: &str) -> bool {
     !value.is_empty() && value == value.trim() && !value.ends_with('.') && !value.contains(['/', '\\', ':']) && !value.chars().any(char::is_control)
 }
 
@@ -79,26 +95,17 @@ pub fn load(dir: &Path) -> Result<Technology> {
     const WHAT: &str = "pdk::load";
     let mut manifest = None;
     let package = read_package_with_declarations(dir, |bytes| {
-        let parsed = Manifest::parse(WHAT, bytes);
-        let capture = parsed.as_ref().map_or_else(
-            |_| DeclarationCapture::default(),
-            |manifest| DeclarationCapture { rules: manifest.rules_file.is_some(), vias: manifest.vias_file.is_some() },
-        );
-        manifest = Some(parsed);
-        capture
+        let parsed = manifest.insert(Manifest::parse(WHAT, bytes)?);
+        Ok(parsed.declarations().into_iter().filter_map(|(_, path, file)| path.map(|_| file)).collect())
     })?;
-    let manifest = manifest.ok_or_else(|| Refusal::invalid(WHAT, "the package has no pdk.toml"))??;
-    let layer_map = package.layer_map.ok_or_else(|| Refusal::invalid(WHAT, "the package has no layers.toml"))?;
-    let layers = parse_layer_map(WHAT, utf8(WHAT, "layers.toml", &layer_map)?)?;
-    let rules = declared_file(WHAT, manifest.rules_file.as_deref(), package.rules.as_deref())?
-        .map(|text| parse_rules(WHAT, text))
-        .transpose()?
-        .unwrap_or_default();
+    let manifest = manifest.ok_or_else(|| Refusal::invalid(WHAT, "the package has no pdk.toml"))?;
+    let layer_map = package.layer_map.as_deref().ok_or_else(|| Refusal::invalid(WHAT, "the package has no layers.toml"))?;
+    let layers = parse_layer_map(WHAT, utf8(WHAT, "layers.toml", layer_map)?)?;
+    let rules = declared(WHAT, &package, manifest.rules_file.as_deref(), |text| parse_rules(WHAT, text))?;
     validate_rule_layers(WHAT, &rules, &layers)?;
-    let vias = declared_file(WHAT, manifest.vias_file.as_deref(), package.vias.as_deref())?
-        .map(|text| parse_vias(WHAT, text, &layers))
-        .transpose()?
-        .unwrap_or_default();
+    let vias = declared(WHAT, &package, manifest.vias_file.as_deref(), |text| parse_vias(WHAT, text, &layers))?;
+    let devices = declared(WHAT, &package, manifest.devices_file.as_deref(), |text| parse_devices(WHAT, text, manifest.grid_nm, &layers, &vias))?;
+    let corners = declared(WHAT, &package, manifest.corners_file.as_deref(), |text| parse_corners(WHAT, text, &package.members))?;
     Ok(Technology {
         lock: PdkLock { name: manifest.name.clone(), version: manifest.version, sha256: package.sha256 },
         name: manifest.name,
@@ -108,17 +115,19 @@ pub fn load(dir: &Path) -> Result<Technology> {
         layers,
         vias,
         rules,
-        devices: Vec::new(),
-        corners: Vec::new(),
+        devices,
+        corners,
     })
 }
 
-fn declared_file<'a>(what: &'static str, name: Option<&str>, bytes: Option<&'a [u8]>) -> Result<Option<&'a str>> {
-    name.map(|name| {
-        let bytes = bytes.ok_or_else(|| Refusal::invalid(what, format!("the package declares {name} but the file is missing")))?;
-        utf8(what, name, bytes)
-    })
-    .transpose()
+/// Parse a declaration file from its hashed bytes. A package that doesn't name the file has no entries.
+fn declared<T>(what: &'static str, package: &HashedPackage, name: Option<&str>, parse: impl FnOnce(&str) -> Result<Vec<T>>) -> Result<Vec<T>> {
+    let Some(name) = name else {
+        return Ok(Vec::new());
+    };
+    let bytes =
+        package.declarations.get(name).ok_or_else(|| Refusal::invalid(what, format!("the package declares {name} but the file is missing")))?;
+    parse(utf8(what, name, bytes)?)
 }
 
 /// Verify the installed release name, version and content hash against a project lock.

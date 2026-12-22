@@ -4,8 +4,9 @@
 //! - Milestone: M2
 //! - Reuse: PDK content comes from the open PDK repositories (IHP SG13G2 first) under their own licences; never commit it here (AGENTS.md).
 //!
-//! Local packages supply process metadata, a manufacturing grid, layers, rules and vias. A
-//! content hash identifies the installed revision. Rule execution and remote installation are planned.
+//! Local packages supply process metadata, a manufacturing grid, layers, rules, vias, devices and
+//! process corners. A content hash identifies the installed revision. Rule coverage and remote
+//! installation are planned.
 #![allow(unused_variables)] // Parameters of remaining stubs.
 
 use serde::{Deserialize, Serialize};
@@ -13,7 +14,9 @@ use siliconcraft_geometry::Coord;
 pub use siliconcraft_refusal::{Refusal, Result};
 use std::path::Path as FsPath;
 
+mod corners;
 mod declarations;
+mod devices;
 mod fingerprint;
 mod package;
 
@@ -85,7 +88,8 @@ pub struct Rule {
 }
 
 /// Device families a PDK provides.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DeviceKind {
     Nmos,
     Pmos,
@@ -97,20 +101,96 @@ pub enum DeviceKind {
     Inductor,
 }
 
+/// What the model library defines under a device's `spice_model` name. It decides which line a
+/// netlist uses for the device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpiceDefinition {
+    /// A `.model` card, used by the element line of the device's kind, such as `M` or `Q`.
+    Model,
+    /// A `.subckt`, used by an `X` line.
+    Subcircuit,
+}
+
 /// A device the PDK offers, with its SPICE model and parameter names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceDef {
     pub name: String,
     pub kind: DeviceKind,
     pub spice_model: String,
+    pub spice_definition: SpiceDefinition,
+    /// Terminal names in SPICE netlist order. The position gives the role: drain, gate, source and
+    /// bulk for a MOS device, collector, base, emitter and optional substrate for a bipolar one, and
+    /// anode and cathode for a diode.
     pub terminals: Vec<String>,
     pub parameters: Vec<String>,
+    /// How the device is drawn. Without it the device can be netlisted, but not generated or
+    /// recognised in a layout. Use [`DeviceDef::mos_layout`] to get a refusal that says so.
+    pub layout: Option<MosLayout>,
+}
+
+impl DeviceDef {
+    /// The layer roles and size limits a generator needs. Refuses a device declared without them.
+    pub fn mos_layout(&self) -> Result<&MosLayout> {
+        self.layout.as_ref().ok_or_else(|| {
+            let reason = format!("device {:?} declares no MOS layout, so it can only be used in netlists", self.name);
+            Refusal::unsupported("pdk::DeviceDef::mos_layout", reason)
+        })
+    }
+}
+
+/// How a MOS device is drawn in a p-type substrate. All layers with a role are distinct, except
+/// that the bulk tap may use the same active layer as the device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MosLayout {
+    /// Diffusion. The part under the gate is the channel and the rest is source and drain.
+    pub active: LayerId,
+    /// The gate conductor.
+    pub gate: LayerId,
+    /// Implant drawn over the source and drain. `None` means the process draws no layer for it.
+    pub implant: Option<LayerId>,
+    /// Well drawn around the device: n-type for a PMOS and p-type for an NMOS device. `None` means
+    /// the device sits in the substrate, so a PMOS device always has one.
+    pub well: Option<LayerId>,
+    /// Other layers that cover the whole device, such as a thick oxide layer, in package order.
+    /// They tell apart devices that share the layers above.
+    pub markers: Vec<LayerId>,
+    /// Name of the via that contacts the source and drain. Its bottom layer is `active`.
+    pub source_drain_via: String,
+    /// Name of the via that contacts the gate. Its bottom layer is `gate`.
+    pub gate_via: String,
+    /// Contact to the well, or to the substrate if there is no well. `None` means the package
+    /// doesn't say how to draw one.
+    pub bulk_tap: Option<BulkTap>,
+    /// Drawn channel width of one gate finger, across the current.
+    pub width: SizeLimits,
+    /// Drawn channel length, along the current.
+    pub length: SizeLimits,
+}
+
+/// The layers of a contact to a MOS device's well or substrate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BulkTap {
+    pub active: LayerId,
+    /// Implant drawn over the tap. It is never the source and drain implant.
+    pub implant: Option<LayerId>,
+    /// Name of the via that contacts the tap. Its bottom layer is the tap's `active`.
+    pub via: String,
+}
+
+/// Allowed values of a drawn dimension, in nanometres and on the manufacturing grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SizeLimits {
+    pub min: Coord,
+    /// `None` means the package declares no upper limit.
+    pub max: Option<Coord>,
 }
 
 /// A process corner: its name and the model library section that selects it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Corner {
     pub name: String,
+    /// Path of a file in the package, relative to the package directory and separated by `/`.
     pub model_library: String,
     pub section: String,
 }
@@ -178,9 +258,23 @@ impl Technology {
         Ok(self.rules.iter().filter(|rule| declarations::rule_layers(&rule.rule).any(|candidate| candidate == layer)).collect())
     }
 
-    /// TODO(M2): The device with this name.
+    /// The device with this exact name.
     pub fn device(&self, name: &str) -> Result<&DeviceDef> {
-        Err(Refusal::not_implemented("pdk::Technology::device", "§8"))
+        self.devices
+            .iter()
+            .find(|device| device.name == name)
+            .ok_or_else(|| Refusal::invalid("pdk::Technology::device", format!("unknown device {name:?}")))
+    }
+
+    /// Devices of one kind, in package order. A guard ring names no device (DESIGN_SPEC.md §9), so
+    /// its generator finds the tap layers through the NMOS or PMOS devices.
+    pub fn devices_of_kind(&self, kind: DeviceKind) -> Vec<&DeviceDef> {
+        self.devices.iter().filter(|device| device.kind == kind).collect()
+    }
+
+    /// The via with this exact name, as a device layout refers to it.
+    pub fn via(&self, name: &str) -> Result<&ViaDef> {
+        self.vias.iter().find(|via| via.name == name).ok_or_else(|| Refusal::invalid("pdk::Technology::via", format!("unknown via {name:?}")))
     }
 
     /// Vias that connect the declared layers, in bottom-to-top order.
