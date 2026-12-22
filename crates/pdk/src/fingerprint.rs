@@ -123,9 +123,14 @@ pub(super) fn read_package_with_declarations(dir: &Path, select: impl FnOnce(&[u
         return Err(Refusal::conflict(WHAT, format!("{} changed while reading", manifest_file.path.display())));
     }
     check_package_snapshot(dir, &files)?;
-    let sha256 = format!("{:x}", digest.finalize());
+    let sha256 = lower_hex(digest.finalize());
     let members = files.into_iter().map(|file| file.relative).collect();
     Ok(HashedPackage { manifest, layer_map, declarations, members, sha256 })
+}
+
+/// Two lowercase hexadecimal digits for each byte.
+fn lower_hex(bytes: impl IntoIterator<Item = u8>) -> String {
+    bytes.into_iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn package_files(dir: &Path) -> Result<Vec<PackageFile>> {
@@ -277,6 +282,13 @@ mod tests {
     fn set_modified(path: &Path, seconds: u64) -> io::Result<()> {
         let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
         File::options().write(true).open(path)?.set_times(fs::FileTimes::new().set_modified(modified))
+    }
+
+    #[test]
+    fn digests_are_written_as_two_lowercase_digits_per_byte() {
+        // The SHA-256 example for the message "abc" in FIPS 180-2, appendix B.1. It has bytes below 16.
+        assert_eq!(lower_hex(Sha256::digest(b"abc")), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(lower_hex([0x00, 0x0f, 0xa0, 0xff]), "000fa0ff");
     }
 
     #[test]
