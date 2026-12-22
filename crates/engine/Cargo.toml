@@ -14,6 +14,7 @@ workspace = true
 [dependencies]
 siliconcraft-refusal = { workspace = true }
 siliconcraft-database = { workspace = true }
+siliconcraft-geometry = { workspace = true }
 siliconcraft-commands = { workspace = true }
 siliconcraft-pdk = { workspace = true }
 siliconcraft-storage = { workspace = true }
@@ -36,6 +37,3 @@ siliconcraft-placement = { workspace = true }
 siliconcraft-routing = { workspace = true }
 siliconcraft-timing = { workspace = true }
 siliconcraft-optimisation = { workspace = true }
-
-[dev-dependencies]
-siliconcraft-geometry = { workspace = true }

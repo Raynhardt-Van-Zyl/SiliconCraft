@@ -3,7 +3,8 @@
 - Status: accepted
 - Date: 2026-12-22
 - Spec: DESIGN_SPEC.md §4.1, §6 (DB-001, DB-007, DB-008, DB-010), §12.2
-- Code: `crates/schematic`, and `crates/database/src/hierarchy.rs` for what a schematic draws
+- Code: `crates/schematic`, `crates/engine/src/schematics.rs` for the edits, and
+  `crates/database/src/hierarchy.rs` for what a schematic draws
 
 ## Decision
 
@@ -66,8 +67,48 @@ a schematic, and `Database::hierarchy` still follows schematics.
 A cell with a schematic is a subcircuit. A primitive device is a cell with a symbol and no schematic, and
 its name is exactly the name of the device in the PDK. The element letter, the model, the terminal order
 and the parameters are not stored in the design. They come from a table that the caller gives to
-`to_netlist`, to be built from the PDK package in the technology lock. Instance parameters are the
-`parameters` of the `Instance` record.
+`to_netlist`. The engine builds it with `device_table` from the package in the technology lock. Instance
+parameters are the `parameters` of the `Instance` record.
+
+An instance must set every parameter of its device, except `m` and those that the package lists in
+`optional_parameters`. A package without that list needs all of them set. That is strict, because the
+model would fill in a forgotten width without a word, and an instance can always set the parameter. The
+list can be left out, so older packages stay valid and keep their digest.
+
+The cells of the devices are in a library that has the name of the PDK in the technology lock. The first
+use of a device makes its cell and a default symbol, and the library if there is none, in the transaction
+that places the instance. A device cell that is there already is used if it has no schematic and its pins
+have exactly the names of the terminals. It is never rewritten, so its symbol can be redrawn. A cell with
+a schematic cannot get the name of a device or of a subcircuit of the model library, in any case, because
+both would be in the netlist.
+
+No command changes a technology lock. If one is changed by hand, the device cells stay as they are and the
+model, the terminal order and the parameters come from the new package. A device that the new package does
+not have, or that has other terminal names, is refused when it is netlisted or placed. A device that keeps
+its name and terminals but changes its kind keeps its old symbol, and nothing reports that.
+
+### Edits
+
+The session tries each edit on a copy of the design. `check_edit` compares the nets of the two, and the
+edit is committed only if it connected what was asked for. The database and the commands know nothing of
+schematics, so a transaction without these checks can store any drawing. The readers refuse what they
+cannot read, and removing it is always possible.
+
+- **Touching.** A wire connects what is at its two ends, and running over anything else is refused. A
+  placed or moved instance may not touch anything, unless the caller asks for that. A move leaves wires
+  and labels in place.
+- **Drawing over.** A wire may not lie along another one, so removing a wire removes what it shows.
+- **Faults.** An edit may not add a fault that stops a netlist: two names on one net, names that differ
+  only in case, a net named as ground, or a label or dot that does nothing. A fault that was there before
+  does not block other edits.
+- **Dots.** A dot is stored wherever a new wire makes a joint that needs one to be seen. These are nodes
+  already, so the dots change no net. A dot that a move or a removal leaves without effect goes in the
+  same step. A label that would lose its net refuses the edit.
+- **Ports.** A port is made with its net record and, if the net has no such label yet, a label. The net
+  record stays when the port is removed. A port that comes back is the last one in the order.
+- **Symbols.** A generated symbol replaces another one only on request, and only if every schematic that
+  places the cell keeps exactly its connections. Pins are placed by the number of ports, so a new port can
+  move others. The instances must then be removed first.
 
 ## Alternatives considered
 
@@ -80,6 +121,11 @@ and the parameters are not stored in the design. They come from a table that the
   drawing.
 - **The model and terminal order stored with the device cell:** a design would keep the values of an
   older PDK version than its technology lock names.
+- **A read-only library of devices made from the package:** it could not take the devices of a later
+  version, and a symbol in it could not be redrawn.
+- **A `required` list in the package:** a parameter that the author forgot to list would silently get the
+  default of the model. One that is missing from `optional_parameters` is asked for.
+- **Edits that connect whatever they touch:** fewer refusals, but a short would look like any other wire.
 - **Names of unnamed nets made of instance names, such as `_X1_Y`:** easier to read, but after a rename the
   same name could mean the pin of another instance.
 
@@ -89,9 +135,10 @@ and the parameters are not stored in the design. They come from a table that the
   It needs a new schema version and a migration.
 - A layout tool must check the view kind before it reads a layer number. The layout, DRC and GDSII code
   does.
-- Moving the pins of a symbol opens nets in the schematics that place it, without an edit there.
+- Moving the pins of a symbol opens nets in the schematics that place it, without an edit there. The session
+  refuses to do that when it generates a symbol, and a transaction without its checks can.
 - Wires closer than 5 units to the coordinate limits connect exactly, but their drawn width does not fit, so
   bounding boxes of such a view are refused.
-- Still to be decided: buses and arrays, a marker for pins that are open on purpose, global nets, sources
-  for testbenches, a link from schematic instances to layout shapes, and which parameters of a device an
-  instance must set, because a PDK package lists their names only.
+- A PDK package gives no unit for a parameter, so values are written as they are given.
+- Still to be decided: buses and arrays, a marker for pins that are open on purpose, waivers for ERC
+  violations, global nets, sources for testbenches, and a link from schematic instances to layout shapes.

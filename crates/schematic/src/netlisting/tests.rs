@@ -298,7 +298,10 @@ fn a_device_table_that_makes_no_sense_is_refused() {
 fn parameters_must_be_declared_and_set() {
     let sized = |parameters: &[(&str, &str)]| refusal(single(&mos("nch"), "M1", parameters), WHAT);
     assert_eq!(sized(&[("w", "1u")]), "cell \"top\": instance \"M1\": parameter \"l\" is not set, and device \"nch\" needs it");
-    assert_eq!(sized(&[("w", "1u"), ("l", "1u"), ("nf", "2")]), "cell \"top\": instance \"M1\": device \"nch\" has no parameter \"nf\"");
+    assert_eq!(
+        sized(&[("w", "1u"), ("l", "1u"), ("nf", "2")]),
+        "cell \"top\": instance \"M1\": device \"nch\" has no parameter \"nf\", only [\"w\", \"l\", \"m\"]"
+    );
     assert!(sized(&[("W", "1u"), ("l", "1u")]).contains("parameter \"w\" is not set"));
     let open = refusal(single(&passive(Element::R, "res", None), "R1", &[]), WHAT);
     assert!(open.contains("parameter \"r\" is not set"), "{open}");

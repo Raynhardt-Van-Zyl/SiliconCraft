@@ -428,6 +428,31 @@ implant = 3
 via = "active_contact"
 
 [[devices]]
+name = "pmos_core"
+kind = "pmos"
+spice_model = "pmos_core_model"
+spice_definition = "model"
+terminals = ["d", "g", "s", "b"]
+parameters = ["w", "l", "ad", "as", "m"]
+optional_parameters = ["ad", "as"]
+
+[devices.layout]
+active = 1
+gate = 2
+implant = 4
+well = 5
+source_drain_via = "active_contact"
+gate_via = "gate_contact"
+min_width_nm = 200
+max_width_nm = 10000
+min_length_nm = 100
+
+[devices.layout.bulk_tap]
+active = 1
+implant = 3
+via = "active_contact"
+
+[[devices]]
 name = "gate_resistor"
 kind = "resistor"
 spice_model = "gate_resistor_model"
@@ -444,6 +469,7 @@ parameters = ["w", "l"]
 | `spice_definition` | `model` if the library defines that name with `.model`, or `subcircuit` if it uses `.subckt` |
 | `terminals` | Terminal names in SPICE netlist order |
 | `parameters` | Parameter names that the model accepts, or `[]` |
+| `optional_parameters` | Optional. Those of `parameters` that an instance may leave out |
 | `layout` | Optional layer roles and size limits, for MOS devices only |
 
 The position of a terminal gives its role:
@@ -462,6 +488,16 @@ Device, model and parameter names use ASCII letters, digits and underscores, and
 Terminal names follow the same rule but may start with a digit. SPICE ignores letter case, so two devices
 whose names differ only in case are refused, and so are two such terminals or parameters of one device.
 Devices of one kind may share a model if they spell it the same way. `Technology::device` still needs the exact name.
+
+A device in a schematic must set every parameter that `optional_parameters` doesn't list. If the list is
+missing, that is all of them. The exception is `m`, the number of devices in parallel: it may always be left
+out, and then the device counts once. List a parameter as optional only if its default in the model is what a
+designer expects, because a netlist then uses that default without a message. Each entry is spelled as in
+`parameters` and occurs once. The loader doesn't check the defaults against the model.
+
+Parameter values are written to a netlist as the designer gave them, and this format has no unit for them.
+SPICE takes `w=1u` as one micrometre and `w=1` as one metre. Which unit a parameter has is a property of the
+model, so check its documentation.
 
 ### MOS layout
 
@@ -501,8 +537,8 @@ own `markers` if they must be told apart there.
 
 A generator refuses a device if one of these rules is missing, and names all that are. Declare 0 for a
 spacing, an enclosure or an extension only if the process has no such limit. The width of a layer without a
-limit is the manufacturing grid. The page's own `rules.toml` has everything its two transistors and their guard
-rings need.
+limit is the manufacturing grid. The page's own `rules.toml` has everything its transistors and their guard rings
+need.
 
 | Rule | A transistor needs it for |
 | --- | --- |
@@ -555,6 +591,7 @@ section = "ss"
 * models/core.lib
 .lib tt
 .model nmos_core_model nmos (level=1 vto=0.5 kp=100u)
+.model pmos_core_model pmos (level=1 vto=-0.5 kp=40u)
 .model gate_resistor_model r (rsh=10)
 .subckt pmos_low_vt d g s b w=1u l=1u
 M1 d g s b pmos_low_vt_core w={w} l={l}
@@ -564,6 +601,7 @@ M1 d g s b pmos_low_vt_core w={w} l={l}
 
 .lib ss
 .model nmos_core_model nmos (level=1 vto=0.6 kp=80u)
+.model pmos_core_model pmos (level=1 vto=-0.6 kp=30u)
 .model gate_resistor_model r (rsh=12)
 .subckt pmos_low_vt d g s b w=1u l=1u
 M1 d g s b pmos_low_vt_core w={w} l={l}

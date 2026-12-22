@@ -6,7 +6,9 @@
 //!   this crate stores wires in the design database and connects them with exact integers.
 //!
 //! **Status: partly implemented.** Working, with tests: [`nets`], [`junctions`], [`route_wire`],
-//! [`erc`], [`symbol`], [`generate_symbol`] and [`to_netlist`]. [`layout_counterparts`] returns
+//! [`erc`], [`erc_hierarchy`], [`symbol`], [`generate_symbol`] and [`to_netlist`], with [`device_table`] and
+//! [`device_symbol`] for the devices of a PDK package. [`check_edit`] and the functions beside it decide
+//! what an edit may connect, and the engine's session makes the edits. [`layout_counterparts`] returns
 //! [`Refusal::NotImplemented`], because nothing stored links a schematic instance to layout shapes
 //! (CONTRIBUTING.md, "Finding work").
 //!
@@ -18,6 +20,10 @@
 //!
 //! A label names the one piece of wire or pin its anchor is on. Pieces with labels of the same text are
 //! one net, and a port belongs to the net that carries its name.
+//!
+//! An edit that is made through this crate's checks connects only what it was asked to connect: see
+//! [`check_edit`]. Commands that are run without them can store any drawing, and the readers here refuse
+//! what they cannot read.
 //!
 //! # Names
 //!
@@ -37,6 +43,8 @@ use siliconcraft_database::{CellId, Database, Geometry, InstanceId, PortDirectio
 use siliconcraft_geometry::{Coord, Point};
 pub use siliconcraft_refusal::{Refusal, Result};
 
+mod device;
+mod edit;
 mod erc;
 mod item;
 mod netlisting;
@@ -47,8 +55,10 @@ mod symbol;
 mod testing;
 mod wire;
 
-pub use erc::{ErcObject, ErcReport, ErcRule, ErcViolation, erc};
-pub use item::{Item, layers};
+pub use device::{check_cell_name, check_device_cell, device_symbol, device_table};
+pub use edit::{Anchor, Asked, Loosened, check_edit, check_symbol_edit, loosened, missing_dots, needs_label, wire_routes};
+pub use erc::{ErcHierarchy, ErcObject, ErcReport, ErcRule, ErcStatus, ErcViolation, erc, erc_hierarchy};
+pub use item::{Item, check_instance_name, layers};
 pub use netlisting::{Device, DeviceLine, DeviceParameter, Element, to_netlist};
 pub use nets::nets;
 pub use symbol::{generate_symbol, symbol};

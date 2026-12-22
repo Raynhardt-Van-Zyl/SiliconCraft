@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
-use crate::{Corner, DeviceKind, SizeLimits};
+use crate::{Corner, DeviceDef, DeviceKind, SizeLimits};
 
 const LAYERS: &str = r#"
 [[layers]]
@@ -320,7 +320,12 @@ fn the_documented_package_loads_with_its_devices_and_corners() -> std::result::R
     let technology = load(&scratch.0)?;
     assert!(verify(&technology.lock, &scratch.0)?);
 
-    assert_eq!(technology.devices.iter().map(|device| device.name.as_str()).collect::<Vec<_>>(), ["nmos_core", "pmos_low_vt", "gate_resistor"]);
+    let names: Vec<_> = technology.devices.iter().map(|device| device.name.as_str()).collect();
+    assert_eq!(names, ["nmos_core", "pmos_low_vt", "pmos_core", "gate_resistor"]);
+    let needs = |device: &DeviceDef| device.parameters.iter().filter(|name| device.requires(name)).cloned().collect::<Vec<_>>();
+    assert!(technology.devices.iter().all(|device| needs(device) == ["w", "l"]), "only the list and m make the difference");
+    let optional: Vec<_> = technology.devices.iter().map(|device| device.optional_parameters.len()).collect();
+    assert_eq!(optional, [0, 0, 2, 0]);
     let nmos = technology.device("nmos_core")?;
     let layout = nmos.mos_layout()?;
     assert_eq!(nmos, &technology.devices[0]);
@@ -333,7 +338,7 @@ fn the_documented_package_loads_with_its_devices_and_corners() -> std::result::R
         assert!(matches!(technology.device(name), Err(Refusal::Invalid { reason, .. }) if reason.contains(&format!("unknown device {name:?}"))));
     }
     assert!(matches!(technology.via("contact"), Err(Refusal::Invalid { reason, .. }) if reason.contains("unknown via \"contact\"")));
-    assert_eq!(technology.devices_of_kind(DeviceKind::Pmos), [&technology.devices[1]]);
+    assert_eq!(technology.devices_of_kind(DeviceKind::Pmos), [&technology.devices[1], &technology.devices[2]]);
     assert!(technology.devices_of_kind(DeviceKind::Npn).is_empty());
 
     let corner = |name: &str, section: &str| Corner { name: name.into(), model_library: "models/core.lib".into(), section: section.into() };

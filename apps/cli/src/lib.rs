@@ -3,7 +3,8 @@
 //! - Design: DESIGN_SPEC.md §19
 //! - Milestone: M0
 //!
-//! Create, inspect, edit or check a native project folder using the shared engine.
+//! Create, inspect, edit or check a native project folder using the shared engine. Draw a schematic, check it
+//! and write its netlist, one edit for each command.
 
 use siliconcraft_engine::{Command, DrcReport, DrcStatus, GdsImport, GdsLayer, GdsLimits, LayerId, Origin, ProjectSummary, Session, Transaction};
 pub use siliconcraft_refusal::{Refusal, Result};
@@ -15,7 +16,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 mod nets;
+mod schematic;
 mod shapes;
+
+pub use schematic::{NamedAnchor, SchematicAction, SchematicCommand, SchematicRequest};
 
 const HELP: &str = "\
 Usage
@@ -32,6 +36,7 @@ Usage
   siliconcraft-cli shapes <dir> <cell> --library <name> [--layer <native-id>] [--json]
   siliconcraft-cli off-grid <dir> <cell> --library <name> --pdk <dir> [--json]
   siliconcraft-cli snap <dir> <cell> --library <name> --pdk <dir> [--shape <id>]... [--json]
+  siliconcraft-cli schematic --help
   siliconcraft-cli --help
 
 The directory name is used as the project name unless --name is supplied.
@@ -62,6 +67,7 @@ off-grid exits with 0 when no shape is off the manufacturing grid, 2 when one is
 check could not run. It does not check labels.
 snap moves the given shapes, or every shape off the grid, to the grid and saves the project.
 It changes nothing when one of the shapes cannot be snapped.
+schematic draws, checks and netlists the schematic of a cell. Its own help lists the actions.
 ";
 
 /// A CLI command.
@@ -142,6 +148,7 @@ pub enum CliCommand {
         selected: Vec<siliconcraft_engine::ShapeId>,
         json: bool,
     },
+    Schematic(SchematicCommand),
     Lvs {
         dir: PathBuf,
         cell: String,
@@ -189,6 +196,7 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
         Some("shapes") => Subcommand::Shapes,
         Some("off-grid") => Subcommand::OffGrid,
         Some("snap") => Subcommand::Snap,
+        Some("schematic") => return schematic::parse(args).map(CliCommand::Schematic),
         Some("help" | "--help" | "-h") => return Ok(CliCommand::Help),
         Some("lvs" | "simulate" | "tools") => {
             return Err(Refusal::unsupported(WHAT, format!("{command:?} is planned")));
@@ -554,6 +562,13 @@ pub fn execute(command: &CliCommand) -> Result<ExitCode> {
             report
         }
         CliCommand::Snap { dir, cell, library, pdk, selected, json } => shapes::snap(dir, library, cell, pdk, selected, *json)?,
+        CliCommand::Schematic(command) => {
+            let (report, passed) = schematic::run(command)?;
+            if !passed {
+                exit = ExitCode::from(2);
+            }
+            report
+        }
         CliCommand::Help => HELP.trim_end().to_owned(),
         _ => return Err(Refusal::unsupported("cli::execute", "this workflow is planned")),
     };

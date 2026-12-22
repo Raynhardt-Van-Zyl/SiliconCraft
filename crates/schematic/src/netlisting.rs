@@ -387,7 +387,9 @@ type Parameters = (Option<String>, Vec<(String, String)>);
 fn device_parameters(device: &Device, instance: &Instance) -> Result<Parameters> {
     let mut set: BTreeMap<&str, &str> = instance.parameters.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
     let mut take = |name: &str, required: bool| match set.remove(name) {
-        Some(value) => check_value(value).map(|()| Some(value.to_owned())).map_err(|refusal| locate(refusal, format_args!("parameter {name:?}"))),
+        Some(value) => {
+            check_value(value, WHAT).map(|()| Some(value.to_owned())).map_err(|refusal| locate(refusal, format_args!("parameter {name:?}")))
+        }
         None if required => Err(Refusal::invalid(WHAT, format!("parameter {name:?} is not set, and device {:?} needs it", device.cell))),
         None => Ok(None),
     };
@@ -400,23 +402,30 @@ fn device_parameters(device: &Device, instance: &Instance) -> Result<Parameters>
         parameters.extend(take(name, *required)?.map(|value| (name.clone(), value)));
     }
     if let Some(name) = set.keys().next() {
-        return Err(Refusal::invalid(WHAT, format!("device {:?} has no parameter {name:?}", device.cell)));
+        return Err(undeclared(device, name, WHAT));
     }
     Ok((value, parameters))
 }
 
+/// The refusal of a parameter that the device does not declare, with those it does.
+pub(crate) fn undeclared(device: &Device, name: &str, what: &'static str) -> Refusal {
+    let names: Vec<&str> = device.parameter_names().collect();
+    let has = if names.is_empty() { "none".to_owned() } else { format!("only {names:?}") };
+    Refusal::invalid(what, format!("device {:?} has no parameter {name:?}, {has}", device.cell))
+}
+
 /// A value must be a number that SPICE and SI read alike, or one of them would be wrong by a factor of up
 /// to 10^27 with nothing to show it.
-fn check_value(value: &str) -> Result<()> {
+pub(crate) fn check_value(value: &str, what: &'static str) -> Result<()> {
     if value.starts_with(['{', '\'']) {
-        return Err(Refusal::unsupported(WHAT, format!("{value:?} is an expression, and an instance parameter must be a number")));
+        return Err(Refusal::unsupported(what, format!("{value:?} is an expression, and an instance parameter must be a number")));
     }
     if let Err(refusal) = parse_spice_number(value) {
         let reason = match refusal {
             Refusal::Unsupported { reason, .. } | Refusal::Invalid { reason, .. } => reason,
             other => other.to_string(),
         };
-        return Err(Refusal::unsupported(WHAT, reason));
+        return Err(Refusal::unsupported(what, reason));
     }
     // What follows the digits and the exponent. No scale factor or unit starts with an E.
     let suffix = value.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | 'e' | 'E'));
@@ -427,7 +436,7 @@ fn check_value(value: &str) -> Result<()> {
         Some('F') => ("femto and SI as farad", "f, or no unit"),
         _ => return Ok(()),
     };
-    Err(Refusal::unsupported(WHAT, format!("SPICE reads the capital in {value:?} as {spice}; write {instead}")))
+    Err(Refusal::unsupported(what, format!("SPICE reads the capital in {value:?} as {spice}; write {instead}")))
 }
 
 #[cfg(test)]
