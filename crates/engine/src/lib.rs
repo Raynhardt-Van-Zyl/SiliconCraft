@@ -14,7 +14,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use siliconcraft_commands::{AuditEntry, ChangeSet, History, LayoutDefinition, LayoutPlacement, Preview};
 pub use siliconcraft_commands::{Command, Origin, Transaction};
-use siliconcraft_database::{CellId, Database, Geometry, Revision, SCHEMA_VERSION, ViewId, ViewKind};
+use siliconcraft_database::{CellId, Database, Geometry, Library, Revision, SCHEMA_VERSION, ViewId, ViewKind};
+use siliconcraft_drc as drc;
+pub use siliconcraft_drc::{DrcReport, Status as DrcStatus, Violation};
 use siliconcraft_formats::{GdsOptions, encode_gds, read_gds};
 use siliconcraft_layout::boolean_layers;
 pub use siliconcraft_layout::{BooleanOp, HierarchySpatialIndex, PlacedShapeBounds, ViewSpatialIndex};
@@ -229,6 +231,22 @@ impl Session {
         })
     }
 
+    /// The layout view of an exact cell in the named library.
+    pub fn find_layout(&self, library: &str, cell: &str) -> Result<ViewId> {
+        const WHAT: &str = "engine::Session::find_layout";
+        let library_id = self.library_named(WHAT, library)?.id;
+        let id = self.database.find_cell(library_id, cell)?;
+        self.database
+            .find_view(id, ViewKind::Layout)?
+            .ok_or_else(|| Refusal::invalid(WHAT, format!("cell {cell:?} in library {library:?} has no layout view")))
+    }
+
+    /// Check a layout view, including unsaved edits, against the rules of the verified technology.
+    /// The report names the rules it could not check and the revision it describes.
+    pub fn run_drc(&self, view: ViewId) -> Result<DrcReport> {
+        drc::run(&self.database, view, self.technology()?, drc::Engine::Native)
+    }
+
     /// Summarise the current design and its recorded technology lock.
     pub fn summary(&self) -> Result<ProjectSummary> {
         Ok(ProjectSummary {
@@ -256,11 +274,7 @@ impl Session {
                 format!("the import was written against revision {}, and the design is at revision {}", base.0, current.0),
             ));
         }
-        let target = self
-            .database
-            .libraries()
-            .find(|candidate| candidate.name == library)
-            .ok_or_else(|| Refusal::invalid(WHAT, format!("no library named {library:?}")))?;
+        let target = self.library_named(WHAT, library)?;
         if target.read_only {
             return Err(Refusal::invalid(WHAT, format!("library {library:?} is read-only")));
         }
@@ -277,11 +291,7 @@ impl Session {
     /// Encode one layout cell and its reachable masters on the native 1 nm GDSII grid.
     /// The library and cell names select an exact cell in this session's design.
     pub fn export_gds(&self, library: &str, cell: &str, gds_library: &str, layer_map: BTreeMap<LayerId, GdsLayer>) -> Result<Vec<u8>> {
-        let library = self
-            .database
-            .libraries()
-            .find(|candidate| candidate.name == library)
-            .ok_or_else(|| Refusal::invalid("engine::Session::export_gds", format!("no library named {library:?}")))?;
+        let library = self.library_named("engine::Session::export_gds", library)?;
         let cell = self.database.find_cell(library.id, cell)?;
         encode_gds(
             &self.database,
@@ -317,6 +327,10 @@ impl Session {
         let (sender, receiver) = mpsc::channel();
         self.subscribers.push(sender);
         Ok(receiver)
+    }
+
+    fn library_named(&self, what: &'static str, name: &str) -> Result<&Library> {
+        self.database.libraries().find(|candidate| candidate.name == name).ok_or_else(|| Refusal::invalid(what, format!("no library named {name:?}")))
     }
 
     fn publish_changes(&mut self, changes: &ChangeSet) {

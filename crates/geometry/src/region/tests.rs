@@ -165,6 +165,35 @@ fn summing_representable_parts_can_overflow_the_total_area() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn islands_join_along_edges_and_separate_at_points() -> Result<()> {
+    // A ring, a square inside its hole touching one inner corner, and an L sharing part of an edge.
+    let ring = difference(&one(0, 0, 8, 8)?, &one(2, 2, 6, 6)?)?;
+    let inner = one(2, 2, 3, 3)?;
+    assert_eq!(union(&ring, &inner)?.islands().len(), 1, "the inner square shares edges with the ring");
+    let floating = one(3, 3, 5, 5)?;
+    assert_eq!(union(&ring, &floating)?.islands(), [ring.clone(), floating]);
+
+    let corner = one(8, 8, 9, 9)?;
+    assert_eq!(union(&ring, &corner)?.islands(), [ring.clone(), corner]);
+    let shifted = union(&one(0, 0, 4, 2)?, &one(3, 2, 7, 4)?)?;
+    assert_eq!(shifted.islands(), std::slice::from_ref(&shifted));
+    let diagonal = Region::from_rectangles(vec![rect(0, 0, 4, 2), rect(4, 2, 7, 4)])?;
+    assert_eq!(diagonal.islands(), [one(0, 0, 4, 2)?, one(4, 2, 7, 4)?]);
+    assert!(Region::default().islands().is_empty());
+    Ok(())
+}
+
+#[test]
+fn islands_span_the_full_coordinate_range() -> Result<()> {
+    let (lo, hi) = (Coord::MIN, Coord::MAX);
+    let halves = Region::from_rectangles(vec![rect(lo, lo, 0, 0), rect(0, 0, hi, hi)])?;
+    assert_eq!(halves.islands(), [one(lo, lo, 0, 0)?, one(0, 0, hi, hi)?]);
+    let joined = Region::from_rectangles(vec![rect(lo, lo, 1, 0), rect(0, 0, hi, hi)])?;
+    assert_eq!(joined.islands(), std::slice::from_ref(&joined));
+    Ok(())
+}
+
 type Cell = (Coord, Coord);
 
 #[derive(Debug)]
@@ -223,7 +252,44 @@ fn expect_cells(region: &Region, expected: &BTreeSet<Cell>) -> TestCaseResult {
     Ok(())
 }
 
+/// Edge-connected components of the occupied unit squares, found by flood fill.
+fn cell_components(cells: &BTreeSet<Cell>) -> BTreeSet<BTreeSet<Cell>> {
+    let mut remaining = cells.clone();
+    let mut components = BTreeSet::new();
+    while let Some(start) = remaining.pop_first() {
+        let mut component = BTreeSet::from([start]);
+        let mut pending = vec![start];
+        while let Some((x, y)) = pending.pop() {
+            for next in [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)] {
+                if remaining.remove(&next) {
+                    component.insert(next);
+                    pending.push(next);
+                }
+            }
+        }
+        components.insert(component);
+    }
+    components
+}
+
 proptest! {
+    #[test]
+    fn islands_match_an_independent_flood_fill(added in generated_shapes(), removed in generated_shapes()) {
+        let region = |shapes: &[ModelShape]| Region::from_polygons(shapes.iter().map(|shape| shape.polygon.clone()).collect());
+        let cells = |shapes: Vec<ModelShape>| shapes.into_iter().flat_map(|shape| shape.cells).collect::<BTreeSet<_>>();
+        let islands = difference(&region(&added)?, &region(&removed)?)?.islands();
+        let mut expected = cell_components(&cells(added).difference(&cells(removed)).copied().collect());
+        prop_assert_eq!(islands.len(), expected.len());
+        prop_assert!(islands.is_sorted_by_key(|island| island.rectangles().first().map(|first| (first.min.y, first.min.x))));
+        for island in &islands {
+            let first = island.rectangles().first().map(|first| (first.min.x, first.min.y));
+            let component = expected.iter().find(|component| first.is_some_and(|cell| component.contains(&cell))).cloned().unwrap_or_default();
+            expect_cells(island, &component)?;
+            expected.remove(&component);
+        }
+        prop_assert!(expected.is_empty());
+    }
+
     #[test]
     fn boolean_pieces_match_independent_cell_sets(left in generated_shapes(), right in generated_shapes()) {
         let a = Region::from_polygons(left.iter().map(|shape| shape.polygon.clone()).collect())?;

@@ -5,8 +5,8 @@
 //! - Reuse: PDK content comes from the open PDK repositories (IHP SG13G2 first) under their own licences; never commit it here (AGENTS.md).
 //!
 //! Local packages supply process metadata, a manufacturing grid, layers, rules, vias, devices and
-//! process corners. A content hash identifies the installed revision. Rule coverage and remote
-//! installation are planned.
+//! process corners. A content hash identifies the installed revision. `siliconcraft-drc` runs the
+//! minimum-area rules. Other rule kinds and remote installation are planned.
 #![allow(unused_variables)] // Parameters of remaining stubs.
 
 use serde::{Deserialize, Serialize};
