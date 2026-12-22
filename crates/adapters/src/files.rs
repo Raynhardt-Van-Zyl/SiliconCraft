@@ -3,6 +3,7 @@
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{self, Path, PathBuf};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
@@ -159,7 +160,23 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        remove_dir(&self.0);
+    }
+}
+
+/// Remove a directory of ours with all it holds. Windows refuses that while another program, such as a
+/// virus scanner, has one of the files open, which mostly lasts for some milliseconds. So there it is tried
+/// again for up to about a second. What cannot be removed is left behind.
+fn remove_dir(path: &Path) {
+    let mut wait = Duration::from_millis(2);
+    while let Err(error) = fs::remove_dir_all(path) {
+        // Access denied, sharing violation, lock violation and directory not empty.
+        let may_pass = cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 33 | 145));
+        if !may_pass || wait > Duration::from_millis(512) {
+            return;
+        }
+        std::thread::sleep(wait);
+        wait *= 2;
     }
 }
 
@@ -215,6 +232,26 @@ mod tests {
         fs::write(path.join("left"), b"").expect("a file");
         drop(scratch);
         assert!(!path.exists());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_scratch_directory_is_removed_once_another_program_lets_go() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let scratch = Scratch::new(WHAT)?;
+        let path = scratch.0.clone();
+        // Open without sharing, as some scanners do: the file can be neither read nor removed meanwhile.
+        let held = fs::OpenOptions::new().write(true).create_new(true).share_mode(0).open(path.join("held")).expect("a file");
+        assert!(fs::remove_dir_all(&path).is_err(), "the open file is in the way");
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            drop(held);
+        });
+        drop(scratch);
+        assert!(!path.exists());
+        holder.join().expect("the thread");
         Ok(())
     }
 }
