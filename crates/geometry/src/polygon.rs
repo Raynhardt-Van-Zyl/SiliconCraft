@@ -3,7 +3,9 @@
 //! The simplicity check is a brute-force O(n²) edge comparison. It is exact, which is what M0
 //! needs; a sweep-line check belongs with the boolean operations.
 
-use crate::arith::{cross, delta, dot, on_segment};
+use std::cmp::Ordering;
+
+use crate::arith::{cross, delta, on_segment, turn};
 use crate::segment::segments_intersect;
 use crate::{AngleClass, Point, Polygon, Rect, Refusal, Result, Transform};
 
@@ -36,6 +38,37 @@ fn edges(points: &[Point]) -> impl Iterator<Item = (Point, Point)> + '_ {
 pub(crate) fn rotate_to_lowest_vertex(points: &mut [Point]) {
     let start = points.iter().enumerate().min_by_key(|(_, p)| (p.y, p.x)).map_or(0, |(i, _)| i);
     points.rotate_left(start);
+}
+
+/// Order a simple polygon without repeated or collinear vertices counter-clockwise from its lowest,
+/// then leftmost vertex. That vertex is an extreme point, so the turn there gives the winding
+/// without measuring an area that may not fit.
+fn wind_from_lowest_vertex(points: &mut [Point]) {
+    rotate_to_lowest_vertex(points);
+    if let (&[first, second, ..], Some(&last)) = (&*points, points.last())
+        && turn(first, second, last) == Ordering::Less
+    {
+        points.reverse();
+        rotate_to_lowest_vertex(points);
+    }
+}
+
+/// The corners of a simple polygon in canonical order: counter-clockwise from the lowest, then
+/// leftmost, with repeated and collinear vertices left out. Other boundaries are refused.
+pub(crate) fn simple_corners(what: &'static str, polygon: &Polygon) -> Result<Polygon> {
+    if !polygon.is_simple()? {
+        return Err(Refusal::invalid(what, "the polygon needs a simple boundary enclosing a nonzero area"));
+    }
+    // A simple boundary never doubles back, so a collinear vertex is a straight subdivision and
+    // removing it turns no other vertex.
+    let points = without_repeats(&polygon.points);
+    let is_corner = |i: usize| {
+        let (before, after) = neighbours(&points, i);
+        turn(points[i], before, after) != Ordering::Equal
+    };
+    let mut corners: Vec<Point> = points.iter().enumerate().filter(|&(i, _)| is_corner(i)).map(|(_, &point)| point).collect();
+    wind_from_lowest_vertex(&mut corners);
+    Ok(Polygon { points: corners })
 }
 
 fn at_least_three(what: &'static str, polygon: &Polygon) -> Result<()> {
@@ -96,9 +129,9 @@ impl Polygon {
 
     /// Whether the polygon is simple: at least three distinct vertices, no edge crossing or touching a
     /// non-adjacent edge, and no edge doubling back over its neighbour. Repeated consecutive points
-    /// are ignored; collinear points along a straight edge are allowed.
+    /// are ignored; collinear points along a straight edge are allowed. Exact over the full
+    /// coordinate range.
     pub fn is_simple(&self) -> Result<bool> {
-        const WHAT: &str = "geometry::Polygon::is_simple";
         let points = without_repeats(&self.points);
         let n = points.len();
         if n < 3 {
@@ -108,13 +141,8 @@ impl Polygon {
         // Adjacent edges share a vertex; they overlap if the path doubles back there.
         for (i, &vertex) in points.iter().enumerate() {
             let (before, after) = neighbours(&points, i);
-            let retraces = if manhattan {
-                let direction = |point: Point| (point.x.cmp(&vertex.x), point.y.cmp(&vertex.y));
-                direction(before) == direction(after)
-            } else {
-                cross(WHAT, vertex, before, after)? == 0 && dot(WHAT, vertex, before, after)? > 0
-            };
-            if retraces {
+            let direction = |point: Point| (point.x.cmp(&vertex.x), point.y.cmp(&vertex.y));
+            if direction(before) == direction(after) && turn(vertex, before, after) == Ordering::Equal {
                 return Ok(false);
             }
         }
@@ -126,10 +154,9 @@ impl Polygon {
                 }
                 let a = (points[i], points[(i + 1) % n]);
                 let b = (points[j], points[(j + 1) % n]);
-                // An axis-aligned segment fills its bounding rectangle, even at coordinate limits.
-                let intersects =
-                    if manhattan { Rect::from_corners(a.0, a.1).intersects(&Rect::from_corners(b.0, b.1))? } else { segments_intersect(a, b)? };
-                if intersects {
+                // An axis-aligned segment fills its bounding rectangle, so only sloped edges need more.
+                let boxes_meet = Rect::from_corners(a.0, a.1).intersects(&Rect::from_corners(b.0, b.1))?;
+                if boxes_meet && (manhattan || segments_intersect(a, b)?) {
                     return Ok(false);
                 }
             }
@@ -165,14 +192,13 @@ impl Polygon {
     /// Collinear vertices are dropped, which also removes zero-width spikes. A polygon that is not
     /// simple after that, or has fewer than three vertices left, is refused.
     pub fn normalized(&self) -> Result<Polygon> {
-        const WHAT: &str = "geometry::Polygon::normalized";
         let mut points = without_repeats(&self.points);
         // Drop collinear vertices until none remain; each pass can expose new ones at spikes.
         loop {
             let mut kept = Vec::with_capacity(points.len());
             for (i, &vertex) in points.iter().enumerate() {
                 let (before, after) = neighbours(&points, i);
-                if cross(WHAT, vertex, before, after)? != 0 {
+                if turn(vertex, before, after) != Ordering::Equal {
                     kept.push(vertex);
                 }
             }
@@ -185,13 +211,10 @@ impl Polygon {
         }
         let candidate = Polygon { points };
         if candidate.points.len() < 3 || !candidate.is_simple()? {
-            return Err(Refusal::invalid(WHAT, "the polygon is degenerate or self-intersecting"));
+            return Err(Refusal::invalid("geometry::Polygon::normalized", "the polygon is degenerate or self-intersecting"));
         }
         let mut points = candidate.points;
-        if (Polygon { points: points.clone() }).signed_area2()? < 0 {
-            points.reverse();
-        }
-        rotate_to_lowest_vertex(&mut points);
+        wind_from_lowest_vertex(&mut points);
         Ok(Polygon { points })
     }
 
@@ -392,6 +415,18 @@ mod tests {
         assert_eq!(spiky.normalized(), canonical);
         assert!(matches!(poly(&[(0, 0), (4, 4), (4, 0), (0, 4)]).normalized(), Err(Refusal::Invalid { .. })));
         assert!(matches!(poly(&[(0, 0), (2, 0), (4, 0)]).normalized(), Err(Refusal::Invalid { .. })));
+    }
+
+    #[test]
+    fn sloped_polygons_are_checked_and_normalised_over_the_full_range() {
+        let (lo, hi) = (i64::MIN, i64::MAX);
+        let kite = [(lo, lo), (hi, hi - 1), (hi, hi), (lo, hi)];
+        assert_eq!(poly(&kite).is_simple(), Ok(true));
+        assert_eq!(poly(&[(lo, lo), (hi, hi), (hi, lo), (lo, hi)]).is_simple(), Ok(false), "bow tie");
+        assert_eq!(poly(&[(lo, lo), (0, 0), (hi, hi)]).is_simple(), Ok(false), "no area");
+        let clockwise = poly(&[(hi, hi), (hi, hi - 1), (0, 0), (lo, lo), (lo, hi)]);
+        assert_eq!(clockwise.normalized().map(|polygon| polygon.points.len()), Ok(5), "(0, 0) is just off the long edge");
+        assert_eq!(poly(&[kite[3], kite[2], kite[1], kite[0]]).normalized(), Ok(poly(&kite)));
     }
 
     #[test]
