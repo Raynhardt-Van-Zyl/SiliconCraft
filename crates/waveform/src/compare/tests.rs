@@ -101,6 +101,16 @@ fn reports_missing_signals_quantities_and_ranges_in_order() -> Result<()> {
     Ok(())
 }
 
+/// A value tolerance says nothing about the part of a run that was compared with nothing.
+#[test]
+fn a_loose_tolerance_does_not_hide_a_run_that_stopped_early() -> Result<()> {
+    let whole = run(&[0.0, 96.0, 98.0, 100.0], vec![signal("x", &[1.0, 1.0, 1000.0, 1.0])]);
+    let stopped = run(&[0.0, 96.0], vec![signal("x", &[1.0, 1.0])]);
+    let expected = Difference::SweepRange { a: (0.0, 100.0), b: (0.0, 96.0) };
+    assert_eq!(compare(&whole, &stopped, Tolerance { absolute: 1.0, relative: 0.05 })?, [expected]);
+    Ok(())
+}
+
 #[test]
 fn compares_complex_data_and_results_without_a_sweep() -> Result<()> {
     let phasor = |re, im| Signal { values: Values::Complex(vec![Complex { re, im }]), ..signal("x", &[]) };

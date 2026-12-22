@@ -72,7 +72,8 @@ pub enum Edge {
 /// sample at every point. [`Measurement::RiseTime`], [`Measurement::Delay`] and
 /// [`Measurement::Bandwidth3Db`] also need a sweep that increases, over time or frequency. Except
 /// for the bandwidth, complex signals are refused. A value outside the sweep, a missing crossing
-/// and a constant signal's rise time are refused too: nothing is extrapolated or guessed.
+/// and a constant signal's rise time are refused too: nothing is extrapolated or guessed. So is a
+/// duration beyond the finite range.
 ///
 /// Results carry `f64` rounding. For an average of `n` samples it stays near `n * 2^-53` of the
 /// largest magnitude.
@@ -112,7 +113,7 @@ pub fn measure(set: &WaveformSet, measurement: &Measurement) -> Result<f64> {
                 let reason = format!("{:?} crosses its level at {end}, before {:?} does at {start}; pass a later `after`", to.signal, from.signal);
                 return Err(Refusal::unsupported(WHAT, reason));
             }
-            Ok(end - start)
+            duration(start, end)
         }
         Measurement::Bandwidth3Db { signal } => {
             ascending(Quantity::Frequency)?;
@@ -133,6 +134,14 @@ fn ends(sweep: &[f64]) -> Result<(f64, f64)> {
         return Err(Refusal::invalid(WHAT, "the sweep has no points"));
     };
     Ok((first, last))
+}
+
+fn duration(start: f64, end: f64) -> Result<f64> {
+    let duration = end - start;
+    if !duration.is_finite() {
+        return Err(Refusal::unsupported(WHAT, format!("the time from {start} to {end} is beyond the finite range")));
+    }
+    Ok(duration)
 }
 
 /// The smallest and largest of a nonempty list of finite values.
@@ -186,7 +195,7 @@ fn rise_time(times: &[f64], values: &[f64], low_fraction: f64, high_fraction: f6
             && value[0] < high
             && value[1] >= high
         {
-            return Ok(passes(high) - start);
+            return duration(start, passes(high));
         }
     }
     Err(Refusal::invalid(WHAT, format!("the signal does not rise from {low} to {high}")))

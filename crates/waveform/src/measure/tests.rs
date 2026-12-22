@@ -132,6 +132,15 @@ fn delay_pairs_the_first_crossings_and_refuses_ambiguous_ones() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_duration_never_overflows_into_an_infinity() {
+    let set = transient(&[-f64::MAX, 0.0, f64::MAX], &[0.0, 1.0, 2.0]);
+    let delay = Measurement::Delay { from: crossing("v", 0.1, Edge::Rising), to: crossing("v", 2.0, Edge::Rising), after: None };
+    for measurement in [rise(0.0, 1.0), delay] {
+        assert!(reason(&set, &measurement).contains("beyond the finite range"), "{measurement:?}");
+    }
+}
+
 /// Starting at the level is not a crossing. Touching it is, at the first touch.
 #[test]
 fn crossings_arrive_from_the_named_side() {

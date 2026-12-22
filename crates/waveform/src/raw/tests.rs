@@ -81,6 +81,13 @@ fn only_a_real_sweep_variable_becomes_the_sweep() -> Result<()> {
         assert_eq!(set.sweep.as_ref().map(|sweep| sweep.values.clone()), Some(vec![1.8]), "{sweep}");
         assert_eq!(set.signals.len(), 1);
     }
+    // The name of a swept voltage can be wrapped. An operating point can have a node called that.
+    let wrapped = |plot: &str| {
+        let header = header("real", "2", "1", "0 v(v-sweep) voltage\n1 v(out) voltage\n").replace("Plotname: p", &format!("Plotname: {plot}"));
+        read_ngspice_raw(&binary(&header, &[1.8, 0.9]))
+    };
+    assert_eq!(wrapped("DC transfer characteristic")?[0].sweep.as_ref().map(|sweep| sweep.values.clone()), Some(vec![1.8]));
+    assert_eq!(wrapped("Operating Point")?[0].signals.len(), 2);
     let empty = &read_ngspice_raw(&binary(&header("real", "2", "0", "0 time time\n1 v voltage\n"), &[]))?[0];
     assert_eq!(empty.sweep.as_ref().map(|sweep| sweep.values.len()), Some(0));
     Ok(())
@@ -112,6 +119,18 @@ fn refuses_counts_the_file_cannot_hold_before_allocating() {
         read_ngspice_raw(&binary(&header("real", "2", "1", table), &[1.0; 4])),
         Err(Refusal::Invalid { .. } | Refusal::Unsupported { .. })
     ));
+}
+
+/// `Title: t` is eight bytes: exactly the number that the first plot lacks. The rest of the second
+/// plot is a complete plot without a title.
+#[test]
+fn missing_binary_numbers_are_not_taken_from_the_next_plot() {
+    let next = binary(&header("real", "1", "1", "0 time time\n"), &[0.0]);
+    let join = |numbers: &[f64]| [binary(&header("real", "1", "2", "0 time time\n"), numbers), next.clone()].concat();
+    assert_eq!(read_ngspice_raw(&join(&[0.0, 1.0])).map(|sets| sets.len()), Ok(2));
+    let short = join(&[0.0]);
+    let position = short.len() - next.len() + "Title: t\n".len();
+    assert!(reason(&short).contains(&format!("at byte {position}, expected the \"Title:\" line of another plot")), "{}", reason(&short));
 }
 
 #[test]

@@ -7,6 +7,8 @@ use crate::samples::{Direction, check_signal, check_sweep, describe, fraction, i
 use crate::{Complex, Quantity, Refusal, Result, Signal, Values, WaveformSet};
 
 const WHAT: &str = "waveform::compare";
+/// The largest fraction of the sweep's extent that can pass for a rounded end point.
+const SWEEP_ROUNDING: f64 = 1e-9;
 
 /// How far two samples may lie apart: the larger of an absolute and a relative allowance.
 ///
@@ -73,9 +75,11 @@ pub enum Difference {
 /// checked at the points only. Interpolation can round, so a zero tolerance suits runs with the
 /// same sweep points. Equal runs never differ.
 ///
-/// The ends of the sweeps count as equal within `relative` times the longer sweep's extent.
-/// Titles, dates, analysis names, commands and attributes are not compared. Differences come in
-/// this order: the sweep range, the signals of `a`, the signals only `b` has.
+/// The ends of the sweeps count as equal within `relative`, but never more than 1e-9, times the
+/// longer sweep's extent. That covers rounding only: beyond it, a part of one run was compared with
+/// nothing, and the range is reported whatever the tolerance.
+/// Titles, dates, analysis names, sweep names, commands and attributes are not compared.
+/// Differences come in this order: the sweep range, the signals of `a`, the signals only `b` has.
 ///
 /// Refused: a negative or non-finite tolerance, NaN or infinite samples, a sweep that is not
 /// strictly monotonic, sweeps over different quantities or without a shared point, a sweep in only
@@ -97,7 +101,7 @@ pub fn compare(a: &WaveformSet, b: &WaveformSet, tolerance: Tolerance) -> Result
         return Err(Refusal::invalid(WHAT, format!("the sweeps {range_a:?} and {range_b:?} share no point")));
     }
     let extent = (range_a.1 - range_a.0).max(range_b.1 - range_b.0);
-    let slack = tolerance.relative * extent.min(f64::MAX);
+    let slack = tolerance.relative.min(SWEEP_ROUNDING) * extent.min(f64::MAX);
     if exceeds((range_a.0 - range_b.0).abs(), slack) || exceeds((range_a.1 - range_b.1).abs(), slack) {
         differences.push(Difference::SweepRange { a: range_a, b: range_b });
     }

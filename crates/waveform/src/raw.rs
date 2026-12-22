@@ -14,13 +14,15 @@ const NUMBER_BYTES: usize = 8;
 /// little-endian: the file does not record its byte order, and ngspice writes the host's.
 ///
 /// Variable 0 becomes the sweep. A plot with a single point has a sweep only if variable 0 is time,
-/// frequency or a `...-sweep` source. Otherwise, as for an operating point, every variable is a
-/// signal. In a complex plot the sweep must have zero imaginary parts.
+/// frequency or, outside an operating point, a swept source such as `v-sweep` or `v(v-sweep)`.
+/// Otherwise every variable is a signal. In a complex plot the sweep must have zero imaginary parts.
 ///
 /// Counts are checked against the bytes present before anything is allocated. Refused, with the
 /// byte offset:
 /// - missing or left-over data, wrong point or variable indices, and malformed numbers;
 /// - an ASCII file that ends right after a number, because a cut number still reads as one;
+/// - binary data followed by anything but another plot's `Title:` line. A plot with missing numbers
+///   would otherwise take the start of the next plot for them;
 /// - header fields and flags other than `real`, `complex` and `padded`, since another simulator's
 ///   extension can change what the numbers mean;
 /// - `unpadded` plots, and a `dims=` that does not cover every point. A vector shorter than its plot
@@ -33,12 +35,18 @@ const NUMBER_BYTES: usize = 8;
 pub fn read_ngspice_raw(bytes: &[u8]) -> Result<Vec<WaveformSet>> {
     let mut input = Input { bytes, offset: 0 };
     let mut sets = Vec::new();
+    let mut after_binary = false;
     loop {
         input.skip_whitespace();
         if input.rest().is_empty() {
             break;
         }
-        sets.push(read_plot(&mut input)?);
+        if after_binary && !input.rest().starts_with(b"Title:") {
+            return Err(invalid(input.offset, "expected the \"Title:\" line of another plot: the binary data before it do not match their counts"));
+        }
+        let (set, binary) = read_plot(&mut input)?;
+        sets.push(set);
+        after_binary = binary;
     }
     if sets.is_empty() {
         return Err(invalid(0, "the file holds no plot"));
@@ -151,7 +159,8 @@ impl<'a> Text<'a> {
     }
 }
 
-fn read_plot(input: &mut Input) -> Result<WaveformSet> {
+/// The next plot, and whether its data are binary.
+fn read_plot(input: &mut Input) -> Result<(WaveformSet, bool)> {
     let (mut title, mut date, mut analysis, mut flags) = (None, None, None, None);
     let (mut variables, mut points) = (None, None);
     let mut commands = Vec::new();
@@ -193,23 +202,31 @@ fn read_plot(input: &mut Input) -> Result<WaveformSet> {
     }
 
     let line = input.line()?;
-    match line.field()? {
-        ("Values", "") => read_ascii(input, points, &mut signals)?,
-        ("Binary", "") => read_binary(input, points, complex, &mut signals)?,
+    let binary = match line.field()? {
+        ("Values", "") => false,
+        ("Binary", "") => true,
         _ => return Err(line.invalid(format_args!("expected \"Values:\" or \"Binary:\", found {}", excerpt(line.text)))),
+    };
+    if binary {
+        read_binary(input, points, complex, &mut signals)?;
+    } else {
+        read_ascii(input, points, &mut signals)?;
     }
 
+    // A voltage's name can be wrapped, as in `v(v-sweep)`. In an operating point that is a node.
+    let swept_source = |name: &str| name.trim_end_matches(')').ends_with("-sweep") && analysis != "Operating Point";
     let has_sweep = points != 1
-        || signals.first().is_some_and(|first| matches!(first.quantity, Quantity::Time | Quantity::Frequency) || first.name.ends_with("-sweep"));
+        || signals.first().is_some_and(|first| matches!(first.quantity, Quantity::Time | Quantity::Frequency) || swept_source(&first.name));
     let sweep = if has_sweep { Some(real_sweep(&table, signals.remove(0))?) } else { None };
-    Ok(WaveformSet {
+    let set = WaveformSet {
         title: title.unwrap_or_default().to_string(),
         date: date.unwrap_or_default().to_string(),
         analysis: analysis.to_string(),
         commands,
         sweep,
         signals,
-    })
+    };
+    Ok((set, binary))
 }
 
 /// A row of the variable table: its index, name, type and `key=value` attributes.
