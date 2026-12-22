@@ -120,6 +120,34 @@ fn a_run_checks_placed_geometry_and_reports_coverage_and_provenance() -> Result<
     Ok(())
 }
 
+/// A cell in an array can break rules millions of times. The markers of all rules count together.
+#[test]
+fn a_report_of_more_markers_than_the_limit_is_refused() -> Result<()> {
+    let mut db = Database::new()?;
+    let library = db.create_library("lib")?;
+    // Each step of three squares is one island of three rectangles, on two layers.
+    let steps = [rect(0, 0, 2, 1), rect(1, 1, 3, 2), rect(2, 2, 4, 3)];
+    let (leaf, _) = layout(&mut db, library, "leaf", &steps.map(|step| (METAL, step)))?;
+    let (_, view) = layout(&mut db, library, "top", &[(OTHER, rect(0, 0, 1, 1))])?;
+    let array = ArraySpec { columns: 4, rows: 1, column_pitch: Point { x: 30, y: 0 }, row_pitch: Point { x: 0, y: 0 } };
+    db.place_array_instance(view, leaf, "row", Transform::default(), array)?;
+    let technology = technology(vec![area_rule("M1.area", METAL, 7), area_rule("M2.area", OTHER, 2), area_rule("M1.more", METAL, 8)]);
+    // Four islands for each rule on one layer, and one on the other.
+    let markers = 4 * 3 + 1 + 4 * 3;
+    let report = run_within(markers, &db, view, &technology, Engine::Native)?;
+    assert_eq!(report.violations.len(), 4 + 1 + 4);
+    assert_eq!(report.violations.iter().map(|violation| violation.markers.len()).sum::<usize>(), markers);
+    assert_eq!(run(&db, view, &technology, Engine::Native)?, report);
+    let refused = |limit: usize, start: &str, count: usize| {
+        let result = run_within(limit, &db, view, &technology, Engine::Native);
+        let count = format!("needs {count} markers, more than the limit of {limit}");
+        matches!(&result, Err(Refusal::Unsupported { reason, .. }) if reason.starts_with(start) && reason.contains(&count))
+    };
+    assert!(refused(markers - 1, "rule \"M1.more\" on layer 11", markers));
+    assert!(refused(12, "rule \"M2.area\" on layer 12", 13));
+    Ok(())
+}
+
 #[test]
 fn a_run_without_checkable_rules_is_not_a_pass() -> Result<()> {
     let mut db = Database::new()?;

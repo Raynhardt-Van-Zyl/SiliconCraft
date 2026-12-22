@@ -333,3 +333,26 @@ fn the_box_of_the_largest_array_comes_from_its_corners() -> Result<()> {
     assert_eq!(db.flat_size(db.view(cells[0].1)?)?.placements, u128::from(u32::MAX).pow(2));
     Ok(())
 }
+
+/// A schematic draws the symbols it places, so those are what its size counts, and not the circuits behind
+/// them.
+#[test]
+fn the_size_of_a_schematic_is_that_of_its_symbols() -> Result<()> {
+    let mut db = Database::new()?;
+    let library = db.create_library("lib")?;
+    let part = db.create_cell(library, "part")?;
+    let (symbol, circuit) = (db.add_view(part, ViewKind::Symbol)?, db.add_view(part, ViewKind::Schematic)?);
+    for _ in 0..10 {
+        db.insert_shape(symbol, METAL, rect(0, 0, 1, 1))?;
+    }
+    db.insert_shape(circuit, METAL, rect(0, 0, 1, 1))?;
+    let top = db.create_cell(library, "top")?;
+    let sheet = db.add_view(top, ViewKind::Schematic)?;
+    db.place_instance(sheet, part, "u1", at(0, 0))?;
+
+    let ten = 10 * (size_of::<FlatShape>() + size_of::<PathStep>()) as u128;
+    assert_eq!(db.flatten_within(sheet, ten, 1)?.len(), 10);
+    let refused = db.flatten_within(sheet, ten - 1, 1);
+    assert!(matches!(&refused, Err(Refusal::Unsupported { reason, .. }) if reason.contains("bytes")), "{refused:?}");
+    Ok(())
+}

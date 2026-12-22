@@ -1,6 +1,6 @@
 [package]
 name = "siliconcraft-netlist"
-description = "Circuit netlists: SPICE and CDL parsing and writing, hierarchy and SPICE number syntax"
+description = "Circuit netlists: SPICE and CDL parsing and writing, hierarchy, parameters and SPICE number syntax"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

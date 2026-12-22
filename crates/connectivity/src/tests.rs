@@ -4,6 +4,7 @@ use siliconcraft_pdk::{GdsLayer, LayerDef, LayerPurpose, PdkLock, Qualification,
 
 use super::*;
 
+mod members;
 mod model;
 
 /// Poly and diffusion share the contact cut to the first metal. The second metal has its own cut.

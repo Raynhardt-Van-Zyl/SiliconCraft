@@ -164,6 +164,13 @@ impl Model {
     }
 }
 
+/// The unit squares in the rectangles, or `None` if two of them overlap.
+fn filled(rectangles: &[Rect]) -> Option<BTreeSet<Square>> {
+    let mut filled = BTreeSet::new();
+    let mut all = rectangles.iter().flat_map(|rect| (rect.min.x..rect.max.x).flat_map(|x| (rect.min.y..rect.max.y).map(move |y| (x, y))));
+    all.all(|square| filled.insert(square)).then_some(filled)
+}
+
 fn check(design: &Design, view: ViewId) -> TestCaseResult {
     let extracted = design.extract(view)?;
     let model = Model::new(design, view)?;
@@ -179,6 +186,27 @@ fn check(design: &Design, view: ViewId) -> TestCaseResult {
         }
     }
     prop_assert_eq!(extracted.nets().iter().map(|net| net.shapes.clone()).collect::<Vec<_>>(), nets);
+
+    // Every shape leads back to its net and to the squares it covers.
+    let mut covered = vec![BTreeMap::<LayerId, BTreeSet<Square>>::new(); extracted.nets().len()];
+    for (index, shape) in model.shapes.iter().enumerate() {
+        let net = model.island(index).map(|island| numbers[&island]);
+        prop_assert_eq!(extracted.net_of(&shape.placed)?, net);
+        prop_assert_eq!(filled(extracted.rectangles_of(&shape.placed)?), Some(shape.squares.clone()));
+        if let Some(net) = net {
+            covered[net].entry(shape.placed.layer).or_default().extend(&shape.squares);
+        }
+    }
+    for (net, covered) in covered.iter().enumerate() {
+        let regions = extracted.net_regions(net)?.into_iter().map(|(layer, region)| (layer, filled(region.rectangles())));
+        prop_assert_eq!(regions.collect::<BTreeMap<_, _>>(), covered.iter().map(|(&layer, squares)| (layer, Some(squares.clone()))).collect());
+        let shapes = extracted.nets()[net].shapes.iter();
+        let mut drawn = BTreeMap::<_, Vec<_>>::new();
+        for shape in shapes {
+            drawn.entry(shape.layer).or_default().extend_from_slice(extracted.rectangles_of(shape)?);
+        }
+        prop_assert_eq!(extracted.net_rectangles(net)?, drawn);
+    }
 
     // A cut joins every layer it covers, or is reported.
     let mut dangling = Vec::new();

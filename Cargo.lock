@@ -293,6 +293,8 @@ dependencies = [
 name = "siliconcraft-adapters"
 version = "0.0.1"
 dependencies = [
+ "proptest",
+ "sha2",
  "siliconcraft-netlist",
  "siliconcraft-refusal",
  "siliconcraft-waveform",
@@ -456,9 +458,17 @@ dependencies = [
 name = "siliconcraft-mcp"
 version = "0.0.1"
 dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
  "siliconcraft-commands",
+ "siliconcraft-database",
  "siliconcraft-engine",
+ "siliconcraft-geometry",
+ "siliconcraft-layout",
+ "siliconcraft-pdk",
  "siliconcraft-refusal",
+ "siliconcraft-storage",
 ]
 
 [[package]]
@@ -482,6 +492,7 @@ dependencies = [
 name = "siliconcraft-pcell"
 version = "0.0.1"
 dependencies = [
+ "proptest",
  "siliconcraft-database",
  "siliconcraft-geometry",
  "siliconcraft-pdk",
@@ -505,11 +516,13 @@ dependencies = [
 name = "siliconcraft-pex"
 version = "0.0.1"
 dependencies = [
+ "proptest",
  "siliconcraft-connectivity",
  "siliconcraft-database",
  "siliconcraft-netlist",
  "siliconcraft-pdk",
  "siliconcraft-refusal",
+ "siliconcraft-units",
 ]
 
 [[package]]
@@ -562,10 +575,13 @@ dependencies = [
 name = "siliconcraft-schematic"
 version = "0.0.1"
 dependencies = [
+ "proptest",
  "siliconcraft-database",
  "siliconcraft-geometry",
  "siliconcraft-netlist",
+ "siliconcraft-pdk",
  "siliconcraft-refusal",
+ "siliconcraft-storage",
 ]
 
 [[package]]
@@ -590,6 +606,7 @@ dependencies = [
 name = "siliconcraft-storage"
 version = "0.0.1"
 dependencies = [
+ "proptest",
  "serde",
  "serde_json",
  "siliconcraft-database",

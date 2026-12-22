@@ -1,7 +1,9 @@
 //! Hierarchy queries: walking, flattening and bounding a view without changing it (DB-001).
 //!
 //! An instance in a view of one kind refers to the master cell's view of the same kind: a layout
-//! instance places the master's layout. Array pitches are in the parent's coordinates, as in GDSII.
+//! instance places the master's layout. A schematic instance also descends into the master's
+//! schematic, but what it draws is the master's symbol, so flattening and bounding boxes use that
+//! (ADR 0003). Array pitches are in the parent's coordinates, as in GDSII.
 //!
 //! Every walk keeps its place in a list and not on the call stack, so a design can be nested as deep as
 //! memory allows.
@@ -88,9 +90,16 @@ fn grow(acc: Option<Rect>, next: Rect) -> Result<Option<Rect>> {
     }))
 }
 
+/// The kind of view that an instance in a view of this kind draws.
+fn drawn_kind(kind: ViewKind) -> ViewKind {
+    if kind == ViewKind::Schematic { ViewKind::Symbol } else { kind }
+}
+
 impl Database {
-    /// The master's view of the same kind, refusing a master that has none.
+    /// The view an instance in a view of this kind draws: the master's symbol in a schematic, and the
+    /// view of the same kind elsewhere. Refuses a master that has none.
     fn master_view(&self, what: &'static str, master: CellId, kind: ViewKind) -> Result<ViewId> {
+        let kind = drawn_kind(kind);
         self.find_view(master, kind)?.ok_or_else(|| {
             let name = self.cell(master).map(|c| c.name.clone()).unwrap_or_default();
             Refusal::invalid(what, format!("cell {name:?} is placed but has no {kind:?} view"))
@@ -150,7 +159,9 @@ impl Database {
     }
 
     /// All shapes of a view with instances expanded, in the view's coordinates. Explicit and costly:
-    /// prefer hierarchical queries. Refuses a placed cell that has no view of this view's kind.
+    /// prefer hierarchical queries. A schematic is expanded into the symbols it places, not into the
+    /// circuits behind them. Refuses a placed cell without the view that is drawn: a symbol in a
+    /// schematic, or else a view of this view's kind.
     ///
     /// The result is measured before anything is expanded. It is refused if it would take more than
     /// 1 GiB, or if the hierarchy places more than 2^24 instances, counting each array element. The path
@@ -215,7 +226,7 @@ impl Database {
                 open.pop();
                 continue;
             };
-            let below = match self.find_view(instance.master, view.kind)? {
+            let below = match self.find_view(instance.master, drawn_kind(view.kind))? {
                 None => FlatSize::default(),
                 Some(master) => match sizes.get(&master) {
                     Some(&below) => below,
@@ -233,7 +244,8 @@ impl Database {
     }
 
     /// Bounding box of a view including its instances, computed per master rather than by flattening.
-    /// A view with nothing in it has no bounding box and is refused.
+    /// An instance in a schematic has the bounds of its symbol. A view with nothing in it has no
+    /// bounding box and is refused.
     pub fn bounding_box(&self, view: ViewId) -> Result<Rect> {
         const WHAT: &str = "database::Database::bounding_box";
         let mut known: BTreeMap<ViewId, Option<Rect>> = BTreeMap::new();

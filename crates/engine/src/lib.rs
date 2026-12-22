@@ -7,6 +7,7 @@
 //! Sessions open native project folders and route all changes through the shared command history.
 //! Undo, redo and audit history last for the lifetime of an open session. A session can also combine
 //! layers, align shapes and snap them to the manufacturing grid, each as one undoable transaction.
+//! It runs the native design rule checks and extracts the nets of a layout with the verified PDK.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -15,8 +16,12 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use siliconcraft_commands::{AuditEntry, ChangeSet, History, LayoutDefinition, LayoutPlacement, Preview};
 pub use siliconcraft_commands::{Command, Origin, Transaction};
+pub use siliconcraft_connectivity::{
+    Connectivity, DanglingCut, ExtractedNet, NameCoverage, Open, PlacedLabel, PlacedShape, Short, Status as NetStatus, UnattachedLabel,
+    UnattachedReason,
+};
 use siliconcraft_database::{CellId, Database, Library, Revision, SCHEMA_VERSION, ViewId, ViewKind};
-pub use siliconcraft_database::{Geometry, Shape, ShapeId};
+pub use siliconcraft_database::{Geometry, Instance, PathStep, Shape, ShapeId};
 use siliconcraft_drc as drc;
 pub use siliconcraft_drc::{DrcReport, Status as DrcStatus, Violation};
 pub use siliconcraft_formats::{GdsLimits, UnsupportedRecord};
@@ -28,6 +33,11 @@ pub use siliconcraft_pdk::{GdsLayer, LayerId};
 pub use siliconcraft_refusal::{Refusal, Result};
 use siliconcraft_storage::{self as storage, ProjectIdentity, ProjectManifest};
 
+/// The most shapes one layer boolean adds. Each takes some hundreds of bytes in the design and again in
+/// every undo step, so this is far below the limit on the rectangles of a region.
+const MAX_BOOLEAN_SHAPES: usize = 1 << 20;
+
+mod nets;
 mod shapes;
 #[cfg(test)]
 mod tests;
@@ -166,12 +176,22 @@ impl Session {
     ///
     /// Adds unassigned rectangles by increasing bottom coordinate, then left coordinate, in one
     /// undoable transaction. Either input layer may also be the output layer. An empty result
-    /// returns an empty change set at the current revision.
+    /// returns an empty change set at the current revision. A result of more than 2^20 rectangles is
+    /// refused: crossing wires can make far more rectangles than there are wires.
     pub fn apply_layer_boolean(&mut self, edit: LayerBooleanEdit, base: Revision, origin: Origin) -> Result<ChangeSet> {
-        self.check_base("engine::Session::apply_layer_boolean", "the layer boolean", base)?;
+        self.apply_layer_boolean_within(MAX_BOOLEAN_SHAPES, edit, base, origin)
+    }
+
+    fn apply_layer_boolean_within(&mut self, limit: usize, edit: LayerBooleanEdit, base: Revision, origin: Origin) -> Result<ChangeSet> {
+        const WHAT: &str = "engine::Session::apply_layer_boolean";
+        self.check_base(WHAT, "the layer boolean", base)?;
         let result = boolean_layers(&self.database, edit.view, edit.left, edit.right, edit.operation)?;
         if result.is_empty() {
             return Ok(ChangeSet { revision: base, ..ChangeSet::default() });
+        }
+        let count = result.rectangles().len();
+        if count > limit {
+            return Err(Refusal::unsupported(WHAT, format!("the result has {count} rectangles, more than the limit of {limit} new shapes")));
         }
         let commands = result
             .rectangles()
@@ -199,16 +219,26 @@ impl Session {
 
     /// Undo the last transaction as a user action.
     pub fn undo(&mut self) -> Result<Option<ChangeSet>> {
-        let changes = self.history.undo(&mut self.database, Origin::Person)?;
+        self.undo_as(Origin::Person)
+    }
+
+    /// Redo the last undone transaction as a user action.
+    pub fn redo(&mut self) -> Result<Option<ChangeSet>> {
+        self.redo_as(Origin::Person)
+    }
+
+    /// Undo the last transaction and record in the audit log who asked for it.
+    pub fn undo_as(&mut self, origin: Origin) -> Result<Option<ChangeSet>> {
+        let changes = self.history.undo(&mut self.database, origin)?;
         if let Some(changes) = &changes {
             self.publish_changes(changes);
         }
         Ok(changes)
     }
 
-    /// Redo the last undone transaction as a user action.
-    pub fn redo(&mut self) -> Result<Option<ChangeSet>> {
-        let changes = self.history.redo(&mut self.database, Origin::Person)?;
+    /// Redo the last undone transaction and record in the audit log who asked for it.
+    pub fn redo_as(&mut self, origin: Origin) -> Result<Option<ChangeSet>> {
+        let changes = self.history.redo(&mut self.database, origin)?;
         if let Some(changes) = &changes {
             self.publish_changes(changes);
         }
@@ -352,6 +382,11 @@ impl Session {
         self.saved_database.clone_from(&self.database);
         self.publish(Event::Saved { revision });
         Ok(revision)
+    }
+
+    /// The revision last loaded or saved. The design has unsaved changes when it is at another one.
+    pub fn saved_revision(&self) -> Result<Revision> {
+        self.saved_database.revision()
     }
 
     /// Receive subsequent successful changes and saves in order.

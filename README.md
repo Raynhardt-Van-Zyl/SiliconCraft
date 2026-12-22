@@ -3,9 +3,9 @@
 **An open-source semiconductor design suite, from transistor to tapeout. Built in Rust.**
 
 > **Status: engineering foundations.** The headless engine supports project creation, editing,
-> undo, redo and saves. The CLI can create and inspect project folders and add libraries. See
-> [CAPABILITIES.md](CAPABILITIES.md) for implemented features and [ARCHITECTURE.md](ARCHITECTURE.md)
-> for planned work.
+> undo, redo and saves. The CLI can create and inspect project folders and add libraries, and an AI
+> agent can work on a layout over MCP. See [CAPABILITIES.md](CAPABILITIES.md) for implemented features
+> and [ARCHITECTURE.md](ARCHITECTURE.md) for planned work.
 
 SiliconCraft aims to be a free, cross-platform EDA platform for designing, simulating, verifying and
 laying out integrated circuits: schematic capture, physical layout, circuit simulation, DRC/LVS/PEX
@@ -23,8 +23,8 @@ SiliconCraft follows the architecture of, and reuses code from:
 - [**PCBCraft**](https://github.com/tangency-labs/pcbcraft): open-source PCB design in Rust
   (MIT OR Apache-2.0). Workspace conventions, contributor rules and the units crate come from it.
 - [**SolidCraft**](https://github.com/tangency-labs/solidcraft): parametric 3D CAD in Rust
-  (MIT OR Apache-2.0). Its shared UI kit, viewport, MCP server and control channel crates are the
-  planned basis for SiliconCraft's interfaces.
+  (MIT OR Apache-2.0). The MCP protocol code comes from it, and its shared UI kit and viewport crates
+  are the planned basis for SiliconCraft's interfaces.
 - [**solidcore**](https://github.com/tangency-labs/solidcore): the B-rep kernel behind SolidCraft
   (Apache-2.0), a candidate for 3D die and package views.
 
@@ -126,6 +126,48 @@ more than 2^24 placed outline corners (about four million rectangles), stops the
 The exit code is 0 when every checked rule passes, 2 when a rule is broken or no rule could be
 checked, and 1 when the check could not run.
 
+## Finding nets, shorts and opens
+
+List which drawn conductors of a layout cell connect, through the cells placed in it as well:
+
+```sh
+cargo run -p siliconcraft-cli -- nets ./amplifier Amp --library analog --pdk ./pdks/example/1.0.0
+```
+
+The package's conducting layers and vias decide what connects. Each of the cell's own labels names the
+net of the conductor under it, which must be on the label's layer. Names are compared exactly. The
+command reports:
+
+- a short, which is a net with several names, with the shortest chain of shapes between its first name
+  and the nearest other one;
+- an open, which is a name on several nets, with the number of pieces and a label on each;
+- loose ends: labels on no net, cuts that join nothing or leave a conductor they cover apart, and
+  rectangles without width or height.
+
+A shape inside a placed cell is named by the instances on the way down, such as
+`X1/bars[2,0]/shape 17 of cell "LEAF" on metal1`, with the column and row of an array element. The
+library is added when it is not the listed cell's.
+
+This is not LVS. It follows conductors and knows no devices: diffusion stays connected under a gate, so a
+chain of shapes through a transistor counts as a short. A cell that places this one can still connect
+the pieces of an open. Labels inside placed cells name no net, so run the command on those cells too.
+
+The exit code is 0 when nothing was found, 2 when there is a short, an open or a loose end, and 1 when
+the command could not run. It is also 2 when labels name a net in fewer than two places, because no
+short or open could have shown. A short needs two different names and an open needs one name in two
+places, so a cell with one label on each net can exit with 0 although no open could have shown. The
+report says which of the two it checked, and for how many names. Geometry on a conducting or cut layer
+that is not Manhattan stops the command with an error that names the shape. So does a cell that places
+more than 2^21 rectangles and labels, with an error that gives their number.
+
+The text lists up to 20 entries of each kind, and only counts the nets without a name. Of a chain or an
+instance path with more than 11 parts it shows the first and last five. `--json` lists every net with its
+shape count and first shape, whole chains and paths, and every finding. It stops after 64 MiB of entries.
+`left_out` then counts the missing entries of each kind, and is empty when the report is complete.
+
+The shared Rust session returns the same nets for a design that is not saved yet. It can look up the net
+at a point or of a placed shape, and the rectangles or merged geometry of a net on each layer.
+
 ## Editing shapes
 
 List a layout cell's shapes with their IDs, check them against the manufacturing grid of the project's
@@ -154,6 +196,35 @@ folder in Git to go back.
 The shared Rust session makes the same edits with undo and redo. It can also align shapes on an edge or
 centre line, change a shape's geometry or layer, place arrays, remove instances, and create or remove
 ports. GDSII export refuses a layout with nets or ports.
+
+## Connecting an AI agent
+
+`siliconcraft-mcp` serves one project to an MCP client over standard input and output. Build it with
+`cargo build --release -p siliconcraft-mcp` and add it to your client's list of servers. Many clients read
+this form:
+
+```json
+{
+  "mcpServers": {
+    "siliconcraft": {
+      "command": "/path/to/siliconcraft-mcp",
+      "args": ["/path/to/amplifier", "--pdk", "/path/to/pdks/example/1.0.0"]
+    }
+  }
+}
+```
+
+The agent can read the design and run DRC, and change nothing. You decide what else it may do:
+
+- `--edit` lets it change the design and save it. Its edits stay in memory until it calls `project.save`,
+  and edits that are not saved are lost when it disconnects. Undo takes back up to 200 edits since the
+  server started, and fewer when the design is very large.
+- `--export-dir <dir>` lets it write new GDSII files in that folder. It never replaces a file.
+
+`--pdk` loads the project's installed package, which DRC, grid snapping and the layer list need. The
+server reads the project when it starts, and doesn't see what another program saves later. If one did,
+the agent's save is refused and yours is kept. As with every SiliconCraft program, opening a project
+finishes a save that was interrupted, also without `--edit`.
 
 ## Contributing
 

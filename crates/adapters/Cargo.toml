@@ -11,7 +11,19 @@ publish.workspace = true
 [lints]
 workspace = true
 
+# Stands in for the external tools in this crate's tests. As a binary, Cargo builds it for them.
+[[bin]]
+name = "siliconcraft-fake-tool"
+path = "tests/support/fake_tool.rs"
+test = false
+bench = false
+doc = false
+
 [dependencies]
 siliconcraft-refusal = { workspace = true }
 siliconcraft-netlist = { workspace = true }
 siliconcraft-waveform = { workspace = true }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+proptest = { version = "1.12", default-features = false, features = ["std"] }

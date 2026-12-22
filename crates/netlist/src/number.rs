@@ -2,7 +2,7 @@
 
 use siliconcraft_units::quantity::Quantity;
 
-use crate::{Refusal, Result};
+use crate::{Refusal, Result, brief};
 
 const WHAT: &str = "netlist::parse_spice_number";
 
@@ -36,7 +36,7 @@ const UNITS: [&str; 21] = [
 /// ten beyond 48 either way, even if the value would fit.
 pub fn parse_spice_number(text: &str) -> Result<String> {
     let Number { mantissa, exponent, multiplier, power } = split(text)?;
-    let out_of_range = |reason: String| Refusal::unsupported(WHAT, format!("{text:?} is out of range: {reason}"));
+    let out_of_range = |reason: String| Refusal::unsupported(WHAT, format!("{} is out of range: {reason}", brief(text)));
     let exponent = exponent.parse::<i32>().map_err(|error| out_of_range(error.to_string()))?;
     let power = i64::from(exponent) + i64::from(power);
     let decimal = if multiplier == 1 {
@@ -64,7 +64,7 @@ pub(crate) struct Number<'a> {
 /// Check the syntax of a number without checking its range.
 pub(crate) fn split(text: &str) -> Result<Number<'_>> {
     let digits = |text: &str| text.bytes().take_while(u8::is_ascii_digit).count();
-    let malformed = |reason: &str| Refusal::invalid(WHAT, format!("{text:?} is not a SPICE number: {reason}"));
+    let malformed = |reason: &str| Refusal::invalid(WHAT, format!("{} is not a SPICE number: {reason}", brief(text)));
 
     let sign = usize::from(text.starts_with(['+', '-']));
     let whole = digits(&text[sign..]);
@@ -94,14 +94,14 @@ pub(crate) fn split(text: &str) -> Result<Number<'_>> {
     let suffix = rest.to_ascii_lowercase();
     let scale = SCALES.iter().find_map(|&(name, multiplier, power)| suffix.strip_prefix(name).map(|unit| (unit, multiplier, power)));
     if scale.is_none() && suffix.starts_with('a') {
-        return Err(Refusal::unsupported(WHAT, format!("{text:?} is ambiguous: SPICE versions read the A as atto or as ampere")));
+        return Err(Refusal::unsupported(WHAT, format!("{} is ambiguous: SPICE versions read the A as atto or as ampere", brief(text))));
     }
     if exponent.is_some() && scale.is_some() && UNITS.contains(&suffix.as_str()) {
-        return Err(Refusal::unsupported(WHAT, format!("{text:?} is ambiguous: {suffix:?} could be a scale factor or a unit")));
+        return Err(Refusal::unsupported(WHAT, format!("{} is ambiguous: {suffix:?} could be a scale factor or a unit", brief(text))));
     }
     let (unit, multiplier, power) = scale.unwrap_or((&suffix, 1, 0));
     if !unit.is_empty() && !UNITS.contains(&unit) {
-        return Err(malformed(&format!("{unit:?} is not a unit it can ignore")));
+        return Err(malformed(&format!("{} is not a unit it can ignore", brief(unit))));
     }
     Ok(Number { mantissa, exponent: exponent.unwrap_or("0"), multiplier, power })
 }

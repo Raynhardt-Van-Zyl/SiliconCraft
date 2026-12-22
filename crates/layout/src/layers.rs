@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use siliconcraft_database::{CellView, Database, Geometry, Instance, Shape, ShapeId, ViewId, ViewKind};
-use siliconcraft_geometry::{Path, Point, Polygon, Rect, Region, Transform, difference, intersection, union, xor};
+use siliconcraft_geometry::{Path, Point, Polygon, Rect, Region, Transform, decompose_rectangles, difference, intersection, union, xor};
 use siliconcraft_pdk::LayerId;
 
 use crate::{BooleanOp, Refusal, Result, layout_view};
@@ -11,6 +11,10 @@ use crate::{BooleanOp, Refusal, Result, layout_view};
 /// The most outline corners one query may place, which keeps its memory near 1 GiB. A larger
 /// hierarchy is refused before any of it is expanded.
 const MAX_PLACED_CORNERS: u128 = 1 << 24;
+
+/// The most placed cells one query may walk through, which takes about 20 seconds. Cells nested very
+/// deeply under a large array can ask for far more than they have corners.
+const MAX_PLACEMENTS: u128 = 1 << 28;
 
 /// Stored shape IDs on one layer, in ID order, including labels. With hierarchy enabled, each
 /// referenced layout view is queried once. IDs describe definitions, regardless of array size or
@@ -27,9 +31,10 @@ pub fn shapes_on_layer(database: &Database, view: ViewId, layer: LayerId, hierar
 /// The merged geometry of a layer and its placed hierarchy in the top layout's coordinates.
 ///
 /// Materializes outlines for contributing placements and array elements, and refuses a hierarchy
-/// that places more than 2^24 outline corners on the layer. Labels and zero-area rectangles
-/// contribute no area. Paths must have supported exact outlines and polygons must be simple and
-/// Manhattan. Missing layouts and unsupported geometry on the queried layer are refused.
+/// that places more than 2^24 outline corners on the layer, has more than 2^28 placed cells above them
+/// or merges into more than 2^23 rectangles ([`Region`]). Labels and zero-area rectangles contribute no
+/// area. Paths must have supported exact outlines and polygons must be simple and Manhattan. Missing
+/// layouts and unsupported geometry on the queried layer are refused, and the refusal names the shape.
 pub fn merged_layer(database: &Database, view: ViewId, layer: LayerId) -> Result<Region> {
     const WHAT: &str = "layout::merged_layer";
     let top = layout_view(database, view, WHAT)?;
@@ -51,7 +56,35 @@ pub fn layer_region(database: &Database, view: ViewId, layer: LayerId, area: &Re
 
 fn merge_placed(database: &Database, top: &CellView, layer: LayerId, what: &'static str) -> Result<Region> {
     let mut polygons = placed_polygons(database, top, &[layer], what)?;
-    Region::from_polygons(polygons.remove(&layer).unwrap_or_default())
+    let merged = Region::from_polygons(polygons.remove(&layer).unwrap_or_default());
+    merged.map_err(|refusal| name_shape(database, top, &[layer], what, refusal))
+}
+
+/// Put the first shape on `layers` whose own outline is unsupported or invalid into a refusal about the
+/// merged outlines, which no longer know where they came from. An overflow is about where a shape is
+/// placed, and not about its outline.
+fn name_shape(database: &Database, top: &CellView, layers: &[LayerId], what: &'static str, refusal: Refusal) -> Refusal {
+    if matches!(refusal, Refusal::Overflow { .. }) {
+        return refusal;
+    }
+    let problem = |shape: &Shape| match &shape.geometry {
+        Geometry::Polygon(polygon) => decompose_rectangles(polygon).err(),
+        Geometry::Path(path) => path.to_polygon().and_then(|outline| decompose_rectangles(&outline)).err(),
+        Geometry::Rect(_) | Geometry::Label { .. } => None,
+    };
+    for view in hierarchy_views(database, top, what).unwrap_or_default() {
+        for shape in view.shapes.values().filter(|shape| has_area_on(shape, layers)) {
+            let name = || database.cell(view.cell).map(|cell| cell.name.as_str()).unwrap_or_default();
+            match problem(shape) {
+                Some(Refusal::Unsupported { reason, .. }) => {
+                    return Refusal::unsupported(what, format!("{:?} in cell {:?}: {reason}", shape.id, name()));
+                }
+                Some(Refusal::Invalid { reason, .. }) => return Refusal::invalid(what, format!("{:?} in cell {:?}: {reason}", shape.id, name())),
+                _ => {}
+            }
+        }
+    }
+    refusal
 }
 
 /// A boolean on the two layers in the top layout's coordinates. Difference subtracts `b` from
@@ -60,7 +93,11 @@ pub fn boolean_layers(database: &Database, view: ViewId, a: LayerId, b: LayerId,
     const WHAT: &str = "layout::boolean_layers";
     let top = layout_view(database, view, WHAT)?;
     let mut polygons = placed_polygons(database, top, &[a, b], WHAT)?;
-    let left = Region::from_polygons(polygons.remove(&a).unwrap_or_default())?;
+    let mut merged = |layer: LayerId| {
+        let merged = Region::from_polygons(polygons.remove(&layer).unwrap_or_default());
+        merged.map_err(|refusal| name_shape(database, top, &[layer], WHAT, refusal))
+    };
+    let left = merged(a)?;
     let apply = match op {
         BooleanOp::Union => union,
         BooleanOp::Intersection => intersection,
@@ -70,7 +107,7 @@ pub fn boolean_layers(database: &Database, view: ViewId, a: LayerId, b: LayerId,
     if a == b {
         return apply(&left, &left);
     }
-    let right = Region::from_polygons(polygons.remove(&b).unwrap_or_default())?;
+    let right = merged(b)?;
     apply(&left, &right)
 }
 
@@ -114,6 +151,7 @@ fn placed_polygons(database: &Database, top: &CellView, layers: &[LayerId], what
     let mut active = BTreeMap::new();
     // Masters come first, so each view's total can use the totals of the cells it places.
     let mut corners = BTreeMap::new();
+    let mut placements = BTreeMap::new();
     for view in hierarchy_views(database, top, what)? {
         let own = view.shapes.values().filter(|shape| has_area_on(shape, layers)).map(outline_corners);
         let placed = view.instances.values().map(|instance| {
@@ -125,6 +163,13 @@ fn placed_polygons(database: &Database, top: &CellView, layers: &[LayerId], what
         if view.shapes.values().any(|shape| has_area_on(shape, layers))
             || view.instances.values().any(|instance| placement_count(instance) != 0 && active.contains_key(&instance.master))
         {
+            // Only active cells are walked, so only they are in the map.
+            let below = view.instances.values().map(|instance| {
+                let master = placements.get(&instance.master).copied().unwrap_or(0);
+                u128::from(placement_count(instance)).saturating_mul(master)
+            });
+            let walked = below.fold(1, u128::saturating_add);
+            placements.insert(view.cell, walked);
             active.insert(view.cell, view);
         }
     }
@@ -140,6 +185,13 @@ fn placed_polygons(database: &Database, top: &CellView, layers: &[LayerId], what
             format!("the placed hierarchy has {total} outline corners on the queried layers, more than the limit of {MAX_PLACED_CORNERS}"),
         ));
     }
+    let walked = placements.get(&top.cell).copied().unwrap_or(0);
+    if walked > MAX_PLACEMENTS {
+        return Err(Refusal::unsupported(
+            what,
+            format!("the hierarchy places {walked} cells above the queried layers, more than the limit of {MAX_PLACEMENTS}"),
+        ));
+    }
     let mut pending = vec![Placement::View(top, Transform::default())];
     while let Some(placement) = pending.pop() {
         match placement {
@@ -150,7 +202,8 @@ fn placed_polygons(database: &Database, top: &CellView, layers: &[LayerId], what
                         Geometry::Polygon(polygon) => polygon.transformed(&to_top)?,
                         Geometry::Path(path) => {
                             let points = path.points.iter().map(|&point| to_top.apply(point)).collect::<Result<Vec<_>>>()?;
-                            Path { points, width: path.width, end: path.end }.to_polygon()?
+                            let outline = Path { points, width: path.width, end: path.end }.to_polygon();
+                            outline.map_err(|refusal| name_shape(database, top, layers, what, refusal))?
                         }
                         Geometry::Label { .. } => continue,
                     };

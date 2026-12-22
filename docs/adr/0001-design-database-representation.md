@@ -36,7 +36,9 @@ instances, nets and ports, also as `BTreeMap`s keyed by id.
   pitches are in the parent's coordinates, as in GDSII. Bounding boxes are computed per master and
   reused, not by flattening (DB-001); `flatten` exists but is explicit. It measures its result first and
   refuses more than 1 GiB, or more than 2^24 placed instances. No walk uses recursion, so depth has no
-  limit of its own.
+  limit of its own. Amended on 2026-12-22 by [ADR 0003](0003-schematic-representation.md): a schematic
+  draws the symbols of its instances, so there `flatten` and bounding boxes use the master's symbol view.
+  `hierarchy` still follows its schematic.
 - **Derived data:** to keep edits fast, the tables hold an index of names beside each library and view,
   and beside each cell which cells it places, which cells place it, and a level that settles most cycle
   checks without a search. One module owns the tables and changes them together with the derived data.
