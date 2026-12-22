@@ -56,7 +56,7 @@ fn device_cards_that_do_not_fit_are_refused() {
     refused("R1 {a} b 10k", ngspice, "a name belongs");
     refused("M1", ngspice, "has 0 fields");
     refused("M1=5", ngspice, "no name");
-    refused("V1 a 0 5", ngspice, "\"V1\" is not an M, Q, R, C, D, L or X element");
+    refused("E1 a 0 b 0 5", ngspice, "\"E1\" is not an M, Q, R, C, D, L, V, I or X element");
     refused("Q1 c b e npn 2", Dialect::Cdl, "CDL tools read differently");
     refused("D1 a k dio 1p", Dialect::Cdl, "CDL tools read differently");
 }
@@ -158,7 +158,7 @@ fn control_cards_take_only_their_own_fields() {
     refused(".param f(x)={x}", Dialect::Ngspice, "neither a name nor a value");
     refused(".param a.b=1", Dialect::Ngspice, "not made of letters");
     refused(".param a-b=1", Dialect::Ngspice, "not made of letters");
-    for line in [".params w=1", ".model nch nmos", ".global vdd", ".lib a tt", ".inc a", ".tran 1n 1u", ".option scale=1u", ".title x"] {
+    for line in [".params w=1", ".lib a tt", ".inc a", ".trans 1n 1u", ".optionss scale=1u", ".title x", "."] {
         refused(line, Dialect::Ngspice, "the control card");
     }
 }

@@ -197,6 +197,35 @@ The shared Rust session makes the same edits with undo and redo. It can also ali
 centre line, change a shape's geometry or layer, place arrays, remove instances, and create or remove
 ports. GDSII export refuses a layout with nets or ports.
 
+## Reading a SPICE testbench
+
+No command reads netlists yet. The Rust crate `siliconcraft-netlist` reads a whole testbench in SPICE3 or
+ngspice syntax, with its sources, models, analyses and options, works out the parameters exactly, and
+writes it again:
+
+```rust
+use siliconcraft_netlist::{Dialect, Refusal, TimeFunction, parse, parse_spice_number, resolve_parameters, write};
+
+let text = "\
+RC low-pass
+.param vdd=1.8
+V1 in 0 PULSE(0 {vdd} 1n)
+R1 in out 1meg
+C1 out 0 0.0123434f
+.tran 1p 10n
+.end
+";
+let netlist = resolve_parameters(&parse(text, Dialect::Ngspice)?)?;
+let function = netlist.devices[0].stimulus.as_ref().and_then(|stimulus| stimulus.function.as_ref());
+assert!(matches!(function, Some(TimeFunction::Pulse { pulsed, rise: None, .. }) if pulsed == "1.8"));
+let farads = netlist.devices[2].value.as_deref().unwrap_or_default();
+assert_eq!(parse_spice_number(farads)?, "0.0000000000000000123434");
+assert_eq!(parse(&write(&netlist, Dialect::Ngspice)?, Dialect::Ngspice)?, netlist);
+```
+
+A card that has no place in the result is refused with its line number, and none is dropped. Control
+blocks and code models stay refused, because they can run programs.
+
 ## Connecting an AI agent
 
 `siliconcraft-mcp` serves one project to an MCP client over standard input and output. Build it with

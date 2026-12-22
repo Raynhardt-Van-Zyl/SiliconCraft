@@ -77,7 +77,7 @@ fn numbers_take_scale_factors_and_a_minus_ends_them() {
         ("{1e+wn}", "\"1e\" is not a SPICE number"),
         ("{0x10}", "\"0x10\" is not a SPICE number"),
         ("{.}", "no digits"),
-        ("{1e-20*1}", "out of range"),
+        ("{1e-40*1}", "out of range"),
     ]);
 }
 
@@ -95,7 +95,7 @@ fn text_reads_the_same_with_any_delimiters() {
         ("{two}", "2"),
     ]);
     // A plain number keeps its spelling.
-    gives(&[("1.50U", "1.50U"), ("-0", "-0"), ("1e-20", "1e-20")]);
+    gives(&[("1.50U", "1.50U"), ("-0", "-0"), ("1e-40", "1e-40")]);
 }
 
 #[test]
@@ -108,14 +108,16 @@ fn results_are_exact_or_refused() {
         ("{1/8}", "0.125"),
         ("{1/2**18}", "0.000003814697265625"),
         ("{1u*1p}", "0.000000000000000001"),
+        ("{1.6e-19*2}", "0.00000000000000000032"),
+        ("{1/2**36}", "0.000000000014551915228366851806640625"),
         ("{0*less}", "0"),
         ("{10**35}", &format!("1{}", "0".repeat(35))),
     ]);
     refused(&[
         ("{1/3}", "\"{1/3}\": the result 1/3 has no finite decimal, and is not rounded"),
         ("{-1/7}", "the result -1/7 has no finite decimal"),
-        ("{1/2**19}", "needs more than 18 fractional places"),
-        ("{1u*1p/10}", "needs more than 18 fractional places"),
+        ("{1/2**37}", "needs more than 36 fractional places"),
+        ("{1u*1p*1u*1p/10}", "needs more than 36 fractional places"),
         ("{10**36}", "more than 36 digits"),
         ("{1e20+1e-18}", "more than 36 digits"),
         ("{1/zero}", "a division by zero"),
@@ -357,16 +359,17 @@ impl Fraction {
         (!self.above.0.is_empty()).then(|| Self { above: self.below.clone(), below: self.above.clone(), ..self.clone() })
     }
 
-    /// The canonical decimal, if it has at most 36 digits and 18 places.
+    /// The canonical decimal, if it has at most 36 digits and 36 places.
     fn decimal(&self) -> Option<String> {
-        let scaled = Big::new([0; 18].into_iter().chain(self.above.0.iter().copied())).divided_exactly_by(&self.below)?;
+        let scaled = Big::new([0; 36].into_iter().chain(self.above.0.iter().copied())).divided_exactly_by(&self.below)?;
         let digits: String = scaled.0.iter().rev().map(|digit| char::from(b'0' + digit)).collect();
-        let digits = format!("{digits:0>19}");
-        let (whole, fraction) = digits.split_at(digits.len() - 18);
+        let digits = format!("{digits:0>37}");
+        let (whole, fraction) = digits.split_at(digits.len() - 36);
         let fraction = fraction.trim_end_matches('0');
         let sign = if self.negative && !self.above.0.is_empty() { "-" } else { "" };
         let point = if fraction.is_empty() { "" } else { "." };
-        (whole.len() + fraction.len() <= 36).then(|| format!("{sign}{whole}{point}{fraction}"))
+        let significant = format!("{whole}{fraction}").trim_start_matches('0').len();
+        (significant <= 36).then(|| format!("{sign}{whole}{point}{fraction}"))
     }
 }
 

@@ -6,14 +6,64 @@
 //! **Status: implemented.** Working, with tests: [`parse`], [`write`](fn@write), [`flatten`](fn@flatten),
 //! [`resolve_parameters`] and [`parse_spice_number`].
 //!
+//! ```
+//! use siliconcraft_netlist::{Dialect, Refusal, TimeFunction, parse, parse_spice_number, resolve_parameters, write};
+//!
+//! let text = "\
+//! RC low-pass
+//! .param vdd=1.8
+//! V1 in 0 PULSE(0 {vdd} 1n)
+//! R1 in out 1meg
+//! C1 out 0 0.0123434f
+//! .tran 1p 10n
+//! .end
+//! ";
+//! let netlist = resolve_parameters(&parse(text, Dialect::Ngspice)?)?;
+//! let function = netlist.devices[0].stimulus.as_ref().and_then(|stimulus| stimulus.function.as_ref());
+//! assert!(matches!(function, Some(TimeFunction::Pulse { pulsed, rise: None, .. }) if pulsed == "1.8"));
+//! let farads = netlist.devices[2].value.as_deref().unwrap_or_default();
+//! assert_eq!(parse_spice_number(farads)?, "0.0000000000000000123434");
+//! assert_eq!(parse(&write(&netlist, Dialect::Ngspice)?, Dialect::Ngspice)?, netlist);
+//! # Ok::<(), Refusal>(())
+//! ```
+//!
 //! # What is read
 //!
-//! `M`, `Q`, `R`, `C`, `D` and `L` devices, `X` instances, `.subckt`, `.ends`, `.param`, `.include`
-//! and `.end`, in any case. Every other card is refused with its line number, including `.model`,
-//! `.global`, sources and nested subcircuits, because [`Netlist`] has no place for them. `.param` is
-//! read in every dialect, though SPICE3 itself has none. Comments and line layout are not kept. Neither
-//! is the order in which includes, parameters, subcircuits, devices and instances are mixed; the order
-//! within each of those lists is.
+//! | Card | Held in | Dialects |
+//! | --- | --- | --- |
+//! | `M`, `Q`, `R`, `C`, `D`, `L` | [`DeviceInstance`] | all |
+//! | `V`, `I` with `DC`, `AC` and `PULSE`, `SIN`, `EXP` or `PWL` | [`DeviceInstance`] with a [`Stimulus`] | SPICE3, ngspice |
+//! | `X`, `.subckt`, `.ends` | [`SubcircuitInstance`], [`Subcircuit`] | all |
+//! | `.model` | [`Model`] | SPICE3, ngspice |
+//! | `.param`, `.include` | [`Netlist`] | all, though SPICE3 itself has no `.param` |
+//! | `.global` | [`Netlist::globals`] | ngspice |
+//! | `.op`, `.dc`, `.ac`, `.tran`, `.save`, `.ic`, `.nodeset`, `.options` | [`Directive`] | SPICE3, ngspice |
+//! | `.temp` | [`Directive`] | ngspice |
+//!
+//! The case of letters does not matter. **Every other card is refused with its line number**, because
+//! [`Netlist`] has no place for it. Among them are nested subcircuits, `.lib`, controlled sources, the source functions
+//! `SFFM`, `AM`, `TRNOISE` and `TRRANDOM`, and `DISTOF1`. So are `.control` blocks and `*#` lines, code models and
+//! numerical models: they can run programs and write files.
+//!
+//! Comments and line layout are not kept. Neither is the order in which cards of different kinds are mixed; the
+//! order within each list of a [`Netlist`] or [`Subcircuit`] is.
+//!
+//! # Fields or text
+//!
+//! What a card says is held in fields, with each value as the text on the card. Text alone would have to be read
+//! again by everyone who uses it, and expressions in it would stay unresolved. An option is a name with a text,
+//! because SPICE programs have several hundred, and a signal in `.save` is a text. What the fields have no place
+//! for is refused, and never kept as a line of text that nobody has checked.
+//!
+//! # For a simulator
+//!
+//! - A source is one of the devices. So it is flattened, connected and named like them. A comparison with a layout
+//!   meets it there too, and has to refuse or compare it: no source is in a list that such a tool could overlook.
+//! - An adapter for a SPICE program can pass the text of [`write`](fn@write) on. It still has to check it: a model or
+//!   an option can be more than the program should get.
+//! - A solver gets numbers from [`resolve_parameters`] or [`flatten`](fn@flatten) and reads each with
+//!   [`parse_spice_number`]. [`TimeFunction`] has the defaults, which need the `step` and `stop` of a
+//!   [`Directive::Transient`].
 //!
 //! # Names
 //!
@@ -34,13 +84,18 @@
 //!
 //! 1. Text that is a SPICE number is that number, and keeps its spelling.
 //! 2. Text in braces or quotes is an expression. So is text without them that starts as a number does
-//!    or has one of `+ - * / ^ % ? < > & | ( )` in it, such as `2*wn`.
+//!    or has one of `+ - * / ^ % ? < > & | ( )` in it, such as `2*wn`. Only digits with two or more points
+//!    between them, such as the `4.8.2` of a model version, are a word.
 //! 3. The name of a parameter that the circuit sees means that parameter.
 //! 4. Anything else is a word, such as the name of a model, and is kept. That makes a misspelt name a
 //!    word too, so a word is refused where only a number will do: in a `.param` definition, as the
-//!    value of a device, for the common numeric parameters of a device (`w`, `l`, `m`, `nf`, `ad` and
-//!    so on), for `m` on an instance, for a parameter of an instance whose default is a number, a
-//!    calculation or the name of a parameter that is one, and in an expression.
+//!    value of a device, anywhere in a source, for the common numeric parameters of a device (`w`, `l`, `m`,
+//!    `nf`, `ad` and so on), for `m` on an instance, for a parameter of an instance whose default is a number, a
+//!    calculation or the name of a parameter that is one, in a directive, and in an expression. In a model it is
+//!    kept: this crate does not know which parameters of a model are numbers.
+//!
+//! `.options` is an exception, because ngspice takes `method=gear` as it is even if there is a parameter `gear`: only
+//! text in braces or quotes is an expression there, and everything else is kept.
 //!
 //! The model in `R1 a b rval` is refused if `rval` is a parameter, because some simulators take it as
 //! the value. The model of an `M`, `Q` or `D` is always a name, even if a parameter has the same one.
@@ -68,14 +123,14 @@
 //! # Exact results
 //!
 //! Expressions are worked out as fractions, so `{w/3*3}` is exactly `w`. Only a result that goes into a
-//! netlist has to be a decimal, with at most 36 digits and 18 fractional places as in
-//! `siliconcraft-units`. One that is not, such as `1/3`, is refused: any rounding would be this crate's
-//! choice, and not the one your simulator makes. A product of two lengths fits when both are whole
-//! nanometres. A step that needs a numerator or denominator of 2^127 or more is refused, and so is a
-//! power that is not a whole number. The number of steps is at most the length of the text.
+//! netlist has to be a decimal within the limits of [`parse_spice_number`]: at most 36 digits, and at most 36
+//! after the point. One that is not, such as `1/3`, is refused: any rounding would be this crate's
+//! choice, and not the one your simulator makes. A step that needs a numerator or denominator of 2^127 or
+//! more is refused, and so is a power that is not a whole number. The number of steps is at most the length
+//! of the text.
 //!
-//! The numbers in an expression have the limits of [`parse_spice_number`], so `{1.6e-19*1e19}` is
-//! refused. By itself `1.6e-19` is kept as it is written.
+//! The numbers in an expression have the same limits, so `{1.5e-40*1e40}` is refused. By itself `1.5e-40` is kept
+//! as it is written.
 //!
 //! # Which parameters a circuit sees
 //!
@@ -99,33 +154,50 @@
 //! It multiplies the `m` of every device inside, or gives one to a device without. Some simulators show
 //! it to the subcircuit as a parameter, so a subcircuit that uses an `m` from outside every subcircuit
 //! is refused.
+//!
+//! # Which models a circuit sees
+//!
+//! A model inside a subcircuit is known only there, and hides one of the same name outside. A device in another
+//! subcircuit that is placed there does not see it. SPICE3 documents this, and ngspice 42 does it. A model that is
+//! not in the netlist is not an error, since it can be in an included file.
+//!
+//! A device can also use a binned model: `nch` stands for the cards `nch.1`, `nch.2` and so on, of which the
+//! simulator picks one by the size of the device.
 
 mod card;
+mod directive;
 mod expression;
 mod flatten;
+mod model;
 mod number;
 mod parse;
 mod rational;
 mod resolve;
 mod scope;
+mod source;
+mod token;
 mod write;
 
+pub use directive::{Directive, FrequencySpacing, Sweep};
 pub use flatten::flatten;
+pub use model::Model;
 pub use number::parse_spice_number;
 pub use parse::parse;
 pub use resolve::resolve_parameters;
 pub use siliconcraft_refusal::{Refusal, Result};
+pub use source::{AcStimulus, Stimulus, TimeFunction};
 pub use write::write;
 
-/// A device instance, by its SPICE element letter.
+/// A device or an independent source, by its SPICE element letter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceInstance {
     /// The whole name, element letter included: `M1`.
     pub name: String,
-    /// The first letter of `name`, in upper case: `M`, `Q`, `R`, `C`, `D` or `L`.
+    /// The first letter of `name`, in upper case: `M`, `Q`, `R`, `C`, `D`, `L`, `V` or `I`.
     pub element: char,
     /// The nets, in the order the element defines: drain, gate, source and bulk for `M`;
-    /// collector, base, emitter and optionally substrate for `Q`.
+    /// collector, base, emitter and optionally substrate for `Q`; plus and minus for `V` and `I`. The current of
+    /// an `I` flows from plus through the source to minus, so it lifts the voltage of minus.
     pub terminals: Vec<String>,
     /// The number or expression given by position: the value of an `R`, `C` or `L`, or the area
     /// factor of a `Q` or `D`.
@@ -133,7 +205,10 @@ pub struct DeviceInstance {
     /// The model. `R`, `C` and `L` can do without one. In `R1 a b rpoly`, the only word after the nets
     /// is the model, because a value starts as a number does or is an expression in delimiters.
     pub model: Option<String>,
+    /// An `I` can have only `m`, and a `V` has none.
     pub parameters: Vec<(String, String)>,
+    /// For a `V` or `I`, and for no other element, what it supplies. `value` and `model` are then `None`.
+    pub stimulus: Option<Stimulus>,
 }
 
 /// A subcircuit instance (an X line).
@@ -156,6 +231,8 @@ pub struct Subcircuit {
     pub parameters: Vec<(String, String)>,
     /// The parameters that `.param` cards inside the subcircuit define. An instance cannot set them.
     pub local_parameters: Vec<(String, String)>,
+    /// The models that are known only here.
+    pub models: Vec<Model>,
     pub devices: Vec<DeviceInstance>,
     pub instances: Vec<SubcircuitInstance>,
 }
@@ -172,11 +249,17 @@ pub struct Netlist {
     pub includes: Vec<String>,
     /// The parameters that `.param` cards outside every subcircuit define.
     pub parameters: Vec<(String, String)>,
+    /// The nets that `.global` cards name. Each is one net in the whole netlist, wherever a circuit uses it.
+    pub globals: Vec<String>,
+    /// The models outside every subcircuit, which all of them see.
+    pub models: Vec<Model>,
     pub subcircuits: Vec<Subcircuit>,
     /// Devices outside every subcircuit: the main circuit, such as a testbench.
     pub devices: Vec<DeviceInstance>,
     /// Subcircuit instances outside every subcircuit.
     pub instances: Vec<SubcircuitInstance>,
+    /// The analyses of the main circuit and what goes with them, in the order of their cards.
+    pub directives: Vec<Directive>,
 }
 
 /// Netlist syntaxes.
@@ -186,9 +269,11 @@ pub enum Dialect {
     /// is a command that the simulator runs, and is refused if there is a letter or digit in it.
     Spice3,
     /// As [`Spice3`](Self::Spice3), and `;`, `//` or `$` with a blank after it starts a comment
-    /// that runs to the end of the line. The marker needs a blank before it.
+    /// that runs to the end of the line. The marker needs a blank before it. In a source, `.ic` and `.nodeset`,
+    /// the name of a parameter is a value without braces too.
     Ngspice,
-    /// There is no title line. `/` may stand between the nets and the subcircuit of an `X` line.
+    /// There is no title line, and sources, `.model`, `.global` and the cards of a [`Directive`] are not read. `/` may
+    /// stand between the nets and the subcircuit of an `X` line.
     /// `*.` directives such as `*.PININFO`, and `$` fields such as `$[model]`, carry data this
     /// crate cannot hold and are refused.
     Cdl,

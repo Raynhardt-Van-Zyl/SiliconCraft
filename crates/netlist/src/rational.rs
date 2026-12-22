@@ -1,8 +1,6 @@
 //! Exact fractions of bounded size, for parameter arithmetic.
 
-use siliconcraft_units::quantity::Quantity;
-
-use crate::number::parse_spice_number;
+use crate::number::{Decimal, MAX_DIGITS, MAX_PLACES};
 use crate::{Refusal, Result};
 
 const WHAT: &str = "netlist::resolve_parameters";
@@ -19,14 +17,10 @@ pub(crate) struct Rational {
 impl Rational {
     pub(crate) const ONE: Self = Self { numerator: 1, denominator: 1 };
 
-    /// The value of a SPICE number, within the limits of [`parse_spice_number`].
+    /// The value of a SPICE number, within the limits of [`parse_spice_number`](crate::parse_spice_number).
     pub(crate) fn read(text: &str) -> Result<Self> {
-        let decimal = parse_spice_number(text)?;
-        let (whole, fraction) = decimal.split_once('.').unwrap_or((&decimal, ""));
-        // At most 36 digits, of which at most 18 are fractional.
-        let numerator = format!("{whole}{fraction}").parse().ok();
-        let denominator = u32::try_from(fraction.len()).ok().and_then(|places| 10_i128.checked_pow(places));
-        numerator.zip(denominator).and_then(|(numerator, denominator)| Self::reduced(numerator, denominator)).ok_or_else(too_large)
+        let (numerator, denominator) = Decimal::read(text)?.fraction();
+        Self::reduced(numerator, denominator).ok_or_else(too_large)
     }
 
     /// `numerator / denominator` in lowest terms, for a positive denominator.
@@ -97,29 +91,30 @@ impl Rational {
         self.numerator > 0 && self.denominator == 1
     }
 
-    /// The canonical decimal of `siliconcraft-units`, or a refusal when there is none. Nothing is rounded.
+    /// The canonical decimal of [`parse_spice_number`](crate::parse_spice_number), or a refusal when there is
+    /// none. Nothing is rounded.
     pub(crate) fn decimal(self) -> Result<String> {
         let Self { numerator, denominator } = self;
         let mut places = 0;
         let mut scale = 1_i128;
         while scale % denominator != 0 {
-            if places == 18 {
+            if places == MAX_PLACES {
                 let mut rest = denominator;
                 for prime in [2, 5] {
                     while rest % prime == 0 {
                         rest /= prime;
                     }
                 }
-                let reason = if rest == 1 { "needs more than 18 fractional places" } else { "has no finite decimal" };
+                let reason = if rest == 1 { format!("needs more than {MAX_PLACES} fractional places") } else { "has no finite decimal".into() };
                 return Err(Refusal::unsupported(WHAT, format!("the result {numerator}/{denominator} {reason}, and is not rounded")));
             }
             places += 1;
             scale *= 10;
         }
-        let digits = numerator.checked_mul(scale / denominator);
-        let decimal = digits.and_then(|digits| Quantity::Ratio.parse(&format!("{digits}e-{places}")).ok());
-        let decimal = decimal.ok_or_else(|| Refusal::unsupported(WHAT, "the result needs more than 36 digits, and is not rounded"))?;
-        Ok(decimal.into_parts().0)
+        let digits = numerator.unsigned_abs().checked_mul((scale / denominator).unsigned_abs());
+        let decimal = digits.and_then(|digits| Decimal::new(numerator < 0, digits, -i64::from(places)));
+        let too_long = || Refusal::unsupported(WHAT, format!("the result needs more than {MAX_DIGITS} digits, and is not rounded"));
+        decimal.map(Decimal::text).ok_or_else(too_long)
     }
 }
 

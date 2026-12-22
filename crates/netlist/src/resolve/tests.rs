@@ -69,6 +69,48 @@ fn only_what_is_the_same_in_every_instance_is_replaced() {
     resolves(&text("X1 a b inv wp=3u"), &expected(".subckt inv a y wn=1u wp=0.000002", differ, &["X1 a b inv wp=3u"]));
 }
 
+#[test]
+fn sources_models_and_directives_are_resolved() {
+    resolves(
+        ".param v=1.8 f=1meg t='1/f' note=v\n.model nch nmos (version=4.8.2 vto={v/4} kind=v mfg=abc)\nV1 a 0 v AC {v} {2*45} PULSE(0 {v} 0 'f/1e15' 1n)\nI1 a 0 1.0m PWL(0 0 {t} {v}) m={1+1}\n.param gear=1\n.dc V1 0 {v} {v/18}\n.ac dec {5*2} 1 {f}\n.tran {t/1000} {5*t} 0 1n\n.save v(a)\n.ic v(a)={v}\n.nodeset v(a)=v\n.temp {30-3}\n.options reltol={1/1000} method=gear gmin=1e-12 num='2*gear'",
+        &[
+            ".param v=1.8",
+            ".param f=1meg",
+            ".param t=0.000001",
+            ".param note=1.8",
+            ".param gear=1",
+            ".model nch nmos version=4.8.2 vto=0.45 kind=1.8 mfg=abc",
+            "V1 a 0 DC 1.8 AC 1.8 90 PULSE(0 1.8 0 0.000000001 1n)",
+            "I1 a 0 DC 1.0m PWL(0 0 0.000001 1.8) m=2",
+            ".dc V1 0 1.8 0.1",
+            ".ac dec 10 1 1000000",
+            ".tran 0.000000001 0.000005 0 1n",
+            ".save v(a)",
+            ".ic v(a)=1.8",
+            ".nodeset v(a)=1.8",
+            ".temp 27",
+            ".options reltol=0.001 method=gear gmin=1e-12 num=2",
+        ],
+    );
+    // What differs between instances stays, on every card.
+    resolves(
+        ".subckt s p a=1 b=2\n.model mod r rsh={a} tc1={b}\nV1 p 0 {a} SIN(0 {b} 1k)\n.ends\nX1 n s\nX2 n s a=3",
+        &[".subckt s p a=1 b=2", ".model mod r rsh={a} tc1=2", "V1 p 0 DC {a} SIN(0 2 1k)", "X1 n s", "X2 n s a=3"],
+    );
+    refused("V1 a 0 {x}", "\"DC value\" of \"V1\" in the main circuit: \"{x}\": \"x\" at character 2 is not defined");
+    refused("V1 a 0 PWL(0 0 1n vd)", "\"value of a point\" of \"V1\" in the main circuit: \"vd\"");
+    refused("V1 a 0 SIN(0 1 {1/3})", "\"frequency\" of \"V1\" in the main circuit: \"{1/3}\": the result 1/3 has no finite decimal");
+    refused(".model mod r rsh={x}", "\"rsh\" of \"mod\" in the main circuit: \"{x}\"");
+    refused(".tran 1n {x}", "\"stop\" of \".tran\" in the main circuit: \"{x}\"");
+    refused(".ic v(out)={x}", "\"out\" of \".ic\" in the main circuit: \"{x}\"");
+    refused(".options reltol={x}", "\"reltol\" of \".options\" in the main circuit: \"{x}\"");
+    refused(".options parhier=global", "the option parhier makes an outer parameter hide an inner one");
+    // A model or a source inside a subcircuit can use an outer parameter that one above it hides, as a device can.
+    let hidden = |card: &str| format!(".param l=1\n.subckt low p\n{card}\n.ends\n.subckt mid p l=2\nX1 p low\n.ends");
+    refused(&hidden(".model mod r rsh={l}"), "subcircuit \"low\" uses \"l\" from outside the subcircuits");
+    refused(&hidden("V1 p 0 {l}"), "subcircuit \"low\" uses \"l\" from outside the subcircuits");
+}
+
 /// A difference at the top reaches everything below it that depends on it, and nothing else.
 #[test]
 fn differences_pass_down_the_hierarchy() {
@@ -100,9 +142,9 @@ fn a_multiplier_that_differs_stays() {
 /// Words, and numbers that are no exact decimals, are handed on under the name of their parameter.
 #[test]
 fn words_and_numbers_outside_the_limits_stay_as_they_are_written() {
-    let cards = [".subckt s p kind=nch.1 q=1.6e-19", "R1 p 0 1 note=kind x={q} y=nch", "X1 p outside kind=kind"];
+    let cards = [".subckt s p kind=nch.1 q=1.6e-49", "R1 p 0 1 note=kind x={q} y=nch", "X1 p outside kind=kind"];
     resolves(&(cards.join("\n") + "\n.ends"), &cards);
-    refused(".param q=1.6e-19 e={2*q}", "\"{2*q}\": \"1.6e-19\" is out of range");
+    refused(".param q=1.6e-49 e={2*q}", "\"{2*q}\": \"1.6e-49\" is out of range");
     refused(".subckt s p kind=nch\nR1 p 0 {2*kind}\n.ends", "\"R1\" in subcircuit \"s\": \"{2*kind}\": a parameter in it is the word \"nch\"");
     refused(".subckt s p kind=nch\nR1 p 0 1 w=kind\n.ends", "\"w\" of \"R1\" in subcircuit \"s\": \"kind\": a parameter in it is the word \"nch\"");
 }
@@ -319,6 +361,7 @@ fn hierarchy(levels: &[Level], global: &Tree) -> String {
         writeln!(text, ".subckt s{at} p b={{{}}} a='{}'", b.text(FIRST), a.text(GLOBAL)).unwrap();
         writeln!(text, "C1 p 0 {{{}}}{}", value.text(SEEN), multiplier.iter().map(|m| format!(" m={{{}}}", m.text(SEEN))).collect::<String>())
             .unwrap();
+        writeln!(text, "V1 p 0 {{{}}} PWL(0 c 1 {{{}}})\n.model mod r (rsh={{{}}})", value.text(SEEN), a.text(SEEN), value.text(SEEN)).unwrap();
         writeln!(text, ".param c={{{}}}", c.text(&["a", "b", "g"])).unwrap();
         for (number, (step, a, b, m)) in instances.iter().enumerate().filter(|(_, (step, ..))| at + step < LEVELS) {
             let given = |name: &str, tree: &Option<Tree>| tree.iter().map(|tree| format!(" {name}={{{}}}", tree.text(SEEN))).collect::<String>();
@@ -330,7 +373,7 @@ fn hierarchy(levels: &[Level], global: &Tree) -> String {
     text + &format!(".param g={{{}}}\n", global.text(&["h"])) + ".param h=3\n"
 }
 
-/// The oracle: the value and the multiplier of every device, by walking the hierarchy.
+/// The oracle: the value and the multiplier of every capacitor, by walking the hierarchy.
 fn walk(levels: &[Level], at: usize, given: [Option<i128>; 2], global: i128, copies: i128, path: &str, found: &mut BTreeMap<String, [i128; 2]>) {
     let Level { definitions: [a, b, c], value, multiplier, instances } = &levels[at];
     let mut values = BTreeMap::from([("g", global)]);
@@ -355,7 +398,25 @@ proptest! {
         walk(&levels, 0, [None, None], global.value(&["h"], &BTreeMap::from([("h", 3)])), 1, "", &mut expected);
 
         let flat = flatten(&netlist, "s0")?;
-        let found = flat.devices.iter().map(|device| {
+        let (sources, capacitors): (Vec<_>, Vec<_>) = flat.devices.iter().partition(|device| device.element == 'V');
+        // The source and the model beside each capacitor have the same expression.
+        let place = |name: &str, own: &str| {
+            let path = name.strip_suffix(own).unwrap();
+            path.strip_prefix(&format!("{}.", &own[..1])).unwrap_or(path).to_owned()
+        };
+        let mut values = [BTreeMap::new(), BTreeMap::new(), BTreeMap::new()];
+        for device in &capacitors {
+            values[0].insert(place(&device.name, "C1"), device.value.clone().unwrap());
+        }
+        for source in &sources {
+            values[1].insert(place(&source.name, "V1"), source.stimulus.clone().unwrap().dc.unwrap());
+        }
+        for model in &flat.models {
+            values[2].insert(place(&model.name, "mod"), model.parameters[0].1.clone());
+        }
+        prop_assert_eq!(&values[1], &values[0]);
+        prop_assert_eq!(&values[2], &values[0]);
+        let found = capacitors.iter().map(|device| {
             let number = |text: &str| text.parse::<i128>().unwrap();
             let m = device.parameters.iter().find(|(name, _)| name == "m").map_or(1, |(_, m)| number(m));
             (device.name.clone(), [number(device.value.as_deref().unwrap()), m])

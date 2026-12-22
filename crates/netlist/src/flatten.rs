@@ -3,9 +3,11 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+use crate::directive::refuse_options;
+use crate::model::bin_of;
 use crate::rational::Rational;
-use crate::scope::{Circuit, Found, Meaning, Source, Symbol, Target, Value, dependencies_first, find, refuse_captured};
-use crate::{DeviceInstance, Netlist, Refusal, Result, Subcircuit, brief, folded, locate};
+use crate::scope::{Circuit, Found, Meaning, Source, Symbol, Target, Value, dependencies_first, find, refuse_captured, texts_mut};
+use crate::{DeviceInstance, Model, Netlist, Refusal, Result, Stimulus, Subcircuit, brief, folded, locate};
 
 const WHAT: &str = "netlist::flatten";
 
@@ -18,9 +20,13 @@ const ITEM_BYTES: usize = 64;
 /// Flatten the hierarchy under the subcircuit `top` into one subcircuit, with hierarchical names.
 ///
 /// The result has the name and ports of `top`. Its devices are those of `top`, then those under each of
-/// its instances in order. The main circuit is not under `top`, and only its `.param` definitions play
-/// a part. The files in `netlist.includes` are not read, so a net that one of them makes global is
-/// taken as local, and a parameter that one of them defines is not defined.
+/// its instances in order, sources among them. The files in `netlist.includes` are not read, so a net that one
+/// of them makes global is taken as local, and a parameter that one of them defines is not defined.
+///
+/// The main circuit is not under `top`. Its `.param` definitions, `.global` nets and `.options` play a part, and
+/// nothing else of it is looked at. **Whoever puts the result into a netlist has to carry over** `globals`, `models`, `directives` and
+/// `includes`. Take the models and directives from [`resolve_parameters`](crate::resolve_parameters), which works out
+/// the parameters in them.
 ///
 /// # Names
 ///
@@ -28,11 +34,15 @@ const ITEM_BYTES: usize = 64;
 ///
 /// - a net connected to a port takes the name of the net the port is connected to;
 /// - net `0` is ground everywhere and stays `0`;
+/// - a net in `netlist.globals` keeps its name too, and is the same net everywhere;
 /// - any other net `n` under instance `X2` of instance `X1` is `X1.X2.n`;
-/// - device `M1` there is `M.X1.X2.M1`, so that its name still starts with its element letter.
+/// - device `M1` there is `M.X1.X2.M1`, so that its name still starts with its element letter;
+/// - a model `nch` that the subcircuit of `X2` defines is `X1.X2.nch`, and so it is on the devices there that use it.
+///   Every instance gets its own, because the parameters of a model can depend on those of the instance. The bins
+///   `nch.1` and `nch.2` of a model become `X1.X2.nch.1` and `X1.X2.nch.2`, and devices use them as `X1.X2.nch`.
 ///
 /// Each net has one spelling in the result: that of the port, or else of its first use,
-/// looking at devices before instances.
+/// looking at devices before instances. A global net that `top` does not use has the spelling of its `.global` card.
 ///
 /// # Values
 ///
@@ -41,22 +51,33 @@ const ITEM_BYTES: usize = 64;
 /// plain number keeps its spelling, and every other number becomes a canonical decimal.
 ///
 /// An instance with `m=3` stands for three in parallel. The devices under it get three times their
-/// `m`, or `m=3` if they have none, and multipliers on nested instances multiply. SPICE elements of all
-/// six kinds that this crate reads take `m`, though SPICE3 itself has it on none.
+/// `m`, or `m=3` if they have none, and multipliers on nested instances multiply. All elements that this crate reads
+/// take `m`, though SPICE3 itself has it on none, except `V`. A voltage source stays as it is: three equal ones in
+/// parallel are one, and its current is then that of all three.
+///
+/// So multipliers mean parallel copies, on every level. **ngspice 42 does not multiply them.** In a subcircuit that some
+/// instance gives an `m`, each device and instance gets that `m` in place of its own, and 1 where the instance has none.
 ///
 /// # Refusals
 ///
 /// - A subcircuit that contains itself, is not defined in `netlist`, or has another number of ports
 ///   than its instance has connections.
 /// - Two flattened names that are equal, which needs a `.` in one of the original names.
-/// - A value on a device or an instance under `top` that cannot be worked out exactly. The refusal
+/// - A device below `top` that uses a model from outside the subcircuits, if a model that `top` defines has that name.
+///   In the result it would get the one of `top`.
+/// - A port with the name of a global net, unless the instance connects it to that net. ngspice 42 takes the global
+///   net and ignores the connection.
+/// - An option of the netlist that could change what the values on a device card mean, such as `scale`, because
+///   the result has no place for it. Only options that are known not to are left alone.
+/// - A value on a device, a model or an instance under `top` that cannot be worked out exactly. The refusal
 ///   names the value and the instance it is in. A definition of a parameter with such a fault is
 ///   refused only if something under `top` uses the parameter;
 ///   [`resolve_parameters`](crate::resolve_parameters) checks them all.
 /// - Parameters of a subcircuit under `top` that depend on each other in a circle, even if an instance
 ///   sets one of them.
 /// - A parameter on an instance that the subcircuit does not have, or sets with `.param`.
-/// - A net below `top` named `gnd`, or ending in `!`, that is not a port. Some tools make it global.
+/// - A net below `top` named `gnd`, or ending in `!`, that is neither a port nor in `netlist.globals`. Some tools make
+///   it global.
 /// - A hierarchy that needs more than 1 GiB, counting 64 bytes on top of each word: room for about a
 ///   million transistors. The values worked out for each instance count too, by their text and 8 bytes
 ///   for each value and each number, name, sign and operation in it, which bounds the time they take.
@@ -67,7 +88,8 @@ pub fn flatten(netlist: &Netlist, top: &str) -> Result<Subcircuit> {
 }
 
 fn flatten_within(netlist: &Netlist, top: &str, budget: usize) -> Result<Subcircuit> {
-    let main = Source { name: None, defaults: &[], definitions: &netlist.parameters, devices: &[], instances: &[] };
+    refuse_options(netlist, true, WHAT)?;
+    let main = Source { definitions: &netlist.parameters, ..Source::default() };
     let main = Circuit::read(main, None).map_err(|refusal| locate(refusal, WHAT, ""))?;
     let globals = main.evaluate(&[], |_, defined| defined);
     let definitions = reachable(netlist, top, &main)?;
@@ -75,12 +97,21 @@ fn flatten_within(netlist: &Netlist, top: &str, budget: usize) -> Result<Subcirc
         return Err(Refusal::invalid(WHAT, format!("subcircuit {top:?} is not defined")));
     };
 
-    let mut names = FlatNames { budget, nets: HashSet::new(), devices: HashSet::new() };
-    let mut devices = Vec::new();
-    let nets = root.nets.iter().map(|&net| names.net(net.to_owned())).collect::<Result<_>>()?;
+    let mut names = FlatNames { budget, nets: HashSet::new(), devices: HashSet::new(), models: HashMap::new() };
+    // All of them, so that no other net gets the name of one that is not used.
+    let mut global_nets: Vec<Rc<str>> = Vec::new();
+    for (at, net) in distinct(&netlist.globals).names.into_iter().enumerate() {
+        let spelling = root.nets.iter().find(|found| found.global == Some(at)).map_or(net, |found| found.name);
+        global_nets.push(names.net(spelling.to_owned())?);
+    }
+    let (mut models, mut devices) = (Vec::new(), Vec::new());
+    let place_net = |net: &Net<'_>| net.global.map_or_else(|| names.net(net.name.to_owned()), |at| Ok(Rc::clone(&global_nets[at])));
+    let nets = root.nets.iter().map(place_net).collect::<Result<_>>()?;
+    let mut placed = 0;
     let mut pending = vec![Placement { definition: 0, prefix: String::new(), nets, given: Vec::new(), copies: Rational::ONE }];
     while let Some(placement) = pending.pop() {
-        let Definition { circuit, values, terminals, children, .. } = &definitions[placement.definition];
+        let Definition { circuit, values, terminals, uses_own_model, children, .. } = &definitions[placement.definition];
+        placed += 1;
         let Placement { prefix, nets, copies, .. } = &placement;
         // A fault may show in one instance only, so the refusal says which.
         let located = |refusal| match prefix.strip_suffix('.') {
@@ -94,10 +125,22 @@ fn flatten_within(netlist: &Netlist, top: &str, budget: usize) -> Result<Subcirc
         let own = values.evaluate(&globals, |parameter, defined| given.get(parameter).copied().flatten().map_or(defined, Ok));
         let find = find(&own, &globals);
 
-        for ((device, terminals), values) in circuit.devices.iter().zip(terminals).zip(&values.devices) {
+        for (model, values) in circuit.models.iter().zip(&values.models) {
+            let mut model = Model { name: format!("{prefix}{}", model.name), ..model.clone() };
+            for (value, (_, text)) in values.iter().zip(&mut model.parameters) {
+                value.meaning(&find).map_err(Rc::unwrap_or_clone).and_then(|meaning| names.settle(value, meaning, text)).map_err(located)?;
+            }
+            names.model(&model, placed)?;
+            models.push(model);
+        }
+        for (((device, terminals), uses_own_model), values) in circuit.devices.iter().zip(terminals).zip(uses_own_model).zip(&values.devices) {
             let name = if prefix.is_empty() { device.name.clone() } else { format!("{}.{prefix}{}", device.element, device.name) };
             let terminals = terminals.iter().map(|&net| nets[net].to_string()).collect();
-            let device = place_device(DeviceInstance { name, terminals, ..device.clone() }, values, *copies, &find, &mut names);
+            let mut device = DeviceInstance { name, terminals, ..device.clone() };
+            if let (true, Some(model)) = (uses_own_model, &mut device.model) {
+                model.insert_str(0, prefix);
+            }
+            let device = place_device(device, values, *copies, &find, &mut names);
             let device = device.map_err(located)?;
             names.device(&device)?;
             devices.push(device);
@@ -111,21 +154,41 @@ fn flatten_within(netlist: &Netlist, top: &str, budget: usize) -> Result<Subcirc
             given.iter().try_for_each(|_| names.charge(0))?;
             let mut inner = Vec::new();
             for (port, net) in definitions[*child].nets.iter().enumerate() {
-                inner.push(match connections.get(port) {
-                    Some(&outer) => {
-                        names.charge(0)?;
-                        Rc::clone(&nets[outer])
+                let global = net.global.map(|at| &global_nets[at]);
+                inner.push(match (connections.get(port).map(|&outer| &nets[outer]), global) {
+                    (Some(outer), Some(global)) if outer != global => {
+                        let reason = format!(
+                            "the port {:?} of {:?} is connected to {outer:?}, but it has the name of a global net",
+                            net.name, instance.subcircuit
+                        );
+                        return Err(located(Refusal::unsupported(WHAT, format!("{reason}, which some simulators take instead; rename the port"))));
                     }
-                    None if *net == "0" => Rc::from("0"),
-                    None => names.net(format!("{prefix}{net}"))?,
+                    (Some(net), _) | (None, Some(net)) => {
+                        names.charge(0)?;
+                        Rc::clone(net)
+                    }
+                    (None, None) if net.name == "0" => Rc::from("0"),
+                    (None, None) => names.net(format!("{prefix}{}", net.name))?,
                 });
             }
             placements.push(Placement { definition: *child, prefix, nets: inner, given, copies });
         }
         pending.extend(placements.into_iter().rev());
     }
+    for Definition { circuit, uses_own_model, .. } in &definitions {
+        let outside = circuit.devices.iter().zip(uses_own_model).filter(|(_, uses_own_model)| !**uses_own_model);
+        for (device, model) in outside.filter_map(|(device, _)| Some((device, device.model.as_ref()?))) {
+            if names.models.contains_key(&folded(model)) {
+                let reason = format!("{:?} in {:?} uses the model {model:?} from outside the subcircuit", device.name, circuit.name);
+                return Err(Refusal::unsupported(
+                    WHAT,
+                    format!("{reason}, and in the flattened circuit another one has that name; rename one of them"),
+                ));
+            }
+        }
+    }
     let Subcircuit { name, ports, .. } = root.circuit;
-    Ok(Subcircuit { name: name.clone(), ports: ports.clone(), devices, ..Subcircuit::default() })
+    Ok(Subcircuit { name: name.clone(), ports: ports.clone(), models, devices, ..Subcircuit::default() })
 }
 
 /// The device with its values worked out, for `copies` of the circuit it is in.
@@ -136,23 +199,18 @@ fn place_device<'a>(
     find: &impl Fn(Symbol) -> Found<'a>,
     names: &mut FlatNames,
 ) -> Result<DeviceInstance> {
-    let mut multiplied = copies == Rational::ONE;
-    if !multiplied && !matches!(device.element, 'M' | 'Q' | 'R' | 'C' | 'D' | 'L') {
+    // Voltage sources with the same value in parallel are one of them.
+    let mut multiplied = copies == Rational::ONE || device.element == 'V';
+    if !multiplied && !matches!(device.element, 'M' | 'Q' | 'R' | 'C' | 'D' | 'L' | 'I') {
         return Err(Refusal::unsupported(WHAT, format!("{:?} has an element letter without a multiplier, but its circuit has one", device.name)));
     }
-    let value = device.value.iter_mut().map(|text| (false, text));
-    let texts = value.chain(device.parameters.iter_mut().map(|(name, text)| (name.eq_ignore_ascii_case("m"), text)));
-    for (value, (is_multiplier, text)) in values.iter().zip(texts) {
+    for (value, (name, text)) in values.iter().zip(texts_mut(&mut device)) {
         let meaning = value.meaning(find).map_err(Rc::unwrap_or_clone)?;
-        if is_multiplier && !multiplied {
+        if !multiplied && name.is_some_and(|name| name.eq_ignore_ascii_case("m")) {
             *text = value.multiplied(meaning, copies)?;
             multiplied = true;
-        } else if let Some(decimal) = value.decimal(meaning)? {
-            *text = decimal;
-        } else if let Meaning::OutOfRange(word) | Meaning::Word(word) = meaning {
-            // One long word may stand for many parameters, so it counts before it is copied.
-            names.spend(word.len())?;
-            word.clone_into(text);
+        } else {
+            names.settle(value, meaning, text)?;
         }
     }
     if !multiplied {
@@ -197,6 +255,9 @@ struct FlatNames {
     budget: usize,
     nets: HashSet<String>,
     devices: HashSet<String>,
+    /// Each name that a device can use for a model of the result, with the number of the placement it is from, and
+    /// whether a model has just this name. Otherwise it is that of its bins.
+    models: HashMap<String, (usize, bool)>,
 }
 
 impl FlatNames {
@@ -210,6 +271,18 @@ impl FlatNames {
         self.spend(bytes.saturating_add(ITEM_BYTES))
     }
 
+    /// Write what `value` means over its text, unless the text says it already.
+    fn settle(&mut self, value: &Value<'_>, meaning: Meaning<'_>, text: &mut String) -> Result<()> {
+        if let Some(decimal) = value.decimal(meaning)? {
+            *text = decimal;
+        } else if let Meaning::OutOfRange(word) | Meaning::Word(word) = meaning {
+            // One long word may stand for many parameters, so it counts before it is copied.
+            self.spend(word.len())?;
+            word.clone_into(text);
+        }
+        Ok(())
+    }
+
     fn net(&mut self, name: String) -> Result<Rc<str>> {
         self.charge(name.len())?;
         if !self.nets.insert(folded(&name)) {
@@ -219,11 +292,28 @@ impl FlatNames {
     }
 
     fn device(&mut self, device: &DeviceInstance) -> Result<()> {
-        let DeviceInstance { name, terminals, value, model, parameters, .. } = device;
+        // Written out in full, so that a field added to a device breaks this line instead of escaping the limit.
+        let DeviceInstance { name, element: _, terminals, value, model, parameters, stimulus } = device;
         let texts = terminals.iter().chain(value).chain(model).chain(parameters.iter().flat_map(|(name, value)| [name, value]));
+        let texts = texts.chain(stimulus.iter().flat_map(Stimulus::texts).map(|(_, text)| text));
         self.charge(texts.fold(name.len(), |bytes, text| bytes.saturating_add(text.len()).saturating_add(ITEM_BYTES)))?;
         if !self.devices.insert(folded(name)) {
             return Err(Refusal::invalid(WHAT, format!("two different devices would both be named {name:?}")));
+        }
+        Ok(())
+    }
+
+    fn model(&mut self, model: &Model, placement: usize) -> Result<()> {
+        let Model { name, kind, parameters } = model;
+        let texts = [name, kind].into_iter().chain(parameters.iter().flat_map(|(name, value)| [name, value]));
+        self.charge(texts.fold(name.len(), |bytes, text| bytes.saturating_add(text.len()).saturating_add(ITEM_BYTES)))?;
+        for (used, is_exact) in [(Some(name.as_str()), true), (bin_of(name), false)] {
+            let Some(used) = used else { continue };
+            let (other, has_one) = self.models.entry(folded(used)).or_insert((placement, false));
+            if *other != placement || (is_exact && *has_one) {
+                return Err(Refusal::invalid(WHAT, format!("two different models would both be used by the name {used:?}")));
+            }
+            *has_one |= is_exact;
         }
         Ok(())
     }
@@ -234,11 +324,20 @@ struct Definition<'a> {
     circuit: &'a Subcircuit,
     values: Circuit<'a>,
     /// The distinct nets: the ports, then the others in order of first use.
-    nets: Vec<&'a str>,
+    nets: Vec<Net<'a>>,
     /// For each device, the positions of its nets.
     terminals: Vec<Vec<usize>>,
+    /// For each device, whether it uses a model of this subcircuit.
+    uses_own_model: Vec<bool>,
     /// For each instance, the position of its definition and of the nets it connects.
     children: Vec<(usize, Vec<usize>)>,
+}
+
+/// A net of a subcircuit.
+struct Net<'a> {
+    name: &'a str,
+    /// Its position among the distinct nets of `netlist.globals`, if it is one of them.
+    global: Option<usize>,
 }
 
 /// The definitions of `top` and everything under it, `top` first. No definition contains itself.
@@ -256,6 +355,7 @@ fn reachable<'a>(netlist: &'a Netlist, top: &str, main: &Circuit<'a>) -> Result<
         })
     };
 
+    let globals = distinct(&netlist.globals);
     let mut found = vec![find(top)?];
     let mut positions = HashMap::from([(folded(top), 0)]);
     let mut definitions: Vec<Definition<'a>> = Vec::new();
@@ -286,12 +386,17 @@ fn reachable<'a>(netlist: &'a Netlist, top: &str, main: &Circuit<'a>) -> Result<
             });
             children.push((position, instance.connections.iter().map(|net| nets.position(net)).collect()));
         }
-        let own = &nets.names[circuit.ports.len()..];
-        if let Some(net) = own.iter().find(|net| below_top && (net.eq_ignore_ascii_case("gnd") || net.ends_with('!'))) {
-            let reason = format!("net {net:?} in {:?} may be global or local, depending on the tool; connect it through a port", circuit.name);
-            return Err(Refusal::unsupported(WHAT, reason));
+        let nets: Vec<_> = nets.names.into_iter().map(|name| Net { name, global: globals.positions.get(&folded(name)).copied() }).collect();
+        let is_ambiguous = |net: &&Net<'_>| net.global.is_none() && (net.name.eq_ignore_ascii_case("gnd") || net.name.ends_with('!'));
+        if let Some(Net { name, .. }) = nets[circuit.ports.len()..].iter().find(is_ambiguous).filter(|_| below_top) {
+            let reason = format!("net {name:?} in {:?} may be global or local, depending on the tool", circuit.name);
+            return Err(Refusal::unsupported(WHAT, format!("{reason}; connect it through a port, or declare it with .global")));
         }
-        definitions.push(Definition { circuit, values, nets: nets.names, terminals, children });
+        let own_models: HashSet<String> =
+            circuit.models.iter().flat_map(|model| [Some(model.name.as_str()), bin_of(&model.name)]).flatten().map(folded).collect();
+        let uses_own_model = |device: &DeviceInstance| device.model.as_ref().is_some_and(|model| own_models.contains(&folded(model)));
+        let uses_own_model = circuit.devices.iter().map(uses_own_model).collect();
+        definitions.push(Definition { circuit, values, nets, terminals, uses_own_model, children });
     }
 
     let uses: Vec<Vec<usize>> = definitions.iter().map(|definition| definition.children.iter().map(|&(child, _)| child).collect()).collect();
@@ -304,6 +409,12 @@ fn reachable<'a>(netlist: &'a Netlist, top: &str, main: &Circuit<'a>) -> Result<
     let circuits: Vec<_> = definitions.iter().map(|definition| &definition.values).collect();
     refuse_captured(main, &circuits, &uses, &order).map_err(|refusal| locate(refusal, WHAT, ""))?;
     Ok(definitions)
+}
+
+fn distinct(names: &[String]) -> Nets<'_> {
+    let mut nets = Nets::default();
+    names.iter().for_each(|net| _ = nets.position(net));
+    nets
 }
 
 /// The distinct nets of one circuit.

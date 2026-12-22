@@ -326,6 +326,7 @@ fn subcircuit(name: &str, sheet: &Sheet<'_>, nets: &Nets, kinds: &HashMap<CellId
                         value,
                         model: model.clone(),
                         parameters,
+                        stimulus: None,
                     }),
                     DeviceLine::Subcircuit { name } => {
                         circuit.instances.push(SubcircuitInstance { name: element, subcircuit: name.clone(), connections: nets, parameters });

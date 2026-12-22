@@ -478,6 +478,7 @@ dependencies = [
  "proptest",
  "siliconcraft-refusal",
  "siliconcraft-units",
+ "siliconcraft-waveform",
 ]
 
 [[package]]
