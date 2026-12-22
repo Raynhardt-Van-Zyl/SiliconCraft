@@ -1,0 +1,78 @@
+//! A netlist to text.
+
+use crate::card::Card;
+use crate::parse::Builder;
+use crate::{DeviceInstance, Dialect, Netlist, Refusal, Result, Subcircuit, SubcircuitInstance, locate};
+
+const WHAT: &str = "netlist::write";
+
+/// Write a netlist: equal netlists give identical text, and [`parse`](crate::parse) in the same
+/// dialect reads it back as an equal netlist.
+///
+/// Anything that would not read back is refused with the item it is in: a name with a blank in it,
+/// an element letter that does not match its name, a title in CDL. Each card is read back as it is
+/// written, under the rules `parse` applies.
+///
+/// The text holds the title, the includes, the subcircuits and then the main circuit, with one card
+/// on each line however long it is. SPICE text ends with `.end`.
+pub fn write(netlist: &Netlist, dialect: Dialect) -> Result<String> {
+    let mut writer = Writer { text: String::new(), builder: Builder::new(dialect), dialect };
+    if dialect != Dialect::Cdl {
+        writer.builder.title(&netlist.title).map_err(|refusal| locate(refusal, WHAT, "title"))?;
+        writer.line(&netlist.title);
+    } else if !netlist.title.is_empty() {
+        return Err(Refusal::unsupported(WHAT, format!("CDL has no title line for {:?}", netlist.title)));
+    }
+    for path in &netlist.includes {
+        writer.card(&Card::Include(path.clone()), || format!("include {path:?}"))?;
+    }
+    for Subcircuit { name, ports, parameters, devices, instances } in &netlist.subcircuits {
+        let place = format!("subcircuit {name:?}");
+        let header = Subcircuit { name: name.clone(), ports: ports.clone(), parameters: parameters.clone(), ..Subcircuit::default() };
+        writer.card(&Card::Subckt(header), || place.clone())?;
+        writer.elements(devices, instances, &place)?;
+        writer.card(&Card::Ends(Some(name.clone())), || place.clone())?;
+    }
+    writer.elements(&netlist.devices, &netlist.instances, "the main circuit")?;
+    if dialect != Dialect::Cdl {
+        writer.line(".end");
+    }
+    Ok(writer.text)
+}
+
+struct Writer {
+    text: String,
+    builder: Builder,
+    dialect: Dialect,
+}
+
+impl Writer {
+    fn line(&mut self, line: &str) {
+        self.text.push_str(line);
+        self.text.push('\n');
+    }
+
+    fn elements(&mut self, devices: &[DeviceInstance], instances: &[SubcircuitInstance], place: &str) -> Result<()> {
+        for device in devices {
+            self.card(&Card::Device(device.clone()), || format!("{:?} in {place}", device.name))?;
+        }
+        for instance in instances {
+            self.card(&Card::Instance(instance.clone()), || format!("{:?} in {place}", instance.name))?;
+        }
+        Ok(())
+    }
+
+    fn card(&mut self, card: &Card, place: impl Fn() -> String) -> Result<()> {
+        let line = card.render(self.dialect);
+        let read = Card::read(&line, self.dialect).map_err(|refusal| locate(refusal, WHAT, &place()))?;
+        if read != *card {
+            return Err(Refusal::invalid(WHAT, format!("{}: {line:?} would not read back as the same card", place())));
+        }
+        self.builder.add(read).map_err(|refusal| locate(refusal, WHAT, &place()))?;
+        self.line(&line);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;
