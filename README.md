@@ -145,23 +145,25 @@ command reports:
   rectangles without width or height.
 
 A shape inside a placed cell is named by the instances on the way down, such as
-`X1/bars[2,0]/shape 17 of cell "LEAF" on metal1`, with the column and row of an array element.
+`X1/bars[2,0]/shape 17 of cell "LEAF" on metal1`, with the column and row of an array element. The
+library is added when it is not the listed cell's.
 
 This is not LVS. It follows conductors and knows no devices: diffusion stays connected under a gate, so a
 chain of shapes through a transistor counts as a short. A cell that places this one can still connect
 the pieces of an open. Labels inside placed cells name no net, so run the command on those cells too.
 
 The exit code is 0 when nothing was found, 2 when there is a short, an open or a loose end, and 1 when
-the command could not run. It is also 2 when fewer than two labels name a net, because no short or open
-could have shown. A short needs two different names and an open needs one name on two labels, so a cell
-with one label on each net can exit with 0 although no open could have shown. The report says which of
-the two it checked, and for how many names. Geometry on a conducting or cut layer that is not Manhattan
-stops the command with an error that names the shape.
+the command could not run. It is also 2 when labels name a net in fewer than two places, because no
+short or open could have shown. A short needs two different names and an open needs one name in two
+places, so a cell with one label on each net can exit with 0 although no open could have shown. The
+report says which of the two it checked, and for how many names. Geometry on a conducting or cut layer
+that is not Manhattan stops the command with an error that names the shape. So does a cell that places
+more than 2^21 rectangles and labels, with an error that gives their number.
 
-The text lists up to 20 entries of each kind, and only counts the nets without a name. `--json` lists
-every net with its shape count and first shape, whole chains, and every finding. It stops after 64 MiB
-of entries. `left_out` then counts the missing entries of each kind, and is empty when the report is
-complete.
+The text lists up to 20 entries of each kind, and only counts the nets without a name. Of a chain or an
+instance path with more than 11 parts it shows the first and last five. `--json` lists every net with its
+shape count and first shape, whole chains and paths, and every finding. It stops after 64 MiB of entries.
+`left_out` then counts the missing entries of each kind, and is empty when the report is complete.
 
 The shared Rust session returns the same nets for a design that is not saved yet. It can look up the net
 at a point or of a placed shape, and the rectangles or merged geometry of a net on each layer.

@@ -1,9 +1,8 @@
 //! The nets of a layout, extracted from its geometry (DESIGN_SPEC.md §6.2).
 
 use siliconcraft_connectivity as connectivity;
-use siliconcraft_database::Instance;
 
-use crate::{Connectivity, PathStep, Refusal, Result, Session, ViewId};
+use crate::{Connectivity, Instance, PathStep, Refusal, Result, Session, ViewId};
 
 impl Session {
     /// Extract the nets of a layout view and everything placed under it, including unsaved edits,

@@ -2,18 +2,19 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Display;
+use std::ops::Range;
 use std::path::Path;
 
 use serde_json::{Value, json};
 use siliconcraft_engine::{
-    Connectivity, DanglingCut, ExtractedNet, LayerId, NameCoverage, NetStatus, Open, PlacedShape, Result, Session, Short, UnattachedLabel,
+    Connectivity, DanglingCut, ExtractedNet, Instance, LayerId, NameCoverage, NetStatus, Open, PlacedShape, Result, Session, Short, UnattachedLabel,
     UnattachedReason,
 };
 
 /// The most entries of one kind that the text report lists.
 const LISTED: usize = 20;
-/// How many shapes the text report gives from each end of a longer chain.
-const CHAIN_ENDS: usize = 5;
+/// How many entries the text report gives from each end of a longer chain of shapes or instance path.
+const ENDS: usize = 5;
 /// The most characters of a name that the text report shows.
 const NAME_LENGTH: usize = 200;
 /// The JSON report stops listing after this many bytes. The entry that reaches the limit is complete.
@@ -63,7 +64,7 @@ impl Report<'_> {
             match found.status() {
                 NetStatus::Found => format!("Found {} short(s), {} open(s) and {loose} loose end(s)", shorts.len(), opens.len()),
                 NetStatus::NotChecked => {
-                    "Not checked: fewer than two labels of this cell name a net, so no short or open could have shown".to_owned()
+                    "Not checked: the labels of this cell name a net in fewer than two places, so no short or open could have shown".to_owned()
                 }
                 // Only what the names could show counts as looked for.
                 NetStatus::NothingFound => {
@@ -81,8 +82,8 @@ impl Report<'_> {
             _ => format!("Shorts checked between {names} names"),
         });
         lines.push(match repeated {
-            0 => "Opens not checked: they show for a name on two labels that name a net, and this cell has none".to_owned(),
-            _ => format!("Opens checked for {repeated} name(s) on more than one label"),
+            0 => "Opens not checked: they show for a name with labels on conductors in two places, and this cell has none".to_owned(),
+            _ => format!("Opens checked for {repeated} name(s) with labels in more than one place"),
         });
         lines.push(format!("{} net(s), {} with a name", found.nets().len(), named.len()));
 
@@ -115,7 +116,7 @@ impl Report<'_> {
         let Short { net, names, between: [from, to], path } = short;
         let names = listing(names.iter().map(|name| quoted(name)));
         let mut lines = vec![format!("net {net} has the names {names}. {} shape(s) from {} to {}:", path.len(), quoted(from), quoted(to))];
-        let hidden = if path.len() > 2 * CHAIN_ENDS + 1 { CHAIN_ENDS..path.len() - CHAIN_ENDS } else { 0..0 };
+        let hidden = middle(path.len());
         for (index, shape) in path.iter().enumerate() {
             if !hidden.contains(&index) {
                 lines.push(format!("    {}", self.shape_text(shape)?));
@@ -163,11 +164,19 @@ impl Report<'_> {
         })
     }
 
-    /// The instances on the way down, with the column and row of an array element, then the shape.
+    /// The instances on the way down, with the column and row of an array element, then the shape. The
+    /// middle of a long path is counted, because small designs can nest cells thousands of levels deep.
     fn name(&self, placed: &PlacedShape) -> Result<String> {
         let instances = self.session.instances_on_path(self.found.view(), &placed.path)?;
+        let hidden = middle(instances.len());
         let mut name = String::new();
-        for (instance, step) in instances.iter().zip(&placed.path) {
+        for (index, (instance, step)) in instances.iter().zip(&placed.path).enumerate() {
+            if hidden.contains(&index) {
+                if index == hidden.start {
+                    name += &format!("({} more)/", hidden.len());
+                }
+                continue;
+            }
             name += &plain(&instance.name);
             if instance.array.is_some() {
                 name += &format!("[{},{}]", step.column, step.row);
@@ -176,9 +185,21 @@ impl Report<'_> {
         }
         name += &format!("shape {}", placed.shape.0);
         if let Some(instance) = instances.last() {
-            name += &format!(" of cell {}", quoted(&self.session.database()?.cell(instance.master)?.name));
+            let (library, cell) = self.master(instance)?;
+            name += &format!(" of cell {}", quoted(cell));
+            if library != self.library {
+                name += &format!(" in library {}", quoted(library));
+            }
         }
         Ok(format!("{name} on {}", self.layer(placed.layer)))
+    }
+
+    /// The names of the library and the cell that an instance places. Cell names are unique only in
+    /// their own library.
+    fn master(&self, instance: &Instance) -> Result<(&str, &str)> {
+        let database = self.session.database()?;
+        let cell = database.cell(instance.master)?;
+        Ok((&database.library(cell.library)?.name, &cell.name))
     }
 
     fn layer(&self, layer: LayerId) -> String {
@@ -223,7 +244,7 @@ impl Report<'_> {
                 NetStatus::NotChecked => "not_checked",
                 NetStatus::NothingFound => "nothing_found",
             },
-            "coverage": { "names": names, "names_on_several_labels": repeated },
+            "coverage": { "names": names, "names_in_several_places": repeated },
             "counts": {
                 "nets": found.nets().len(),
                 "shorts": shorts.len(),
@@ -293,14 +314,15 @@ impl Report<'_> {
 
     fn name_json(&self, placed: &PlacedShape) -> Result<Value> {
         let instances = self.session.instances_on_path(self.found.view(), &placed.path)?;
-        let cell = instances.last().map(|instance| self.session.database()?.cell(instance.master)).transpose()?;
+        let (library, cell) = instances.last().map_or(Ok((self.library, self.cell)), |instance| self.master(instance))?;
         let steps = instances.iter().zip(&placed.path).map(|(instance, step)| match instance.array {
             Some(_) => json!({ "instance": instance.name, "column": step.column, "row": step.row }),
             None => json!({ "instance": instance.name }),
         });
         Ok(json!({
             "path": steps.collect::<Vec<_>>(),
-            "cell": cell.map_or(self.cell, |cell| &cell.name),
+            "library": library,
+            "cell": cell,
             "id": placed.shape.0,
             "layer": placed.layer.0,
             "layer_name": self.layers.get(&placed.layer),
@@ -338,6 +360,11 @@ fn listing(items: impl ExactSizeIterator<Item = impl Display>) -> String {
     let more = items.len().saturating_sub(LISTED);
     let shown = items.take(LISTED).map(|item| item.to_string()).collect::<Vec<_>>().join(", ");
     if more > 0 { format!("{shown} and {more} more") } else { shown }
+}
+
+/// The entries between the [`ENDS`] of a sequence. Nothing is left out for the sake of one entry.
+fn middle(length: usize) -> Range<usize> {
+    if length > 2 * ENDS + 1 { ENDS..length - ENDS } else { 0..0 }
 }
 
 /// A name in quotes, with control characters escaped. A long one is cut, because a label can hold

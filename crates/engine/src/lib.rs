@@ -21,7 +21,7 @@ pub use siliconcraft_connectivity::{
     UnattachedReason,
 };
 use siliconcraft_database::{CellId, Database, Library, Revision, SCHEMA_VERSION, ViewId, ViewKind};
-pub use siliconcraft_database::{Geometry, PathStep, Shape, ShapeId};
+pub use siliconcraft_database::{Geometry, Instance, PathStep, Shape, ShapeId};
 use siliconcraft_drc as drc;
 pub use siliconcraft_drc::{DrcReport, Status as DrcStatus, Violation};
 pub use siliconcraft_formats::{GdsLimits, UnsupportedRecord};

@@ -116,29 +116,34 @@ fn a_net_that_is_too_costly_to_merge_is_refused_and_keeps_its_rectangles() -> Re
     // Tall wires on a strap, and a comb of small teeth on the last wire that gives them many heights.
     // Merged it stays small, so that a missing limit only costs time.
     const WIRES: u32 = 2_048;
-    let comb = |teeth: u32| -> Result<Connectivity> {
+    let comb = |teeth: u32, layers: &[LayerId]| -> Result<Connectivity> {
         let mut design = Design::new()?;
         let height = 2 * Coord::from(teeth);
-        let (wire, wire_view) = design.cell("wire")?;
-        design.add(wire_view, METAL1, rect(0, 0, 1, height))?;
-        let (tooth, tooth_view) = design.cell("tooth")?;
-        design.add(tooth_view, METAL1, rect(0, 0, 1, 1))?;
-        let (_, view) = design.cell("top")?;
+        let ((wire, wire_view), (tooth, tooth_view), (_, view)) = (design.cell("wire")?, design.cell("tooth")?, design.cell("top")?);
         let last = 2 * Coord::from(WIRES) - 1;
-        design.add(view, METAL1, rect(0, -1, last, 0))?;
+        for &layer in layers {
+            design.add(wire_view, layer, rect(0, 0, 1, height))?;
+            design.add(tooth_view, layer, rect(0, 0, 1, 1))?;
+            design.add(view, layer, rect(0, -1, last, 0))?;
+        }
         let row = |columns, rows| ArraySpec { columns, rows, column_pitch: p(2, 0), row_pitch: p(0, 2) };
+        design.add(view, VIA1, rect(0, -1, 1, 0))?;
         design.database.place_array_instance(view, wire, "wires", Transform::default(), row(WIRES, 1))?;
         design.database.place_array_instance(view, tooth, "teeth", at(last, 1), row(1, teeth))?;
         design.extract(view)
     };
     // The strap crosses one slab, each tooth one and each wire all but the lowest.
-    let costly = comb(4_096)?;
+    let costly = comb(4_096, &[METAL1])?;
     let refusal = costly.net_regions(0);
     let expected = "takes 16781313 visits to its rectangles, more than the limit of 16777216";
     assert!(matches!(&refusal, Err(Refusal::Unsupported { reason, .. }) if reason.contains(expected)), "{refusal:?}");
     assert_eq!(costly.net_rectangles(0)?[&METAL1].len(), 1 + 2_048 + 4_096);
 
-    let merged = comb(8)?.net_regions(0)?;
+    // Half the teeth on each of two layers and the cuts that join them. The limit is for the whole call.
+    let refusal = comb(2_048, &[METAL1, METAL2])?.net_regions(0);
+    assert!(matches!(&refusal, Err(Refusal::Unsupported { reason, .. }) if reason.contains("takes 16781315 visits")), "{refusal:?}");
+
+    let merged = comb(8, &[METAL1])?.net_regions(0)?;
     assert_eq!(merged[&METAL1].area()?, i128::from(2 * WIRES - 1) + i128::from(WIRES) * 16 + 8);
     Ok(())
 }
@@ -149,10 +154,13 @@ fn the_status_says_when_the_labels_could_not_show_a_short_or_an_open() -> Result
     let coverage = |names, repeated| NameCoverage { names, repeated };
     // Labels by their place on the wires, and what they show.
     type Labels = &'static [(Coord, &'static str)];
-    let cases: [(Labels, NameCoverage, Status); 8] = [
+    let cases: [(Labels, NameCoverage, Status); 10] = [
         (&[], coverage(0, 0), Status::NotChecked),
         (&[(0, "a")], coverage(1, 0), Status::NotChecked),
+        // Labels on one spot are always on one net.
+        (&[(0, "a"), (0, "a")], coverage(1, 0), Status::NotChecked),
         (&[(0, "a"), (10, "b")], coverage(2, 0), Status::NothingFound),
+        (&[(0, "a"), (0, "a"), (10, "b")], coverage(2, 0), Status::NothingFound),
         (&[(0, "a"), (1, "a")], coverage(1, 1), Status::NothingFound),
         (&[(0, "a"), (1, "a"), (10, "b")], coverage(2, 1), Status::NothingFound),
         (&[(0, "a"), (1, "b")], coverage(2, 0), Status::Found),
@@ -167,6 +175,12 @@ fn the_status_says_when_the_labels_could_not_show_a_short_or_an_open() -> Result
         let extracted = design.extract(view)?;
         assert_eq!((extracted.coverage(), extracted.status()), (names, status), "{labels:?}");
     }
+    // One point on two layers is two places.
+    let (mut design, view, _) = flat([(METAL1, rect(0, 0, 4, 4)), (VIA1, rect(1, 1, 2, 2)), (METAL2, rect(0, 0, 4, 4))])?;
+    design.label(view, METAL1, p(0, 0), "a")?;
+    design.label(view, METAL2, p(0, 0), "a")?;
+    let extracted = design.extract(view)?;
+    assert_eq!((extracted.coverage(), extracted.status()), (coverage(1, 1), Status::NothingFound));
     // Every other loose end counts too.
     for loose in [(VIA1, rect(1, 1, 2, 2)), (METAL1, rect(20, 0, 20, 4))] {
         let (mut design, view, _) = flat([wires[0], wires[1], loose])?;
@@ -182,8 +196,8 @@ fn names_inside_placed_cells_do_not_count_as_checked() -> Result<()> {
     let mut design = Design::new()?;
     let (leaf, leaf_view) = design.cell("leaf")?;
     design.add(leaf_view, METAL1, rect(0, 0, 4, 4))?;
-    for name in ["a", "b", "b"] {
-        design.label(leaf_view, METAL1, p(1, 1), name)?;
+    for (x, name) in [(1, "a"), (1, "b"), (2, "b")] {
+        design.label(leaf_view, METAL1, p(x, 1), name)?;
     }
     let (_, view) = design.cell("top")?;
     design.database.place_instance(view, leaf, "leaf", Transform::default())?;

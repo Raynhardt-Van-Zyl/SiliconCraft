@@ -116,7 +116,8 @@ fn a_short_through_an_array_is_told_as_a_chain_of_named_shapes() {
     design.place(view, middle, "X1", (100, 0));
     // Metal over the last stack, and metal under the middle one.
     let over = design.add(view, METAL2, [140, 0, 200, 10]);
-    let under = design.add(view, METAL1, [120, 0, 150, 10]);
+    let points = [(120, 0), (150, 0), (150, 10), (140, 10), (140, 6), (120, 6)].map(|(x, y)| Point { x, y }).to_vec();
+    let under = design.database.insert_shape(view, METAL1, Geometry::Polygon(Polygon { points })).unwrap().0;
     design.label(view, METAL2, (200, 0), "VSS");
     design.label(view, METAL1, (135, 5), "VDD");
     design.save(&sandbox);
@@ -125,9 +126,9 @@ fn a_short_through_an_array_is_told_as_a_chain_of_named_shapes() {
     let report = nets_json(&sandbox, "TOP", 2);
     let placed = |column: u64, id: u64, layer: u64, name: &str, bounds: Value| {
         let path = json!([{"instance": "X1"}, {"instance": "stacks", "column": column, "row": 0}]);
-        json!({"path": path, "cell": "STACK", "id": id, "layer": layer, "layer_name": name, "bounds_nm": bounds})
+        json!({"path": path, "library": "analog", "cell": "STACK", "id": id, "layer": layer, "layer_name": name, "bounds_nm": bounds})
     };
-    let own = |id: u64, layer: u64, name: &str, bounds: Value| json!({"path": [], "cell": "TOP", "id": id, "layer": layer, "layer_name": name, "bounds_nm": bounds});
+    let own = |id: u64, layer: u64, name: &str, bounds: Value| json!({"path": [], "library": "analog", "cell": "TOP", "id": id, "layer": layer, "layer_name": name, "bounds_nm": bounds});
     let drawn_over = own(over, 13, "metal2", json!([[140, 0], [200, 10]]));
     let drawn_under = own(under, 11, "metal1", json!([[120, 0], [150, 10]]));
     let info = summary(&sandbox.cli().args(["info", "amplifier", "--json"]).output().unwrap());
@@ -137,7 +138,7 @@ fn a_short_through_an_array_is_told_as_a_chain_of_named_shapes() {
         "library": "analog",
         "cell": "TOP",
         "status": "found",
-        "coverage": {"names": 2, "names_on_several_labels": 0},
+        "coverage": {"names": 2, "names_in_several_places": 0},
         "counts": {
             "nets": 2, "named_nets": 1, "unnamed_nets": 1, "shorts": 1, "opens": 0, "labels_on_no_net": 0, "dangling_cuts": 0,
             "shapes_without_area": 0, "labels_in_placed_cells": 6,
@@ -164,6 +165,8 @@ fn a_short_through_an_array_is_told_as_a_chain_of_named_shapes() {
     assert_eq!(report, expected);
 
     let text = nets(&sandbox, "TOP", &[], 2);
+    let title = format!("Nets of cell \"TOP\" in library \"analog\" at revision {}", info["revision"]);
+    assert_eq!(text.lines().next(), Some(title.as_str()));
     let chain = [
         "  net 0 has the names \"VDD\", \"VSS\". 3 shape(s) from \"VDD\" to \"VSS\":".to_owned(),
         format!("    shape {under} on metal1, (120, 0) to (150, 10) nm"),
@@ -175,7 +178,7 @@ fn a_short_through_an_array_is_told_as_a_chain_of_named_shapes() {
     for expected in [
         "Found 1 short(s), 0 open(s) and 0 loose end(s)",
         "Shorts checked between 2 names",
-        "Opens not checked: they show for a name on two labels that name a net, and this cell has none",
+        "Opens not checked: they show for a name with labels on conductors in two places, and this cell has none",
         "2 net(s), 1 with a name",
         "1 net(s) without a name are not listed",
         "6 label(s) inside placed cells name no net here",
@@ -252,7 +255,7 @@ fn opens_and_loose_ends_are_listed_with_their_reasons() {
     }
     assert!(text.contains("Found 0 short(s), 1 open(s) and 7 loose end(s)"), "{text}");
     assert!(text.contains("Shorts not checked: they show between two names, and the labels of this cell give 1"), "{text}");
-    assert!(text.contains("Opens checked for 1 name(s) on more than one label"), "{text}");
+    assert!(text.contains("Opens checked for 1 name(s) with labels in more than one place"), "{text}");
     assert!(text.contains("A cell that places this one could still connect the pieces of an open"), "{text}");
 
     let report = nets_json(&sandbox, "TOP", 2);
@@ -300,6 +303,11 @@ fn a_clean_exit_needs_names_that_could_have_shown_a_problem() {
     let (_, single) = design.cell("SINGLE");
     design.add(single, METAL1, [0, 0, 10, 10]);
     design.label(single, METAL1, (0, 0), "VDD");
+    let (_, double) = design.cell("DOUBLE");
+    design.add(double, METAL1, [0, 0, 10, 10]);
+    for _ in 0..2 {
+        design.label(double, METAL1, (0, 0), "VDD");
+    }
     let (_, clean) = design.cell("CLEAN");
     design.add(clean, METAL1, [0, 0, 10, 10]);
     design.add(clean, METAL1, [20, 0, 30, 10]);
@@ -309,9 +317,9 @@ fn a_clean_exit_needs_names_that_could_have_shown_a_problem() {
     design.cell("EMPTY");
     design.save(&sandbox);
 
-    for (cell, names) in [("BARE", 0), ("SINGLE", 1), ("EMPTY", 0)] {
+    for (cell, names) in [("BARE", 0), ("SINGLE", 1), ("DOUBLE", 1), ("EMPTY", 0)] {
         let text = nets(&sandbox, cell, &[], 2);
-        assert!(text.contains("Not checked: fewer than two labels of this cell name a net"), "{text}");
+        assert!(text.contains("Not checked: the labels of this cell name a net in fewer than two places"), "{text}");
         assert!(text.contains(&format!("Shorts not checked: they show between two names, and the labels of this cell give {names}")), "{text}");
         assert!(text.contains("Opens not checked"), "{text}");
         let report = nets_json(&sandbox, cell, 2);
@@ -319,17 +327,20 @@ fn a_clean_exit_needs_names_that_could_have_shown_a_problem() {
     }
     let text = nets(&sandbox, "CLEAN", &[], 0);
     assert!(text.contains("Found no short or open between the names of this cell, and no loose ends"), "{text}");
-    assert!(text.contains("Shorts checked between 2 names\nOpens checked for 1 name(s) on more than one label\n2 net(s), 2 with a name\n"), "{text}");
+    assert!(
+        text.contains("Shorts checked between 2 names\nOpens checked for 1 name(s) with labels in more than one place\n2 net(s), 2 with a name\n"),
+        "{text}"
+    );
     assert!(text.contains("It is not LVS"), "{text}");
     let report = nets_json(&sandbox, "CLEAN", 0);
-    assert_eq!((&report["status"], &report["coverage"]), (&json!("nothing_found"), &json!({"names": 2, "names_on_several_labels": 1})));
+    assert_eq!((&report["status"], &report["coverage"]), (&json!("nothing_found"), &json!({"names": 2, "names_in_several_places": 1})));
 }
 
 #[test]
 fn the_verdict_names_only_what_the_labels_could_show() {
     let sandbox = Sandbox::new();
     let mut design = Design::new();
-    let no_opens = "Opens not checked: they show for a name on two labels that name a net, and this cell has none";
+    let no_opens = "Opens not checked: they show for a name with labels on conductors in two places, and this cell has none";
     let no_shorts = "Shorts not checked: they show between two names, and the labels of this cell give 1";
     // Labels by their place, on wires at 0 to 10 and 20 to 30.
     type Labels = &'static [(i64, &'static str)];
@@ -430,6 +441,73 @@ fn unusual_names_stay_readable_and_cannot_be_mistaken_for_a_path() {
     let report = nets_json(&sandbox, "TOP", 2);
     assert_eq!(report["labels_on_no_net"][0]["text"], long);
     assert_eq!(report["shapes_without_area"][0]["path"][0]["instance"], "X1/X2[0,1]");
+}
+
+#[test]
+fn a_deep_path_is_shortened_in_the_text_and_whole_in_the_json() {
+    let sandbox = Sandbox::new();
+    let mut design = Design::new();
+    for (top, levels) in [("DEEP", 40), ("WHOLE", 11)] {
+        let (_, mut view) = design.cell(top);
+        for level in 0..levels {
+            let (cell, inside) = design.cell(&format!("{top}{level}"));
+            design.place(view, cell, &format!("L{level}"), (0, 0));
+            view = inside;
+        }
+        design.add(view, METAL1, [0, 0, 10, 0]);
+    }
+    design.save(&sandbox);
+
+    let title = "Shapes without area, which connect nothing";
+    let text = nets(&sandbox, "DEEP", &[], 2);
+    let line = section(&text, title)[0];
+    assert!(line.starts_with("  L0/L1/L2/L3/L4/(30 more)/L35/L36/L37/L38/L39/shape "), "{line}");
+    let text = nets(&sandbox, "WHOLE", &[], 2);
+    let line = section(&text, title)[0];
+    assert!(line.starts_with("  L0/L1/L2/L3/L4/L5/L6/L7/L8/L9/L10/shape "), "{line}");
+    let report = nets_json(&sandbox, "DEEP", 2);
+    let path = report["shapes_without_area"][0]["path"].as_array().unwrap();
+    assert!(path.iter().map(|step| &step["instance"]).eq(&(0..40).map(|level| json!(format!("L{level}"))).collect::<Vec<_>>()));
+}
+
+#[test]
+fn a_cell_from_another_library_is_named_with_its_library() {
+    let sandbox = Sandbox::new();
+    let mut design = Design::new();
+    let (_, view) = design.cell("INV");
+    let own = std::mem::replace(&mut design.library, design.database.create_library("standard cells").unwrap());
+    let (master, inside) = design.cell("INV");
+    let line = design.add(inside, METAL1, [0, 0, 10, 0]);
+    design.library = own;
+    design.place(view, master, "X1", (0, 0));
+    design.save(&sandbox);
+
+    let text = nets(&sandbox, "INV", &[], 2);
+    let expected = format!("  X1/shape {line} of cell \"INV\" in library \"standard cells\" on metal1");
+    assert_eq!(section(&text, "Shapes without area, which connect nothing"), [expected]);
+    let shape = &nets_json(&sandbox, "INV", 2)["shapes_without_area"][0];
+    assert_eq!((&shape["cell"], &shape["library"]), (&json!("INV"), &json!("standard cells")));
+}
+
+#[test]
+fn json_that_reaches_its_limit_keeps_the_findings_and_counts_the_rest() {
+    let sandbox = Sandbox::new();
+    let mut design = Design::new();
+    let (square, square_view) = design.cell("SQUARE");
+    design.add(square_view, METAL1, [0, 0, 10, 10]);
+    let (_, view) = design.cell("TOP");
+    // Sixteen entries of a little over 4 MiB reach the limit of 64 MiB.
+    let long = "n".repeat(4 << 20);
+    design.array(view, square, &long, (24, 1), 20);
+    design.label(view, METAL1, (0, 0), "VDD");
+    design.add(view, VIA1, [0, 50, 2, 52]);
+    design.save(&sandbox);
+
+    let report = nets_json(&sandbox, "TOP", 2);
+    let count = |list: &str| report[list].as_array().unwrap().len();
+    assert_eq!([count("named_nets"), count("dangling_cuts"), count("unnamed_nets")], [1, 1, 15]);
+    assert_eq!(report["left_out"], json!({"unnamed_nets": 8}));
+    assert_eq!((&report["counts"]["nets"], &report["counts"]["unnamed_nets"]), (&json!(24), &json!(23)));
 }
 
 #[test]

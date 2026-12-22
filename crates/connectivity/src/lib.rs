@@ -147,7 +147,8 @@ impl Open {
 pub struct NameCoverage {
     /// How many different names are on a net. Only two different names can show a short.
     pub names: usize,
-    /// How many of them are on more than one label. Only such a name can show an open.
+    /// How many of them have labels in more than one place, which is a layer and a point. Only such
+    /// a name can show an open, because labels in one place are on one net.
     pub repeated: usize,
 }
 
@@ -157,8 +158,8 @@ pub enum Status {
     /// There is a short, an open or a loose end. A loose end is a label on no net, a dangling cut or
     /// a rectangle without area, in the view or in a cell placed under it.
     Found,
-    /// Nothing was found, but fewer than two labels of the view name a net. Neither a short nor an
-    /// open could have shown.
+    /// Nothing was found, but the labels of the view name a net in fewer than two places. Neither a
+    /// short nor an open could have shown.
     NotChecked,
     /// Nothing was found from the names in the [`NameCoverage`].
     NothingFound,
@@ -282,11 +283,14 @@ impl Connectivity {
 
     /// The names that shorts and opens were found from.
     pub fn coverage(&self) -> NameCoverage {
-        let mut labels: BTreeMap<&str, usize> = BTreeMap::new();
+        // The first place of each name, and whether it has another.
+        let mut names = BTreeMap::new();
         for label in self.nets.iter().flat_map(ExtractedNet::naming_labels) {
-            *labels.entry(&label.text).or_default() += 1;
+            let place = (label.placed.layer, label.at);
+            let (first, repeated) = names.entry(&*label.text).or_insert((place, false));
+            *repeated |= *first != place;
         }
-        NameCoverage { names: labels.len(), repeated: labels.values().filter(|&&count| count > 1).count() }
+        NameCoverage { names: names.len(), repeated: names.values().filter(|(_, repeated)| *repeated).count() }
     }
 
     /// Whether anything was found, and whether there was anything to find it from.
