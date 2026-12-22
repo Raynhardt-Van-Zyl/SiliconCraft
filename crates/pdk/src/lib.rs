@@ -292,8 +292,8 @@ impl Technology {
             .ok_or_else(|| Refusal::invalid("pdk::Technology::device", format!("unknown device {name:?}")))
     }
 
-    /// Devices of one kind, in package order. A guard ring names no device (DESIGN_SPEC.md §9), so
-    /// its generator finds the tap layers through the NMOS or PMOS devices.
+    /// Devices of one kind, in package order. A generator offers them as choices. A guard ring takes the
+    /// name of a device as well, because the device's bulk tap gives the ring its layers.
     pub fn devices_of_kind(&self, kind: DeviceKind) -> Vec<&DeviceDef> {
         self.devices.iter().filter(|device| device.kind == kind).collect()
     }
