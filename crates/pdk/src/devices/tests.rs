@@ -325,17 +325,20 @@ fn layout_roles_name_known_distinct_layers_with_a_drawn_purpose() -> Result<()> 
 }
 
 #[test]
-fn an_implant_or_well_has_one_doping_type_in_the_package() -> Result<()> {
+fn an_implant_or_well_keeps_its_role_and_doping_type_in_the_package() -> Result<()> {
     let tap = |implant: u32| format!("\n[devices.layout.bulk_tap]\nactive = 1\nimplant = {implant}\nvia = \"active_contact\"\n");
     let pmos = |implant: u32, well: u32| PMOS.replace("well = 5", &format!("implant = {implant}\nwell = {well}"));
     // NMOS makes layer 3 n-type and layers 4 and 15 p-type.
     assert_eq!(parse(&format!("{NMOS}{}{}", pmos(4, 5), tap(3)))?.len(), 2);
     for (text, role, layer) in [
-        (pmos(3, 5), "implant makes layer ID 3 p-type", "n-type"),
-        (pmos(4, 15), "well makes layer ID 15 n-type", "p-type"),
-        (pmos(6, 5) + &tap(4), "bulk_tap.implant makes layer ID 4 n-type", "p-type"),
+        (pmos(3, 5), "implant uses layer ID 3 as a p-type implant", "an n-type implant"),
+        (pmos(4, 15), "well uses layer ID 15 as an n-type well", "a p-type well"),
+        (pmos(6, 5) + &tap(4), "bulk_tap.implant uses layer ID 4 as an n-type implant", "a p-type implant"),
+        // The doping type agrees, but a PMOS in the NMOS implant has no well.
+        (pmos(4, 3), "well uses layer ID 3 as an n-type well", "an n-type implant"),
+        (pmos(15, 5), "implant uses layer ID 15 as a p-type implant", "a p-type well"),
     ] {
-        assert_invalid(&format!("{NMOS}{text}"), &["\"pmos_core\"", role, "device \"nmos_thick\" makes it", layer]);
+        assert_invalid(&format!("{NMOS}{text}"), &["\"pmos_core\"", role, "device \"nmos_thick\" uses it as", layer]);
     }
     Ok(())
 }
@@ -350,6 +353,39 @@ fn contacts_start_on_the_layer_they_connect() {
         ("\nvia = \"active_contact\"", "\nvia = \"tap_contact\"", ["bulk_tap.via", "layer ID 10, not on layer ID 1"]),
     ] {
         assert_invalid(&NMOS.replace(old, new), &["nmos_thick", reasons[0], reasons[1]]);
+    }
+}
+
+#[test]
+fn contacts_do_not_pass_through_or_end_on_a_layer_with_a_role() {
+    let mut vias = vias();
+    let short = |name: &str, bottom, top| ViaDef {
+        name: name.to_owned(),
+        bottom: LayerId(bottom),
+        cut: LayerId(8),
+        top: LayerId(top),
+        cut_size: 50,
+        cut_spacing: 50,
+    };
+    vias.extend([short("active_to_gate", 1, 2), short("gate_to_active", 2, 1)]);
+    for (old, new, reasons) in [
+        // A contact between two device layers would short the terminals.
+        ("source_drain_via = \"active_contact\"", "source_drain_via = \"active_to_gate\"", ["source_drain_via \"active_to_gate\"", "top layer ID 2"]),
+        ("gate_via = \"gate_contact\"", "gate_via = \"gate_to_active\"", ["gate_via \"gate_to_active\"", "top layer ID 1"]),
+        ("\nvia = \"active_contact\"", "\nvia = \"active_to_gate\"", ["bulk_tap.via \"active_to_gate\"", "top layer ID 2"]),
+        // An implant, well or marker drawn on a contact's own layers would add cuts or metal.
+        ("implant = 3", "implant = 8", ["source_drain_via \"active_contact\"", "cut layer ID 8, which implant also names"]),
+        ("well = 15", "well = 9", ["source_drain_via \"active_contact\"", "top layer ID 9, which well also names"]),
+        ("markers = [7, 6]", "markers = [7, 8]", ["source_drain_via \"active_contact\"", "cut layer ID 8, which markers also names"]),
+        ("implant = 4", "implant = 9", ["source_drain_via \"active_contact\"", "top layer ID 9, which bulk_tap.implant also names"]),
+    ] {
+        let text = NMOS.replace(old, new);
+        assert_ne!(text, NMOS, "{old}");
+        let result = parse_devices(WHAT, &text, 5, &layers(), &vias);
+        assert!(
+            matches!(&result, Err(Refusal::Invalid { reason, .. }) if reason.starts_with("devices.toml: device \"nmos_thick\" layout: ") && reasons.iter().all(|part| reason.contains(part))),
+            "{new}: expected {reasons:?}, got {result:?}"
+        );
     }
 }
 
@@ -390,6 +426,71 @@ fn deeply_nested_input_is_refused_without_exhausting_the_stack() {
     }
 }
 
+/// A layout as numbers, where 0 leaves an optional layer out. A via is its place in `MODEL_VIAS`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Drawn {
+    pmos: bool,
+    /// Active, gate, implant, well, marker, tap active and tap implant.
+    layers: [u32; 7],
+    /// Source and drain, gate and tap.
+    vias: [usize; 3],
+}
+
+/// Bottom, cut and top layers.
+const MODEL_VIAS: [[u32; 3]; 6] = [[1, 8, 9], [2, 8, 9], [10, 8, 9], [1, 8, 2], [2, 8, 1], [10, 9, 6]];
+
+impl Drawn {
+    fn text(&self) -> String {
+        let [active, gate, implant, well, marker, tap_active, tap_implant] = self.layers;
+        let optional = |key: &str, id: u32| if id == 0 { String::new() } else { format!("{key} = {id}\n") };
+        let (kind, [drain, gate_via, tap_via]) = (if self.pmos { "pmos" } else { "nmos" }, self.vias);
+        let mut text = plain(kind, kind, r#"["d", "g", "s", "b"]"#);
+        text += &format!("[devices.layout]\nactive = {active}\ngate = {gate}\nsource_drain_via = \"{drain}\"\ngate_via = \"{gate_via}\"\n");
+        text += "min_width_nm = 5\nmin_length_nm = 5\n";
+        text += &(optional("implant", implant) + &optional("well", well));
+        if marker != 0 {
+            text += &format!("markers = [{marker}]\n");
+        }
+        if tap_active != 0 {
+            text += &format!("[devices.layout.bulk_tap]\nactive = {tap_active}\nvia = \"{tap_via}\"\n{}", optional("implant", tap_implant));
+        }
+        text
+    }
+
+    /// The layers in use, by role.
+    fn used(&self) -> Vec<(usize, u32)> {
+        let has_tap = self.layers[5] != 0;
+        self.layers.into_iter().enumerate().filter(|&(role, id)| id != 0 && (role < 5 || has_tap)).collect()
+    }
+
+    fn is_legal(&self) -> bool {
+        let used = self.used();
+        let purpose = |id: u32| LAYERS.iter().find(|layer| layer.0 == id).map(|layer| layer.2);
+        let known = used.iter().all(|&(role, id)| {
+            purpose(id) == Some(LayerPurpose::Drawing) || (matches!(role, 2 | 3 | 4 | 6) && purpose(id) == Some(LayerPurpose::Marker))
+        });
+        let shared: Vec<_> =
+            used.iter().flat_map(|&(a, id)| used.iter().filter(move |&&(b, other)| a < b && id == other).map(move |&(b, _)| (a, b))).collect();
+        let tap_differs = shared.is_empty() || (shared == [(0, 5)] && (self.layers[2] != 0 || self.layers[6] != 0));
+        let contacts = [0, 1, 5].into_iter().zip(self.vias).filter(|&(role, _)| self.layers[role] != 0).all(|(role, via)| {
+            let [bottom, cut, top] = MODEL_VIAS[via];
+            bottom == self.layers[role] && used.iter().all(|&(_, id)| id != cut && id != top)
+        });
+        self.layers[0] != 0 && self.layers[1] != 0 && (!self.pmos || self.layers[3] != 0) && known && tap_differs && contacts
+    }
+
+    /// Implant and well layers with their meaning: an n-type or p-type implant or well.
+    fn doped(&self) -> Vec<(u32, bool, bool)> {
+        let doped = self.used().into_iter().filter_map(|(role, id)| match role {
+            2 => Some((id, false, !self.pmos)),
+            3 => Some((id, true, self.pmos)),
+            6 => Some((id, false, self.pmos)),
+            _ => None,
+        });
+        doped.collect()
+    }
+}
+
 proptest! {
     /// The full integer range is accepted or refused by the rule alone, without overflow.
     #[test]
@@ -407,6 +508,48 @@ proptest! {
         } else {
             let refused = matches!(&limits, Err(Refusal::Invalid { reason, .. }) if reason.contains("dut") && reason.contains("width_nm"));
             prop_assert!(refused, "{:?}", limits);
+        }
+    }
+
+    /// An NMOS and a PMOS with a few changed roles load exactly when a separate model of the rules
+    /// allows it, and every role is kept.
+    #[test]
+    fn layouts_load_exactly_when_their_roles_agree(
+        own_tap in any::<bool>(),
+        layer_changes in prop::collection::vec((0_usize..2, 0_usize..7, 0_u32..=16), 0..4),
+        via_changes in prop::collection::vec((0_usize..2, 0_usize..3, 0_usize..6), 0..2),
+    ) {
+        let (tap_active, tap_via) = if own_tap { (10, 2) } else { (1, 0) };
+        let mut drawn = [
+            Drawn { pmos: false, layers: [1, 2, 3, 0, 7, tap_active, 4], vias: [0, 1, tap_via] },
+            Drawn { pmos: true, layers: [1, 2, 4, 5, 0, tap_active, 3], vias: [0, 1, tap_via] },
+        ];
+        for (device, role, id) in layer_changes {
+            drawn[device].layers[role] = id;
+        }
+        for (device, role, via) in via_changes {
+            drawn[device].vias[role] = via;
+        }
+        let vias: Vec<_> = MODEL_VIAS.iter().enumerate().map(|(index, &[bottom, cut, top])| ViaDef {
+            name: index.to_string(), bottom: LayerId(bottom), cut: LayerId(cut), top: LayerId(top), cut_size: 5, cut_spacing: 5,
+        }).collect();
+        let doped: Vec<_> = drawn.iter().flat_map(Drawn::doped).collect();
+        let agree = doped.iter().all(|a| doped.iter().all(|b| a.0 != b.0 || a == b));
+        let legal = agree && drawn.iter().all(Drawn::is_legal);
+        let result = parse_devices(WHAT, &(drawn[0].text() + &drawn[1].text()), 5, &layers(), &vias);
+        prop_assert_eq!(result.is_ok(), legal, "{:?}", result);
+        for (device, drawn) in result.into_iter().flatten().zip(drawn) {
+            let layout = device.mos_layout().unwrap();
+            let id = |layer: Option<LayerId>| layer.map_or(0, |layer| layer.0);
+            let via = |name: &str| name.parse::<usize>().unwrap();
+            let tap = layout.bulk_tap.as_ref();
+            let kept = Drawn {
+                pmos: device.kind == DeviceKind::Pmos,
+                layers: [layout.active.0, layout.gate.0, id(layout.implant), id(layout.well), id(layout.markers.first().copied()),
+                    id(tap.map(|tap| tap.active)), tap.map_or(drawn.layers[6], |tap| id(tap.implant))],
+                vias: [via(&layout.source_drain_via), via(&layout.gate_via), tap.map_or(drawn.vias[2], |tap| via(&tap.via))],
+            };
+            prop_assert_eq!(kept, drawn);
         }
     }
 

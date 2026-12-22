@@ -285,8 +285,12 @@ device. In that case at least one of the two implants must be declared. `active`
 `active` have the purpose `drawing`. The other roles may also use `marker` layers. Limits are positive
 multiples of the manufacturing grid.
 
-An implant or well layer has one doping type in the whole package. The source and drain implant of `nmos`
-and the tap implant of `pmos` are n-type, and the other two are p-type. A layer used as both is refused.
+The cut and top layers of the contact vias have no role in the device. A contact that ends on `gate` or
+`active` would short two terminals, so it is refused.
+
+An implant or well layer has one meaning in the whole package: an implant or a well, n-type or p-type. The
+source and drain implant of `nmos` and the tap implant of `pmos` are n-type, and the other two implants are
+p-type. A layer that two devices use differently is refused.
 
 Two devices of one kind may have the same layers. Such devices look the same in a layout, so give each its
 own `markers` if they must be told apart there.
@@ -329,8 +333,9 @@ M1 d g s b pmos_low_vt_core w={w} l={l}
 
 A corner selects one section of one model library. Corner names are unique when letter case is ignored.
 `model_library` is the exact path of a package file, relative to the package directory and separated by
-`/`. Absolute paths, `.` and `..`, drive letters, backslashes, double quotes and components that end in a
-dot or a space are refused. A section name uses ASCII letters, digits and underscores.
+`/`. Absolute paths, `.` and `..`, colons, backslashes, double quotes, control characters and components that
+end in a dot or start or end with a space are refused. A section name uses ASCII letters, digits and
+underscores.
 
 The loader doesn't read the model library. It doesn't check that the section or a device's model
 exists, or follow the library's own includes.

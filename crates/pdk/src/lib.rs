@@ -140,7 +140,8 @@ impl DeviceDef {
 }
 
 /// How a MOS device is drawn in a p-type substrate. All layers with a role are distinct, except
-/// that the bulk tap may use the same active layer as the device.
+/// that the bulk tap may use the same active layer as the device. The cut and top layers of the
+/// contacts have no role.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MosLayout {
     /// Diffusion. The part under the gate is the channel and the rest is source and drain.

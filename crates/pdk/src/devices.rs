@@ -154,13 +154,13 @@ struct Process<'a> {
 
 impl Process<'_> {
     fn mos_layout(&self, device: &Device, record: LayoutRecord) -> Result<MosLayout> {
-        self.check_roles(device, &record)?;
-        self.check_via(device, "source_drain_via", &record.source_drain_via, record.active)?;
-        self.check_via(device, "gate_via", &record.gate_via, record.gate)?;
+        let roles = self.check_roles(device, &record)?;
+        self.check_via(device, "source_drain_via", &record.source_drain_via, record.active, &roles)?;
+        self.check_via(device, "gate_via", &record.gate_via, record.gate, &roles)?;
         let bulk_tap = record
             .bulk_tap
             .map(|tap| {
-                self.check_via(device, "bulk_tap.via", &tap.via, tap.active)?;
+                self.check_via(device, "bulk_tap.via", &tap.via, tap.active, &roles)?;
                 Ok(BulkTap { active: tap.active, implant: tap.implant, via: tap.via })
             })
             .transpose()?;
@@ -180,7 +180,8 @@ impl Process<'_> {
 
     /// Each layer has one role, because a layer in two roles would draw or recognise a different
     /// device. Only the active layer may serve the device and its tap, told apart by implant.
-    fn check_roles(&self, device: &Device, record: &LayoutRecord) -> Result<()> {
+    /// Returns the role of each layer.
+    fn check_roles(&self, device: &Device, record: &LayoutRecord) -> Result<BTreeMap<LayerId, &'static str>> {
         let mut drawn = vec![("active", record.active), ("gate", record.gate)];
         let mut covers: Vec<_> =
             [("implant", record.implant), ("well", record.well)].into_iter().filter_map(|(role, id)| Some((role, id?))).collect();
@@ -206,13 +207,21 @@ impl Process<'_> {
                 return Err(device.invalid(format!("layout: {other} and {role} both name layer {:?} (ID {})", layer.name, id.0)));
             }
         }
-        Ok(())
+        Ok(roles)
     }
 
-    fn check_via(&self, device: &Device, role: &str, name: &str, bottom: LayerId) -> Result<()> {
+    /// A contact leads up from the layer it connects to one that has no role in the device. One that
+    /// ended on another device layer would short two terminals, and an implant, well or marker drawn
+    /// on the contact's own layers would add cuts or metal.
+    fn check_via(&self, device: &Device, role: &str, name: &str, bottom: LayerId, roles: &BTreeMap<LayerId, &str>) -> Result<()> {
         let via = self.vias.get(name).ok_or_else(|| device.invalid(format!("layout: {role} refers to unknown via {name:?}")))?;
         if via.bottom != bottom {
             return Err(device.invalid(format!("layout: {role} {name:?} starts on layer ID {}, not on layer ID {}", via.bottom.0, bottom.0)));
+        }
+        for (part, id) in [("cut", via.cut), ("top", via.top)] {
+            if let Some(other) = roles.get(&id) {
+                return Err(device.invalid(format!("layout: {role} {name:?} has the {part} layer ID {}, which {other} also names", id.0)));
+            }
         }
         Ok(())
     }
@@ -296,18 +305,21 @@ fn check_model(device: &Device, model: &str, models: &mut BTreeMap<String, Model
     Ok(())
 }
 
-/// A drawn implant or well has one doping type in the whole package. A layer used as both types
-/// means that one device names the wrong layer, and would be drawn as the other kind.
-fn check_doping(device: &Device, layout: &MosLayout, dopings: &mut BTreeMap<LayerId, (char, String)>) -> Result<()> {
-    let (source_drain, bulk) = if device.kind == DeviceKind::Pmos { ('p', 'n') } else { ('n', 'p') };
-    let tap = layout.bulk_tap.as_ref().and_then(|tap| tap.implant);
-    for (role, layer, doping) in [("implant", layout.implant, source_drain), ("well", layout.well, bulk), ("bulk_tap.implant", tap, bulk)] {
+/// A drawn implant or well has one purpose and one doping type in the whole package. A layer used
+/// in two ways means that one device names the wrong layer: it would be drawn as the other kind, or
+/// with an implant in place of its well.
+fn check_doping(device: &Device, layout: &MosLayout, dopings: &mut BTreeMap<LayerId, (&'static str, String)>) -> Result<()> {
+    let [source_drain, tap, well] = if device.kind == DeviceKind::Pmos {
+        ["a p-type implant", "an n-type implant", "an n-type well"]
+    } else {
+        ["an n-type implant", "a p-type implant", "a p-type well"]
+    };
+    let tap_layer = layout.bulk_tap.as_ref().and_then(|tap| tap.implant);
+    for (role, layer, doping) in [("implant", layout.implant, source_drain), ("well", layout.well, well), ("bulk_tap.implant", tap_layer, tap)] {
         let Some(layer) = layer else { continue };
         let (first, other) = dopings.entry(layer).or_insert_with(|| (doping, device.name.to_owned()));
         if *first != doping {
-            return Err(
-                device.invalid(format!("layout: {role} makes layer ID {} {doping}-type, but device {other:?} makes it {first}-type", layer.0))
-            );
+            return Err(device.invalid(format!("layout: {role} uses layer ID {} as {doping}, but device {other:?} uses it as {first}", layer.0)));
         }
     }
     Ok(())
