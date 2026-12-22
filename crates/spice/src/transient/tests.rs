@@ -199,8 +199,9 @@ fn a_step_does_not_depend_on_what_no_storage_element_sees() {
     let mut stepper = Stepper::new(&mna, 1.25e-7, &LIMITS).expect("the step is regular");
     let mut end = |disturbance: f64| {
         let x: Vec<_> = [1.0, 2.0, -2e-3 + disturbance].map(Wide::new).to_vec();
-        let moment = Moment { flow: stepper.flow(&mna, &x, &[1.0]), x };
-        stepper.step(&mna, &moment, [&[1.0], &[1.0], &[1.0]]).expect("the step is regular").end.x
+        let source = [Wide::new(1.0)];
+        let moment = Moment { flow: stepper.flow(&mna, &x, &source), x };
+        stepper.step(&mna, &moment, [&source; 3]).expect("the step is regular").end.x
     };
     let (clean, disturbed) = (end(0.0), end(5e-3));
     for (clean, disturbed) in clean.iter().zip(&disturbed) {
@@ -357,8 +358,8 @@ fn a_circuit_at_rest_takes_few_steps() {
         let circuit = bench(&format!("R1 a b {r}\nL1 b c {l:e}\nC1 c 0 1e-9"), &[source("V1", "a", "0", still.clone())]);
         let set = solved(&circuit, &TransientSetup::new(5e-7));
         let [accepted, tried] = steps(&set);
-        assert_eq!(accepted, tried, "no step is rejected");
-        assert!(tried <= 12, "{tried}");
+        assert_eq!(accepted + 1, tried, "only the first step is tried twice");
+        assert!(tried <= 40, "{tried}");
         assert!(real(&set, "v(c)").iter().all(|value| *value == 1.8));
         assert!(real(&set, "i(l1)").iter().all(|value| value.abs() < 1e-15));
     }
@@ -418,7 +419,7 @@ fn limits_stop_a_run_with_the_time_reached() {
         let mut values = limits.values;
         Plan::new(&mna, &TransientSetup::new(1e-8), &limits)?.run(&mna, &limits, &mut values)
     };
-    refused(run(Limits { steps: 10, ..LIMITS }), "Unsupported", &["reached 9.765625e-12 s of 1e-8 s", "limit of 10 steps"]);
+    refused(run(Limits { steps: 10, ..LIMITS }), "Unsupported", &["reached 2.980232e-17 s of 1e-8 s", "limit of 10 steps"]);
     // Three signals and the time: 25 samples are 100 numbers.
     refused(run(Limits { values: 100, ..LIMITS }), "Unsupported", &["reached ", "100 stored numbers"]);
     refused(run(Limits { factor_entries: 3, ..LIMITS }), "Unsupported", &["at the start", "3 entries"]);
@@ -448,6 +449,76 @@ fn a_tolerance_that_cannot_be_met_is_refused() {
     // A step this small sees the fast mode of a circuit that starts far from rest.
     let circuit = bench("C1 a 0 1e-24\nR1 a 0 1e-3", &[]);
     refused(transient(&circuit.mna(), &with_initial(1.0, &[("C1", 1.0)])), "Unsupported", &["reached 0", "2^-48", "v(a)"]);
+}
+
+/// A load ramp of 1 A in 100 us on a bypassed 48 V supply, which has followed it from the start. When
+/// the ramp ends, the current of the inductor already has its last value, and so has every voltage within
+/// its tolerance. But the current rises on at the slope of the ramp, and rings by 1% at 160 kHz. The run
+/// goes on for 20 s, and a first step of 20 ms saw none of that.
+#[test]
+fn an_oscillation_that_starts_at_a_corner_is_not_stepped_over() {
+    let (r, l, c, slope) = (1e-3, 1e-7, 1e-5, 1e4);
+    let circuit = bench("R1 a b 1e-3\nL1 b c 1e-7\nC1 c 0 1e-5", &[dc("V1", "a", "0", 48.0), ramp("I1", "c", "0", 1e-4, 1.0)]);
+    let initial = [("C1", 48.0 + r * c * r * slope - l * slope), ("L1", -c * r * slope)];
+    let set = solved(&circuit, &with_initial(20.0, &initial));
+    let decay = r / (2.0 * l);
+    let omega = (1.0 / (l * c) - decay * decay).sqrt();
+    let current = |time: f64| {
+        let late = time - 1e-4;
+        if late <= 0.0 {
+            return slope * time - c * r * slope;
+        }
+        let (sin, cos) = (omega * late).sin_cos();
+        1.0 + (-decay * late).exp() * ((slope - decay * c * r * slope) / omega * sin - c * r * slope * cos)
+    };
+    let peak = real(&set, "i(l1)").iter().copied().fold(0.0, f64::max);
+    assert!((1.009..1.011).contains(&peak), "{peak}");
+    let [_, line] = errors(&set, "i(l1)", current);
+    assert!(line <= 1e-3 * peak, "{line:e}");
+}
+
+/// The steps right after a corner are so short that the rounding of the source values to `f64` would be
+/// 1e-5 of their change.
+#[test]
+fn the_current_of_a_ramp_is_steady_in_the_shortest_steps() {
+    let ramp = SourceValue::PiecewiseLinear(vec![(0.0, 0.3), (1.7e-3, 1.1)]);
+    let set = solved(&bench("C1 a 0 3.3e-9", &[source("V1", "a", "0", ramp)]), &TransientSetup::new(1.7e-3));
+    for current in &real(&set, "i(v1)")[1..] {
+        close(*current, -3.3e-9 * 0.8 / 1.7e-3, 1e-20);
+    }
+}
+
+/// The same for a sine, in the steps after a corner of another source.
+#[test]
+fn the_current_of_a_sine_is_smooth_after_a_corner_of_another_source() {
+    let sine = SourceValue::Sine { offset: 0.3, amplitude: 1.0, frequency_hz: 1e6, delay: 0.0 };
+    let other = SourceValue::PiecewiseLinear(vec![(0.0, 0.0), (1.3e-7, 1.0)]);
+    let set = solved(&bench("C1 a 0 1e-9\nR1 b 0 1e3", &[source("V1", "a", "0", sine), source("V2", "b", "0", other)]), &TransientSetup::new(1e-6));
+    let shortest: Vec<_> = sweep(&set).iter().zip(real(&set, "i(v1)")).filter(|(time, _)| (1.300_000_1e-7..1.3001e-7).contains(*time)).collect();
+    assert!(shortest.len() > 8, "{}", shortest.len());
+    for (time, current) in shortest {
+        let omega = 2.0 * PI * 1e6;
+        close(*current, -1e-9 * omega * (omega * time).cos(), 1e-10 * 1e-9 * omega);
+    }
+}
+
+/// 1 mF and 1 Mohm: in the shortest first step of 1 us the capacitor would hide the resistor that ties it
+/// to ground.
+#[test]
+fn a_time_constant_far_above_the_stop_time_does_not_stop_the_run() {
+    let circuit = bench("R1 in a 1e3\nC1 a b 1e-3\nR2 b 0 1e6", &[ramp("V1", "in", "0", 1e-7, 1.0)]);
+    let set = solved(&circuit, &TransientSetup::new(1e-6));
+    let [_, line] = errors(&set, "v(b)", |time| (time / 1e-7).min(1.0) / 1.001);
+    assert!(line <= 1e-3, "{line:e}");
+}
+
+/// The voltage across the inductor rises to 0.35 mV within 4e-14 s, on a net that reaches 16 kV. That is
+/// not worth a step, although the voltage is 0 at the start.
+#[test]
+fn a_detail_at_the_start_of_a_large_signal_takes_no_steps() {
+    let circuit = bench("R1 a 0 4e6\nR2 b 0 8e3\nL1 a b 1.6e-7", &[ramp("I1", "0", "a", 9e-4, 2.0)]);
+    let [accepted, tried] = steps(&solved(&circuit, &TransientSetup::new(2.7e-3)));
+    assert!(tried <= 80 && tried - accepted <= 2, "{accepted} {tried}");
 }
 
 /// Dense matrices `G` and `C`, with one pair of columns for each source value at each corner.
@@ -523,7 +594,7 @@ proptest! {
         let right = |index: usize| {
             let quarter = (index / (STEPS / 4)).min(3);
             let part = (index - quarter * (STEPS / 4)) as f64 / (STEPS / 4) as f64;
-            let values: Vec<_> = line.pieces(quarter).iter().map(|piece| Complex::real(piece.at(part))).collect();
+            let values: Vec<_> = line.pieces(quarter).iter().map(|piece| Complex::real(piece.at(part).hi)).collect();
             circuit.equations(&reference.unknowns, 0.0, &values).1.iter().map(|value| value.re).collect::<Vec<_>>()
         };
         let mut x: Vec<_> = reference.unknowns.iter().map(|name| real(&set, name)[0]).collect();

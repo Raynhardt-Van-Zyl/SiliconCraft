@@ -16,7 +16,7 @@ fn timeline(values: &[SourceValue], stop: f64) -> Result<Timeline> {
 fn at(timeline: &Timeline, source: usize, time: f64) -> f64 {
     let index = timeline.corners.windows(2).position(|pair| (pair[0]..=pair[1]).contains(&time)).expect("the time is in the run");
     let (from, to) = (timeline.corners[index], timeline.corners[index + 1]);
-    timeline.pieces(index)[source].at((time - from) / (to - from))
+    timeline.pieces(index)[source].at((time - from) / (to - from)).hi
 }
 
 #[test]

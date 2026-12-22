@@ -3,6 +3,7 @@
 use std::f64::consts::TAU;
 
 use crate::value::{about, check_positive, check_range};
+use crate::wide::{Arithmetic, Wide};
 use crate::{Refusal, Result, Source, SourceValue};
 
 /// Two corners closer than this fraction of the stop time are one: their distance is rounding.
@@ -134,19 +135,33 @@ enum Drive {
 /// One source between two neighbouring corners.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Piece {
-    Line { from: f64, to: f64 },
-    Sine { offset: f64, amplitude: f64, cycles: f64, per_piece: f64 },
+    Line {
+        from: f64,
+        to: f64,
+    },
+    /// `cycles` is the part of a cycle gone at the first corner, and `per_piece` how many follow.
+    Sine {
+        from: f64,
+        to: f64,
+        amplitude: f64,
+        cycles: f64,
+        per_piece: f64,
+    },
 }
 
 impl Piece {
-    /// The value at a fraction of the way between the corners.
-    pub(crate) fn at(&self, fraction: f64) -> f64 {
+    /// The value at a fraction of the way between the corners. It is the first value plus the change
+    /// from there in double-double: a step right after a corner is so short that the rounding of the
+    /// value to `f64` would drive a visible current into a capacitor.
+    pub(crate) fn at(&self, fraction: f64) -> Wide<f64> {
         match *self {
-            Self::Line { to, .. } if fraction >= 1.0 => to,
-            Self::Line { from, to } => from + (to - from) * fraction,
-            Self::Sine { offset, amplitude, cycles, per_piece } => {
-                let cycles = cycles + per_piece * fraction;
-                offset + amplitude * (TAU * (cycles - cycles.floor())).sin()
+            Self::Line { to, .. } | Self::Sine { to, .. } if fraction >= 1.0 => Wide::new(to),
+            Self::Line { from, to } => Wide::new(from).plus(fraction.times_wide(Wide::sum(to, -from))),
+            Self::Sine { from, amplitude, cycles, per_piece, .. } => {
+                // sin(a + 2 b) - sin(a) = 2 cos(a + b) sin(b)
+                let half = 0.5 * per_piece * fraction;
+                let half = TAU * (half - half.floor());
+                Wide::sum(from, 2.0 * amplitude * (TAU * cycles + half).cos() * half.sin())
             }
         }
     }
@@ -234,8 +249,14 @@ impl Drive {
             }
             Self::Sine { offset, delay, .. } if to <= *delay => Piece::Line { from: *offset, to: *offset },
             Self::Sine { offset, amplitude, frequency_hz, delay } => {
-                // The delay is a corner, so it is not inside the piece.
-                Piece::Sine { offset: *offset, amplitude: *amplitude, cycles: frequency_hz * (from - delay), per_piece: frequency_hz * (to - from) }
+                // The delay is a corner, so it is not inside the piece. Two pieces give the same value at
+                // the corner between them.
+                let part = |time: f64| {
+                    let cycles = frequency_hz * (time - delay);
+                    cycles - cycles.floor()
+                };
+                let value = |time: f64| offset + amplitude * (TAU * part(time)).sin();
+                Piece::Sine { from: value(from), to: value(to), amplitude: *amplitude, cycles: part(from), per_piece: frequency_hz * (to - from) }
             }
         }
     }

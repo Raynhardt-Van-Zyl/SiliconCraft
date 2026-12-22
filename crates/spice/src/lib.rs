@@ -35,15 +35,17 @@
 //! # What a result fulfils
 //!
 //! - At every sample, the element currents at each net add up to 0 within 1e-12 of the sum of their
-//!   magnitudes, and the voltage of each source and inductor holds as closely. Where all currents are
-//!   0, rounding is left: up to 1e-28 of the largest sum of products such as `|va|/R` at any net. This is
-//!   tested in about 32 digits, on the currents of the single elements, before the values are rounded
-//!   to `f64`.
+//!   magnitudes, and the voltage of each source and inductor holds as closely. On top of that, rounding
+//!   is allowed at every net: up to 1e-28 of the largest sum of products such as `|va|/R` at any net. So
+//!   the current of a source or an inductor is not resolved below that: with 1 V on both ends of a
+//!   resistor of 1e-15 ohm, not below 1e-13 A. This is tested in about 32 digits, on the currents of the
+//!   single elements, before the values are rounded to `f64`.
 //! - An operating point, an AC result or the start of a transient is refused if a change of each element
 //!   current by 2^-51 of itself could move a signal by more than 1e-6 of it plus 1e-12 of the largest
 //!   voltage or current in the circuit, counted before anything cancels. Inputs are rounded by about
-//!   that much, so rounding would decide such an answer. The movement is an estimate that can be a few
-//!   times too low.
+//!   that much, so rounding would decide such an answer. The same goes if what is left out of balance at
+//!   the nets could move a signal by more than 1e-6 of it plus 1e-9 of that largest. The movement is an
+//!   estimate that can be a few times too low.
 //! - A transient follows the true waveform within its [`Accuracy`]; see [`transient()`].
 //!
 //! Equal inputs give equal bytes on one platform and toolchain. The functions `sin`, `cos` and `powf`
@@ -378,10 +380,11 @@ fn locate(refusal: Refusal, index: usize, analysis: &Analysis) -> Refusal {
 pub fn diagnose_convergence(mna: &Mna, analysis: &Analysis) -> Result<Vec<Problem>> {
     const WHAT: &str = "spice::diagnose_convergence";
     let mut problems = Vec::new();
+    // Whether there is room for more problems: a grid can have millions of frequencies.
     let mut collect = |stop: Stop| match stop {
         Stop::Problem(problem) => {
             problems.push(problem);
-            Ok(())
+            Ok(problems.len() < MAX_PROBLEMS)
         }
         Stop::Limit(_) => Err(stop.refusal(WHAT, "")),
     };
@@ -393,7 +396,7 @@ pub fn diagnose_convergence(mna: &Mna, analysis: &Analysis) -> Result<Vec<Proble
                 return Ok(structural);
             }
             dc::check(mna)?;
-            dc::start(mna, &held, &LIMITS).map(|_| ()).or_else(&mut collect)?;
+            dc::start(mna, &held, &LIMITS).map(|_| true).or_else(&mut collect)?;
         }
         Analysis::Ac(grid) => {
             let frequencies = grid.frequencies()?;
@@ -403,7 +406,9 @@ pub fn diagnose_convergence(mna: &Mna, analysis: &Analysis) -> Result<Vec<Proble
             }
             ac::check(mna, &frequencies, usize::MAX)?;
             for frequency in frequencies {
-                ac::solve_at(mna, frequency, &LIMITS).map(|_| ()).or_else(&mut collect)?;
+                if !ac::solve_at(mna, frequency, &LIMITS).map(|_| true).or_else(&mut collect)? {
+                    break;
+                }
             }
         }
         Analysis::Transient(setup) => {
@@ -412,11 +417,10 @@ pub fn diagnose_convergence(mna: &Mna, analysis: &Analysis) -> Result<Vec<Proble
                 return Ok(structural);
             }
             transient::Plan::new(mna, setup, &LIMITS)?;
-            transient::try_start(mna, setup, &LIMITS)?.map(|_| ()).or_else(&mut collect)?;
+            transient::try_start(mna, setup, &LIMITS)?.map(|_| true).or_else(&mut collect)?;
         }
         Analysis::DcSweep { .. } | Analysis::Noise { .. } => return Err(unimplemented(analysis)),
     }
-    problems.truncate(MAX_PROBLEMS);
     Ok(problems)
 }
 

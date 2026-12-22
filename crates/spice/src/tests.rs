@@ -126,6 +126,10 @@ fn diagnosis_lists_every_problem_of_an_analysis() -> Result<()> {
     assert!(matches!(&found[..], [Problem::IllConditioned { frequency_hz: Some(_), .. }]), "{found:?}");
     assert_eq!(diagnose_convergence(&circuit.mna(), &Analysis::Ac(grid(4)))?, []);
 
+    // Rounding decides this one at every frequency. A grid can have millions, so the first 16 end it.
+    let circuit = bench("R1 a b 0.1\nR2 b 0 1e17", &[wave("I1", "0", "a", 1e-17, 0.0)]);
+    assert_eq!(diagnose_convergence(&circuit.mna(), &Analysis::Ac(grid(100)))?.len(), MAX_PROBLEMS);
+
     refused(diagnose_convergence(&bench("R1 a 0 1", &[]).mna(), &Analysis::OperatingPoint), "Invalid", &["no source"]);
     refused(diagnose_convergence(&circuit.mna(), &Analysis::Transient(TransientSetup::new(0.0))), "Invalid", &["stop time"]);
     Ok(())

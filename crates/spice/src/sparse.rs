@@ -129,6 +129,15 @@ impl<T: Scalar> System<T> {
         Balance { rest: rest.into_iter().map(|rest| rest.hi).collect(), currents, products }
     }
 
+    /// How much rounding can change the sum of each equation in double-double.
+    fn noise(&self, balance: &Balance<T>) -> Vec<f64> {
+        let mut noise = vec![0.0; self.size];
+        for row in self.terms.iter().flat_map(|term| term.rows).chain(self.injections.iter().flat_map(|injection| injection.rows)).flatten() {
+            noise[row as usize] += NOISE * balance.products[row as usize];
+        }
+        noise
+    }
+
     /// The unit in which each unknown counts as small: the largest voltage, and the largest sum of
     /// products at a net. The products matter when all currents are 0: two equal sources joined by
     /// a resistor.
@@ -383,11 +392,7 @@ pub(crate) fn refine<T: Scalar>(system: &System<T>, factors: &Lu<T>, mut x: Vec<
         slowest = unknown;
         // Well-conditioned systems are done by now.
         if round == 3 {
-            let mut rounding = vec![0.0; system.size];
-            for row in system.terms.iter().flat_map(|term| term.rows).chain(system.injections.iter().flat_map(|injection| injection.rows)).flatten() {
-                rounding[row as usize] += NOISE * balance.products[row as usize];
-            }
-            let rows: Vec<_> = (0u32..).zip(rounding).map(|(row, rounding)| ([Some(row), None], rounding)).collect();
+            let rows: Vec<_> = (0u32..).zip(system.noise(&balance)).map(|(row, noise)| ([Some(row), None], noise)).collect();
             noise = [true, false].map(|nets| {
                 let limits: Vec<_> = (0..system.size).map(|unknown| if (unknown < system.nets) == nets { ROUNDING } else { 0.0 }).collect();
                 largest_movement(factors, &rows, &limits).0
@@ -402,31 +407,42 @@ pub(crate) fn refine<T: Scalar>(system: &System<T>, factors: &Lu<T>, mut x: Vec<
 ///
 /// Both ends of an element change together, so a section that is joined to ground only by a large
 /// resistor is not refused for the current that circulates in it.
+///
+/// The same is asked of what the solution leaves out of balance and of the rounding in that test, with
+/// 1e-9 of the largest. [`Balance::worst`] allows a rest that is small beside the products at the net
+/// where these are largest, but a resistor of 1e-28 ohm there makes that more than all the current at
+/// another net.
 pub(crate) fn check_sensitivity<T: Scalar>(system: &System<T>, factors: &Lu<T>, x: &[Wide<T>]) -> std::result::Result<(), Failure> {
     if x.is_empty() {
         return Ok(());
     }
-    let [volts, amperes] = system.scales(x, &system.balance(x));
+    let balance = system.balance(x);
+    let [volts, amperes] = system.scales(x, &balance);
     let sources: Vec<_> = system.injections.iter().map(|injection| (injection.rows, injection.value.hi.magnitude())).collect();
-    let flows: Vec<_> = system.terms.iter().map(|term| (term.rows, term.value(x).hi.magnitude())).chain(sources.iter().copied()).collect();
-    let allowed = |volts: f64| -> Vec<f64> {
+    let mut flows: Vec<_> = system.terms.iter().map(|term| (term.rows, term.value(x).hi.magnitude())).chain(sources.iter().copied()).collect();
+    let elements = flows.len();
+    let rests = system.noise(&balance).into_iter().zip(&balance.rest).map(|(noise, rest)| (noise + rest.magnitude()) / ROUNDING);
+    flows.extend((0u32..).zip(rests).map(|(row, rest)| ([Some(row), None], rest)));
+    let allowed = |volts: f64, part: f64| -> Vec<f64> {
         let scale = |unknown| if unknown < system.nets { volts } else { amperes };
-        x.iter().enumerate().map(|(unknown, x)| 1e-6 * x.hi.magnitude() + 1e-12 * scale(unknown)).collect()
+        x.iter().enumerate().map(|(unknown, x)| 1e-6 * x.hi.magnitude() + part * scale(unknown)).collect()
     };
-    let limits = allowed(volts);
-    let (mut most, mut unknown) = largest_movement(factors, &flows, &limits);
-    let mut limit = limits[unknown];
-    let mut holds = most <= 1.0;
-    if !holds || volts == 0.0 {
-        // Sources that cancel leave small voltages everywhere. Then the unit is the largest voltage
-        // they would make if they did not cancel.
-        let nets: Vec<_> = (0..system.size).map(|unknown| if unknown < system.nets { ROUNDING } else { 0.0 }).collect();
-        let limits = allowed(volts.max(largest_movement(factors, &sources, &nets).0));
-        (most, unknown) = largest_movement(factors, &flows, &limits);
-        limit = limits[unknown];
-        holds = most <= 1.0;
+    let (most, _) = largest_movement(factors, &flows, &allowed(volts, 1e-12));
+    if most <= 1.0 && volts > 0.0 {
+        return Ok(());
     }
-    if holds { Ok(()) } else { Err(Failure::IllConditioned { unknown, movement: Some(most * limit).filter(|movement| movement.is_finite()) }) }
+    // Sources that cancel leave small voltages everywhere. Then the unit is the largest voltage they
+    // would make if they did not cancel.
+    let nets: Vec<_> = (0..system.size).map(|unknown| if unknown < system.nets { ROUNDING } else { 0.0 }).collect();
+    let volts = volts.max(largest_movement(factors, &sources, &nets).0);
+    let (flows, rests) = flows.split_at(elements);
+    let limits = allowed(volts, 1e-12);
+    let (most, unknown) = largest_movement(factors, flows, &limits);
+    if most.is_nan() || most > 1.0 {
+        return Err(Failure::IllConditioned { unknown, movement: Some(most * limits[unknown]).filter(|movement| movement.is_finite()) });
+    }
+    let (most, unknown) = largest_movement(factors, rests, &allowed(volts, 1e-9));
+    if most.is_nan() || most > 1.0 { Err(Failure::IllConditioned { unknown, movement: None }) } else { Ok(()) }
 }
 
 /// The largest ratio of an unknown's movement to its limit, and that unknown, when each flow changes
@@ -583,8 +599,47 @@ impl<T: Scalar> Factors<T> {
         }
         let injections = (0u32..).zip(right_side).map(|(row, value)| Injection { rows: [Some(row), None], value: Wide::new(*value) }).collect();
         let system = System { size, nets: size, terms: self.matrix.terms.clone(), injections };
-        let x = refine(&system, &self.lu, vec![Wide::ZERO; size]).map_err(|failure| refusal(WHAT, &failure))?;
-        Ok(x.into_iter().map(|x| x.hi).collect())
+        let mut x = refine(&system, &self.lu, vec![Wide::ZERO; size]).map_err(|failure| refusal(WHAT, &failure))?;
+        // [`Balance::worst`] compares every rest with the largest equation too. The nets of a circuit share
+        // a unit, but the equations here may be of very different size, so each has to hold for itself.
+        let fails = |balance: &Balance<T>| -> Vec<bool> {
+            balance
+                .rest
+                .iter()
+                .zip(&balance.products)
+                .map(|(rest, products)| rest.magnitude().is_nan() || rest.magnitude() > 1e-12 * products)
+                .collect()
+        };
+        for _ in 0..ROUNDS {
+            let balance = system.balance(&x);
+            let mut failing = fails(&balance);
+            if !failing.contains(&true) {
+                return Ok(x.into_iter().map(|x| x.hi).collect());
+            }
+            // The rounding elsewhere keeps an unknown that is exactly 0 from getting there. So try 0 for what
+            // is negligible in these equations, and in those that fail then. It counts only when every
+            // equation holds with it.
+            let negligible = 1e-18 * x.iter().map(|x| x.hi.magnitude()).fold(0.0, f64::max);
+            let mut cleared = x.clone();
+            for _ in 0..4 {
+                for term in &self.matrix.terms {
+                    if let ([Some(row), _], [Some(column), _]) = (term.rows, term.columns)
+                        && failing[row as usize]
+                        && cleared[column as usize].hi.magnitude() <= negligible
+                    {
+                        cleared[column as usize] = Wide::ZERO;
+                    }
+                }
+                failing = fails(&system.balance(&cleared));
+                if !failing.contains(&true) {
+                    return Ok(cleared.into_iter().map(|x| x.hi).collect());
+                }
+            }
+            for (x, correction) in x.iter_mut().zip(self.lu.solve(balance.rest)) {
+                *x = x.plus(Wide::new(correction));
+            }
+        }
+        Err(Refusal::unsupported(WHAT, "the matrix is singular or too ill-conditioned: rounding decides an equation"))
     }
 }
 

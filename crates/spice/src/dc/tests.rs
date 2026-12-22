@@ -98,6 +98,19 @@ fn resistances_16_decades_apart_keep_their_digits() {
     refuse(&bench("R1 a b 0.1\nR2 b 0 1e17", &[dc("I1", "0", "a", 1e-17)]), &["rounding decides", "singular"]);
 }
 
+/// 0.25 V on both ends of 1e-29 ohm allow a rounding of 2.5 A at every net. The current through 1e12 ohm
+/// was lost in it, and `v(b)` came out as -5e-8 V. In the second circuit 9 mA in 10 kohm made 32 MV.
+#[test]
+fn a_tiny_resistance_does_not_hide_the_currents_elsewhere() {
+    let lost = &["rounding decides", "singular"];
+    refuse(&bench("R1 a b 1e12\nR2 b c 1e5\nR3 b d 1e-29\nR4 c e 1e-28", &[dc("V1", "a", "0", 0.25)]), lost);
+    refuse(&bench("R1 a 0 1e4\nR2 a b 7e5\nR3 b c 2e-28\nR4 a d 1e-28", &[dc("I1", "a", "0", 9e-3)]), lost);
+    let set = solved(&bench("R1 a b 1e12\nR2 b c 1e5\nR3 b d 1e-3\nR4 c e 1e-3", &[dc("V1", "a", "0", 0.25)]));
+    for net in ["a", "b", "c", "d", "e"] {
+        close(at(&set, &format!("v({net})")), 0.25, 1e-15);
+    }
+}
+
 /// All of these have currents or voltages of exactly 0, where a relative test has nothing to hold on to.
 #[test]
 fn results_of_zero_are_not_refused() {
@@ -255,11 +268,12 @@ proptest! {
         prop_assert!((transfer(from, to) - transfer(to, from)).abs() <= 1e-12 * transfer(from, from).max(transfer(to, to)));
     }
 
-    /// Resistances over 21 decades: an answer agrees with exact elimination in fractions, or is refused.
+    /// Resistances over 21 decades, and some near the ends of what a netlist may give: an answer agrees
+    /// with exact elimination in fractions, or is refused.
     #[test]
     fn answers_over_many_decades_are_right_or_refused(
-        tree in prop::collection::vec((any::<prop::sample::Index>(), -6i32..=15), 2..6),
-        extra in prop::collection::vec((any::<prop::sample::Index>(), any::<prop::sample::Index>(), -6i32..=15), 0..6),
+        tree in prop::collection::vec((any::<prop::sample::Index>(), decades()), 2..6),
+        extra in prop::collection::vec((any::<prop::sample::Index>(), any::<prop::sample::Index>(), decades()), 0..6),
         into in any::<prop::sample::Index>(),
     ) {
         let nodes = tree.len() + 1;
@@ -299,6 +313,10 @@ proptest! {
             Err(refusal) => prop_assert!(decade > 13, "{refusal}\n{}", text.join("\n")),
         }
     }
+}
+
+fn decades() -> impl Strategy<Value = i32> {
+    prop_oneof![4 => -6i32..=15, 1 => -30i32..=-26, 1 => 26i32..=30]
 }
 
 /// The resistance between a node and ground, by joining nodes until two are left (the star-mesh

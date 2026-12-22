@@ -93,6 +93,43 @@ fn a_star_of_100000_branches_is_quick() -> Result<()> {
     Ok(())
 }
 
+/// The products of the first equation are smaller than those of the second one by 108 decades. It has
+/// to hold all the same: x0 is not 0.
+#[test]
+fn a_tiny_equation_beside_a_huge_one_is_solved() -> Result<()> {
+    let entries = [(0, 0, -8.870888909954163e-30), (1, 1, -1.2079841908659163e53), (1, 0, 1.1929480746724112e-26), (0, 1, -3.7605685375184208e-56)];
+    let x = solve(2, &entries, &[0.0, 1.1395299120090878e40])?;
+    // From exact fractions.
+    for (x, expected) in x.iter().zip([3.998994866650918e-40, -9.43331808996806e-14]) {
+        assert!((x / expected - 1.0).abs() < 1e-11, "{x} is not {expected}");
+    }
+    Ok(())
+}
+
+/// The rounding of the other equations keeps an unknown that is exactly 0 from getting there by corrections.
+/// The entries of 0 matter: they change the order of the elimination.
+#[test]
+fn unknowns_that_are_exactly_0_are_solved() -> Result<()> {
+    let entries = [(0, 0, 7.6), (0, 1, -4.8), (0, 2, 2.4), (1, 1, 2.8), (1, 2, 0.0), (2, 2, 5.3), (2, 0, -4.8)];
+    assert_eq!(solve(3, &entries, &[1.0, 0.0, 0.0])?[1], 0.0);
+    let entries = [
+        (0, 0, 9.0),
+        (0, 1, 4.4),
+        (0, 2, -3.6),
+        (1, 1, 5.3),
+        (1, 3, 1.0),
+        (2, 2, 1.5),
+        (2, 0, -2.7),
+        (2, 1, 2.7),
+        (3, 3, 6.1),
+        (3, 2, 0.0),
+        (4, 4, 1.6),
+        (4, 3, -3.2),
+    ];
+    assert_eq!(solve(5, &entries, &[0.0, 1.0, 0.0, 0.0, 0.0])?[3..], [0.0, 0.0]);
+    Ok(())
+}
+
 /// Refinement corrects a wrong unknown and wrong factors, and gives up on hopeless ones.
 #[test]
 fn errors_are_corrected_or_refused() -> Result<()> {
@@ -167,6 +204,18 @@ fn matrices() -> impl Strategy<Value = (usize, Vec<(usize, usize, Complex)>)> {
     })
 }
 
+/// Entries and right sides from 1e-60 to 1e60, with the diagonal filled.
+fn scattered() -> impl Strategy<Value = (usize, Vec<(usize, usize, f64)>, Vec<f64>)> {
+    let value = || (-9.0f64..9.0, -60i32..60).prop_map(|(digits, decade)| digits * 10f64.powi(decade));
+    (2usize..5).prop_flat_map(move |size| {
+        let others = prop::collection::vec((0..size, 0..size, value()), 0..2 * size);
+        (others, prop::collection::vec(value(), size), prop::collection::vec(value(), size)).prop_map(move |(others, diagonal, right)| {
+            let diagonal = diagonal.into_iter().enumerate().map(|(row, value)| (row, row, value));
+            (size, others.into_iter().chain(diagonal).collect(), right)
+        })
+    })
+}
+
 fn table(size: usize, entries: &[(usize, usize, Complex)]) -> Vec<Vec<Complex>> {
     let mut table = vec![vec![Complex::ZERO; size]; size];
     for &(row, column, value) in entries {
@@ -198,6 +247,23 @@ proptest! {
             }
         }
         prop_assert_eq!(solve(size, &entries, &right), solve(size, &entries, &right));
+    }
+
+    /// Entries over many decades: every equation of an answer holds to 1e-12 of its own products.
+    #[test]
+    fn every_equation_of_an_answer_holds((size, entries, right) in scattered()) {
+        if let Ok(x) = solve(size, &entries, &right) {
+            let mut rest: Vec<_> = right.iter().map(|value| Wide::new(-value)).collect();
+            let mut products: Vec<_> = right.iter().map(|value| value.abs()).collect();
+            for (row, column, value) in entries {
+                let product = value.times_wide(Wide::new(x[column]));
+                rest[row] = rest[row].plus(product);
+                products[row] += product.hi.abs();
+            }
+            for (rest, products) in rest.iter().zip(products) {
+                prop_assert!(rest.hi.abs() <= 1.001e-12 * products, "{} is left of {products}", rest.hi);
+            }
+        }
     }
 
     /// The transposed solve, which only the sensitivity uses.

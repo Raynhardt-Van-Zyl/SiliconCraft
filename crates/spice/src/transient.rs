@@ -43,8 +43,15 @@ const SAFETY: f64 = 1.6;
 /// parabola through the three points.
 const LINE: f64 = 1.030_330_085_889_910_5;
 
-/// The first step after a corner is 2^-10 of the interval to the next one, or less.
+/// The first step tried after a corner is 2^-10 of the interval to the next one, or less.
 const FIRST_HALVINGS: u32 = 10;
+/// The first step taken is at most this part of the stop time. The error estimate of a signal says
+/// nothing about an oscillation much faster than the step when the signal starts through its middle: a
+/// load ramp that ends starts one in the current of an inductor that way. Steps that double from far
+/// below its period meet it while they are still short enough to see it.
+const FIRST: f64 = 1.0 / (1u64 << 36) as f64;
+/// The first step taken stays this many halvings away from equations that `f64` cannot solve.
+const SPARE: u32 = 10;
 /// The smallest step is 2^-48 of the stop time.
 const SMALLEST: f64 = 1.0 / (1u64 << 48) as f64;
 /// Steps in one period of a sine source, at least.
@@ -70,6 +77,12 @@ const REPEATS: usize = 4;
 /// distance between the curve and the line. The error of the samples is the one accumulated from the
 /// start, not that of one step: a run whose accumulated error is too large is repeated with smaller
 /// steps, at most 4 times. All of this is an estimate, not a proof.
+///
+/// The first step after a corner is at most 2^-36 of the stop time, and a step is at most twice the one
+/// before it, so that an oscillation that starts at a corner is seen before the steps pass over it. One
+/// faster than about 2^36 radians in the stop time can be missed: then run a shorter time. The first
+/// step is longer in a circuit with time constants so far above the stop time that `f64` cannot solve
+/// such a step.
 ///
 /// The tolerance covers inductor currents, and the voltages of nets that a path of resistors,
 /// capacitors and voltage sources joins to ground. The currents of voltage sources, and the voltages
@@ -185,6 +198,26 @@ impl<'a> Run<'a> {
         Ok(Self { plan, mna, limits, start, covered: covered(mna) })
     }
 
+    /// The first step to try after a corner and the first to take, as halvings of the interval.
+    ///
+    /// In a step far shorter than its time constant, a large capacitor hides the resistors that tie its
+    /// two nets to ground.
+    fn first(&self, span: f64) -> [u32; 2] {
+        let mut tried = FIRST_HALVINGS;
+        while length(span, tried) > self.plan.longest {
+            tried += 1;
+        }
+        let mut taken = tried;
+        while length(span, taken) > FIRST * self.plan.stop {
+            taken += 1;
+        }
+        let lost = |halvings| matches!(Stepper::new(self.mna, length(span, halvings), self.limits), Err(Failure::IllConditioned { .. }));
+        while taken > tried && lost(taken + SPARE) {
+            taken -= 1;
+        }
+        [tried, taken]
+    }
+
     /// Step from 0 to the stop time. The two errors of a step may each take up `strictness` times half
     /// the tolerance. `tried` counts the steps of all repeats.
     fn pass(&self, strictness: f64, tried: &mut usize, values: usize) -> Result<Pass> {
@@ -202,10 +235,10 @@ impl<'a> Run<'a> {
         for (index, pair) in plan.timeline.corners.windows(2).enumerate() {
             let (from, span) = (pair[0], pair[1] - pair[0]);
             let pieces = plan.timeline.pieces(index);
-            let mut halvings = FIRST_HALVINGS;
-            while length(span, halvings) > plan.longest {
-                halvings += 1;
-            }
+            let [mut halvings, first] = self.first(span);
+            // The magnitudes at the end of the first step that fits. It is tried to learn how large the
+            // signals become, and then taken in parts.
+            let mut ahead: Option<Vec<f64>> = None;
             let mut position = 0u64;
             let mut stepper: Option<(u32, Stepper)> = None;
             while position < 1 << halvings {
@@ -226,7 +259,7 @@ impl<'a> Run<'a> {
                     Some((at, stepper)) if *at == halvings => stepper,
                     other => &mut other.insert((halvings, Stepper::new(mna, length(span, halvings), limits).map_err(explain)?)).1,
                 };
-                let at = |offset: f64| -> Vec<f64> {
+                let at = |offset: f64| -> Vec<Wide<f64>> {
                     let fraction = (position as f64 + offset) * 0.5f64.powi(halvings as i32);
                     pieces.iter().map(|piece| piece.at(fraction)).collect()
                 };
@@ -241,7 +274,8 @@ impl<'a> Run<'a> {
                 let mut ratios = [0.0f64; 2];
                 let mut fits = true;
                 for &unknown in covered {
-                    let peak = pass.peaks[unknown].max(step.end.x[unknown].hi.abs());
+                    let reached = step.end.x[unknown].hi.abs().max(ahead.as_ref().map_or(0.0, |ahead| ahead[unknown]));
+                    let peak = pass.peaks[unknown].max(reached);
                     let allowed = strictness * plan.tolerance(mna, unknown, peak) / 2.0;
                     let both = [SAFETY * step.local[unknown].abs() / allowed, step.line[unknown] / allowed];
                     // Written so that a NaN does not fit.
@@ -259,6 +293,13 @@ impl<'a> Run<'a> {
                     halvings += 1;
                     position *= 2;
                     continue;
+                }
+                if ahead.is_none() {
+                    ahead = Some(step.end.x.iter().map(|x| x.hi.abs()).collect());
+                    if first > halvings {
+                        halvings = first;
+                        continue;
+                    }
                 }
 
                 error = stepper.carry(&error, &step.local);
@@ -393,7 +434,7 @@ impl Stepper {
     }
 
     /// Step from a moment, with the source values there, at the stage and at the end.
-    fn step(&mut self, mna: &Mna, from: &Moment, [now, stage, end]: [&[f64]; 3]) -> std::result::Result<Step, Failure> {
+    fn step(&mut self, mna: &Mna, from: &Moment, [now, stage, end]: [&[Wide<f64>]; 3]) -> std::result::Result<Step, Failure> {
         // The stage: each term without storage adds its value at the start, each with storage loses it.
         let (still, stored) = self.system.terms.split_at_mut(self.still);
         for term in still {
@@ -402,7 +443,7 @@ impl Stepper {
         for term in stored {
             term.offset = term.across(&from.x);
         }
-        self.system.injections = mna.injections(now.iter().zip(stage).map(|(now, stage)| Wide::sum(*now, *stage))).collect();
+        self.system.injections = mna.injections(now.iter().zip(stage).map(|(now, stage)| now.plus(*stage))).collect();
         let middle = refine(&self.system, &self.factors, from.x.clone())?;
 
         let mixed: Vec<_> = from.x.iter().zip(&middle).map(|(from, middle)| from.plus(W.times_wide(middle.minus(*from)))).collect();
@@ -413,7 +454,7 @@ impl Stepper {
         for term in stored {
             term.offset = term.across(&mixed);
         }
-        self.system.injections = mna.injections(end.iter().copied().map(Wide::new)).collect();
+        self.system.injections = mna.injections(end.iter().copied()).collect();
         let x = refine(&self.system, &self.factors, middle.clone())?;
 
         let flow = self.flow(mna, &x, end);
@@ -429,7 +470,7 @@ impl Stepper {
     }
 
     /// `f(x, t) = b(t) - G x`, for these source values.
-    fn flow(&self, mna: &Mna, x: &[Wide<f64>], values: &[f64]) -> Vec<f64> {
+    fn flow(&self, mna: &Mna, x: &[Wide<f64>], values: &[Wide<f64>]) -> Vec<f64> {
         let mut flow = vec![Wide::ZERO; self.system.size];
         let mut add = |rows: [Option<u32>; 2], value: Wide<f64>| {
             for (row, value) in rows.into_iter().zip([value, Wide::ZERO.minus(value)]) {
@@ -438,7 +479,7 @@ impl Stepper {
                 }
             }
         };
-        for injection in mna.injections(values.iter().copied().map(Wide::new)) {
+        for injection in mna.injections(values.iter().copied()) {
             add(injection.rows, injection.value);
         }
         for term in &self.system.terms[..self.still] {
