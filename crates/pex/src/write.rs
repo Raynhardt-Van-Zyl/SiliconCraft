@@ -18,7 +18,7 @@ const MAX_BYTES: usize = 1 << 30;
 /// Write a SPEF file: equal parasitics give identical text, and [`read_spef`](crate::read_spef) reads it
 /// back as equal parasitics.
 ///
-/// Anything that would not read back is refused with the net and the entry it is in: a name that is not
+/// Anything that would not read back is refused, with its net and the entry or name at fault: a name that is not
 /// in the spelling the crate documentation describes, a value that is not a canonical decimal, a resistor
 /// to another net, or a value with no finite decimal in the units of the header. The text can be at most
 /// 1 GiB.

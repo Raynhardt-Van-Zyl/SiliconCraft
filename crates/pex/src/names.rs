@@ -6,7 +6,7 @@ const WHAT: &str = "pex::read_spef";
 
 /// The longest name, in bytes. A file can refer to one name a million times, and each time costs work
 /// in proportion to the length.
-const MAX_LENGTH: usize = 4096;
+pub(crate) const MAX_LENGTH: usize = 4096;
 
 /// The characters that can divide hierarchy or delimit a pin.
 pub(crate) const DIVIDERS: [char; 4] = ['.', '/', ':', '|'];

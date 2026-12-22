@@ -47,7 +47,8 @@ const THROUGH_DESIGN_FLOW: usize = 7;
 /// - A resistor has both ends on its net and a capacitor at least one. A port or pin is on the net
 ///   whose `*CONN` section lists it, and one that is listed twice is refused.
 /// - The far end of a coupling capacitor may be on a net without a `*D_NET` section.
-/// - `*PORTS` is not compared with the ports in the `*CONN` sections.
+/// - `*PORTS` is not compared with the ports in the `*CONN` sections, and a port that is in it twice is kept twice.
+/// - SPEF has no mark for the end of a file, so one that was cut off after an `*END` reads as a shorter file.
 /// - `//` or `/*` inside a word is refused, because reading it as a comment could hide data. So is a carriage
 ///   return that is not at the end of a line.
 pub fn read_spef(text: &str) -> Result<Parasitics> {
@@ -76,7 +77,7 @@ impl<'a> Word<'a> {
     fn plain(self) -> Result<&'a str> {
         match self {
             Self::Plain(text) => Ok(text),
-            Self::Quoted(text) => Err(Refusal::unsupported(WHAT, format!("the quoted text \"{text}\" outside the header"))),
+            Self::Quoted(text) => Err(Refusal::unsupported(WHAT, format!("the text \"{text}\" should not be in double quotes"))),
         }
     }
 

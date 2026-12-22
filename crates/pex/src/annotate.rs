@@ -6,8 +6,8 @@ use siliconcraft_netlist::{DeviceInstance, Netlist, Subcircuit};
 
 use crate::check::{Entry, Index};
 use crate::decimal::Decimal;
-use crate::names::levels;
-use crate::{Node, Parasitics, Refusal, Result, locate};
+use crate::names::{MAX_LENGTH, levels};
+use crate::{Name, Node, Parasitics, Refusal, Result, locate};
 
 const WHAT: &str = "pex::back_annotate";
 
@@ -69,8 +69,11 @@ pub struct TotalDifference {
 ///
 /// Resistor 7 of net `n1` is the device `R.n1.7` and capacitor 7 is `C.n1.7`, with the value in ohms or in
 /// femtofarads (`0.25f`). They follow the devices of the subcircuit, net by net in the order of
-/// `parasitics`. A resistor of 0 ohms is added as it is, and what a simulator makes of it is up to the
-/// simulator. The load of a port or pin is not added, because the model of the device has it.
+/// `parasitics`. Capacitors keep all their digits, and
+/// [`parse_spice_number`](siliconcraft_netlist::parse_spice_number) refuses those with more than three places
+/// after the point, because in farads they need more than 18. A resistor of 0 ohms is added as it is, and what
+/// a simulator makes of it is up to the simulator. The load of a port or pin is not added, because the model of
+/// the device has it.
 ///
 /// A capacitor between two nets is listed by both. The two are paired and one is added, named after the
 /// net that comes first. If the other net has no `*D_NET` section, the capacitor goes to that ideal net.
@@ -80,9 +83,10 @@ pub struct TotalDifference {
 /// - A net, instance, pin or port without a counterpart in the subcircuit, or a pin or port on another
 ///   net there. In the same way, each terminal and port on an annotated net has to be in its `*CONN`
 ///   section. `*PORTS` can leave out ports, such as the supplies.
-/// - Two SPEF names that stand for one net, pin or port, such as `a` and `A`.
+/// - Two SPEF names that stand for one net, pin or port, such as `a` and `A`, and a port that is in `*PORTS`
+///   twice.
 /// - The far end `x:1` of a coupling capacitor, if no `*CONN` section has it and the subcircuit has both a net
-///   `x` and an element `x` with a pin `1`.
+///   `x` without a `*D_NET` section and an element `x` with a pin `1`.
 /// - A net with resistors that do not connect all its nodes, which would leave part of it open.
 /// - Two annotated nets that do not list the same capacitors between them.
 /// - A net with resistors named `gnd`, or ending in `!`, that is not a port. Some tools make it global, and
@@ -105,8 +109,14 @@ fn annotate_within(netlist: &Netlist, subcircuit: &str, parasitics: &Parasitics,
     let target = &netlist.subcircuits[position];
     let circuit = Circuit::new(netlist, target)?;
     let nets = AnnotatedNets::new(&circuit, parasitics)?;
-    if let Some(port) = parasitics.ports.iter().find(|port| circuit.port(&port.name, parasitics.header.divider).is_none()) {
-        return Err(invalid(format!("the SPEF port {:?} is not in the subcircuit {:?}", port.name, target.name)));
+    let mut listed = vec![false; target.ports.len()];
+    for name in parasitics.ports.iter().map(|port| &port.name) {
+        let Some(port) = circuit.port(name, parasitics.header.divider) else {
+            return Err(invalid(format!("the SPEF port {name:?} is not in the subcircuit {:?}", target.name)));
+        };
+        if std::mem::replace(&mut listed[port], true) {
+            return Err(invalid(format!("the SPEF port {name:?} is the second one in *PORTS that stands for the port {:?}", circuit.nets[port])));
+        }
     }
     let ground = match circuit.net_by_name.get(&folded(ground)) {
         Some(&net) if nets.section[net].is_some() => {
@@ -145,7 +155,7 @@ fn annotate_within(netlist: &Netlist, subcircuit: &str, parasitics: &Parasitics,
             devices.push(added.device('C', net, capacitor.id, [name(&capacitor.node), to], format!("{}f", capacitor.value))?);
         }
 
-        let (stated, listed) = (&parasitics_of_net.total_capacitance, parasitics_of_net.listed_capacitance()?);
+        let (stated, listed) = (&parasitics_of_net.total_capacitance, parasitics_of_net.listed_capacitance().map_err(at(Entry::Net))?);
         Decimal::canonical(stated).map_err(at(Entry::Net))?;
         if *stated != listed {
             total_differences.push(TotalDifference { net: net.to_owned(), stated: stated.clone(), listed });
@@ -170,6 +180,13 @@ fn annotate_within(netlist: &Netlist, subcircuit: &str, parasitics: &Parasitics,
 /// The form in which names are compared.
 fn folded(name: &str) -> String {
     name.to_ascii_lowercase()
+}
+
+/// Do the work of `find` once for each name. A file can refer to one long name from a million nodes, and
+/// taking a name apart costs far more than finding it again.
+fn once_per_name<'n, T: Clone>(mut find: impl FnMut(&'n Name) -> T) -> impl FnMut(&'n Name) -> T {
+    let mut found: HashMap<&'n str, T> = HashMap::new();
+    move |name| found.entry(name).or_insert_with(|| find(name)).clone()
 }
 
 /// The names of the terminals of a device, in the order the netlist has them.
@@ -251,6 +268,13 @@ impl<'a> Circuit<'a> {
         }
         let port = self.definitions[element - devices.len()]?.ports.get(terminal)?;
         Some([port, port])
+    }
+
+    /// The keys under which SPEF pins at this terminal are looked up. A port that is longer than a SPEF
+    /// name can be has none: folding it again for each of many instances could take hours.
+    fn pin_keys(&self, element: usize, terminal: usize) -> impl Iterator<Item = (usize, String)> {
+        let names = self.pin_names(element, terminal).into_iter().flatten();
+        names.filter(|name| name.len() <= MAX_LENGTH).map(move |name| (element, folded(name)))
     }
 
     /// The net that a SPEF name stands for.
@@ -396,11 +420,11 @@ struct Pin<'a> {
 
 /// Find the terminal of each pin, and check that the SPEF and the netlist have the same terminals on
 /// each annotated net. The result has the pins in the order of the circuit.
-fn match_pins<'a>(
+fn match_pins<'a, 'n>(
     circuit: &Circuit<'a>,
     parasitics: &Parasitics,
     nets: &AnnotatedNets,
-    nodes: &Nodes<'_>,
+    nodes: &Nodes<'n>,
     added: &mut Added,
 ) -> Result<Vec<Pin<'a>>> {
     let (divider, delimiter) = (parasitics.header.divider, parasitics.header.delimiter);
@@ -408,17 +432,20 @@ fn match_pins<'a>(
     let mut wanted = HashMap::new();
     // Nodes such as `x:1` of an ideal net `x`, where `x` is also an element: the text could mean its pin 1.
     let mut unclear = HashMap::new();
+    let mut element_of = once_per_name(|name: &'n Name| circuit.element(name, divider));
+    let mut key_of = once_per_name(|pin: &'n Name| folded(&levels(pin, divider).join(".")));
+    let mut element_and_net = once_per_name(|name: &'n Name| circuit.net(name, divider).and_then(|_| circuit.element(name, divider).ok()));
     for (id, (node, section)) in nodes.list.iter().enumerate() {
         match node {
             Node::Pin { instance, pin } => {
                 added.charge(pin.len())?;
-                let key = (circuit.element(instance, divider)?, folded(&levels(pin, divider).join(".")));
+                let key = (element_of(instance)?, key_of(pin));
                 if let Some(other) = wanted.insert(key, id) {
                     return Err(invalid(format!("the SPEF pins {:?} and {:?} are the same terminal", spelled(other), spelled(id))));
                 }
             }
-            Node::Internal { net, index } if section.is_none() && circuit.net(net, divider).is_some() => {
-                if let Ok(element) = circuit.element(net, divider) {
+            Node::Internal { net, index } if section.is_none() => {
+                if let Some(element) = element_and_net(net) {
                     unclear.insert((element, index.to_string()), (id, net));
                 }
             }
@@ -431,12 +458,12 @@ fn match_pins<'a>(
         for (terminal, &net) in terminals.iter().enumerate() {
             let section = nets.section[net];
             let names = circuit.pin_names(element, terminal);
-            if let Some(&(id, net)) = names.into_iter().flatten().find_map(|name| unclear.get(&(element, folded(name)))) {
+            if let Some(&(id, net)) = circuit.pin_keys(element, terminal).find_map(|key| unclear.get(&key)) {
                 let element = circuit.element_name(element);
                 let reason = format!("{:?} could be a node of the net {net:?} or a pin of {element:?}, and no *CONN section has it", spelled(id));
                 return Err(invalid(reason));
             }
-            let mut found = names.into_iter().flatten().filter_map(|name| wanted.remove(&(element, folded(name))));
+            let mut found = circuit.pin_keys(element, terminal).filter_map(|key| wanted.remove(&key));
             let (first, second) = (found.next(), found.next());
             if let (Some(first), Some(second)) = (first, second) {
                 return Err(invalid(format!("the SPEF pins {:?} and {:?} are the same terminal", spelled(first), spelled(second))));
@@ -476,9 +503,14 @@ fn match_pins<'a>(
     if let Some(((element, _), unmatched)) = wanted.into_iter().min_by_key(|&(_, id)| id) {
         let names: Vec<_> =
             (0..circuit.terminals[element].len()).filter_map(|terminal| circuit.pin_names(element, terminal)).map(|[name, _]| name).collect();
-        let reason =
-            format!("the SPEF pin {:?} is not in the netlist: the pins of {:?} are {names:?}", spelled(unmatched), circuit.element_name(element));
-        return Err(invalid(reason));
+        let (pin, name) = (spelled(unmatched), circuit.element_name(element));
+        return Err(invalid(if names.len() < circuit.terminals[element].len() {
+            format!(
+                "the SPEF pin {pin:?} cannot be matched: the netlist does not define the subcircuit of {name:?} with as many ports as that has nets"
+            )
+        } else {
+            format!("the SPEF pin {pin:?} is not in the netlist: the pins of {name:?} are {names:?}")
+        }));
     }
     Ok(pins)
 }
@@ -496,12 +528,13 @@ fn name_nodes(
     let pin_of_node: HashMap<_, _> = pins.iter().map(|pin| (pin.node, pin)).collect();
     let mut has_port = vec![false; circuit.subcircuit.ports.len()];
     let mut names = Vec::with_capacity(nodes.list.len());
+    let mut net_of = once_per_name(|name| circuit.net(name, divider));
     for (id, &(node, section)) in nodes.list.iter().enumerate() {
         let spelled = || node.spelled(parasitics.header.delimiter);
         // The net of the circuit the node belongs to. For a pin, `match_pins` has compared the sections.
         let net = match node {
             Node::Port(name) => circuit.port(name, divider),
-            Node::Internal { net, .. } => circuit.net(net, divider),
+            Node::Internal { net, .. } => net_of(net),
             Node::Pin { .. } => pin_of_node.get(&id).map(|pin| circuit.terminals[pin.element][pin.terminal]),
         };
         let Some(net) = net else {

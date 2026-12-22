@@ -179,7 +179,7 @@ fn coupling_to_an_ideal_net_goes_to_the_net() -> Result<()> {
 #[test]
 fn what_has_no_counterpart_is_refused_by_name() {
     type Change = fn(&str) -> String;
-    let changes: [(Change, &str); 27] = [
+    let changes: [(Change, &str); 30] = [
         (|s| s.replace("*D_NET out", "*D_NET nout").replace("out:", "nout:"), "the SPEF net \"nout\" is not in the subcircuit \"buf\""),
         (|s| s.replace("MP2", "MP3"), "the SPEF instance \"MP3\" is not in the subcircuit \"buf\""),
         (|s| s.replace("MP2:D O", "MP2:Z O"), "net \"out\" is annotated, but its *CONN section lacks the pin D of \"MP2\""),
@@ -205,6 +205,10 @@ fn what_has_no_counterpart_is_refused_by_name() {
         (|s| format!("{s}*D_NET OUT 0\n*END"), "the SPEF nets \"out\" and \"OUT\" are both the net \"out\""),
         (|s| format!("*PORTS\nIN I\nclk I\n{s}"), "the SPEF port \"clk\" is not in the subcircuit \"buf\""),
         (|s| format!("*PORTS\nmid I\n{s}"), "the SPEF port \"mid\" is not in the subcircuit \"buf\""),
+        (|s| format!("*PORTS\nin I\nout O\nIN I\n{s}"), "the SPEF port \"IN\" is the second one in *PORTS that stands for the port \"in\""),
+        (|s| format!("*PORTS\nin I\nin O\n{s}"), "the SPEF port \"in\" is the second one in *PORTS that stands for the port \"in\""),
+        // The first of several is named.
+        (|s| s.replace("*P out O\n", "*P out O\n*I MN2:Y O\n*I MN2:X O\n*I MN1:Z O\n*I MN2:W O\n"), "the SPEF pin \"MN2:Y\" is not in the netlist"),
         // Coupling that the two nets do not agree on.
         (|s| s.replace("2 out:9 mid:1 0.00025\n", ""), "net \"mid\", capacitor 3: the net at the other end does not list"),
         (|s| s.replace("2 out:9 mid:1 0.00025", "2 out:9 mid:1 0.00026"), "net \"mid\", capacitor 3: the net at the other end does not list"),
@@ -243,9 +247,18 @@ fn circuits_that_cannot_take_the_parasitics_are_refused() -> Result<()> {
     refused(&top(""), "top", body, "N", "the ground net \"N\" has a *D_NET section");
     refused(&top("").replace(leaf, ""), "top", body, "0", "terminal 1 of \"X1\" has no name: the netlist does not define its subcircuit");
     refused(&top("").replace("X1 n s", "X1 n q s"), "top", body, "0", "terminal 1 of \"X1\" has no name");
+    // A pin that a net does not reach cannot be checked either, unless the netlist has the subcircuit.
+    let far = body.replace("*RES", "*CAP\n1 n:1 X2:A 1\n*RES");
+    refused(&top("X2 q nand"), "top", &far, "0", "the SPEF pin \"X2:A\" cannot be matched: the netlist does not define the subcircuit of \"X2\"");
+    refused(&top("X2 q s"), "top", &far, "0", "the SPEF pin \"X2:A\" is not in the netlist: the pins of \"X2\" are [\"p\"]");
+    refused(&top(""), "top", &body.replace("*RES", "*CAP\n4 n:1 2e17\n*RES"), "0", "net \"n\": a sum has too many digits to be exact");
     refused(&top("R2 N:1 0 1"), "top", body, "0", "a node would be named \"n:1\", but there is another net with that name");
+    refused(&top("R2 n:1 0 1").replace(" n ", " N "), "top", body, "0", "a node would be named \"N:1\", but there is another net with that name");
     refused(&top("R.N.1 a 0 1"), "top", body, "0", "two devices would be named \"R.n.1\"");
     refused(&top(""), "top", "*D_NET 0 0\n*CONN\n*I R1:2 B\n*END", "0", "net 0 is ground everywhere");
+    // Only a path stands for the names that `flatten` makes.
+    let made = top("M.M1 n 0 0 0 nch");
+    refused(&made, "top", "*D_NET n 0\n*CONN\n*I M1:D B\n*END", "0", "the SPEF instance \"M1\" is not in the subcircuit \"top\"");
     let both = ".subckt top\nM.X1.M1 n n n n nch\nX1.M1 n s\n.ends";
     refused(&format!("t\n{both}\n{leaf}"), "top", "*D_NET n 0\n*CONN\n*I X1/M1:D B\n*END", "0", "could be \"X1.M1\" or \"M.X1.M1\"");
 
@@ -261,6 +274,31 @@ fn circuits_that_cannot_take_the_parasitics_are_refused() -> Result<()> {
     unreadable.nets[0].resistors[0].value = "1k".into();
     let refusal = back_annotate(&netlist(&top("")), "top", &unreadable, "0").expect_err("not a decimal").to_string();
     assert!(refusal.starts_with("pex::back_annotate ") && refusal.contains("net \"n\", resistor 1: \"1k\" is not a canonical decimal"), "{refusal}");
+    Ok(())
+}
+
+/// Each name of each terminal, by its position on the card. A net with one pin matches at that position only.
+#[test]
+fn the_terminals_of_every_device_have_names() -> Result<()> {
+    let devices: [(&str, &[[&str; 2]]); 7] = [
+        ("M1 n0 n1 n2 n3 nch", &[["D", "drain"], ["G", "gate"], ["S", "source"], ["B", "bulk"]]),
+        ("Q1 n0 n1 n2 n3 npn", &[["C", "collector"], ["B", "base"], ["E", "emitter"], ["S", "substrate"]]),
+        ("Q1 n0 n1 n2 npn", &[["C", "collector"], ["B", "base"], ["E", "emitter"]]),
+        ("D1 n0 n1 dio", &[["A", "anode"], ["K", "cathode"]]),
+        ("R1 n0 n1 1", &[["1", "1"], ["2", "2"]]),
+        ("C1 n0 n1 1", &[["1", "1"], ["2", "2"]]),
+        ("L1 n0 n1 1", &[["1", "1"], ["2", "2"]]),
+    ];
+    for (card, terminals) in devices {
+        let circuit = netlist(&format!("t\n.subckt t\n{card}\n.ends"));
+        for (position, names) in terminals.iter().enumerate() {
+            for (name, net) in names.iter().flat_map(|name| (0..terminals.len()).map(move |net| (name, net))) {
+                let body = format!("*D_NET n{net} 0\n*CONN\n*I {}:{name} B\n*END", &card[..2]);
+                let result = back_annotate(&circuit, "t", &read_spef(&spef(&body))?, "0");
+                assert_eq!(result.is_ok(), net == position, "{card}: {name} on n{net} gave {result:?}");
+            }
+        }
+    }
     Ok(())
 }
 
@@ -296,6 +334,39 @@ fn a_place_on_an_ideal_net_that_could_be_a_pin_is_refused() -> Result<()> {
     let refusal = annotate("r1:2").expect_err("two meanings").to_string();
     assert!(refusal.contains("\"r1:2\" could be a node of the net \"r1\" or a pin of \"R1\""), "{refusal}");
     assert_eq!(cards(&annotate("r1:3")?, "t")[3..], ["C.a.1 a r1 1f", "C.a.2 a r1 1f"]);
+
+    // In the section of net r1 itself the text can only be its node.
+    let own = "*D_NET r1 0\n*CONN\n*P r1 I\n*I R2:2 B\n*CAP\n1 r1:2 0.001\n*END";
+    assert_eq!(cards(&back_annotate(&circuit, "t", &read_spef(&spef(own))?, "0")?, "t")[3..], ["C.r1.1 r1 0 1f"]);
+    Ok(())
+}
+
+#[test]
+fn a_name_that_many_nodes_share_is_taken_apart_once() {
+    let mut taken_apart = Vec::new();
+    let names = ["a", "b", "a", "a"].map(Name::from);
+    let mut length = once_per_name(|name| {
+        taken_apart.push(name.clone());
+        name.len()
+    });
+    assert_eq!(names.iter().map(&mut length).collect::<Vec<_>>(), [1; 4]);
+    drop(length);
+    assert_eq!(taken_apart, ["a", "b"].map(Name::from));
+}
+
+/// A netlist has no limit on names, so a million instances could each fold a port of a megabyte.
+#[test]
+fn a_port_too_long_for_a_spef_name_is_not_looked_up() -> Result<()> {
+    let circuit = |length| netlist(&format!("t\n.subckt top\nX1 n m s\n.ends\n.subckt s {} Q\nR1 q 0 1\n.ends", "p".repeat(length)));
+    for (length, count) in [(4096, 2), (4097, 0)] {
+        let netlist = circuit(length);
+        let top = Circuit::new(&netlist, &netlist.subcircuits[0])?;
+        assert_eq!(top.pin_keys(0, 0).count(), count);
+        assert_eq!(top.pin_keys(0, 1).next(), Some((0, "q".into())));
+        // The other pins still match.
+        let annotated = back_annotate(&netlist, "top", &read_spef(&spef("*D_NET m 0\n*CONN\n*I X1:Q B\n*END"))?, "0")?;
+        assert_eq!(annotated.ideal_nets, ["n"]);
+    }
     Ok(())
 }
 
@@ -310,6 +381,32 @@ fn the_names_of_pins_count_towards_the_limit() -> Result<()> {
     let parasitics = read_spef(&spef(&format!("*NAME_MAP\n*1 {name}\n*D_NET n 0\n*CONN\n{pins}*END")))?;
     let limited = annotate_within(&circuit, "top", &parasitics, "0", 10_000_000);
     assert!(matches!(&limited, Err(Refusal::Unsupported { reason, .. }) if reason.contains("1 GiB")), "{:?}", limited.map(|_| ()));
+    Ok(())
+}
+
+/// A net of 4000 bytes that stays whole is still copied for each of its pins, twice.
+#[test]
+fn the_name_of_a_whole_net_counts_for_each_pin() -> Result<()> {
+    let name = "n".repeat(4000);
+    let count = 5000;
+    let resistors: String = (0..count).map(|at| format!("R{at} {name} 0 1\n")).collect();
+    let pins: String = (0..count).map(|at| format!("*I R{at}:1 B\n")).collect();
+    let circuit = netlist(&format!("t\n.subckt top\n{resistors}.ends"));
+    let parasitics = read_spef(&spef(&format!("*NAME_MAP\n*1 {name}\n*D_NET *1 0\n*CONN\n{pins}*END")))?;
+    assert!(annotate_within(&circuit, "top", &parasitics, "0", 30_000_000).is_err());
+    assert!(annotate_within(&circuit, "top", &parasitics, "0", 45_000_000).is_ok());
+    Ok(())
+}
+
+/// Short words take more memory than their text, so each counts for 64 bytes more.
+#[test]
+fn many_short_names_reach_the_limit_too() -> Result<()> {
+    let count = 1000;
+    let capacitors: String = (0..count).map(|id| format!("{id} a 1\n")).collect();
+    let parasitics = read_spef(&spef(&format!("*D_NET a 0\n*CONN\n*P a I\n*I R1:1 B\n*CAP\n{capacitors}*END")))?;
+    let circuit = netlist("t\n.subckt top a\nR1 a 0 1\n.ends");
+    assert!(annotate_within(&circuit, "top", &parasitics, "0", count * 5 * 64).is_err());
+    assert!(annotate_within(&circuit, "top", &parasitics, "0", count * 5 * 80).is_ok());
     Ok(())
 }
 

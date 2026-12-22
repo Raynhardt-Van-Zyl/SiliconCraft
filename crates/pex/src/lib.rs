@@ -268,6 +268,8 @@ fn locate(refusal: Refusal, what: &'static str, place: &str) -> Refusal {
     match refusal {
         Refusal::Unsupported { reason, .. } => Refusal::unsupported(what, format!("{place}: {reason}")),
         Refusal::Invalid { reason, .. } => Refusal::invalid(what, format!("{place}: {reason}")),
+        // An overflow has no room for the place.
+        Refusal::Overflow { .. } => Refusal::unsupported(what, format!("{place}: a sum has too many digits to be exact")),
         other => other,
     }
 }

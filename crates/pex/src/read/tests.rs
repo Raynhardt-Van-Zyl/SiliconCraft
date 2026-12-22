@@ -201,7 +201,7 @@ fn unsupported_statements_are_refused_with_their_line() {
     refused(&spef(&net.replace("1 a:Z 1\n", "1 a:Z 1 *SC 1:0.1\n")), 20, "*SC on a capacitor or resistor");
     refused(&spef(&net.replace("b:A 1\n", "b:A 1 *SC 1:0.1\n")), 22, "*SC on a capacitor or resistor");
     refused(&spef(&net.replace("b:A I", "b:A I *K 1")), 18, "the attribute *K");
-    refused(&spef(&net.replace("*D_NET n", "*D_NET \"n\"")), 15, "quoted text");
+    refused(&spef(&net.replace("*D_NET n", "*D_NET \"n\"")), 15, "should not be in double quotes");
 }
 
 /// A body, the line that is at fault, and the reason.
@@ -288,7 +288,7 @@ fn name_map_problems_are_refused() {
         ("*1", 16, "an entry of the name map"),
         ("*1 a b", 16, "an entry of the name map"),
         ("*1 a:b", 16, "the pin delimiter in it"),
-        ("*1 \"a\"", 16, "quoted text"),
+        ("*1 \"a\"", 16, "should not be in double quotes"),
         ("*1 a\n*D_NET *2 1\n*END", 17, "*2 is not in the name map"),
         ("*1 a\n*D_NET *1/b 1\n*END", 17, "\"*1/b\" is not an index"),
         ("*1 a\n*D_NET *1 1\n*CAP\n1 *7:1 1\n*END", 19, "*7 is not in the name map"),
@@ -319,6 +319,8 @@ fn headers_are_complete_and_in_order() {
         ("DIVIDER /", "DIVIDER //", 8, "takes one of . / : |"),
         ("DELIMITER [ ]", "DELIMITER ]", 10, "takes one of []"),
         ("DELIMITER [ ]", "DELIMITER :", 10, "read in two ways"),
+        ("DELIMITER [ ]", "DELIMITER \"[ ]\"", 10, "\"[ ]\" should not be in double quotes"),
+        ("1 NS", "\"1\" NS", 11, "\"1\" should not be in double quotes"),
         ("1 NS", "1 ns", 11, "*T_UNIT takes a number and one of NS PS"),
         ("1 PF", "PF", 12, "*C_UNIT takes a number and one of PF FF"),
         ("1 PF", "1 OHM", 12, "*C_UNIT takes a number and one of PF FF"),
@@ -373,6 +375,10 @@ fn a_long_name_is_held_once() -> Result<()> {
         }
     }
     refused(&spef(&format!("*NAME_MAP\n*1 {name}n")), 16, "a name of 4097 bytes");
+
+    // A name that is written out each time is held once too.
+    let net = &read_spef(&spef("*D_NET n 1\n*RES\n1 n:1 n:2 1\n*END"))?.nets[0];
+    assert!(matches!(&net.resistors[0].b, Node::Internal { net: owner, .. } if Name::ptr_eq(owner, &net.net)));
     Ok(())
 }
 
