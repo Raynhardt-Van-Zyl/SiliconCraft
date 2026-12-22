@@ -1,6 +1,6 @@
 [package]
 name = "siliconcraft-pex"
-description = "Parasitic extraction: wire resistance and capacitance, SPEF output and back-annotation"
+description = "Parasitics of a layout: SPEF reading and writing, back-annotation, and extraction"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -17,3 +17,7 @@ siliconcraft-database = { workspace = true }
 siliconcraft-netlist = { workspace = true }
 siliconcraft-pdk = { workspace = true }
 siliconcraft-connectivity = { workspace = true }
+siliconcraft-units = { workspace = true }
+
+[dev-dependencies]
+proptest = { version = "1.12", default-features = false, features = ["std"] }
