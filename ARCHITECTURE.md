@@ -47,17 +47,17 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `database` | §6 | M0 | done | geometry, pdk | Libraries, cells, views, instances, shapes, nets, revisions |
 | `commands` | §14.2 | M0 | done | database, geometry, pdk | Commands, transactions, undo, redo, audit |
 | `storage` | §12.3 | M0 | 4 | database, pdk | Project folders, deterministic saves, recovery, archives |
-| `engine` | §5 | M0-M2 | done | everything below the apps | Project sessions, commands, events, transactional layer Boolean edits, layout snapshots and verified PDK binding |
+| `engine` | §5 | M0-M2 | done | everything below the apps | Project sessions, commands, events, transactional layer Boolean edits, layout snapshots, verified PDK binding and native DRC |
 | `formats` | §12.1 | M1 | 6 | database, geometry, pdk | GDSII boundary and hierarchy import and export. OASIS, LEF and DEF are planned. |
-| `layout` | §4.2, §7.3 | M1 | 7 | database, geometry, pdk, spatial | Hierarchical layer queries and booleans, plus authored and placed spatial snapshots |
-| `rendering` | §13 | M1 | 7 | database, geometry, pdk | Layer styles, level of detail, tessellation, picking |
+| `layout` | §4.2, §7.3 | M1 | 3 | database, geometry, pdk, spatial | Hierarchical layer queries and booleans, authored and placed spatial snapshots, alignment, grid snapping, off-grid checks and measuring. Via stacks and matching are planned. |
+| `rendering` | §13 | M1 | 1 | database, geometry, layout, pdk | Display camera, default layer styles, exact Manhattan triangles and picking. Level of detail is planned. |
 | `netlist` | §12.2 | M2 | 1 | units | SPICE and CDL netlist parsing, writing and flattening, SPICE numbers. Parameter expressions are planned. |
 | `schematic` | §4.1 | M2 | 7 | database, geometry, netlist | Symbols, wires, nets, ERC, netlisting |
 | `connectivity` | §6.2 | M2 | 5 | database, geometry, pdk, spatial | Extracted connectivity, shorts, opens |
 | `pcell` | §9 | M2 | 8 | database, geometry, pdk | Device generators, native and scripted |
 | `waveform` | §4.3 | M3 | 7 | | Simulator output, measurements, comparison |
 | `adapters` | §15 | M3 | 9 | netlist, waveform | ngspice, KLayout, Netgen, Magic, Yosys, OpenROAD, OpenSTA |
-| `drc` | §4.4 | M3 | 9 | database, geometry, pdk | Design rule checks and coverage |
+| `drc` | §4.4 | M3 | 7 | database, geometry, layout, pdk | Native minimum-area checks with rule coverage. Other rule kinds are planned. |
 | `lvs` | §4.4 | M3 | 3 | database, netlist, pdk, connectivity | Layout versus schematic |
 | `pex` | §4.4 | M3-M5 | 4 | database, netlist, pdk, connectivity | Parasitic extraction, SPEF |
 | `spice` | §10 | M3-M5 | 7 | netlist, waveform | Analyses and the native simulator |
@@ -68,12 +68,12 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `routing` | §11.1 | M2-M6 | 4 | geometry, pdk, database, synthesis, placement, floorplan | Analog routes, global and detailed routing |
 | `timing` | §11.1 | M6 | 3 | synthesis, pex | Static timing analysis |
 | `plugins` | §14.2 | M7 | 3 | | Plugin manifests and permissions |
-| `apps/cli` | §19 | M0-M1 | done | engine, storage, formats, drc, lvs, adapters | Project creation, library creation, inspection and hierarchical GDSII import and export. |
+| `apps/cli` | §19 | M0-M1 | done | engine, storage, formats, drc, lvs, adapters | Project creation, library creation, inspection, hierarchical GDSII import and export, and native DRC. |
 | `apps/mcp` | §14 | M2 | 4 | engine, commands | `siliconcraft-mcp` |
 | `apps/desktop` | §13 | M1 | 1 | engine, rendering | `siliconcraft` |
 | `apps/web` | §13.3 | M1 | 1 | engine, rendering | Browser build |
 
-124 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
+112 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
 dependency graph above is declared before code uses it; set it back to `warn` once the crates are
 implemented.
 
@@ -82,8 +82,8 @@ implemented.
 Each crate's header names what it reuses. In short (DESIGN_SPEC.md §5.4):
 
 - **Ported from PCBCraft, with attribution:** `units` (done); the designs of `commands` and the
-  `storage` crash-safe save (done, no code copied); planned for `engine`, `schematic` and the canvas
-  camera in `rendering`.
+  `storage` crash-safe save (done, no code copied); planned for `engine` and `schematic`. The camera
+  in `rendering` is SiliconCraft's own.
 - **Git dependencies on SolidCraft's shared crates:** UI kit, theme, text and viewport crates for
   `apps/desktop` and `apps/web`; `solidcraft-mcp-server` and `solidcraft-control` for `apps/mcp`;
   `craft-script` for scripted PCells; `craft-plugin` for `plugins`.

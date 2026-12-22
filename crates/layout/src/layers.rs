@@ -8,6 +8,10 @@ use siliconcraft_pdk::LayerId;
 
 use crate::{BooleanOp, Refusal, Result, layout_view};
 
+/// The most outline corners one query may place, which keeps its memory near 1 GiB. A larger
+/// hierarchy is refused before any of it is expanded.
+const MAX_PLACED_CORNERS: u128 = 1 << 24;
+
 /// Stored shape IDs on one layer, in ID order, including labels. With hierarchy enabled, each
 /// referenced layout view is queried once. IDs describe definitions, regardless of array size or
 /// the number of times a cell is placed. A missing referenced layout is refused.
@@ -20,12 +24,20 @@ pub fn shapes_on_layer(database: &Database, view: ViewId, layer: LayerId, hierar
     Ok(ids.into_iter().collect())
 }
 
-/// The merged geometry of a layer, clipped to `area` in the top layout's coordinates.
+/// The merged geometry of a layer and its placed hierarchy in the top layout's coordinates.
 ///
-/// Materializes outlines for contributing placements and array elements before clipping. Labels and
-/// zero-area rectangles contribute no area. Paths must have supported exact outlines and polygons
-/// must be simple and Manhattan. Missing layouts and unsupported geometry on the queried layer
-/// are refused, including geometry outside the clip.
+/// Materializes outlines for contributing placements and array elements, and refuses a hierarchy
+/// that places more than 2^24 outline corners on the layer. Labels and zero-area rectangles
+/// contribute no area. Paths must have supported exact outlines and polygons must be simple and
+/// Manhattan. Missing layouts and unsupported geometry on the queried layer are refused.
+pub fn merged_layer(database: &Database, view: ViewId, layer: LayerId) -> Result<Region> {
+    const WHAT: &str = "layout::merged_layer";
+    let top = layout_view(database, view, WHAT)?;
+    merge_placed(database, top, layer, WHAT)
+}
+
+/// The geometry of [`merged_layer`] clipped to `area` in the top layout's coordinates. The limit
+/// and refusals also cover geometry outside the clip, because clipping happens after merging.
 /// A zero-area clip returns an empty region after validating the top view.
 pub fn layer_region(database: &Database, view: ViewId, layer: LayerId, area: &Rect) -> Result<Region> {
     const WHAT: &str = "layout::layer_region";
@@ -34,13 +46,16 @@ pub fn layer_region(database: &Database, view: ViewId, layer: LayerId, area: &Re
     if clip.is_empty() {
         return Ok(clip);
     }
-    let mut polygons = placed_polygons(database, top, &[layer], WHAT)?;
-    let region = Region::from_polygons(polygons.remove(&layer).unwrap_or_default())?;
-    intersection(&region, &clip)
+    intersection(&merge_placed(database, top, layer, WHAT)?, &clip)
+}
+
+fn merge_placed(database: &Database, top: &CellView, layer: LayerId, what: &'static str) -> Result<Region> {
+    let mut polygons = placed_polygons(database, top, &[layer], what)?;
+    Region::from_polygons(polygons.remove(&layer).unwrap_or_default())
 }
 
 /// A boolean on the two layers in the top layout's coordinates. Difference subtracts `b` from
-/// `a`. Uses the same hierarchical area geometry as [`layer_region`], without clipping.
+/// `a`. Uses the same hierarchical area geometry and limit as [`merged_layer`], counting both layers.
 pub fn boolean_layers(database: &Database, view: ViewId, a: LayerId, b: LayerId, op: BooleanOp) -> Result<Region> {
     const WHAT: &str = "layout::boolean_layers";
     let top = layout_view(database, view, WHAT)?;
@@ -83,11 +98,30 @@ fn has_area_on(shape: &Shape, layers: &[LayerId]) -> bool {
         }
 }
 
+/// How many corners the shape's outline has at most.
+fn outline_corners(shape: &Shape) -> u128 {
+    match &shape.geometry {
+        Geometry::Label { .. } => 0,
+        Geometry::Rect(_) => 4,
+        Geometry::Polygon(polygon) => polygon.points.len() as u128,
+        Geometry::Path(path) => 2 * path.points.len() as u128,
+    }
+}
+
 /// Expand only placements that can contribute to the queried layers. Walk placements in top
 /// coordinates, with one pending array element per active placement instead of a flattened design.
 fn placed_polygons(database: &Database, top: &CellView, layers: &[LayerId], what: &'static str) -> Result<BTreeMap<LayerId, Vec<Polygon>>> {
     let mut active = BTreeMap::new();
+    // Masters come first, so each view's total can use the totals of the cells it places.
+    let mut corners = BTreeMap::new();
     for view in hierarchy_views(database, top, what)? {
+        let own = view.shapes.values().filter(|shape| has_area_on(shape, layers)).map(outline_corners);
+        let placed = view.instances.values().map(|instance| {
+            let master = corners.get(&instance.master).copied().unwrap_or(0);
+            u128::from(placement_count(instance)).saturating_mul(master)
+        });
+        let total = own.chain(placed).fold(0, u128::saturating_add);
+        corners.insert(view.cell, total);
         if view.shapes.values().any(|shape| has_area_on(shape, layers))
             || view.instances.values().any(|instance| placement_count(instance) != 0 && active.contains_key(&instance.master))
         {
@@ -98,6 +132,13 @@ fn placed_polygons(database: &Database, top: &CellView, layers: &[LayerId], what
     let mut polygons = BTreeMap::<LayerId, Vec<Polygon>>::new();
     if !active.contains_key(&top.cell) {
         return Ok(polygons);
+    }
+    let total = corners.get(&top.cell).copied().unwrap_or(0);
+    if total > MAX_PLACED_CORNERS {
+        return Err(Refusal::unsupported(
+            what,
+            format!("the placed hierarchy has {total} outline corners on the queried layers, more than the limit of {MAX_PLACED_CORNERS}"),
+        ));
     }
     let mut pending = vec![Placement::View(top, Transform::default())];
     while let Some(placement) = pending.pop() {
