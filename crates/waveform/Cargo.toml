@@ -13,3 +13,6 @@ workspace = true
 
 [dependencies]
 siliconcraft-refusal = { workspace = true }
+
+[dev-dependencies]
+proptest = { version = "1.12", default-features = false, features = ["std"] }
