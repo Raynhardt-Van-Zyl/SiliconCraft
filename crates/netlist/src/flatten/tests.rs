@@ -261,7 +261,7 @@ fn words_are_handed_on() -> Result<()> {
 #[test]
 fn a_misspelt_name_on_an_instance_is_refused() -> Result<()> {
     let text = |defaults: &str| format!(".param wu=1u\n.subckt s p {defaults}\nR1 p 0 1 note={{wn}}\n.ends\n.subckt top\nX1 a s wn=wnn\n.ends");
-    for defaults in ["wn=1u", "wn={2*wu}", "wn=wu", "wn={wu}", "wn=w w=1u", "wn=w w={l} l=wu", "wn=+w w=nch", "wn=l\n.param l=1u"] {
+    for defaults in ["wn=1u", "wn={2*wu}", "wn=wu", "wn={wu}", "wn=w w=1u", "wn=w w={l} l=wu", "wn=+w w=nch", "wn=l\n.param l=1u", "wn=1e-30"] {
         refused(
             &text(defaults),
             "\"wn\" of \"X1\" in subcircuit \"top\": \"wnn\": \"wnn\" is not a number, and the default in subcircuit \"s\" is one",
@@ -344,11 +344,24 @@ fn faults_matter_only_where_they_are_used() -> Result<()> {
 /// The work of evaluating long expressions in many instances counts too, though the results are short.
 #[test]
 fn the_limit_covers_what_is_evaluated() -> Result<()> {
-    let mut source = tower(11, 2);
-    source.subcircuits[10].local_parameters = vec![("a".into(), format!("0{}", "+1".repeat(5000)))];
     let is_limited = |result: Result<Subcircuit>| result.is_err_and(|refusal| refusal.to_string().contains("1 GiB"));
-    assert!(is_limited(flatten_within(&source, "s0", 1024 * 10_000)));
-    assert_eq!(flatten_within(&source, "s0", 2 * 1024 * 10_000)?.devices.len(), 1024);
+    // 10,001 characters and as many steps, in a definition, on a device and on an instance.
+    let long = format!("0{}", "+1".repeat(5000));
+    let changes: [fn(&mut Subcircuit, String); 3] = [
+        |circuit, long| circuit.local_parameters = vec![("a".into(), long)],
+        |circuit, long| circuit.devices[0].value = Some(long),
+        |circuit, long| {
+            circuit.instances = netlist("X1 p leaf a=1").instances;
+            circuit.instances[0].parameters[0].1 = long;
+        },
+    ];
+    for change in changes {
+        let mut source = tower(11, 2);
+        change(&mut source.subcircuits[10], long.clone());
+        source.subcircuits.extend(netlist(".subckt leaf p a=1\n.ends").subcircuits);
+        assert!(is_limited(flatten_within(&source, "s0", 1024 * 90_000)));
+        assert_eq!(flatten_within(&source, "s0", 1024 * 100_000)?.devices.len(), 1024);
+    }
 
     // One long word under many short names, 100 GB in all, is refused before it is copied that often.
     let source = |length: usize, count: usize| {

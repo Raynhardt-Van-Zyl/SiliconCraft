@@ -11,8 +11,9 @@ use crate::{DeviceInstance, Refusal, Result, Subcircuit, SubcircuitInstance, bri
 
 const WHAT: &str = "netlist::resolve_parameters";
 
-/// The work of evaluating a value, counted in characters, besides that of reading its text.
-const VALUE_WORK: usize = 8;
+/// The work of a value, and of each step of its expression, besides one for each character of its
+/// text. A step with large fractions takes far longer than copying a character does.
+const STEP_WORK: usize = 8;
 
 /// Element parameters that are always numbers, so that a word there is a parameter or a mistake.
 const NUMERIC: [&str; 27] = [
@@ -47,9 +48,10 @@ pub(crate) enum Symbol {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Meaning<'a> {
     Number(Rational),
-    /// A word, or a number outside the limits of `parse_spice_number`. It can be handed on, but not
-    /// calculated with.
-    Text(&'a str),
+    /// A number outside the limits of `parse_spice_number`. It can be handed on, but not calculated with.
+    OutOfRange(&'a str),
+    /// A word, which can only be handed on too.
+    Word(&'a str),
     /// Not the same for every instance of the circuit.
     Varies,
 }
@@ -58,10 +60,12 @@ pub(crate) enum Meaning<'a> {
 pub(crate) fn found_number(meaning: Meaning<'_>) -> Result<Rational> {
     match meaning {
         Meaning::Number(number) => Ok(number),
-        Meaning::Text(text) => match Rational::read(text) {
-            Err(refusal) if number::split(text).is_ok() => Err(refusal),
-            _ => Err(Refusal::invalid(WHAT, format!("a parameter in it is the word {}, not a number", brief(text)))),
-        },
+        // The text is not read again: it may be long, and any number of values may use it.
+        Meaning::OutOfRange(text) => {
+            let reason = "is out of range: a number to calculate with has at most 36 digits and 18 fractional places";
+            Err(Refusal::unsupported(WHAT, format!("{} {reason}", brief(text))))
+        }
+        Meaning::Word(text) => Err(Refusal::invalid(WHAT, format!("a parameter in it is the word {}, not a number", brief(text)))),
         Meaning::Varies => Err(Refusal::unsupported(WHAT, "its value differs between instances")),
     }
 }
@@ -117,11 +121,11 @@ impl<'a> Value<'a> {
     /// Tell numbers, expressions and words apart.
     fn read(text: &'a str, numeric: bool, names: Names<'_>, place: Place<'a>) -> Result<Self> {
         let form = if number::split(text).is_ok() {
-            Form::Plain(Rational::read(text).map_or(Meaning::Text(text), Meaning::Number))
+            Form::Plain(Rational::read(text).map_or(Meaning::OutOfRange(text), Meaning::Number))
         } else if numeric || is_like_an_expression(text) || names.find(text).is_some() {
             Form::Expression(Expression::read(text, names).map_err(|refusal| blame(place, text, refusal))?)
         } else {
-            Form::Plain(Meaning::Text(text))
+            Form::Plain(Meaning::Word(text))
         };
         Ok(Self { text, place, form, numeric })
     }
@@ -133,7 +137,7 @@ impl<'a> Value<'a> {
             Form::Expression(expression) => expression.evaluate(find, refuse)?,
         };
         match meaning {
-            Meaning::Text(text) if self.numeric && number::split(text).is_err() => found_number(meaning).map(Meaning::Number).map_err(refuse),
+            Meaning::Word(_) if self.numeric => found_number(meaning).map(Meaning::Number).map_err(refuse),
             _ => Ok(meaning),
         }
     }
@@ -168,9 +172,15 @@ impl<'a> Value<'a> {
     fn is_numeric(&self, own: &[bool]) -> bool {
         self.numeric
             || match &self.form {
-                Form::Plain(_) => number::split(self.text).is_ok(),
+                Form::Plain(meaning) => !matches!(meaning, Meaning::Word(_)),
                 Form::Expression(expression) => !matches!(expression.name(), Some(Symbol::Own(at)) if !own[at]),
             }
+    }
+
+    /// The work of evaluating this once.
+    fn work(&self) -> usize {
+        let steps = if let Form::Expression(expression) = &self.form { expression.steps() } else { 0 };
+        self.text.len() + STEP_WORK * (1 + steps)
     }
 
     fn symbols(&self) -> impl Iterator<Item = Symbol> {
@@ -229,7 +239,7 @@ pub(crate) struct Circuit<'a> {
     pub(crate) devices: Vec<Vec<Value<'a>>>,
     /// For each instance, its parameters.
     pub(crate) instances: Vec<Vec<Value<'a>>>,
-    /// The work of evaluating all the values once: their characters, and [`VALUE_WORK`] for each.
+    /// The work of evaluating all the values once.
     pub(crate) work: usize,
 }
 
@@ -284,9 +294,8 @@ impl<'a> Circuit<'a> {
             read_parameters(&instance.parameters, is_numeric, names, Place { card: Some(&instance.name), field: None, circuit }).collect()
         };
         let instances = instances.iter().map(read_instance).collect::<Result<Vec<Vec<_>>>>()?;
-        let on_cards = devices.iter().chain(&instances).flatten().map(|value| value.text);
-        let texts = defaults.iter().chain(definitions).map(|(_, text)| text.as_str()).chain(on_cards);
-        let work = texts.map(|text| text.len() + VALUE_WORK).sum();
+        let defined = parameters.iter().map(|(_, value)| value.as_ref().map_or(STEP_WORK, Value::work));
+        let work = defined.chain(devices.iter().chain(&instances).flatten().map(Value::work)).sum();
         Ok(Self { name: circuit, parameters, positions, numeric, circle, settable: defaults.len(), order, devices, instances, work })
     }
 
@@ -330,7 +339,7 @@ impl<'a> Circuit<'a> {
                 Err(Refusal::unsupported(WHAT, format!("{place} {reason}; rename the parameter of subcircuit {circuit}")))
             }
             Some(at) if at < self.settable => match meaning {
-                Meaning::Text(word) if number::split(word).is_err() && self.numeric[at] => {
+                Meaning::Word(word) if self.numeric[at] => {
                     let is_one = if self.parameters[at].1.is_ok() { "is one" } else { "cannot be read to see whether it is one" };
                     let reason = format!("{} is not a number, and the default in subcircuit {circuit} {is_one}", brief(word));
                     Err(blame(place, value.text, Refusal::invalid(WHAT, reason)))

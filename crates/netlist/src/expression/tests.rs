@@ -161,6 +161,10 @@ fn numbers_are_bounded_at_every_step() {
         ("{(2**126-1+2**126)/(2**126-1+2**126)}", "1"),
         ("{1/2**126*2**126}", "1"),
         ("{2**100*(1/2**100)}", "1"),
+        // These fit only if common factors go before the numbers are multiplied.
+        ("{2**100*(3**20/2**100)}", "3486784401"),
+        ("{3**20/2**100*2**100}", "3486784401"),
+        ("{(1/2**100+1/2**100)*2**99}", "1"),
         ("{(0-2**126-(2**126-1))/(2**126-1+2**126)}", "-1"),
     ]);
     refused(&[
@@ -232,7 +236,9 @@ fn hostile_expressions_do_not_exhaust_the_stack() -> Result<()> {
     assert_eq!(evaluate(&nested(100))?, "1");
     assert_eq!(evaluate(&format!("{}{}", nested(100), "+(1)".repeat(1000)))?, "1001");
     refused(&[(&nested(101), "more than 100 parentheses"), (&"(".repeat(1_000_000), "more than 100 parentheses")]);
-    refused(&[(&"{".repeat(1_000_000), "more than 100 parentheses")]);
+    // The braces around the whole count too.
+    assert_eq!(evaluate(&format!("{{{}}}", nested(99)))?, "1");
+    refused(&[(&format!("{{{}}}", nested(100)), "more than 100 parentheses and braces"), (&"{".repeat(1_000_000), "more than 100 parentheses")]);
     assert_eq!(evaluate(&format!("0{}", "+1".repeat(200_000)))?, "200000");
     assert_eq!(evaluate(&format!("1{}", "*(1)".repeat(200_000)))?, "1");
     assert_eq!(evaluate(&format!("{}1", "-".repeat(200_001)))?, "-1");

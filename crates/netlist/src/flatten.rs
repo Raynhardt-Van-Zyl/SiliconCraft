@@ -58,9 +58,10 @@ const ITEM_BYTES: usize = 64;
 /// - A parameter on an instance that the subcircuit does not have, or sets with `.param`.
 /// - A net below `top` named `gnd`, or ending in `!`, that is not a port. Some tools make it global.
 /// - A hierarchy that needs more than 1 GiB, counting 64 bytes on top of each word: room for about a
-///   million transistors. The text of the values worked out for each instance counts too. Instances
-///   are expanded one by one from a list, so depth has no limit of its own, but the instance names above
-///   each instance count: a chain some 27,000 deep reaches it.
+///   million transistors. The values worked out for each instance count too, by their text and 8 bytes
+///   for each value and each number, name, sign and operation in it, which bounds the time they take.
+///   Instances are expanded one by one from a list, so depth has no limit of its own, but the instance
+///   names above each instance count: a chain some 27,000 deep reaches it.
 pub fn flatten(netlist: &Netlist, top: &str) -> Result<Subcircuit> {
     flatten_within(netlist, top, MAX_BYTES)
 }
@@ -148,7 +149,7 @@ fn place_device<'a>(
             multiplied = true;
         } else if let Some(decimal) = value.decimal(meaning)? {
             *text = decimal;
-        } else if let Meaning::Text(word) = meaning {
+        } else if let Meaning::OutOfRange(word) | Meaning::Word(word) = meaning {
             // One long word may stand for many parameters, so it counts before it is copied.
             names.spend(word.len())?;
             word.clone_into(text);

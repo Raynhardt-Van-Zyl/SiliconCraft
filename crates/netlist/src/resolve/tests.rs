@@ -89,6 +89,14 @@ X2 p mid a=2
     );
 }
 
+/// Whether a multiplier that differs between instances is a whole number is for `flatten` to say.
+#[test]
+fn a_multiplier_that_differs_stays() {
+    let cards = [".subckt low p", "R1 p 0 1", ".subckt mid p n=1", "X1 p low m={n}", "X1 a mid", "X2 a mid n=2"];
+    let text = format!("{}\n{}\n.ends\n{}\n{}\n.ends\n{}\n{}", cards[0], cards[1], cards[2], cards[3], cards[4], cards[5]);
+    resolves(&text, &cards);
+}
+
 /// Words, and numbers that are no exact decimals, are handed on under the name of their parameter.
 #[test]
 fn words_and_numbers_outside_the_limits_stay_as_they_are_written() {
@@ -97,6 +105,19 @@ fn words_and_numbers_outside_the_limits_stay_as_they_are_written() {
     refused(".param q=1.6e-19 e={2*q}", "\"{2*q}\": \"1.6e-19\" is out of range");
     refused(".subckt s p kind=nch\nR1 p 0 {2*kind}\n.ends", "\"R1\" in subcircuit \"s\": \"{2*kind}\": a parameter in it is the word \"nch\"");
     refused(".subckt s p kind=nch\nR1 p 0 1 w=kind\n.ends", "\"w\" of \"R1\" in subcircuit \"s\": \"kind\": a parameter in it is the word \"nch\"");
+}
+
+/// Any number of parameters may be calculated from one long number, and each keeps its own refusal.
+#[test]
+fn a_refusal_quotes_only_the_start_of_a_long_number() {
+    let digits = "1".repeat(10_000);
+    let handed_on = format!(".param q={digits}\n.subckt s p\n.param e={{2*q}}\nR1 p 0 {{e}}\n.ends");
+    for text in [format!(".param q={digits} e={{2*q}}"), format!(".param e={{2*{digits}}}"), format!(".param e={{2*{digits}x}}"), handed_on.clone()] {
+        let refusal = resolve_parameters(&netlist(&text)).expect_err("refused").to_string();
+        assert!(refusal.len() < 400 && refusal.contains("\"e\" in ") && refusal.contains("\"1111"), "{refusal}");
+    }
+    let refusal = flatten(&netlist(&handed_on), "s").expect_err("refused").to_string();
+    assert!(refusal.len() < 400 && refusal.contains("is out of range"), "{refusal}");
 }
 
 /// The number that replaces the name of a parameter must not change which words an instance can give.

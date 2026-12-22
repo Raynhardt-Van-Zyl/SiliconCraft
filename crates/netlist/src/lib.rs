@@ -43,7 +43,7 @@
 //!    calculation or the name of a parameter that is one, and in an expression.
 //!
 //! The model in `R1 a b rval` is refused if `rval` is a parameter, because some simulators take it as
-//! the value.
+//! the value. The model of an `M`, `Q` or `D` is always a name, even if a parameter has the same one.
 //!
 //! # Expressions
 //!
@@ -58,7 +58,8 @@
 //! So `**` applies before a sign, a sign before `*` and `/`, and those before `+` and `-`. Operators of
 //! equal rank apply from the left. A number is a SPICE number, scale factor included. A name has
 //! letters, digits and `_`, does not start with a digit, and is compared without regard to case. Blanks
-//! may stand between all of these. Parentheses nest up to 100 deep.
+//! may stand between all of these. Parentheses and braces nest up to 100 deep, counting the braces around
+//! the whole.
 //!
 //! Functions, `? :`, comparisons, logic, `%` and `\` are refused by name. So is what simulators read in
 //! different ways: `^`, which is a power or an exclusive or; `-a**b` and `a**b**c`, which need
@@ -72,6 +73,9 @@
 //! choice, and not the one your simulator makes. A product of two lengths fits when both are whole
 //! nanometres. A step that needs a numerator or denominator of 2^127 or more is refused, and so is a
 //! power that is not a whole number. The number of steps is at most the length of the text.
+//!
+//! The numbers in an expression have the limits of [`parse_spice_number`], so `{1.6e-19*1e19}` is
+//! refused. By itself `1.6e-19` is kept as it is written.
 //!
 //! # Which parameters a circuit sees
 //!
@@ -88,7 +92,8 @@
 //! default HSPICE does the opposite, so a netlist that relies on that comes to other values here.
 //!
 //! A subcircuit does not see the parameters of the circuits that contain it. Some simulators show them,
-//! so a name that could mean one of those or one outside every subcircuit is refused.
+//! so a name that could mean one of those or one outside every subcircuit is refused. If only a
+//! containing circuit has the name, it is undefined in an expression, and by itself it is a word.
 //!
 //! `m` on an instance is not a parameter but the number of parallel copies, a whole number above zero.
 //! It multiplies the `m` of every device inside, or gives one to a device without. Some simulators show

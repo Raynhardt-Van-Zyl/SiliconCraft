@@ -15,7 +15,8 @@ const WHAT: &str = "netlist::resolve_parameters";
 ///
 /// # What is replaced
 ///
-/// - An expression, or the name of a parameter, that comes to the same number in every instance.
+/// - An expression, or the name of a parameter, that comes to the same number in every instance and
+///   with the default parameters.
 ///
 /// These stay as they are written:
 ///
@@ -23,9 +24,10 @@ const WHAT: &str = "netlist::resolve_parameters";
 ///   parameter that is a word, or a number outside the limits of
 ///   [`parse_spice_number`](crate::parse_spice_number).
 /// - An expression in a subcircuit that depends on a parameter for which some instance in the
-///   netlist gives another value than the default. It has no single value, and giving each
-///   value a copy of the subcircuit would need names that no other file knows, and could need
-///   exponentially many copies. [`flatten`](crate::flatten()) works out such values for each instance.
+///   netlist gives another value than the default, even if all of them give the same one: the
+///   subcircuit has its defaults when it is flattened by itself. A copy of the subcircuit for each
+///   value would need names that no other file knows, and there could be exponentially many.
+///   [`flatten`](crate::flatten()) works out such values for each instance.
 ///
 /// Flattening any subcircuit of the result gives what flattening it in `netlist` gives. The parameters
 /// keep their definitions, so what is left can still be resolved. The result holds for this netlist as

@@ -8,7 +8,7 @@ use crate::{Refusal, Result, brief};
 
 const WHAT: &str = "netlist::resolve_parameters";
 
-/// How deep parentheses may nest. It bounds the recursion of the reader, and evaluation has none.
+/// How deep parentheses and braces may nest. It bounds the recursion of the reader, and evaluation has none.
 const MAX_NESTING: usize = 100;
 
 /// Operators that some simulator has and this grammar does not, longest first.
@@ -74,6 +74,11 @@ impl Expression {
     /// The parameter, if this is only the name of one. The value of any other expression is a number.
     pub(crate) fn name(&self) -> Option<Symbol> {
         if let [Step::Name(symbol)] = self.steps[..] { Some(symbol) } else { None }
+    }
+
+    /// How many steps there are to evaluate.
+    pub(crate) fn steps(&self) -> usize {
+        self.steps.len()
     }
 
     pub(crate) fn symbols(&self) -> impl Iterator<Item = Symbol> {
@@ -180,7 +185,7 @@ impl<'t> Reader<'t> {
         match self.peek() {
             Some(open @ ('(' | '{')) => {
                 if self.nesting == MAX_NESTING {
-                    return Err(Refusal::unsupported(WHAT, format!("more than {MAX_NESTING} parentheses inside each other")));
+                    return Err(Refusal::unsupported(WHAT, format!("more than {MAX_NESTING} parentheses and braces inside each other")));
                 }
                 self.nesting += 1;
                 self.at += 1;
