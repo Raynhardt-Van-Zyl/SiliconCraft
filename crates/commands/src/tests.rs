@@ -302,7 +302,8 @@ fn undo_keeps_fewer_steps_of_a_large_design() -> Result<()> {
     };
     draw(&mut history, &mut database, 1000)?;
     // Room for copies of 1000, 1001 and 1002 shapes. The small steps before them do not fit too.
-    history.undo_bytes = 3 * copy_bytes(&database) + (1 + 2) * 2 * size_of::<Shape>();
+    let step = snapshot_bytes(&database, &[database.view(view)?.cell], &[view]);
+    history.undo_bytes = 3 * step + (1 + 2) * 2 * size_of::<Shape>();
     for _ in 0..3 {
         draw(&mut history, &mut database, 1)?;
     }
@@ -319,10 +320,42 @@ fn undo_keeps_fewer_steps_of_a_large_design() -> Result<()> {
     Ok(())
 }
 
+/// Snapshots share the views that a step leaves alone, so a large view costs nothing while another is edited.
+#[test]
+fn edits_beside_a_large_view_keep_their_steps() -> Result<()> {
+    let (mut history, mut database) = (History::new()?, Database::new()?);
+    let (_, large) = setup(&mut history, &mut database)?;
+    let library = database.create_library("beside")?;
+    let cell = database.create_cell(library, "small")?;
+    let small = database.add_view(cell, ViewKind::Layout)?;
+    for _ in 0..1000 {
+        database.insert_shape(large, METAL1, rect(1, 1))?;
+    }
+    let of_large = snapshot_bytes(&database, &[database.view(large)?.cell], &[large]);
+    history.undo_bytes = of_large;
+    for _ in 0..40 {
+        let commands = vec![Command::AddShape { view: small, layer: METAL1, geometry: rect(1, 1) }];
+        let transaction = transaction(&database, "draw", commands)?;
+        history.commit(&mut database, transaction)?;
+    }
+    let mut undone = 0;
+    while history.undo(&mut database, Origin::Person)?.is_some() {
+        undone += 1;
+    }
+    assert_eq!(undone, 40);
+    assert!(database.view(small)?.shapes.is_empty());
+    Ok(())
+}
+
 /// The estimate counts what a design is made of. Its limit is far above the designs of the other tests.
 #[test]
 fn the_size_of_a_copy_counts_every_kind_of_content() -> Result<()> {
     let (mut history, mut database) = (History::new()?, Database::new()?);
+    let copy_bytes = |database: &Database| {
+        let cells: Vec<_> = database.libraries().flat_map(|library| library.cells.clone()).collect();
+        let views: Vec<_> = cells.iter().filter_map(|&cell| database.cell(cell).ok()).flat_map(|cell| cell.views.clone()).collect();
+        snapshot_bytes(database, &cells, &views)
+    };
     assert_eq!((history.undo_bytes, copy_bytes(&database)), (1 << 30, 0));
     let (_, view) = setup(&mut history, &mut database)?;
     let library = database.create_library("a")?;

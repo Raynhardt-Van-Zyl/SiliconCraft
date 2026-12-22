@@ -316,6 +316,32 @@ fn missing_layouts_and_unsupported_bounds_are_reported_at_snapshot_build() -> Re
     Ok(())
 }
 
+/// With a shape on every level, the paths of the hits grow with the square of the depth.
+#[test]
+fn a_query_refuses_to_collect_more_than_its_limit() -> Result<()> {
+    let mut database = Database::new()?;
+    let library = database.create_library("native")?;
+    let area = rect(0, 0, 1, 1);
+    let mut below: Option<CellId> = None;
+    let mut top = ViewId(0);
+    for index in 0..60 {
+        let (cell, view) = add_layout(&mut database, library, &format!("c{index}"))?;
+        database.insert_shape(view, METAL, Geometry::Rect(area))?;
+        if let Some(below) = below.replace(cell) {
+            database.place_instance(view, below, "below", Transform::default())?;
+        }
+        top = view;
+    }
+    let snapshot = HierarchySpatialIndex::build(&database, top)?;
+    let hits = snapshot.query(&area)?;
+    let bytes = 60 * size_of::<PlacedShapeBounds>() + (60 * 59 / 2) * size_of::<PathStep>();
+    assert_eq!(hits.len(), 60);
+    assert_eq!(snapshot.query_within(&area, bytes)?, hits);
+    assert!(matches!(snapshot.query_within(&area, bytes - 1), Err(Refusal::Unsupported { .. })));
+    assert_eq!(snapshot.query_within(&rect(5, 5, 6, 6), 0)?, []);
+    Ok(())
+}
+
 fn shapes() -> impl Strategy<Value = Vec<Geometry>> {
     prop::collection::vec(
         (0u8..4, -8i64..=8, -8i64..=8, 0i64..=8, 0i64..=8).prop_map(|(kind, x, y, width, height)| match kind {

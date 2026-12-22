@@ -45,7 +45,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `geometry` | §7 | M0-M1 | done | | Exact polygons, paths, transforms, Manhattan region booleans and sizing, trapezoid decomposition and triangulation |
 | `spatial` | §7.3 | M1 | done | geometry | Balanced incremental bounds index with exact range and nearest queries |
 | `pdk` | §8 | M2 | 2 | geometry, units | Installed package locks, layer maps, and native rule, via, device and corner declarations. Rule coverage and installation are planned. |
-| `database` | §6 | M0 | done | geometry, pdk | Libraries, cells, views, instances, shapes, nets, ports, revisions |
+| `database` | §6 | M0 | done | geometry, pdk | Libraries, cells, views, instances, shapes, nets, ports, revisions, with indexes that keep edits fast in large designs |
 | `commands` | §14.2 | M0 | done | database, geometry, pdk | Commands that create, change and remove design objects, transactions, undo, redo, audit |
 | `storage` | §12.3 | M0 | 4 | database, pdk | Project folders, deterministic saves, recovery, archives |
 | `engine` | §5 | M0-M2 | done | everything below the apps | Project sessions, commands, events, transactional layer Boolean, alignment and grid snapping edits, layout snapshots, verified PDK binding, native DRC and net extraction |

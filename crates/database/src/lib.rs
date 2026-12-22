@@ -7,11 +7,13 @@
 //! **Status: implemented for M0.** Libraries, cells, views, shapes, instances, nets and ports can be
 //! created and queried. Shapes and instances can be changed under the same id, and shapes, instances
 //! and ports can be removed. Hierarchy, flattening and bounding boxes work without flattening the
-//! stored design. The representation is recorded in
+//! stored design, however deep it is nested. Edits take about logarithmic time. Copies share what they
+//! have in common, and the first change to a shared view copies that view. The representation is recorded in
 //! `docs/adr/0001-design-database-representation.md`. Serialisation lives in `siliconcraft-storage`;
 //! transactions, undo and redo in `siliconcraft-commands`.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use siliconcraft_geometry::{Path, Point, Polygon, Rect, Transform};
@@ -21,11 +23,13 @@ pub use siliconcraft_refusal::{Refusal, Result};
 mod hierarchy;
 mod parts;
 mod store;
+mod tables;
 #[cfg(test)]
 mod tests;
 
 pub use hierarchy::{FlatShape, PathStep};
 pub use parts::DatabaseParts;
+use tables::Tables;
 
 macro_rules! ids {
     ($($(#[$doc:meta])* $name:ident),* $(,)?) => {
@@ -212,17 +216,32 @@ pub struct Provenance {
 ///
 /// Flat tables keyed by typed identifiers, all `BTreeMap`s so that iteration, and therefore
 /// serialisation, is deterministic (DB-009). Every successful change advances the revision (DB-010).
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Copies share every library, cell and view that they have in common, so a copy takes a few machine
+/// words for each of them. The first change to one of them afterwards copies it whole. Two copies never
+/// see each other's edits.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Database {
-    libraries: BTreeMap<LibraryId, Library>,
-    cells: BTreeMap<CellId, Cell>,
-    views: BTreeMap<ViewId, CellView>,
+    tables: Tables,
     next_id: u64,
     revision: Revision,
 }
 
+/// The design itself, without what the database derives from it.
+impl fmt::Debug for Database {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Database")
+            .field("libraries", self.tables.libraries())
+            .field("cells", self.tables.cells())
+            .field("views", self.tables.views())
+            .field("next_id", &self.next_id)
+            .field("revision", &self.revision)
+            .finish()
+    }
+}
+
 impl Default for Database {
     fn default() -> Self {
-        Database { libraries: BTreeMap::new(), cells: BTreeMap::new(), views: BTreeMap::new(), next_id: 1, revision: Revision(0) }
+        Database { tables: Tables::default(), next_id: 1, revision: Revision(0) }
     }
 }

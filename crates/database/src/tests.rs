@@ -1,3 +1,5 @@
+use std::ops::ControlFlow;
+
 use siliconcraft_geometry::{Path, PathEnd, Point, Polygon, Rect, Rotation, Transform};
 use siliconcraft_pdk::LayerId;
 
@@ -329,6 +331,18 @@ fn hierarchy_lists_each_cell_at_its_deepest_level() -> Result<()> {
     let mut db = Database::new()?;
     let (top_view, top, mid, leaf) = three_levels(&mut db)?;
     assert_eq!(db.hierarchy(top_view)?, vec![(top, 0), (mid, 1), (leaf, 2)]);
+
+    // A short and a long way down to `leaf`, whichever of the two starts with the older cell.
+    for (short, long) in [(0, 1), (1, 0)] {
+        let lib = db.create_library(&format!("lib{short}"))?;
+        let sides = [layout_cell(&mut db, lib, "a")?, layout_cell(&mut db, lib, "b")?];
+        let (below, below_view) = layout_cell(&mut db, lib, "below")?;
+        let (top, top_view) = layout_cell(&mut db, lib, "top")?;
+        for (view, master) in [(top_view, sides[0].0), (top_view, sides[1].0), (sides[long].1, below), (below_view, leaf), (sides[short].1, leaf)] {
+            db.place_instance(view, master, &format!("i{}", master.0), Transform::default())?;
+        }
+        assert_eq!(db.hierarchy(top_view)?, vec![(top, 0), (sides[0].0, 1), (sides[1].0, 1), (below, 2), (leaf, 3)]);
+    }
     Ok(())
 }
 
@@ -486,15 +500,70 @@ fn dangling_references_are_reported() -> Result<()> {
     let mut db = Database::new()?;
     let (top_view, _, mid, _) = three_levels(&mut db)?;
     assert!(db.dangling_references()?.is_empty());
-    db.cells.remove(&mid);
-    let found = db.dangling_references()?;
+    let mut parts = db.to_parts();
+    parts.cells.retain(|cell| cell.id != mid);
+    let found = Database::unchecked(parts.clone()).dangling_references()?;
     assert!(found.iter().any(|f| f.contains("places missing cell")), "{found:?}");
     assert!(found.iter().any(|f| f.contains("lists cell")), "{found:?}");
     let net = NetId(12345);
-    if let Some(shape) = db.views.get_mut(&top_view).and_then(|v| v.shapes.values_mut().next()) {
+    if let Some(shape) = parts.views.iter_mut().find(|view| view.id == top_view).and_then(|v| v.shapes.values_mut().next()) {
         shape.net = Some(net);
     }
-    assert!(db.dangling_references()?.iter().any(|f| f.contains("missing net")));
+    assert!(Database::unchecked(parts).dangling_references()?.iter().any(|f| f.contains("missing net")));
+
+    // A cell that its library does not list, and a view that its cell does not list.
+    let mut parts = db.to_parts();
+    let (library, view) = (parts.libraries[0].id, parts.cells[0].views[0]);
+    let unlisted = parts.libraries[0].cells.remove(0);
+    parts.cells[0].views.clear();
+    let expected = [
+        format!("cell \"leaf\" names library {library:?}, which does not list it"),
+        format!("view {view:?} names cell {unlisted:?}, which does not list it"),
+    ];
+    assert_eq!(Database::unchecked(parts).dangling_references()?, expected);
+    Ok(())
+}
+
+/// Loading stops at the first broken reference. A small file can have a great many of them, each
+/// described with the name of the library or cell it is in, and that name can be long.
+#[test]
+fn loading_refuses_the_first_of_all_the_broken_references() -> Result<()> {
+    let mut db = Database::new()?;
+    let (top_view, _, mid, leaf) = three_levels(&mut db)?;
+    let mut parts = db.to_parts();
+    let (library, next_id) = (parts.libraries[0].id, parts.next_id);
+    let (missing_cell, missing_view, missing_net) = (CellId(900), ViewId(901), NetId(902));
+    parts.libraries[0].cells.retain(|&cell| cell != mid);
+    parts.libraries[0].cells.push(missing_cell);
+    let leaf_view = parts.cells.iter_mut().find(|cell| cell.id == leaf).map(|cell| std::mem::replace(&mut cell.views, vec![missing_view])[0]);
+    let top = parts.views.iter_mut().find(|view| view.id == top_view).ok_or_else(|| Refusal::invalid("test", "no top view"))?;
+    let (shape, port) = (top.shapes.values().next().map(|shape| shape.id), PortId(next_id));
+    top.shapes.values_mut().take(1).for_each(|shape| shape.net = Some(missing_net));
+    top.instances.values_mut().take(1).for_each(|instance| instance.master = missing_cell);
+    let instance = top.instances.values().next().map(|instance| instance.name.clone());
+    top.ports.insert(port, Port { id: port, name: "p".into(), net: missing_net, direction: PortDirection::Input });
+
+    let library_name = parts.libraries[0].name.clone();
+    let expected = [
+        format!("library {library_name:?} lists cell {missing_cell:?}, which is not in it"),
+        format!("cell \"leaf\" lists view {missing_view:?}, which is not its own"),
+        format!("cell \"mid\" names library {library:?}, which does not list it"),
+        format!("view {:?} names cell {leaf:?}, which does not list it", leaf_view.unwrap_or(missing_view)),
+        format!("instance {:?} in view {top_view:?} places missing cell {missing_cell:?}", instance.unwrap_or_default()),
+        format!("shape {:?} in view {top_view:?} is on missing net {missing_net:?}", shape.unwrap_or(ShapeId(0))),
+        format!("port \"p\" in view {top_view:?} is on missing net {missing_net:?}"),
+        format!("the identifier counter {next_id} is not above every identifier in use"),
+    ];
+    let broken = Database::unchecked(parts.clone());
+    assert_eq!(broken.dangling_references()?, expected);
+    let mut made = 0;
+    let stopped = broken.visit_dangling_references(|problem| {
+        made += 1;
+        if made == 3 { ControlFlow::Break(problem) } else { ControlFlow::Continue(()) }
+    });
+    assert_eq!((stopped, made), (ControlFlow::Break(expected[2].clone()), 3));
+    let refused = Database::from_parts(parts);
+    assert!(matches!(&refused, Err(Refusal::Invalid { reason, .. }) if *reason == expected[0]), "{refused:?}");
     Ok(())
 }
 
