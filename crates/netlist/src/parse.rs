@@ -16,7 +16,10 @@ const WHAT: &str = "netlist::parse";
 /// - `.end` may be missing, as it is from files made to be included. No card may follow it.
 /// - `.include` files are recorded and not opened, so an instance may name a subcircuit that is not
 ///   in the result. An `.include` inside a subcircuit is refused.
-/// - Two elements in one circuit, or two subcircuits, may not share a name.
+/// - Two elements in one circuit, two subcircuits, or two parameters that one circuit defines, may
+///   not share a name. Simulators differ on which of two definitions of a parameter holds.
+/// - Expressions are kept as text and not checked. [`resolve_parameters`](crate::resolve_parameters)
+///   and [`flatten`](crate::flatten()) read them.
 ///
 /// The crate documentation describes names and values, and [`Dialect`] what differs between dialects.
 pub fn parse(text: &str, dialect: Dialect) -> Result<Netlist> {
@@ -103,6 +106,8 @@ pub(crate) struct Builder {
 #[derive(Default)]
 struct Names {
     elements: HashSet<String>,
+    /// The parameters the circuit defines, on its `.subckt` card and on `.param` cards.
+    parameters: HashSet<String>,
     nets: Spellings,
 }
 
@@ -165,11 +170,15 @@ impl Builder {
             }
         }
         let dialect = self.dialect;
-        let (devices, instances, names) = match &mut self.open {
-            Some((circuit, names)) => (&mut circuit.devices, &mut circuit.instances, names),
-            None => (&mut self.netlist.devices, &mut self.netlist.instances, &mut self.main),
+        let (parameters, devices, instances, names) = match &mut self.open {
+            Some((circuit, names)) => (&mut circuit.local_parameters, &mut circuit.devices, &mut circuit.instances, names),
+            None => (&mut self.netlist.parameters, &mut self.netlist.devices, &mut self.netlist.instances, &mut self.main),
         };
         match card {
+            Card::Param(definitions) => {
+                definitions.iter().try_for_each(|(name, _)| names.parameter(name))?;
+                parameters.extend(definitions);
+            }
             Card::Device(device) => {
                 names.element(&device.name)?;
                 device.terminals.iter().try_for_each(|net| names.nets.check(dialect, net))?;
@@ -201,6 +210,7 @@ impl Builder {
                 self.subcircuits.check(dialect, &circuit.name)?;
                 let mut names = Names::default();
                 circuit.ports.iter().try_for_each(|net| names.nets.check(dialect, net))?;
+                circuit.parameters.iter().try_for_each(|(name, _)| names.parameter(name))?;
                 self.open = Some((circuit, names));
             }
             Card::End => self.ended = true,
@@ -219,6 +229,16 @@ impl Builder {
 impl Names {
     fn element(&mut self, name: &str) -> Result<()> {
         if self.elements.insert(folded(name)) { Ok(()) } else { Err(Refusal::invalid(WHAT, format!("the element name {name:?} is used twice"))) }
+    }
+
+    fn parameter(&mut self, name: &str) -> Result<()> {
+        if self.parameters.insert(folded(name)) {
+            return Ok(());
+        }
+        Err(Refusal::invalid(
+            WHAT,
+            format!("the parameter {name:?} is defined twice in one circuit, and simulators differ on which definition holds"),
+        ))
     }
 }
 

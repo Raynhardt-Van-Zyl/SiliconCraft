@@ -1,0 +1,131 @@
+//! Values that are the same for every instance, worked out in place.
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use crate::scope::{Circuit, Found, Meaning, Source, Symbol, Target, Value, dependencies_first, find, refuse_captured};
+use crate::{DeviceInstance, Netlist, Refusal, Result, Subcircuit, SubcircuitInstance, folded};
+
+const WHAT: &str = "netlist::resolve_parameters";
+
+/// Replace every expression that has one value by that value, as a canonical decimal, and keep the
+/// hierarchy.
+///
+/// The crate documentation has the rules for expressions and for the parameters each circuit sees.
+///
+/// # What is replaced
+///
+/// - An expression, or the name of a parameter, that comes to the same number in every instance.
+///
+/// These stay as they are written:
+///
+/// - Plain numbers, such as `1u`, and words, such as the name of a model. So does the name of a
+///   parameter that is a word, or a number outside the limits of
+///   [`parse_spice_number`](crate::parse_spice_number).
+/// - An expression in a subcircuit that depends on a parameter for which some instance in the
+///   netlist gives another value than the default. It has no single value, and giving each
+///   value a copy of the subcircuit would need names that no other file knows, and could need
+///   exponentially many copies. [`flatten`](crate::flatten()) works out such values for each instance.
+///
+/// Flattening any subcircuit of the result gives what flattening it in `netlist` gives. The parameters
+/// keep their definitions, so what is left can still be resolved. The result holds for this netlist as
+/// it is: where `{wn}` was replaced because no instance sets `wn`, an instance added later that sets it
+/// changes nothing. Keep the original for a library that other netlists include.
+///
+/// # Refusals
+///
+/// Unlike `flatten`, this looks at the whole netlist, and refuses a fault in any value in it, used or
+/// not: an undefined name, parameters that depend on each other in a circle, a division by zero, a
+/// result without an exact decimal. A fault that only shows with the parameters of some instances,
+/// such as `1/(n-2)`, is left for `flatten` to refuse. A subcircuit that contains itself is refused.
+pub fn resolve_parameters(netlist: &Netlist) -> Result<Netlist> {
+    let Netlist { parameters, devices, instances, subcircuits, .. } = netlist;
+    let main = Circuit::read(Source { name: None, defaults: &[], definitions: parameters, devices, instances }, None)?;
+    let circuits = subcircuits.iter().map(|circuit| Circuit::read(circuit.into(), Some(&main))).collect::<Result<Vec<_>>>()?;
+
+    let mut by_name = HashMap::new();
+    for (at, circuit) in subcircuits.iter().enumerate() {
+        if by_name.insert(folded(&circuit.name), at).is_some() {
+            return Err(Refusal::invalid(WHAT, format!("subcircuit {:?} is defined twice", circuit.name)));
+        }
+    }
+    // A subcircuit from an included file is not here, and the parameters of its instances are only resolved.
+    let children = |instances: &[SubcircuitInstance]| -> Vec<Option<usize>> {
+        instances.iter().map(|instance| by_name.get(&folded(&instance.subcircuit)).copied()).collect()
+    };
+    let uses: Vec<Vec<usize>> = subcircuits.iter().map(|circuit| children(&circuit.instances).into_iter().flatten().collect()).collect();
+    let mut looped = None;
+    let mut order = dependencies_first(&uses, |cycle| looped = looped.or(cycle.first().copied()));
+    if let Some(looped) = looped {
+        return Err(Refusal::invalid(WHAT, format!("subcircuit {:?} contains itself", subcircuits[looped].name)));
+    }
+    order.reverse();
+    refuse_captured(&main, &circuits.iter().collect::<Vec<_>>(), &uses, &order)?;
+
+    let mut resolved = netlist.clone();
+    // What the instances seen so far give each parameter: nothing, one meaning, or several.
+    let mut given: Vec<Vec<Option<Meaning<'_>>>> = subcircuits.iter().map(|circuit| vec![None; circuit.parameters.len()]).collect();
+    let give = |given: &mut [Vec<Option<_>>], circuit: &Circuit<'_>, instances: &[SubcircuitInstance], meanings: Vec<Vec<_>>| {
+        for ((child, values), meanings) in children(instances).into_iter().zip(&circuit.instances).zip(meanings) {
+            let Some(child) = child else { continue };
+            for (value, meaning) in values.iter().zip(meanings) {
+                match circuits[child].target(value, meaning)? {
+                    Target::Copies if meaning == Meaning::Varies => {}
+                    Target::Copies => _ = value.copies(meaning)?,
+                    Target::Parameter(at) => {
+                        let same = given[child][at].is_none_or(|seen| seen == meaning);
+                        given[child][at] = Some(if same { meaning } else { Meaning::Varies });
+                    }
+                }
+            }
+        }
+        Ok::<_, Refusal>(())
+    };
+
+    let globals = main.evaluate(&[], |_, defined| defined);
+    let Netlist { parameters, devices, instances: outer, .. } = &mut resolved;
+    let meanings = rewrite(&main, &find(&globals, &[]), parameters, devices, outer)?;
+    give(&mut given, &main, instances, meanings)?;
+    // Every circuit comes after those that contain it, so all its instances have been seen.
+    for at in order {
+        let own = circuits[at].evaluate(&globals, |parameter, defined| match (given[at].get(parameter), defined) {
+            (Some(&Some(given)), Ok(defined)) if given != defined => Ok(Meaning::Varies),
+            (_, defined) => defined,
+        });
+        let Subcircuit { parameters, local_parameters, devices, instances, .. } = &mut resolved.subcircuits[at];
+        let definitions = parameters.iter_mut().chain(local_parameters);
+        let meanings = rewrite(&circuits[at], &find(&own, &globals), definitions, devices, instances)?;
+        give(&mut given, &circuits[at], &subcircuits[at].instances, meanings)?;
+    }
+    Ok(resolved)
+}
+
+/// Write the values of a circuit over the text of its cards. Returns what the parameters of each
+/// instance mean.
+fn rewrite<'a, 'n>(
+    circuit: &Circuit<'a>,
+    find: &impl Fn(Symbol) -> Found<'a>,
+    definitions: impl IntoIterator<Item = &'n mut (String, String)>,
+    devices: &mut [DeviceInstance],
+    instances: &mut [SubcircuitInstance],
+) -> Result<Vec<Vec<Meaning<'a>>>> {
+    let settle = |value: &Value<'a>, text: &mut String| {
+        let meaning = value.meaning(find).map_err(Rc::unwrap_or_clone)?;
+        if let Some(decimal) = value.decimal(meaning)? {
+            *text = decimal;
+        }
+        Ok(meaning)
+    };
+    for (value, (_, text)) in circuit.definitions().zip(definitions) {
+        settle(value.map_err(Rc::unwrap_or_clone)?, text)?;
+    }
+    for (values, device) in circuit.devices.iter().zip(devices) {
+        let texts = device.value.iter_mut().chain(device.parameters.iter_mut().map(|(_, text)| text));
+        values.iter().zip(texts).try_for_each(|(value, text)| settle(value, text).map(drop))?;
+    }
+    let instances = circuit.instances.iter().zip(instances);
+    instances.map(|(values, instance)| values.iter().zip(&mut instance.parameters).map(|(value, (_, text))| settle(value, text)).collect()).collect()
+}
+
+#[cfg(test)]
+mod tests;

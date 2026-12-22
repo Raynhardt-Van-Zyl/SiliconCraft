@@ -1,0 +1,339 @@
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+use proptest::prelude::*;
+
+use super::*;
+use crate::{Dialect, flatten, parse, write};
+
+fn netlist(text: &str) -> Netlist {
+    parse(&format!("title\n{text}"), Dialect::Ngspice).unwrap()
+}
+
+/// The cards after resolving, without the title and the end.
+#[track_caller]
+fn resolves(text: &str, expected: &[&str]) {
+    let resolved = resolve_parameters(&netlist(text)).unwrap_or_else(|refusal| panic!("{text}\n{refusal}"));
+    let written = write(&resolved, Dialect::Ngspice).unwrap();
+    let cards: Vec<_> = written.lines().filter(|line| !matches!(*line, "title" | ".end") && !line.starts_with(".ends")).collect();
+    assert_eq!(cards, expected, "{text}");
+    assert_eq!(resolve_parameters(&resolved).as_ref(), Ok(&resolved), "{text}");
+}
+
+#[track_caller]
+fn refused(text: &str, reason: &str) {
+    let refusal = resolve_parameters(&netlist(text)).expect_err(text).to_string();
+    assert!(refusal.starts_with("netlist::resolve_parameters ") && refusal.contains(reason), "{text:?} gave {refusal}");
+}
+
+#[test]
+fn values_in_the_main_circuit_become_numbers() {
+    resolves(
+        ".param rl=10k n=2\nR1 a b {rl/n}\nR2 a b 1.50k rp w='n*1u' l=n note=rp\nQ1 c b e npn {n}\nX1 a b outside w={n*2u} m=n kind=slow",
+        &[
+            ".param rl=10k",
+            ".param n=2",
+            "R1 a b 5000",
+            "R2 a b 1.50k rp w=0.000002 l=2 note=rp",
+            "Q1 c b e npn 2",
+            "X1 a b outside w=0.000004 m=2 kind=slow",
+        ],
+    );
+}
+
+/// An expression is replaced when every instance gives it one value, and otherwise it stays.
+#[test]
+fn only_what_is_the_same_in_every_instance_is_replaced() {
+    let inverter = ".subckt inv a y wn=1u wp={r*wn}\n.param l={2*lmin}\nMN y a 0 0 nch w={wn} l={l}\nMP y a 1 1 pch w={wp} l=l\n.ends\n";
+    let text = |instances: &str| format!(".param lmin=50n r=2\n{inverter}{instances}");
+    let head = [".param lmin=50n", ".param r=2"];
+    let expected = |header: &'static str, widths: [&'static str; 2], instances: &[&'static str]| {
+        let mut cards = head.to_vec();
+        cards.extend([header, ".param l=0.0000001"]);
+        cards.extend(widths);
+        cards.extend(instances);
+        cards
+    };
+    let same = ["MN y a 0 0 nch w=0.000001 l=0.0000001", "MP y a 1 1 pch w=0.000002 l=0.0000001"];
+    resolves(&text(""), &expected(".subckt inv a y wn=1u wp=0.000002", same, &[]));
+    // The same value as the default, however it is written.
+    let instances = "X1 a b inv\nX2 b c inv wn={1000n}\nX3 b c inv wp=2u";
+    resolves(&text(instances), &expected(".subckt inv a y wn=1u wp=0.000002", same, &["X1 a b inv", "X2 b c inv wn=0.000001", "X3 b c inv wp=2u"]));
+    // Another width: the default of `wp` depends on it, and the length does not.
+    let differ = ["MN y a 0 0 nch w={wn} l=0.0000001", "MP y a 1 1 pch w={wp} l=0.0000001"];
+    resolves(
+        &text("X1 a b inv\nX2 b c inv wn={r*1u}"),
+        &expected(".subckt inv a y wn=1u wp={r*wn}", differ, &["X1 a b inv", "X2 b c inv wn=0.000002"]),
+    );
+    let differ = ["MN y a 0 0 nch w=0.000001 l=0.0000001", "MP y a 1 1 pch w={wp} l=0.0000001"];
+    resolves(&text("X1 a b inv wp=3u"), &expected(".subckt inv a y wn=1u wp=0.000002", differ, &["X1 a b inv wp=3u"]));
+}
+
+/// A difference at the top reaches everything below it that depends on it, and nothing else.
+#[test]
+fn differences_pass_down_the_hierarchy() {
+    resolves(
+        "\
+.subckt low p a=1 b=1
+C1 p 0 {a}
+C2 p 0 {b}
+.ends
+.subckt mid p a=1
+X1 p low a={a} b={1+0}
+.ends
+.subckt top p
+X1 p mid
+X2 p mid a=2
+.ends",
+        &[".subckt low p a=1 b=1", "C1 p 0 {a}", "C2 p 0 1", ".subckt mid p a=1", "X1 p low a={a} b=1", ".subckt top p", "X1 p mid", "X2 p mid a=2"],
+    );
+}
+
+/// Words, and numbers that are no exact decimals, are handed on under the name of their parameter.
+#[test]
+fn words_and_numbers_outside_the_limits_stay_as_they_are_written() {
+    let cards = [".subckt s p kind=nch.1 q=1.6e-19", "R1 p 0 1 note=kind x={q} y=nch", "X1 p outside kind=kind"];
+    resolves(&(cards.join("\n") + "\n.ends"), &cards);
+    refused(".param q=1.6e-19 e={2*q}", "\"{2*q}\": \"1.6e-19\" is out of range");
+    refused(".subckt s p kind=nch\nR1 p 0 {2*kind}\n.ends", "\"R1\" in subcircuit \"s\": \"{2*kind}\": a parameter in it is the word \"nch\"");
+    refused(".subckt s p kind=nch\nR1 p 0 1 w=kind\n.ends", "\"w\" of \"R1\" in subcircuit \"s\": \"kind\": a parameter in it is the word \"nch\"");
+}
+
+#[test]
+fn a_misspelt_name_is_refused_wherever_a_number_belongs() {
+    let undefined = "is not defined";
+    refused(".param a=b", "the parameter \"a\" in the main circuit: \"b\": \"b\" at character 1 is not defined");
+    refused("R1 a b {x}", "\"R1\" in the main circuit: \"{x}\": \"x\" at character 2 is not defined");
+    refused("M1 d g s b nch W=wnn", undefined);
+    refused("M1 d g s b nch nf=two", undefined);
+    refused("X1 a s m=k", undefined);
+    refused("X1 a s w={k}", undefined);
+    refused("X1 a s w=2*k", undefined);
+    refused(".subckt s p\n.param a={b}\n.ends\n.subckt t p\n.param b=1\n.ends", "the parameter \"a\" in subcircuit \"s\"");
+    // Nothing outside a subcircuit sees what it defines.
+    refused(".subckt s p b=1\n.param c=1\n.ends\nR1 a b {c}", undefined);
+    refused(".subckt s p b=1\n.param c=1\n.ends\nR1 a b {b}", undefined);
+}
+
+#[test]
+fn definitions_that_depend_on_themselves_are_refused_with_the_cycle() {
+    refused(".param a={a+1}", "the parameter \"a\" in the main circuit depends on itself: \"a\" -> \"a\"");
+    refused(".param a={b} b={2*C} c='A' d=1", "\"a\" -> \"b\" -> \"c\" -> \"a\"");
+    refused(".subckt s p w={w}\n.ends\n.param w=1", "the parameter \"w\" in subcircuit \"s\" depends on itself: \"w\" -> \"w\"");
+    refused(".subckt s p w={x}\n.param x={w}\n.ends\nX1 a s w=1", "\"w\" -> \"x\" -> \"w\"");
+    let ring: String = (0..1000).map(|at| format!(".param a{at}={{a{}}}\n", (at + 1) % 1000)).collect();
+    refused(&ring, "\"a7\" -> 992 more -> \"a0\"");
+    refused(".subckt a\nX1 b\n.ends\n.subckt b\nX1 a\n.ends", "contains itself");
+}
+
+/// A netlist built in code can break rules that `parse` checks.
+#[test]
+fn names_that_cannot_be_told_apart_are_refused() {
+    let pair = |name: &str| (name.to_owned(), "1".to_owned());
+    let refusal = |netlist: Netlist| resolve_parameters(&netlist).unwrap_err().to_string();
+    assert!(refusal(Netlist { parameters: vec![pair("a"), pair("A")], ..Netlist::default() }).contains("is defined twice"));
+    let circuit = Subcircuit { name: "s".into(), parameters: vec![pair("a")], local_parameters: vec![pair("a")], ..Subcircuit::default() };
+    assert!(refusal(Netlist { subcircuits: vec![circuit], ..Netlist::default() }).contains("\"a\" in subcircuit \"s\" is defined twice"));
+    let circuit = Subcircuit { name: "s".into(), ..Subcircuit::default() };
+    assert!(refusal(Netlist { subcircuits: vec![circuit.clone(), circuit], ..Netlist::default() }).contains("subcircuit \"s\" is defined twice"));
+    let mut twice = netlist("R1 a b 1 w=1");
+    twice.devices[0].parameters.push(pair("W"));
+    assert!(refusal(twice).contains("\"W\" of \"R1\" in the main circuit is given twice"));
+    refused(".subckt s p a.b=1\n.ends", "\"a.b\" in subcircuit \"s\": the name is not made of letters");
+}
+
+#[test]
+fn a_model_that_may_be_a_value_is_refused() {
+    for card in ["R1 a b rval", "C1 a b RVAL", "L1 a b k*rval", "R1 a b rval w=1"] {
+        refused(&format!(".param rval=1k\n{card}"), "could also be a value, because \"");
+    }
+    resolves(
+        ".param rval=1k\nR1 a b 5 rval\nM1 d g s b rval\nR2 a b rvalue",
+        &[".param rval=1k", "R1 a b 5 rval", "M1 d g s b rval", "R2 a b rvalue"],
+    );
+}
+
+#[test]
+fn instances_set_only_what_a_subckt_card_declares() {
+    let s = ".subckt s p w=1\n.param l=1\n.ends\n";
+    refused(&format!("{s}X1 a s x=1"), "\"x\" of \"X1\" in the main circuit: subcircuit \"s\" has no such parameter");
+    refused(&format!("{s}X1 a s l=2"), "subcircuit \"s\" sets it with .param");
+    let word = "\"w\" of \"X1\" in the main circuit: \"wnn\": \"wnn\" is not a number, and the default in subcircuit \"s\" is one";
+    refused(&format!("{s}X1 a s w=wnn"), word);
+    refused(".param n=1\n.subckt s p w={n*2}\n.ends\nX1 a s w=wnn", word);
+    resolves(".subckt s p w=nch\n.ends\nX1 a s w=wnn\nX2 a s w=5", &[".subckt s p w=nch", "X1 a s w=wnn", "X2 a s w=5"]);
+    refused(".subckt s p m=1\n.ends\nX1 a s m=2", "both the multiplier of the instance and a parameter");
+    refused(".subckt s p\n.ends\nX1 a s m=0", "a whole number above zero");
+    refused(".subckt s p\n.ends\nX1 a s m={3/2}", "a whole number above zero");
+}
+
+/// Some simulators would show `low` the `l` of `mid`, and others the outermost one.
+#[test]
+fn a_name_that_could_come_from_a_calling_circuit_is_refused() {
+    let low = ".param l=1\n.subckt low p\nR1 p 0 {l}\n.ends\n";
+    let between = ".subckt between p\nX1 p low\n.ends\n";
+    let captured = "subcircuit \"low\" uses \"l\" from outside the subcircuits, but one that contains it has its own \"l\"";
+    refused(&format!("{low}.subckt mid p L=2\nX1 p low\n.ends"), captured);
+    refused(&format!("{low}{between}.subckt mid p\n.param l=2\nX1 p between\n.ends"), captured);
+    // Beside or below it, the other `l` cannot be meant.
+    let beside = ".subckt beside p l=3\nR1 p 0 {l}\n.ends\n.subckt mid p\nX1 p low\nX2 p beside\n.ends";
+    assert!(resolve_parameters(&netlist(&format!("{low}{beside}"))).is_ok());
+    let own = ".param l=1\n.subckt low p l=1\nR1 p 0 {l}\n.ends\n.subckt mid p l=2\nX1 p low l={l}\n.ends";
+    assert!(resolve_parameters(&netlist(own)).is_ok());
+
+    // More names than one pass over the hierarchy takes.
+    let mut text = String::from(".subckt low p\n");
+    (0..200).for_each(|at| writeln!(text, "R{at} p 0 {{g{at}}}").unwrap());
+    text += ".ends\n.subckt mid p g199=1\nX1 p low\n.ends\n.subckt other p\n";
+    (0..200).for_each(|at| writeln!(text, ".param g{at}=1").unwrap());
+    text += ".ends\n";
+    (0..200).for_each(|at| writeln!(text, ".param g{at}=1").unwrap());
+    refused(&text, "uses \"g199\" from outside");
+}
+
+#[test]
+fn long_chains_neither_recurse_nor_repeat_a_fault() -> Result<()> {
+    let chain = |last: &str| {
+        let mut text: String = (0..50_000).map(|at| format!(".param a{at}={{a{}+1}}\n", at + 1)).collect();
+        writeln!(text, ".param a50000={last}").unwrap();
+        netlist(&text)
+    };
+    assert_eq!(resolve_parameters(&chain("1"))?.parameters[0].1, "50001");
+    let refusal = resolve_parameters(&chain("{1/0}")).expect_err("refused").to_string();
+    assert!(refusal.contains("the parameter \"a50000\"") && refusal.len() < 300, "{refusal}");
+
+    // Every definition closes a cycle with the first one.
+    let text: String = (0..50_000).map(|at| format!(".param a{at}={{a{}+a0}}\n", at + 1)).collect();
+    refused(&(text + ".param a50000=1"), "depends on itself");
+    Ok(())
+}
+
+/// Integers and the names of parameters that the circuit of the text sees.
+#[derive(Debug, Clone)]
+enum Tree {
+    Number(i64),
+    Name(usize),
+    Binary(char, Box<Tree>, Box<Tree>),
+}
+
+impl Tree {
+    /// The expression in full parentheses. `names` has the parameters it may use.
+    fn text(&self, names: &[&str]) -> String {
+        match self {
+            Self::Number(number) => number.to_string(),
+            Self::Name(at) => names[at % names.len()].to_owned(),
+            Self::Binary(operator, a, b) => format!("({}{operator}{})", a.text(names), b.text(names)),
+        }
+    }
+
+    fn value(&self, names: &[&str], values: &BTreeMap<&str, i128>) -> i128 {
+        match self {
+            Self::Number(number) => i128::from(*number),
+            Self::Name(at) => values[names[at % names.len()]],
+            Self::Binary(operator, a, b) => {
+                let (a, b) = (a.value(names, values), b.value(names, values));
+                match operator {
+                    '+' => a + b,
+                    '-' => a - b,
+                    _ => a * b,
+                }
+            }
+        }
+    }
+}
+
+fn trees() -> impl Strategy<Value = Tree> {
+    let leaf = prop_oneof![1 => (0_i64..4).prop_map(Tree::Number), 2 => (0_usize..60).prop_map(Tree::Name)];
+    leaf.prop_recursive(2, 4, 2, |inner| {
+        // One factor is a small number, so that no value outgrows the oracle.
+        let product = (inner.clone(), -3_i64..4).prop_map(|(a, b)| Tree::Binary('*', a.into(), Tree::Number(b).into()));
+        let sum = (prop::sample::select(vec!['+', '-']), inner.clone(), inner);
+        prop_oneof![product, sum.prop_map(|(operator, a, b)| Tree::Binary(operator, a.into(), b.into()))]
+    })
+}
+
+/// What the definitions and cards of a circuit may use.
+const GLOBAL: &[&str] = &["g"];
+const FIRST: &[&str] = &["a", "g"];
+const SEEN: &[&str] = &["a", "b", "c", "g"];
+
+/// An instance: how many levels below it is, what it gives `a` and `b`, and its multiplier.
+type Instance = (usize, Option<Tree>, Option<Tree>, Option<i64>);
+
+/// One subcircuit: `a` depends on what is outside, `b` on `a` too, and `c` on both.
+#[derive(Debug, Clone)]
+struct Level {
+    definitions: [Tree; 3],
+    value: Tree,
+    multiplier: Option<Tree>,
+    instances: Vec<Instance>,
+}
+
+const LEVELS: usize = 4;
+
+fn levels() -> impl Strategy<Value = Vec<Level>> {
+    let instance = (1..LEVELS, prop::option::of(trees()), prop::option::of(trees()), prop::option::of(1_i64..4));
+    let level = ([trees(), trees(), trees()], trees(), prop::option::of(trees()), prop::collection::vec(instance, 0..3));
+    let level = level.prop_map(|(definitions, value, multiplier, instances)| Level { definitions, value, multiplier, instances });
+    prop::collection::vec(level, LEVELS)
+}
+
+/// The levels as text, with every definition before the ones it uses.
+fn hierarchy(levels: &[Level], global: &Tree) -> String {
+    let mut text = String::new();
+    for (at, Level { definitions: [a, b, c], value, multiplier, instances }) in levels.iter().enumerate() {
+        writeln!(text, ".subckt s{at} p b={{{}}} a='{}'", b.text(FIRST), a.text(GLOBAL)).unwrap();
+        writeln!(text, "C1 p 0 {{{}}}{}", value.text(SEEN), multiplier.iter().map(|m| format!(" m={{{}}}", m.text(SEEN))).collect::<String>())
+            .unwrap();
+        writeln!(text, ".param c={{{}}}", c.text(&["a", "b", "g"])).unwrap();
+        for (number, (step, a, b, m)) in instances.iter().enumerate().filter(|(_, (step, ..))| at + step < LEVELS) {
+            let given = |name: &str, tree: &Option<Tree>| tree.iter().map(|tree| format!(" {name}={{{}}}", tree.text(SEEN))).collect::<String>();
+            let m = m.iter().map(|m| format!(" m={m}")).collect::<String>();
+            writeln!(text, "X{number} p s{}{}{m}{}", at + step, given("b", b), given("a", a)).unwrap();
+        }
+        text += ".ends\n";
+    }
+    text + &format!(".param g={{{}}}\n", global.text(&["h"])) + ".param h=3\n"
+}
+
+/// The oracle: the value and the multiplier of every device, by walking the hierarchy.
+fn walk(levels: &[Level], at: usize, given: [Option<i128>; 2], global: i128, copies: i128, path: &str, found: &mut BTreeMap<String, [i128; 2]>) {
+    let Level { definitions: [a, b, c], value, multiplier, instances } = &levels[at];
+    let mut values = BTreeMap::from([("g", global)]);
+    values.insert("a", given[0].unwrap_or_else(|| a.value(GLOBAL, &values)));
+    values.insert("b", given[1].unwrap_or_else(|| b.value(FIRST, &values)));
+    values.insert("c", c.value(&["a", "b", "g"], &values));
+    let own = multiplier.as_ref().map_or(1, |m| m.value(SEEN, &values));
+    found.insert(format!("C.{path}C1").replace("C.C1", "C1"), [value.value(SEEN, &values), own * copies]);
+    for (number, (step, a, b, m)) in instances.iter().enumerate().filter(|(_, (step, ..))| at + step < LEVELS) {
+        let given = [a, b].map(|tree| tree.as_ref().map(|tree| tree.value(SEEN, &values)));
+        walk(levels, at + step, given, global, copies * i128::from(m.unwrap_or(1)), &format!("{path}X{number}."), found);
+    }
+}
+
+proptest! {
+    /// Every device in every instance has the value that walking the hierarchy gives it, and
+    /// resolving first changes nothing.
+    #[test]
+    fn flattening_gives_each_instance_its_own_values(levels in levels(), global in trees()) {
+        let netlist = netlist(&hierarchy(&levels, &global));
+        let mut expected = BTreeMap::new();
+        walk(&levels, 0, [None, None], global.value(&["h"], &BTreeMap::from([("h", 3)])), 1, "", &mut expected);
+
+        let flat = flatten(&netlist, "s0")?;
+        let found = flat.devices.iter().map(|device| {
+            let number = |text: &str| text.parse::<i128>().unwrap();
+            let m = device.parameters.iter().find(|(name, _)| name == "m").map_or(1, |(_, m)| number(m));
+            (device.name.clone(), [number(device.value.as_deref().unwrap()), m])
+        });
+        prop_assert_eq!(found.collect::<BTreeMap<_, _>>(), expected);
+        prop_assert!(flat.parameters.is_empty() && flat.local_parameters.is_empty() && flat.instances.is_empty());
+
+        let resolved = resolve_parameters(&netlist)?;
+        for top in ["s0", "s1", "s2", "s3"] {
+            prop_assert_eq!(flatten(&resolved, top)?, flatten(&netlist, top)?);
+        }
+        prop_assert_eq!(resolve_parameters(&resolved)?, resolved.clone());
+        prop_assert_eq!(parse(&write(&resolved, Dialect::Ngspice)?, Dialect::Ngspice)?, resolved);
+    }
+}

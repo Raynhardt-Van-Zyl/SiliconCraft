@@ -1,19 +1,19 @@
-//! Circuit netlists: SPICE and CDL parsing and writing, hierarchy and SPICE number syntax
+//! Circuit netlists: SPICE and CDL parsing and writing, hierarchy, parameters and SPICE number syntax
 //!
 //! - Design: DESIGN_SPEC.md §12.2
 //! - Milestone: M2
 //!
-//! **Status: partly implemented.** Working, with tests: [`parse`], [`write`](fn@write), [`flatten`] and
-//! [`parse_spice_number`]. [`resolve_parameters`] returns [`Refusal::NotImplemented`]: send a PR
-//! with tests (CONTRIBUTING.md, "Finding work").
+//! **Status: implemented.** Working, with tests: [`parse`], [`write`](fn@write), [`flatten`](fn@flatten),
+//! [`resolve_parameters`] and [`parse_spice_number`].
 //!
 //! # What is read
 //!
-//! `M`, `Q`, `R`, `C`, `D` and `L` devices, `X` instances, `.subckt`, `.ends`, `.include` and
-//! `.end`, in any case. Every other card is refused with its line number, including `.param`,
-//! `.model`, `.global`, sources and nested subcircuits, because [`Netlist`] has no place for them.
-//! Comments and line layout are not kept. Neither is the order in which includes, subcircuits,
-//! devices and instances are mixed; the order within each of those lists is.
+//! `M`, `Q`, `R`, `C`, `D` and `L` devices, `X` instances, `.subckt`, `.ends`, `.param`, `.include`
+//! and `.end`, in any case. Every other card is refused with its line number, including `.model`,
+//! `.global`, sources and nested subcircuits, because [`Netlist`] has no place for them. `.param` is
+//! read in every dialect, though SPICE3 itself has none. Comments and line layout are not kept. Neither
+//! is the order in which includes, parameters, subcircuits, devices and instances are mixed; the order
+//! within each of those lists is.
 //!
 //! # Names
 //!
@@ -29,16 +29,84 @@
 //!
 //! Values and parameters keep their source text. A value is one word, or an expression in braces or
 //! single quotes, delimiters included. [`parse_spice_number`] reads a plain number.
+//!
+//! [`resolve_parameters`] and [`flatten`](fn@flatten) tell values apart like this, in this order:
+//!
+//! 1. Text that is a SPICE number is that number, and keeps its spelling.
+//! 2. Text in braces or quotes is an expression. So is text without them that starts as a number does
+//!    or has one of `+ - * / ^ % ? < > & | ( )` in it, such as `2*wn`.
+//! 3. The name of a parameter that the circuit sees means that parameter.
+//! 4. Anything else is a word, such as the name of a model, and is kept. That makes a misspelt name a
+//!    word too, so a word is refused where only a number will do: in a `.param` definition, as the
+//!    value of a device, for the common numeric parameters of a device (`w`, `l`, `m`, `nf`, `ad` and
+//!    so on), for `m` on an instance, for a parameter of an instance whose default is a number or a
+//!    calculation, and in an expression.
+//!
+//! The model in `R1 a b rval` is refused if `rval` is a parameter, because some simulators take it as
+//! the value.
+//!
+//! # Expressions
+//!
+//! ```text
+//! sum     = product { ( "+" | "-" ) product }
+//! product = signed { ( "*" | "/" ) signed }
+//! signed  = { "+" | "-" } power
+//! power   = atom [ "**" { "+" | "-" } atom ]
+//! atom    = number | name | "(" sum ")" | "{" sum "}"
+//! ```
+//!
+//! So `**` applies before a sign, a sign before `*` and `/`, and those before `+` and `-`. Operators of
+//! equal rank apply from the left. A number is a SPICE number, scale factor included. A name has
+//! letters, digits and `_`, does not start with a digit, and is compared without regard to case. Blanks
+//! may stand between all of these. Parentheses nest up to 100 deep.
+//!
+//! Functions, `? :`, comparisons, logic, `%` and `\` are refused by name. So is what simulators read in
+//! different ways: `^`, which is a power or an exclusive or; `-a**b` and `a**b**c`, which need
+//! parentheses; `0**0`; and an odd power of a negative number.
+//!
+//! # Exact results
+//!
+//! Expressions are worked out as fractions, so `{w/3*3}` is exactly `w`. Only a result that goes into a
+//! netlist has to be a decimal, with at most 36 digits and 18 fractional places as in
+//! `siliconcraft-units`. One that is not, such as `1/3`, is refused: any rounding would be this crate's
+//! choice, and not the one your simulator makes. A product of two lengths fits when both are whole
+//! nanometres. A step that needs a numerator or denominator of 2^127 or more is refused, and so is a
+//! power that is not a whole number. The number of steps is at most the length of the text.
+//!
+//! # Which parameters a circuit sees
+//!
+//! - The main circuit sees the `.param` definitions outside every subcircuit.
+//! - A subcircuit sees the parameters on its `.subckt` card, its own `.param` definitions, and those
+//!   outside every subcircuit, which its own hide. Nothing outside sees what it defines.
+//! - An instance can set the parameters on the `.subckt` card. Its values are worked out in the circuit
+//!   that contains the instance. The other parameters keep their defaults, which are worked out for
+//!   each instance: with `wn=1u wp={2*wn}`, an instance with `wn=2u` has a `wp` of 4u.
+//! - The order of definitions does not matter. `w={w}` on a `.subckt` card is a definition in terms of
+//!   itself, and is refused.
+//!
+//! An inner parameter hides an outer one in ngspice, and in HSPICE with `.option parhier=local`. By
+//! default HSPICE does the opposite, so a netlist that relies on that comes to other values here.
+//!
+//! A subcircuit does not see the parameters of the circuits that contain it. Some simulators show them,
+//! so a name that could mean one of those or one outside every subcircuit is refused.
+//!
+//! `m` on an instance is not a parameter but the number of parallel copies, a whole number above zero.
+//! It multiplies the `m` of every device inside, or gives one to a device without.
 
 mod card;
+mod expression;
 mod flatten;
 mod number;
 mod parse;
+mod rational;
+mod resolve;
+mod scope;
 mod write;
 
 pub use flatten::flatten;
 pub use number::parse_spice_number;
 pub use parse::parse;
+pub use resolve::resolve_parameters;
 pub use siliconcraft_refusal::{Refusal, Result};
 pub use write::write;
 
@@ -77,8 +145,10 @@ pub struct SubcircuitInstance {
 pub struct Subcircuit {
     pub name: String,
     pub ports: Vec<String>,
-    /// Parameters with their default values.
+    /// The parameters on the `.subckt` card with their default values. An instance can set them.
     pub parameters: Vec<(String, String)>,
+    /// The parameters that `.param` cards inside the subcircuit define. An instance cannot set them.
+    pub local_parameters: Vec<(String, String)>,
     pub devices: Vec<DeviceInstance>,
     pub instances: Vec<SubcircuitInstance>,
 }
@@ -93,6 +163,8 @@ pub struct Netlist {
     pub title: String,
     /// The files named by `.include`, which are not opened.
     pub includes: Vec<String>,
+    /// The parameters that `.param` cards outside every subcircuit define.
+    pub parameters: Vec<(String, String)>,
     pub subcircuits: Vec<Subcircuit>,
     /// Devices outside every subcircuit: the main circuit, such as a testbench.
     pub devices: Vec<DeviceInstance>,
@@ -115,22 +187,26 @@ pub enum Dialect {
     Cdl,
 }
 
-/// TODO(M2): Resolve `.param` expressions to canonical decimals.
-#[allow(unused_variables)] // Stub parameter.
-pub fn resolve_parameters(netlist: &Netlist) -> Result<Netlist> {
-    Err(Refusal::not_implemented("netlist::resolve_parameters", "§12.2"))
-}
-
 /// The form in which names are compared.
 fn folded(name: &str) -> String {
     name.to_ascii_lowercase()
 }
 
-/// Report a refusal under the public function that was called, with the place it applies to.
+/// Text to quote in a refusal, cut short if it is long: many refusals may quote the same text.
+fn brief(text: &str) -> String {
+    match text.char_indices().nth(60) {
+        Some((end, _)) => format!("{:?}...", &text[..end]),
+        None => format!("{text:?}"),
+    }
+}
+
+/// Report a refusal under the public function that was called, with the place it applies to. An empty
+/// place adds nothing.
 fn locate(refusal: Refusal, what: &'static str, place: &str) -> Refusal {
+    let place = if place.is_empty() { String::new() } else { format!("{place}: ") };
     match refusal {
-        Refusal::Unsupported { reason, .. } => Refusal::unsupported(what, format!("{place}: {reason}")),
-        Refusal::Invalid { reason, .. } => Refusal::invalid(what, format!("{place}: {reason}")),
+        Refusal::Unsupported { reason, .. } => Refusal::unsupported(what, format!("{place}{reason}")),
+        Refusal::Invalid { reason, .. } => Refusal::invalid(what, format!("{place}{reason}")),
         other => other,
     }
 }

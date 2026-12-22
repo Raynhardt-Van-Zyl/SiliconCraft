@@ -43,8 +43,8 @@ R9 a b 1";
     assert_eq!(
         cards(flat),
         [
-            ".subckt top a z vdd l=1u",
-            "R1 N z {l * 2}",
+            ".subckt top a z vdd",
+            "R1 N z 0.000002",
             "C.Xb.C1 Xb.mid 0 1f",
             "M.Xb.X1.MN Xb.mid a 0 0 nch w=1u",
             "M.Xb.X1.MP Xb.mid a vdd vdd pch",
@@ -97,16 +97,214 @@ fn unused_definitions_do_not_matter() -> Result<()> {
     Ok(())
 }
 
+/// Widths by hand, for lmin = 0.13u, wu = 0.5u and a ratio of 2.5 between the two transistors:
+/// the stages have wn = 1, 3 and 3 times the wn of the chain, which is 2 wu in `Xb`.
 #[test]
-fn parameters_are_never_dropped() -> Result<()> {
-    refused(".subckt s p\n.ends\n.subckt top\nX1 a s m=2\n.ends", "\"X1\" in \"top\" has parameters");
-    refused(".subckt s p w=1\n.ends\n.subckt top\nX1 a s\n.ends", "\"s\" has parameters");
-    // The top's `w` would capture a name that meant something else inside `s`.
-    for card in ["R1 p 0 {w}", "R1 p 0 1 w=w", "R1 p 0 1 w='2*w'"] {
-        let hierarchy = |parameters: &str| format!(".subckt s p\n{card}\n.ends\n.subckt top{parameters}\nX1 a s\n.ends");
-        refused(&hierarchy(" w=1"), "resolve_parameters");
-        assert_eq!(flatten(&netlist(&hierarchy("")), "top")?.devices.len(), 1);
+fn a_parameterised_inverter_chain_has_the_widths_of_each_instance() -> Result<()> {
+    let text = "\
+.param wu=0.5u ratio=2.5
+.param lmin = 0.13u
+.subckt inv a y vdd wn=wu wp={ratio * wn} l={lmin}
+MN y a 0 0 nch w={wn} l=l ad='wn * 0.3u'
+MP y a vdd vdd pch w={wp} l={l} m=2
+.ends
+.subckt chain in out vdd wn=1u
+X1 in n1 vdd inv wn={wn}
+X2 n1 n2 vdd inv wn={taper*wn} m=4
+X3 n2 out vdd inv wn='taper * wn' wp={wn} m=taper
+.param taper=3
+.ends
+.subckt top in out vdd
+Xa in mid vdd chain
+Xb mid out vdd chain wn={2*wu/1.6} m=2
+Xc in out vdd inv l=1.50u
+.ends";
+    let flat = flatten(&netlist(text), "top")?;
+    assert_eq!(
+        cards(flat),
+        [
+            ".subckt top in out vdd",
+            // wn = 1u
+            "M.Xa.X1.MN Xa.n1 in 0 0 nch w=0.000001 l=0.00000013 ad=0.0000000000003",
+            "M.Xa.X1.MP Xa.n1 in vdd vdd pch w=0.0000025 l=0.00000013 m=2",
+            "M.Xa.X2.MN Xa.n2 Xa.n1 0 0 nch w=0.000003 l=0.00000013 ad=0.0000000000009 m=4",
+            "M.Xa.X2.MP Xa.n2 Xa.n1 vdd vdd pch w=0.0000075 l=0.00000013 m=8",
+            "M.Xa.X3.MN mid Xa.n2 0 0 nch w=0.000003 l=0.00000013 ad=0.0000000000009 m=3",
+            "M.Xa.X3.MP mid Xa.n2 vdd vdd pch w=0.000001 l=0.00000013 m=6",
+            // wn = 0.625u, and two of everything.
+            "M.Xb.X1.MN Xb.n1 mid 0 0 nch w=0.000000625 l=0.00000013 ad=0.0000000000001875 m=2",
+            "M.Xb.X1.MP Xb.n1 mid vdd vdd pch w=0.0000015625 l=0.00000013 m=4",
+            "M.Xb.X2.MN Xb.n2 Xb.n1 0 0 nch w=0.000001875 l=0.00000013 ad=0.0000000000005625 m=8",
+            "M.Xb.X2.MP Xb.n2 Xb.n1 vdd vdd pch w=0.0000046875 l=0.00000013 m=16",
+            "M.Xb.X3.MN out Xb.n2 0 0 nch w=0.000001875 l=0.00000013 ad=0.0000000000005625 m=6",
+            "M.Xb.X3.MP out Xb.n2 vdd vdd pch w=0.000000625 l=0.00000013 m=12",
+            // wn = wu, with another length.
+            "M.Xc.MN out in 0 0 nch w=0.0000005 l=0.0000015 ad=0.00000000000015",
+            "M.Xc.MP out in vdd vdd pch w=0.00000125 l=0.0000015 m=2",
+        ]
+    );
+    Ok(())
+}
+
+/// A name means what it means where it is written, whatever the circuits above and below call theirs.
+#[test]
+fn each_circuit_has_its_own_parameters() -> Result<()> {
+    let text = "\
+.param w=5 x=7
+.subckt low p w={2} v={w+x}
+C1 p 0 {w}
+C2 p 0 {v}
+.param x={10*w}
+.ends
+.subckt top p w=1
+X1 p low w={w} v={x}
+X2 p low w={w+3}
+X3 p low
+C1 p 0 {w}
+C2 p 0 {x}
+.ends
+C1 a b {w}";
+    let expected = [
+        ".subckt top p",
+        "C1 p 0 1",
+        "C2 p 0 7",
+        "C.X1.C1 p 0 1",
+        "C.X1.C2 p 0 7",
+        "C.X2.C1 p 0 4",
+        "C.X2.C2 p 0 44",
+        "C.X3.C1 p 0 2",
+        "C.X3.C2 p 0 22",
+    ];
+    assert_eq!(cards(flatten(&netlist(text), "top")?), expected);
+    Ok(())
+}
+
+/// k copies in parallel have k times the multiplier of every device in them, whatever the element.
+#[test]
+fn a_multiplier_reaches_every_device_below() -> Result<()> {
+    let text = "\
+.subckt low p n=2
+M1 p p p p nch
+Q1 p p p npn M={n/4}
+D1 p 0 dio 1.5 m=2
+R1 p 0 1k
+C1 p 0 1p m=1
+L1 p 0 1n
+.ends
+.subckt mid p
+X1 p low m=3
+X2 p low M=1
+.ends
+.subckt top p k=2
+X1 p mid m={k*2.5}
+.ends";
+    let expected = [
+        ".subckt top p",
+        "M.X1.X1.M1 p p p p nch m=15",
+        "Q.X1.X1.Q1 p p p npn M=7.5",
+        "D.X1.X1.D1 p 0 dio 1.5 m=30",
+        "R.X1.X1.R1 p 0 1k m=15",
+        "C.X1.X1.C1 p 0 1p m=15",
+        "L.X1.X1.L1 p 0 1n m=15",
+        "M.X1.X2.M1 p p p p nch m=5",
+        "Q.X1.X2.Q1 p p p npn M=2.5",
+        "D.X1.X2.D1 p 0 dio 1.5 m=10",
+        "R.X1.X2.R1 p 0 1k m=5",
+        "C.X1.X2.C1 p 0 1p m=5",
+        "L.X1.X2.L1 p 0 1n m=5",
+    ];
+    assert_eq!(cards(flatten(&netlist(text), "top")?), expected);
+
+    for m in ["0", "-1", "1.5", "{1/2}", "1e-30"] {
+        refused(&format!(".subckt s p\nR1 p 0 1\n.ends\n.subckt top\nX1 a s m={m}\n.ends"), "\"m\" of \"X1\" in subcircuit \"top\"");
     }
+    refused(".subckt s p\nR1 p 0 1\n.ends\n.subckt top\nX1 a s m=x\n.ends", "\"x\" at character 1 is not defined");
+    // 10^40 copies.
+    let mut text = String::from(".subckt s0 p\nR1 p 0 1\n.ends\n");
+    (0..40).for_each(|at| text += &format!(".subckt s{} p\nX1 p s{at} m=10\n.ends\n", at + 1));
+    refused(&(text + ".subckt top\nX1 a s40\n.ends"), "2^127");
+
+    let mut other = netlist(".subckt s p\nR1 p 0 1\n.ends\n.subckt top\nX1 a s m=2\n.ends");
+    other.subcircuits[0].devices[0].element = 'V';
+    assert!(flatten(&other, "top").is_err_and(|refusal| refusal.to_string().contains("an element letter without a multiplier")));
+    Ok(())
+}
+
+/// A word goes to the devices that ask for it, and never where a number belongs.
+#[test]
+fn words_are_handed_on() -> Result<()> {
+    let text = |device: &str| {
+        format!(
+            ".subckt low p kind=nch q=1.6e-19\n{device}\n.ends\n.subckt top flavour=slow.1\nX1 a low kind=flavour\nX2 b low kind=lvt\nX3 c low\n.ends"
+        )
+    };
+    let flat = flatten(&netlist(&text("R1 p 0 1 type=kind note={kind} plain=other charge=q")), "top")?;
+    let expected = [
+        ".subckt top",
+        "R.X1.R1 a 0 1 type=slow.1 note=slow.1 plain=other charge=1.6e-19",
+        "R.X2.R1 b 0 1 type=lvt note=lvt plain=other charge=1.6e-19",
+        "R.X3.R1 c 0 1 type=nch note=nch plain=other charge=1.6e-19",
+    ];
+    assert_eq!(cards(flat), expected);
+    refused(
+        &text("M1 p p p p n w=kind"),
+        "instance \"X1\": \"w\" of \"M1\" in subcircuit \"low\": \"kind\": a parameter in it is the word \"slow.1\"",
+    );
+    refused(&text("R1 p 0 {2*kind}"), "is the word \"slow.1\", not a number");
+    refused(&text("R1 p 0 {2*q}"), "\"1.6e-19\" is out of range");
+    refused(&text("R1 p 0 kind"), "could also be a value");
+    Ok(())
+}
+
+#[test]
+fn a_value_that_cannot_be_worked_out_is_refused_with_its_instance() {
+    let text = |card: &str| {
+        format!(
+            ".subckt low p n=1\nC1 p 0 {{1/(n-2)}}\n{card}\n.ends\n.subckt mid p n=1\nX1 p low n={{n}}\n.ends\n.subckt top\nX1 a mid\nX2 a mid n=2\n.ends"
+        )
+    };
+    refused(&text(""), "instance \"X2.X1\": \"C1\" in subcircuit \"low\": \"{1/(n-2)}\": a division by zero");
+    refused(&text("R1 p 0 1 w=wn"), "\"w\" of \"R1\" in subcircuit \"low\": \"wn\": \"wn\" at character 1 is not defined");
+    refused(&text("R1 p 0 {n/3}"), "instance \"X1.X1\": \"R1\" in subcircuit \"low\": \"{n/3}\": the result 1/3 has no finite decimal");
+    refused(
+        &text("X9 p other y=1\n.ends\n.subckt other p\nR1 p 0 1"),
+        "\"y\" of \"X9\" in subcircuit \"low\": subcircuit \"other\" has no such parameter",
+    );
+    refused(".subckt top w=1\nX1 a s\n.ends\n.subckt s p\nR1 p 0 {w}\n.ends", "\"w\" at character 2 is not defined");
+    refused(".param w=1\n.subckt top w=2\nX1 a s\n.ends\n.subckt s p\nR1 p 0 {w}\n.ends", "simulators differ on which one \"s\" sees");
+    refused(".param a={b} b={a}\n.subckt top\nR1 a 0 {b}\n.ends", "depends on itself: \"a\" -> \"b\" -> \"a\"");
+}
+
+/// What nothing under the top uses cannot change the result.
+#[test]
+fn faults_matter_only_where_they_are_used() -> Result<()> {
+    let unused = ".param bad={sqrt(2)} worse={bad} ring={ring}\n.subckt other p\nR1 p 0 {x}\n.ends\n";
+    let used = |instances: &str| {
+        format!("{unused}.subckt low p w=1 ad={{int(w)*2}} pd={{ad+bad}}\nC1 p 0 {{pd}}\nC2 p 0 {{1/w}}\n.ends\n.subckt top\n{instances}\n.ends")
+    };
+    assert_eq!(flatten(&netlist(&used("X1 a low pd=3")), "top")?.devices[0].value.as_deref(), Some("3"));
+    refused(&used("X1 a low"), "the parameter \"ad\" in subcircuit \"low\": \"{int(w)*2}\": the function \"int\" at character 2");
+    refused(&used("X1 a low ad=1"), "the parameter \"bad\" in the main circuit: \"{sqrt(2)}\": the function \"sqrt\"");
+    refused(&used("X1 a low pd=3 w={sqrt(4)}"), "\"w\" of \"X1\" in subcircuit \"top\": \"{sqrt(4)}\": the function \"sqrt\"");
+    Ok(())
+}
+
+/// The work of evaluating long expressions in many instances counts too, though the results are short.
+#[test]
+fn the_limit_covers_what_is_evaluated() -> Result<()> {
+    let mut source = tower(11, 2);
+    source.subcircuits[10].local_parameters = vec![("a".into(), format!("0{}", "+1".repeat(5000)))];
+    let is_limited = |result: Result<Subcircuit>| result.is_err_and(|refusal| refusal.to_string().contains("1 GiB"));
+    assert!(is_limited(flatten_within(&source, "s0", 1024 * 10_000)));
+    assert_eq!(flatten_within(&source, "s0", 2 * 1024 * 10_000)?.devices.len(), 1024);
+
+    // One long word under many short names, 100 GB in all, is refused before it is copied that often.
+    let source = |length: usize, count: usize| {
+        let notes: String = (0..count).map(|at| format!(" a{at}=note")).collect();
+        netlist(&format!(".subckt top note={}\nR1 a 0 1{notes}\n.ends", "n".repeat(length)))
+    };
+    assert!(is_limited(flatten_within(&source(1_000_000, 100_000), "top", 10_000_000)));
+    assert_eq!(flatten_within(&source(1000, 1000), "top", 10_000_000)?.devices.len(), 1);
     Ok(())
 }
 
