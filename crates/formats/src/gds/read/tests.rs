@@ -1,10 +1,9 @@
-use std::io;
+use std::io::{self, ErrorKind};
 
 use siliconcraft_database::Revision;
-use siliconcraft_geometry::Rect;
 
 use super::*;
-use crate::{GdsOptions, write_gds};
+use crate::{GdsLimits, GdsOptions, UnsupportedRecord, write_gds};
 
 const METAL: LayerId = LayerId(14);
 const PIN: LayerId = LayerId(31);
@@ -31,6 +30,41 @@ fn append_record(stream: &mut Vec<u8>, code: [u8; 2], payload: &[u8]) {
     stream.extend_from_slice(&((payload.len() + 4) as u16).to_be_bytes());
     stream.extend_from_slice(&code);
     stream.extend_from_slice(payload);
+}
+
+/// Bytes written out in the manual's hexadecimal notation, with spaces for legibility.
+fn hex(text: &str) -> Vec<u8> {
+    let digits: Vec<_> = text.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(digits.len().is_multiple_of(2));
+    digits.chunks(2).map(|pair| u8::from_str_radix(&String::from_iter(pair), 16).unwrap()).collect()
+}
+
+/// Import one structure holding the given element bytes, and return its shapes with the report.
+fn import_elements(units: &[u8; 16], elements: &[u8]) -> Result<(Vec<(LayerId, Geometry)>, ImportReport)> {
+    let (mut database, library) = destination()?;
+    let mut stream = header(units);
+    stream.extend_from_slice(elements);
+    let report = read_gds(complete(stream).as_slice(), &mut database, library, &mapping())?;
+    let shapes = layout(&database, report.cells[0])?.shapes.values().map(|shape| (shape.layer, shape.geometry.clone())).collect();
+    Ok((shapes, report))
+}
+
+fn boundary(points: &[(i32, i32)]) -> Vec<u8> {
+    let mut element = Vec::new();
+    append_boundary(&mut element, METAL_PAIR, points);
+    element
+}
+
+fn polygon(points: &[(i64, i64)]) -> Geometry {
+    Geometry::Polygon(Polygon { points: points.iter().map(|&(x, y)| Point { x, y }).collect() })
+}
+
+fn rect(x_min: i64, y_min: i64, x_max: i64, y_max: i64) -> Geometry {
+    Geometry::Rect(Rect { min: Point { x: x_min, y: y_min }, max: Point { x: x_max, y: y_max } })
+}
+
+fn not_kept(record: &str, count: u64, location: &str) -> UnsupportedRecord {
+    UnsupportedRecord { format: "GDSII", record: record.into(), count, location: location.into(), preserved: false }
 }
 
 fn header(units: &[u8; 16]) -> Vec<u8> {
@@ -164,28 +198,6 @@ fn reads_independent_flat_geometry_with_signed_coordinates_and_winding() -> Resu
 }
 
 #[test]
-fn reads_empty_structures_and_exact_nominal_unit_encodings() -> Result<()> {
-    for step in [-1_i8, 0, 1] {
-        let mut units = CONVENTIONAL_UNITS;
-        units[7] = units[7].wrapping_add_signed(step);
-        units[15] = units[15].wrapping_add_signed(step);
-        let (mut database, library) = destination()?;
-        let bytes = complete(header(&units));
-        let report = read_gds(bytes.as_slice(), &mut database, library, &BTreeMap::new())?;
-        assert!(layout(&database, report.cells[0])?.shapes.is_empty());
-    }
-    for index in [7, 15] {
-        let mut units = CONVENTIONAL_UNITS;
-        units[index] -= 2;
-        unsupported(&complete(header(&units)), "UNITS other than")?;
-    }
-    let mut units = CONVENTIONAL_UNITS;
-    units[8] |= 0x80;
-    invalid(&complete(header(&units)), "positive, normalized Real8")?;
-    Ok(())
-}
-
-#[test]
 fn roundtrips_the_writer_output() -> Result<()> {
     let (mut source, library) = destination()?;
     let cell = source.create_cell(library, "AMP")?;
@@ -210,6 +222,7 @@ fn roundtrips_the_writer_output() -> Result<()> {
         top_cells: vec![cell],
         db_units_per_user_unit: 1000,
         layer_map: map.iter().map(|(&gds, &native)| (native, gds)).collect(),
+        limits: GdsLimits::Release6,
     };
     let mut bytes = Vec::new();
     write_gds(&source, &options, &mut bytes)?;
@@ -258,8 +271,10 @@ fn rejects_malformed_boundaries_and_unrepresentable_geometry() -> Result<()> {
     for (points, expected) in [
         (&[(0, 0), (3, 0), (0, 0)][..], "at least four complete coordinate pairs"),
         (&RECT[..4], "missing its closing coordinate"),
-        (&[(0, 0), (4, 0), (4, 0), (4, 4), (0, 4), (0, 0)], "zero-length edge"),
         (&[(0, 0), (3, 3), (0, 3), (3, 0), (0, 0)], "degenerate or non-simple"),
+        (&[(4, 4), (4, 4), (4, 4), (4, 4)], "degenerate or non-simple"),
+        (&[(0, 0), (4, 4), (9, 9), (0, 0)], "degenerate or non-simple"),
+        (&[(0, 0), (4, 0), (4, 8), (8, 8), (8, 4), (0, 4), (0, 0)], "degenerate or non-simple"),
         (&[(0, 0), (4, 0), (4, 4), (1, 4), (1, -1), (3, -1), (3, 3), (0, 3), (0, 0)], "degenerate or non-simple"),
     ] {
         let mut stream = header(&CONVENTIONAL_UNITS);
@@ -271,31 +286,32 @@ fn rejects_malformed_boundaries_and_unrepresentable_geometry() -> Result<()> {
     append_record(&mut stream, [0x10, 0x03], &[0; 34]);
     invalid(&complete(stream), "complete coordinate pairs")?;
 
-    let mut stream = header(&CONVENTIONAL_UNITS);
-    append_boundary(&mut stream, METAL_PAIR, &[(0, 0), (4, 0), (2, 2), (0, 0)]);
-    unsupported(&complete(stream), "non-Manhattan")?;
+    // A sloped ring that reaches its hole along a cut line, and two triangles that share a point.
+    for points in [
+        &[(0, 0), (30, 0), (15, 30), (15, 20), (20, 10), (10, 10), (15, 20), (15, 30), (0, 0)][..],
+        &[(0, 0), (6, 0), (3, 4), (6, 8), (0, 8), (3, 4), (0, 0)],
+    ] {
+        let mut stream = header(&CONVENTIONAL_UNITS);
+        append_boundary(&mut stream, METAL_PAIR, points);
+        unsupported(&complete(stream), "a BOUNDARY with sloped edges that touches or crosses itself")?;
+    }
 
-    let mut long: Vec<_> = (0..198).map(|x| (x, 0)).collect();
-    long.extend([(197, 1), (0, 1), (0, 0)]);
     let mut stream = header(&CONVENTIONAL_UNITS);
-    append_boundary(&mut stream, METAL_PAIR, &long);
-    unsupported(&complete(stream), "at most 199 vertices")?;
+    begin_boundary(&mut stream, METAL_PAIR);
+    append_xy(&mut stream, &RECT);
+    append_xy(&mut stream, &RECT);
+    unsupported(&complete(stream), "a second XY record in one element")?;
     Ok(())
 }
 
 #[test]
-fn rejects_bad_names_layer_values_and_used_map_aliases() -> Result<()> {
-    let mut stream = header(&CONVENTIONAL_UNITS);
-    stream.truncate(stream.len() - 10); // Remove STRNAME and its six payload bytes.
-    append_record(&mut stream, [0x06, 0x06], b"AB\0\0");
-    invalid(&complete(stream), "structure name")?;
-
-    let mut stream = header(&CONVENTIONAL_UNITS);
-    append_boundary(&mut stream, GdsLayer { layer: 64, datatype: 0 }, &RECT);
-    invalid(&complete(stream), "found 64")?;
-    let mut stream = header(&CONVENTIONAL_UNITS);
-    append_boundary(&mut stream, GdsLayer { layer: 0, datatype: u16::MAX }, &RECT);
-    invalid(&complete(stream), "found -1")?;
+fn rejects_bad_names_and_used_map_aliases() -> Result<()> {
+    for name in [&b"AB\0\0"[..], b"", b"\0\0", b"two words\0", b"caf\xc3\xa9\0", b"line\n\0"] {
+        let mut stream = header(&CONVENTIONAL_UNITS);
+        stream.truncate(stream.len() - 10); // Remove STRNAME and its six payload bytes.
+        append_record(&mut stream, [0x06, 0x06], name);
+        invalid(&complete(stream), "structure name")?;
+    }
 
     let mut stream = header(&CONVENTIONAL_UNITS);
     append_boundary(&mut stream, METAL_PAIR, &RECT);
@@ -315,15 +331,15 @@ fn rejects_bad_names_layer_values_and_used_map_aliases() -> Result<()> {
 fn late_unsupported_records_truncation_and_trailing_data_are_atomic() -> Result<()> {
     let mut stream = header(&CONVENTIONAL_UNITS);
     append_boundary(&mut stream, METAL_PAIR, &RECT);
-    let mut with_path = stream.clone();
-    append_record(&mut with_path, [0x09, 0x00], &[]);
-    unsupported(&complete(with_path), "PATH 0x0900")?;
+    let mut with_node = stream.clone();
+    append_record(&mut with_node, [0x15, 0x00], &[]);
+    unsupported(&complete(with_node), "NODE 0x1500 where an element or ENDSTR was required")?;
 
     let mut with_properties = stream.clone();
     begin_boundary(&mut with_properties, PIN_PAIR);
     append_xy(&mut with_properties, &RECT);
     append_record(&mut with_properties, [0x2b, 0x02], &[0, 1]);
-    unsupported(&complete(with_properties), "PROPATTR 0x2b02")?;
+    invalid(&complete(with_properties), "expected PROPVALUE, found ENDSTR")?;
     let mut multiple = stream.clone();
     append_record(&mut multiple, [0x07, 0x00], &[]);
     append_record(&mut multiple, [0x05, 0x02], &[0; 24]);
@@ -492,4 +508,421 @@ fn destination_refusals_and_counter_exhaustion_are_atomic() -> Result<()> {
     let failure = assert_atomic_refusal(bytes.as_slice(), &mut duplicate, library, &map)?;
     assert!(matches!(&failure, Refusal::Invalid { reason, .. } if reason.contains("already exists")));
     Ok(())
+}
+
+#[test]
+fn reads_each_element_from_bytes_laid_out_as_in_the_manual() -> Result<()> {
+    // BOUNDARY, LAYER 5, DATATYPE 7, XY of a triangle in clockwise order, ENDEL.
+    let boundary = hex("0004 0800  0006 0d02 0005  0006 0e02 0007
+         0024 1003  00000000 00000000  fffffffd 00000008  0000000b 00000002  00000000 00000000
+         0004 1100");
+    // PATH, LAYER 5, DATATYPE 0, PATHTYPE 4, WIDTH 250, BGNEXTN -20, ENDEXTN 35, XY, ENDEL.
+    let path = hex("0004 0900  0006 0d02 0005  0006 0e02 0000  0006 2102 0004  0008 0f03 000000fa
+         0008 3003 ffffffec  0008 3103 00000023
+         001c 1003  00000000 00000000  00000064 00000000  00000096 00000032
+         0004 1100");
+    // TEXT, LAYER 5, TEXTTYPE 7, XY, STRING "in" and STRING "vdd" with its padding null.
+    let text = hex("0004 0c00  0006 0d02 0005  0006 1602 0007  000c 1003 ffffffff 00000002  0006 1906 696e  0004 1100
+         0004 0c00  0006 0d02 0005  0006 1602 0007  000c 1003 00000003 fffffffc  0008 1906 76646400  0004 1100");
+    // BOX, LAYER 5, BOXTYPE 0, XY with five pairs, ENDEL.
+    let rectangle = hex("0004 2d00  0006 0d02 0005  0006 2e02 0000
+         002c 1003  00000001 00000002  00000001 0000000a  00000007 0000000a  00000007 00000002  00000001 00000002
+         0004 1100");
+    let elements = [boundary, path, text, rectangle].concat();
+    let (shapes, report) = import_elements(&CONVENTIONAL_UNITS, &elements)?;
+    let points = vec![Point { x: 0, y: 0 }, Point { x: 100, y: 0 }, Point { x: 150, y: 50 }];
+    let expected = [
+        (PIN, polygon(&[(0, 0), (11, 2), (-3, 8)])),
+        (METAL, Geometry::Path(Path { points, width: 250, end: PathEnd::Extended { begin: -20, end: 35 } })),
+        (PIN, Geometry::Label { at: Point { x: -1, y: 2 }, text: "in".into() }),
+        (PIN, Geometry::Label { at: Point { x: 3, y: -4 }, text: "vdd".into() }),
+        (METAL, rect(1, 2, 7, 10)),
+    ];
+    assert_eq!(shapes, expected);
+    assert!(report.unsupported.is_empty(), "{report:?}");
+    let [warning] = report.warnings.as_slice() else {
+        return Err(Refusal::invalid("test", format!("expected one warning, got {:?}", report.warnings)));
+    };
+    assert!(
+        warning.starts_with("BOX elements that became rectangles") && warning.contains(": 1, first at byte 314 in structure \"BOX$?\""),
+        "{warning}"
+    );
+    Ok(())
+}
+
+/// A PATH on `METAL` with the given records between DATATYPE and ENDEL.
+fn path(records: &[([u8; 2], &[u8])]) -> Vec<u8> {
+    let mut element = hex("0004 0900  0006 0d02 0005  0006 0e02 0000");
+    for (code, payload) in records {
+        append_record(&mut element, *code, payload);
+    }
+    append_record(&mut element, [0x11, 0x00], &[]);
+    element
+}
+
+const LINE: ([u8; 2], &[u8]) = ([0x10, 0x03], &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 5]);
+
+#[test]
+fn path_defaults_types_and_extensions_follow_the_manual() -> Result<()> {
+    let points = vec![Point { x: 0, y: 0 }, Point { x: 9, y: 5 }];
+    let path_type = |value: &'static [u8; 2]| ([0x21, 0x02], &value[..]);
+    let width = ([0x0f, 0x03], &[0, 0, 0, 3][..]);
+    let begin = ([0x30, 0x03], &[0xff, 0xff, 0xff, 0xff][..]);
+    let end = ([0x31, 0x03], &[0, 0, 0, 8][..]);
+    let cases: [(&[_], i64, PathEnd); 9] = [
+        (&[LINE], 0, PathEnd::Flush),
+        (&[width, LINE], 3, PathEnd::Flush),
+        (&[path_type(&[0, 0]), width, LINE], 3, PathEnd::Flush),
+        (&[path_type(&[0, 1]), width, LINE], 3, PathEnd::Round),
+        (&[width, path_type(&[0, 2]), LINE], 3, PathEnd::HalfWidth),
+        (&[path_type(&[0, 4]), width, LINE], 3, PathEnd::Extended { begin: 0, end: 0 }),
+        (&[path_type(&[0, 4]), width, begin, LINE], 3, PathEnd::Extended { begin: -1, end: 0 }),
+        (&[path_type(&[0, 4]), width, end, LINE], 3, PathEnd::Extended { begin: 0, end: 8 }),
+        (&[path_type(&[0, 4]), width, begin, end, LINE], 3, PathEnd::Extended { begin: -1, end: 8 }),
+    ];
+    for (records, width, end) in cases {
+        let (shapes, report) = import_elements(&CONVENTIONAL_UNITS, &path(records))?;
+        assert_eq!(shapes, [(METAL, Geometry::Path(Path { points: points.clone(), width, end }))]);
+        assert_eq!((report.warnings, report.unsupported), (vec![], vec![]));
+    }
+
+    // An absolute width keeps its size. The report names what a magnified reference would change.
+    let absolute = ([0x0f, 0x03], &i32::MIN.to_be_bytes()[..]);
+    let (shapes, report) = import_elements(&CONVENTIONAL_UNITS, &path(&[absolute, LINE]))?;
+    assert_eq!(shapes, [(METAL, Geometry::Path(Path { points, width: 1 << 31, end: PathEnd::Flush }))]);
+    // HEADER 6, BGNLIB 28, LIBNAME 10, UNITS 20, BGNSTR 28 and STRNAME 10 bytes, then PATH 4, LAYER 6 and DATATYPE 6.
+    assert_eq!(report.unsupported, [not_kept("absolute scaling of WIDTH on PATH", 1, "at byte 118 in structure \"BOX$?\"")]);
+
+    let refused = |records: &[_]| {
+        let mut stream = header(&CONVENTIONAL_UNITS);
+        stream.extend(path(records));
+        complete(stream)
+    };
+    unsupported(&refused(&[path_type(&[0, 3]), LINE]), "PATHTYPE 3, expected 0, 1, 2 or 4")?;
+    unsupported(&refused(&[path_type(&[0xff, 0xff]), LINE]), "PATHTYPE -1")?;
+    invalid(&refused(&[begin, LINE]), "BGNEXTN or ENDEXTN on a PATH whose PATHTYPE is not 4")?;
+    invalid(&refused(&[path_type(&[0, 2]), end, LINE]), "whose PATHTYPE is not 4")?;
+    invalid(&refused(&[width, width, LINE]), "a second WIDTH in one PATH")?;
+    invalid(&refused(&[([0x0f, 0x03], &[0, 3]), LINE]), "needs a 4-byte payload")?;
+    invalid(&refused(&[([0x10, 0x03], &[0; 8])]), "PATH XY needs at least two complete coordinate pairs")?;
+    invalid(&refused(&[([0x10, 0x03], &[0; 20])]), "PATH XY needs at least two complete coordinate pairs")?;
+    invalid(&refused(&[width]), "expected XY, found ENDEL")?;
+    Ok(())
+}
+
+#[test]
+fn a_boundary_without_corners_worth_keeping_loses_no_area() -> Result<()> {
+    // Straight points stay. Repeated points and spikes go, and the report counts such boundaries.
+    let straight = [(0, 0), (4, 0), (8, 0), (8, 6), (0, 6), (0, 0)];
+    let repeated = [(0, 0), (4, 0), (4, 0), (8, 0), (8, 6), (0, 6), (0, 6), (0, 0)];
+    let spiked = [(0, 0), (4, 0), (4, -9), (4, 0), (8, 0), (8, 6), (0, 6), (0, 0)];
+    let expected = polygon(&[(0, 0), (4, 0), (8, 0), (8, 6), (0, 6)]);
+    let elements = [boundary(&straight), boundary(&repeated), boundary(&spiked)].concat();
+    let (shapes, report) = import_elements(&CONVENTIONAL_UNITS, &elements)?;
+    assert_eq!(shapes, [(METAL, expected.clone()), (METAL, expected.clone()), (METAL, expected)]);
+    // The first boundary starts at byte 102 and has 4 + 6 + 6 + 52 + 4 bytes.
+    let warning = "BOUNDARY elements that lost repeated points or zero-width spikes, with the same area: 2, first at byte 174 in structure \"BOX$?\"";
+    assert_eq!(report.warnings, [warning]);
+
+    // The smallest clockwise boundary is half a square nanometre, and turns counter-clockwise.
+    let (shapes, _) = import_elements(&CONVENTIONAL_UNITS, &boundary(&[(0, 0), (0, 1), (1, 0), (0, 0)]))?;
+    assert_eq!(shapes, [(METAL, polygon(&[(0, 0), (1, 0), (0, 1)]))]);
+
+    // A ring around a hole, reached by a cut line from the right edge.
+    let ring = [(0, 0), (10, 0), (10, 5), (7, 5), (7, 3), (3, 3), (3, 7), (7, 7), (7, 5), (10, 5), (10, 10), (0, 10), (0, 0)];
+    let (shapes, report) = import_elements(&CONVENTIONAL_UNITS, &boundary(&ring))?;
+    let around = [rect(0, 0, 10, 3), rect(0, 3, 3, 7), rect(7, 3, 10, 7), rect(0, 7, 10, 10)];
+    assert_eq!(shapes, around.map(|piece| (METAL, piece)));
+    let warning = "BOUNDARY elements that touch themselves and became rectangles, with the same area: 1, first at byte 102 in structure \"BOX$?\"";
+    assert_eq!(report.warnings, [warning]);
+    Ok(())
+}
+
+#[test]
+fn a_boundary_can_fill_a_whole_record() -> Result<()> {
+    // 8191 pairs: a sawtooth with 8190 vertices and the closing point.
+    let mut points = vec![(8188, -5), (8188, 0)];
+    points.extend((0..8188).rev().map(|x| (x, x % 2)));
+    points[8189] = (0, -5);
+    points.push(points[0]);
+    assert_eq!(points.len(), 8191);
+    let mut element = Vec::new();
+    append_boundary(&mut element, METAL_PAIR, &points);
+    let (shapes, _) = import_elements(&CONVENTIONAL_UNITS, &element)?;
+    let expected: Vec<_> = points[..8190].iter().map(|&(x, y)| (i64::from(x), i64::from(y))).collect();
+    assert_eq!(shapes, [(METAL, polygon(&expected))]);
+    Ok(())
+}
+
+#[test]
+fn text_keeps_its_place_and_string_and_reports_its_appearance() -> Result<()> {
+    // PRESENTATION, PATHTYPE, WIDTH, STRANS, MAG 1 and ANGLE 90 come between TEXTTYPE and XY.
+    let text = hex("0004 0c00  0006 0d02 0005  0006 1602 0000
+         0006 1701 0005  0006 2102 0001  0008 0f03 00000014  0006 1a01 8006  000c 1b05 41100000 00000000
+         000c 1c05 425a0000 00000000
+         000c 1003 00000001 00000002  0006 1906 6120  0004 1100");
+    let (shapes, report) = import_elements(&CONVENTIONAL_UNITS, &[text.clone(), text].concat())?;
+    let label = Geometry::Label { at: Point { x: 1, y: 2 }, text: "a ".into() };
+    assert_eq!(shapes, [(METAL, label.clone()), (METAL, label)]);
+    let at = |offset: u64| format!("at byte {offset} in structure \"BOX$?\"");
+    let expected = [("PRESENTATION", 118), ("PATHTYPE", 124), ("WIDTH", 130), ("STRANS", 138), ("MAG", 144), ("ANGLE", 156)];
+    assert_eq!(report.unsupported, expected.map(|(record, offset)| not_kept(&format!("{record} on TEXT"), 2, &at(offset))));
+    assert!(report.warnings.is_empty());
+
+    let with_string = |string: &[u8]| {
+        let mut stream = header(&CONVENTIONAL_UNITS);
+        stream.extend(hex("0004 0c00  0006 0d02 0005  0006 1602 0000  000c 1003 00000001 00000002"));
+        append_record(&mut stream, [0x19, 0x06], string);
+        append_record(&mut stream, [0x11, 0x00], &[]);
+        complete(stream)
+    };
+    unsupported(&with_string(b""), "an empty TEXT string")?;
+    unsupported(&with_string(b"\0\0"), "null byte")?;
+    unsupported(&with_string(b"a\0b\0"), "null byte")?;
+    unsupported(&with_string(b"5 \xb5m"), "outside ASCII")?;
+    unsupported(&with_string(b"5 \xc2\xb5m\0"), "outside ASCII")?;
+    Ok(())
+}
+
+#[test]
+fn a_box_must_be_a_rectangle_along_the_axes() -> Result<()> {
+    let with_points = |points: &[(i32, i32)]| {
+        let mut stream = header(&CONVENTIONAL_UNITS);
+        stream.extend(hex("0004 2d00  0006 0d02 0005  0006 2e02 0000"));
+        append_xy(&mut stream, points);
+        append_record(&mut stream, [0x11, 0x00], &[]);
+        complete(stream)
+    };
+    invalid(&with_points(&RECT[..4]), "BOX XY needs exactly five coordinate pairs")?;
+    for points in [
+        [(0, 0), (4, 0), (4, 4), (0, 4), (1, 0)],
+        [(0, 0), (4, 4), (0, 8), (-4, 4), (0, 0)],
+        [(0, 0), (4, 0), (4, 4), (1, 4), (0, 0)],
+        [(0, 0), (4, 0), (4, 0), (0, 0), (0, 0)],
+        [(0, 0), (4, 0), (4, 0), (4, 4), (0, 0)],
+    ] {
+        unsupported(&with_points(&points), "a BOX that is not a closed rectangle parallel to the axes")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn optional_records_are_counted_in_the_report() -> Result<()> {
+    let mut stream = Vec::new();
+    append_record(&mut stream, [0x00, 0x02], &[0, 5]); // Version 5, which writes the same records.
+    append_record(&mut stream, [0x01, 0x02], &FIXTURE_DATES);
+    append_record(&mut stream, [0x39, 0x02], &[0, 9]);
+    append_record(&mut stream, [0x3a, 0x06], b"RULE");
+    append_record(&mut stream, [0x3b, 0x02], &[0, 1, 0, 1, 0, 7]);
+    append_record(&mut stream, [0x02, 0x06], b"C:\\my chips\\A.DB");
+    append_record(&mut stream, [0x1f, 0x06], &[0; 90]);
+    append_record(&mut stream, [0x20, 0x06], &[0; 176]);
+    append_record(&mut stream, [0x23, 0x06], &[0; 44]);
+    append_record(&mut stream, [0x22, 0x02], &[0, 3]);
+    append_record(&mut stream, [0x36, 0x02], &[0, 1]);
+    append_record(&mut stream, [0x37, 0x06], b"1 5-7 ; 0-63");
+    append_record(&mut stream, [0x37, 0x06], b"2 ; 0-63");
+    append_record(&mut stream, [0x38, 0x00], &[]);
+    append_record(&mut stream, [0x03, 0x05], &CONVENTIONAL_UNITS);
+    begin_structure(&mut stream, b"TOP\0");
+    append_record(&mut stream, [0x34, 0x01], &[0, 1]);
+    let first_element = stream.len();
+    let details = hex("0006 2601 0001  0008 2f03 00000009");
+    let properties = hex("0006 2b02 0001  0006 2c06 5231  0006 2b02 0002  0004 2c06");
+    for (begin, body) in [
+        ("0004 0a00", "0008 1206 4c454146  000c 1003 00000000 00000000"),
+        ("0004 0b00", "0008 1206 4c454146  0008 1302 0001 0001  001c 1003 00000000 00000000 00000005 00000000 00000000 00000005"),
+        ("0004 0900", "0006 0d02 0005  0006 0e02 0000  0014 1003 00000000 00000000 00000005 00000000"),
+    ] {
+        stream.extend([hex(begin), details.clone(), hex(body), properties.clone(), hex("0004 1100")].concat());
+    }
+    append_record(&mut stream, [0x07, 0x00], &[]);
+    begin_structure(&mut stream, b"LEAF");
+
+    let (mut database, library) = destination()?;
+    let report = read_gds(complete(stream).as_slice(), &mut database, library, &mapping())?;
+    let kinds: Vec<_> = report.unsupported.iter().map(|item| (item.record.as_str(), item.count)).collect();
+    let library_records = ["LIBDIRSIZE", "SRFNAME", "LIBSECUR", "REFLIBS", "FONTS", "ATTRTABLE", "GENERATIONS", "FORMAT"].map(|name| (name, 1));
+    assert_eq!(kinds[..8], library_records);
+    assert_eq!(kinds[8..11], [("MASK", 2), ("ENDMASKS", 1), ("STRCLASS", 1)]);
+    let of_elements = ["SREF", "AREF", "PATH"]
+        .iter()
+        .flat_map(|name| [(format!("ELFLAGS on {name}"), 1), (format!("PLEX on {name}"), 1), (format!("PROPATTR and PROPVALUE on {name}"), 2)]);
+    assert_eq!(kinds[11..], of_elements.collect::<Vec<_>>().iter().map(|(name, count)| (name.as_str(), *count)).collect::<Vec<_>>());
+    assert_eq!(report.unsupported[0], not_kept("LIBDIRSIZE", 1, "at byte 34"));
+    assert_eq!(report.unsupported[11], not_kept("ELFLAGS on SREF", 1, &format!("at byte {} in structure \"TOP\"", first_element + 4)));
+    assert!(report.warnings.is_empty());
+    let top = layout(&database, report.cells[0])?;
+    assert_eq!((top.instances.len(), top.shapes.len()), (2, 1));
+    Ok(())
+}
+
+#[test]
+fn a_million_repeated_records_give_one_report_line() -> Result<()> {
+    let mut element = hex("0004 0800  0006 0d02 0005  0006 0e02 0000");
+    append_xy(&mut element, &RECT);
+    for _ in 0..1_000_000 {
+        element.extend_from_slice(&[0, 6, 0x2b, 0x02, 0, 1, 0, 6, 0x2c, 0x06, b'a', b'b']);
+    }
+    append_record(&mut element, [0x11, 0x00], &[]);
+    let (shapes, report) = import_elements(&CONVENTIONAL_UNITS, &element)?;
+    assert_eq!(shapes.len(), 1);
+    assert_eq!(report.unsupported, [not_kept("PROPATTR and PROPVALUE on BOUNDARY", 1_000_000, "at byte 162 in structure \"BOX$?\"")]);
+    Ok(())
+}
+
+#[test]
+fn records_out_of_place_are_refused_with_their_offset() -> Result<()> {
+    let with_element = |element: Vec<u8>| {
+        let mut stream = header(&CONVENTIONAL_UNITS);
+        stream.extend(element);
+        complete(stream)
+    };
+    invalid(&with_element(hex("0004 0900  0006 0e02 0000")), "at byte 106, expected LAYER, found DATATYPE")?;
+    invalid(&with_element(hex("0004 0c00  0006 0d02 0005  0006 0e02 0000")), "expected TEXTTYPE, found DATATYPE")?;
+    invalid(&with_element(hex("0004 2d00  0006 0d02 0005  0006 1602 0000")), "expected BOXTYPE, found TEXTTYPE")?;
+    invalid(&with_element(hex("0004 0c00  0006 0d02 0005  0006 1602 0000  0006 1906 6162")), "expected XY, found STRING")?;
+    invalid(&with_element(hex("0004 0800  0008 2601 00000001")), "record 0x2601 needs a 2-byte payload, found 4")?;
+    invalid(&with_element(hex("0004 0800  0006 2602 0001")), "ELFLAGS has the wrong payload type")?;
+    invalid(&with_element(hex("0006 0800 0000")), "needs a 0-byte payload")?;
+    invalid(&with_element(hex("0004 1100")), "expected an element or ENDSTR, found ENDEL")?;
+    unsupported(&with_element(hex("0004 4200")), "record 0x4200 where an element or ENDSTR was required")?;
+    Ok(())
+}
+
+#[test]
+fn layer_numbers_use_all_sixteen_bits_without_a_sign() -> Result<()> {
+    let pairs = [(0, 64), (256, 0), (32767, 32768), (65535, 65535)].map(|(layer, datatype)| GdsLayer { layer, datatype });
+    let mut stream = header(&CONVENTIONAL_UNITS);
+    for pair in pairs {
+        append_boundary(&mut stream, pair, &RECT);
+    }
+    let bytes = complete(stream);
+    let (mut database, library) = destination()?;
+    let map = pairs.into_iter().enumerate().map(|(index, pair)| (pair, LayerId(index as u32 + 100))).collect();
+    let report = read_gds(bytes.as_slice(), &mut database, library, &map)?;
+    let layers: Vec<_> = layout(&database, report.cells[0])?.shapes.values().map(|shape| shape.layer.0).collect();
+    assert_eq!(layers, [100, 101, 102, 103]);
+    invalid(&bytes, "unmapped GDSII pair GdsLayer { layer: 0, datatype: 64 } on BOUNDARY")?;
+    Ok(())
+}
+
+#[test]
+fn long_names_with_punctuation_are_read_and_duplicates_refused() -> Result<()> {
+    let long = [b"sky130_fd_sc_hd__dfxtp_1.v-2$$[0]<3>/x#".repeat(8), vec![0]].concat();
+    let named = |names: &[&[u8]]| {
+        let mut stream = library_header(&CONVENTIONAL_UNITS);
+        for (index, name) in names.iter().enumerate() {
+            if index > 0 {
+                append_record(&mut stream, [0x07, 0x00], &[]);
+            }
+            begin_structure(&mut stream, name);
+        }
+        complete(stream)
+    };
+    let (mut database, library) = destination()?;
+    let long = &long[..long.len() - (long.len() % 2)];
+    let report = read_gds(named(&[long, b"b.c\0"]).as_slice(), &mut database, library, &BTreeMap::new())?;
+    assert_eq!(database.cell(report.cells[0])?.name.as_bytes(), long);
+    assert_eq!(database.cell(report.cells[1])?.name, "b.c");
+    invalid(&named(&[long, b"b.c\0", long]), "duplicate structure name")?;
+    Ok(())
+}
+
+const FIVE_NM: &str = "3f147ae147ae147b 3a15798ee2308c3a";
+const TENTH_NM: &str = "3d68db8bac710cb3 386df37f675ef6eb";
+
+fn units(text: &str) -> [u8; 16] {
+    hex(text).try_into().unwrap()
+}
+
+#[test]
+fn coarser_and_finer_database_units_scale_every_length_exactly() -> Result<()> {
+    let elements = |factor: i32| {
+        let scaled = |points: &[(i32, i32)]| points.iter().map(|&(x, y)| (x * factor, y * factor)).collect::<Vec<_>>();
+        let mut elements = boundary(&scaled(&[(0, 0), (7, 0), (3, 5), (0, 0)]));
+        elements.extend(hex("0004 0900  0006 0d02 0005  0006 0e02 0000  0006 2102 0004"));
+        append_record(&mut elements, [0x0f, 0x03], &(-3 * factor).to_be_bytes());
+        append_record(&mut elements, [0x30, 0x03], &(-2 * factor).to_be_bytes());
+        append_record(&mut elements, [0x31, 0x03], &(4 * factor).to_be_bytes());
+        append_xy(&mut elements, &scaled(&[(0, 0), (7, 1)]));
+        elements.extend(hex("0004 1100  0004 0c00  0006 0d02 0005  0006 1602 0000"));
+        append_xy(&mut elements, &scaled(&[(-6, 6)]));
+        elements.extend(hex("0006 1906 6162  0004 1100"));
+        elements
+    };
+    let shapes = |unit: i64| {
+        let at = |x: i64, y: i64| Point { x: x * unit, y: y * unit };
+        let end = PathEnd::Extended { begin: -2 * unit, end: 4 * unit };
+        [
+            Geometry::Polygon(Polygon { points: vec![at(0, 0), at(7, 0), at(3, 5)] }),
+            Geometry::Path(Path { points: vec![at(0, 0), at(7, 1)], width: 3 * unit, end }),
+            Geometry::Label { at: at(-6, 6), text: "ab".into() },
+        ]
+        .map(|shape| (METAL, shape))
+    };
+    let (coarse, report) = import_elements(&units(FIVE_NM), &elements(1))?;
+    assert_eq!(coarse, shapes(5));
+    assert_eq!(report.warnings, ["coordinates were converted exactly from a database unit of 5 nm"]);
+    let (fine, report) = import_elements(&units(TENTH_NM), &elements(10))?;
+    assert_eq!(fine, shapes(1));
+    assert_eq!(report.warnings, ["coordinates were converted exactly from a database unit of 1/10 nm"]);
+
+    // The largest coordinate does not overflow, although it no longer fits an export.
+    let (wide, _) = import_elements(&units(FIVE_NM), &boundary(&[(i32::MIN, 0), (i32::MAX, 0), (0, 1), (i32::MIN, 0)]))?;
+    assert_eq!(wide, [(METAL, polygon(&[(5 * i64::from(i32::MIN), 0), (5 * i64::from(i32::MAX), 0), (0, 5)]))]);
+    Ok(())
+}
+
+#[test]
+fn a_length_between_two_nanometres_is_refused_where_it_occurs() -> Result<()> {
+    let refused = |element: Vec<u8>, text: &str| {
+        let mut stream = header(&units(TENTH_NM));
+        stream.extend(boundary(&[(0, 0), (70, 0), (30, 50), (0, 0)]));
+        stream.extend(element);
+        unsupported(&complete(stream), text)
+    };
+    let between = "database units of 1/10 nm, which is not a whole number of nanometres";
+    // The first boundary has 56 bytes and starts at byte 102. The second one's XY follows 16 bytes.
+    refused(boundary(&[(0, 0), (70, 0), (30, 55), (31, 1), (0, 0)]), &format!("at byte 174, the y coordinate of XY pair 3 is 55 {between}"))?;
+    refused(path(&[([0x0f, 0x03], &[0, 0, 0, 25]), LINE]), &format!("WIDTH is 25 {between}"))?;
+    refused(path(&[([0x21, 0x02], &[0, 4]), ([0x31, 0x03], &[0xff, 0xff, 0xff, 0xff]), LINE]), &format!("ENDEXTN is -1 {between}"))?;
+    let array = "0004 0b00  0008 1206 4c454146  0008 1302 0002 0001  001c 1003 00000000 00000000 0000000a 00000000 00000000 0000000a";
+    refused(hex(array), "an AREF pitch that is not an integer number of nanometres")?;
+    refused(hex("0004 0a00  0008 1206 4c454146  000c 1003 00000001 00000000"), &format!("the x coordinate of XY pair 1 is 1 {between}"))?;
+    Ok(())
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
+
+    /// No byte stream makes the reader panic, and a refusal always leaves the design as it was.
+    /// Most streams start as valid ones, so that changes reach past the header.
+    #[test]
+    fn damaged_streams_are_read_or_refused_atomically(
+        changes in proptest::collection::vec((proptest::prelude::any::<proptest::sample::Index>(), proptest::prelude::any::<u8>()), 0..6),
+        cut in proptest::option::of(proptest::prelude::any::<proptest::sample::Index>()),
+    ) {
+        let mut stream = header(&CONVENTIONAL_UNITS);
+        append_boundary(&mut stream, METAL_PAIR, &RECT);
+        stream.extend(path(&[([0x21, 0x02], &[0, 4]), ([0x0f, 0x03], &[0, 0, 0, 3]), LINE]));
+        stream.extend(hex("0004 0c00  0006 0d02 0005  0006 1602 0000  0006 1701 0005  000c 1003 00000001 00000002  0006 1906 6120  0004 1100"));
+        append_sref(&mut stream, b"LEAF", (4, 4));
+        append_record(&mut stream, [0x07, 0x00], &[]);
+        begin_structure(&mut stream, b"LEAF");
+        let mut bytes = complete(stream);
+        for (position, value) in changes {
+            let position = position.index(bytes.len());
+            bytes[position] = value;
+        }
+        if let Some(cut) = cut {
+            bytes.truncate(cut.index(bytes.len()));
+        }
+        let (mut database, library) = destination()?;
+        let before = database.clone();
+        if let Err(refusal) = read_gds(bytes.as_slice(), &mut database, library, &mapping()) {
+            proptest::prop_assert_eq!(database, before);
+            proptest::prop_assert!(refusal.to_string().contains("at byte"), "{}", refusal);
+        }
+    }
 }

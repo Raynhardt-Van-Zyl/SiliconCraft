@@ -1,10 +1,12 @@
 use std::io;
 
 use siliconcraft_database::{ArraySpec, ViewId};
-use siliconcraft_geometry::{Path, PathEnd, Rect, Transform};
+use siliconcraft_geometry::{Rect, Transform};
 use siliconcraft_pdk::{GdsLayer, LayerId};
 
 use super::*;
+
+mod round_trip;
 
 const METAL: LayerId = LayerId(11);
 const PIN: LayerId = LayerId(27);
@@ -19,6 +21,7 @@ fn layout(name: &str) -> Result<(Database, GdsOptions, ViewId)> {
         top_cells: vec![cell],
         db_units_per_user_unit: 1000,
         layer_map: BTreeMap::from([(METAL, GdsLayer { layer: 5, datatype: 0 }), (PIN, GdsLayer { layer: 5, datatype: 7 })]),
+        limits: GdsLimits::default(),
     };
     Ok((database, options, view))
 }
@@ -29,6 +32,23 @@ fn rect(x_min: i64, y_min: i64, x_max: i64, y_max: i64) -> Geometry {
 
 fn polygon(points: &[(i64, i64)]) -> Geometry {
     Geometry::Polygon(Polygon { points: points.iter().map(|&(x, y)| Point { x, y }).collect() })
+}
+
+fn wire(points: &[(i64, i64)], width: i64, end: PathEnd) -> Geometry {
+    Geometry::Path(Path { points: points.iter().map(|&(x, y)| Point { x, y }).collect(), width, end })
+}
+
+fn label(text: impl Into<String>) -> Geometry {
+    Geometry::Label { at: Point { x: -3, y: 9 }, text: text.into() }
+}
+
+/// The records of the only element in a layout that holds one shape on `METAL`.
+fn element(geometry: Geometry) -> Result<Vec<(u16, Vec<u8>)>> {
+    let (mut database, options, view) = layout("top")?;
+    database.insert_shape(view, METAL, geometry)?;
+    let bytes = encode_gds(&database, &options)?;
+    let records = records(&bytes);
+    Ok(records[6..records.len() - 2].iter().map(|&(code, payload)| (code, payload.to_vec())).collect())
 }
 
 fn records(mut stream: &[u8]) -> Vec<(u16, &[u8])> {
@@ -97,8 +117,36 @@ fn writes_a_deterministic_release_6_library_with_exact_geometry() -> Result<()> 
 }
 
 #[test]
+fn writes_wires_labels_and_sloped_boundaries_with_their_own_records() -> Result<()> {
+    let metal = |rest: &[(u16, Vec<u8>)], first: u16, kind: u16| {
+        let mut all = vec![(first, vec![]), (0x0d02, vec![0, 5]), (kind, vec![0, 0])];
+        all.extend_from_slice(rest);
+        all.push((0x1100, vec![]));
+        all
+    };
+    let triangle = xy(&[(0, 0), (7, 0), (3, 5), (0, 0)]);
+    assert_eq!(element(polygon(&[(0, 0), (7, 0), (3, 5)]))?, metal(&[(0x1003, triangle)], 0x0800, 0x0e02));
+
+    let line = [(0, 0), (30, 0), (30, 0), (47, 19)];
+    let points = xy(&[(0, 0), (30, 0), (30, 0), (47, 19)]);
+    for (end, path_type) in [(PathEnd::Flush, 0u8), (PathEnd::Round, 1), (PathEnd::HalfWidth, 2)] {
+        let expected = metal(&[(0x2102, vec![0, path_type]), (0x0f03, vec![0, 0, 0, 9]), (0x1003, points.clone())], 0x0900, 0x0e02);
+        assert_eq!(element(wire(&line, 9, end))?, expected);
+    }
+    let expected =
+        [(0x2102, vec![0, 4]), (0x0f03, vec![0, 0, 1, 44]), (0x3003, vec![0xff, 0xff, 0xff, 0xfe]), (0x3103, vec![0, 0, 0, 7]), (0x1003, points)];
+    assert_eq!(element(wire(&line, 300, PathEnd::Extended { begin: -2, end: 7 }))?, metal(&expected, 0x0900, 0x0e02));
+
+    let at = xy(&[(-3, 9)]);
+    assert_eq!(element(label("vdd"))?, metal(&[(0x1003, at.clone()), (0x1906, b"vdd\0".to_vec())], 0x0c00, 0x1602));
+    assert_eq!(element(label(" in<1> "))?, metal(&[(0x1003, at), (0x1906, b" in<1> \0".to_vec())], 0x0c00, 0x1602));
+    Ok(())
+}
+
+#[test]
 fn accepts_classic_field_limits_and_ignores_unused_layer_mappings() -> Result<()> {
     let (mut database, mut options, view) = layout(&"a".repeat(32))?;
+    options.limits = GdsLimits::Release6;
     options.library_name = "B".repeat(32);
     options.layer_map.insert(METAL, GdsLayer { layer: 63, datatype: 63 });
     options.layer_map.insert(PIN, GdsLayer { layer: 64, datatype: 64 });
@@ -132,14 +180,107 @@ fn refuses_invalid_options_and_names() -> Result<()> {
     let mut invalid = options.clone();
     invalid.db_units_per_user_unit = 2000;
     assert_refused(&database, &invalid, "requires 1000 database units");
-    for name in [String::new(), "a".repeat(33), "a\0b".into(), "two words".into(), "café".into()] {
+    for name in [String::new(), "a".repeat(33), "a\0b".into(), "two words".into(), "café".into(), "a.b".into(), "a$".into()] {
+        let mut invalid = options.clone();
+        invalid.library_name = name;
+        invalid.limits = GdsLimits::Release6;
+        assert_refused(&database, &invalid, "library name");
+    }
+    for name in ["a".repeat(33), "a\0b".into(), "with space".into(), "café".into(), "a.b".into(), "bus<3>".into()] {
+        let (database, mut options, _) = layout(&name)?;
+        options.limits = GdsLimits::Release6;
+        assert_refused(&database, &options, "structure name");
+    }
+    // Any other limits allow long names and other printable characters, and nothing more.
+    for name in [String::new(), "a".repeat(65_531), "a\0b".into(), "two words".into(), "café".into()] {
         let mut invalid = options.clone();
         invalid.library_name = name;
         assert_refused(&database, &invalid, "library name");
     }
-    for name in ["a".repeat(33), "a\0b".into(), "with space".into(), "café".into()] {
+    for name in ["a".repeat(65_531), "a\0b".into(), "with space".into(), "café".into()] {
         let (database, options, _) = layout(&name)?;
         assert_refused(&database, &options, "structure name");
+    }
+    Ok(())
+}
+
+#[test]
+fn writes_the_names_and_layer_numbers_of_current_tools() -> Result<()> {
+    for name in ["sky130_fd_sc_hd__dfxtp_1_with_a_longer_suffix", "via$$1.2-x|[0]<3>#\"/", &"n".repeat(65_530)] {
+        let (mut database, mut options, view) = layout(name)?;
+        options.library_name = name.into();
+        options.layer_map.insert(METAL, GdsLayer { layer: 235, datatype: 32768 });
+        options.layer_map.insert(PIN, GdsLayer { layer: 65535, datatype: 0 });
+        database.insert_shape(view, METAL, rect(0, 0, 1, 1))?;
+        database.insert_shape(view, PIN, label("a"))?;
+        let bytes = encode_gds(&database, &options)?;
+        let records = records(&bytes);
+        let mut padded = name.as_bytes().to_vec();
+        padded.resize(name.len().next_multiple_of(2), 0);
+        assert_eq!((records[2], records[5]), ((0x0206, padded.as_slice()), (0x0606, padded.as_slice())));
+        let numbers: Vec<_> = records.iter().filter(|(code, _)| matches!(code, 0x0d02 | 0x0e02 | 0x1602)).copied().collect();
+        assert_eq!(numbers, [(0x0d02, &[0, 235][..]), (0x0e02, &[0x80, 0]), (0x0d02, &[0xff, 0xff]), (0x1602, &[0, 0])]);
+        options.limits = GdsLimits::Release6;
+        assert_refused(&database, &options, "library name");
+    }
+    Ok(())
+}
+
+/// A simple comb with `teeth` teeth and `4 * teeth + 2` vertices.
+fn comb(teeth: i64) -> Vec<(i64, i64)> {
+    let mut points = vec![(0, 0), (4 * teeth, 0)];
+    for tooth in (0..teeth).rev() {
+        points.extend([(4 * tooth + 3, 5), (4 * tooth + 2, 1), (4 * tooth + 1, 1), (4 * tooth, 5)]);
+    }
+    points
+}
+
+#[test]
+fn long_records_need_the_callers_choice() -> Result<()> {
+    let zigzag = |count: i64| (0..count).map(|x| (x, x % 2)).collect::<Vec<_>>();
+    // Each shape is the longest one its element allows, followed by one that is one longer.
+    let largest = polygon(&comb(2047)); // 8190 vertices and the closing point
+    let mut too_many = comb(2047);
+    too_many.insert(1, (4, 0));
+    let cases = [
+        (polygon(&too_many), "8191 vertices", "supports at most 199", "supports at most 8190"),
+        (wire(&zigzag(8192), 1, PathEnd::Flush), "8192 points", "supports at most 200", "supports at most 8191"),
+        (label("x".repeat(65_531)), "65531 label characters", "supports at most 512", "supports at most 65530"),
+    ];
+    for (shape, found, short, long) in cases {
+        let (mut database, mut options, view) = layout("top")?;
+        database.insert_shape(view, METAL, shape)?;
+        for limits in [GdsLimits::Release6, GdsLimits::Current] {
+            options.limits = limits;
+            assert_refused(&database, &options, short);
+            assert_refused(&database, &options, "The long-records limits (GdsLimits::LongRecords) allow");
+        }
+        options.limits = GdsLimits::LongRecords;
+        assert_refused(&database, &options, long);
+        assert_refused(&database, &options, found);
+    }
+
+    let mut longest = vec![(largest, 8191 * 8), (wire(&zigzag(8191), 1, PathEnd::Round), 8191 * 8), (label("x".repeat(65_530)), 65_530)];
+    for (index, (shape, size)) in longest.drain(..).enumerate() {
+        let (mut database, mut options, view) = layout("top")?;
+        database.insert_shape(view, METAL, shape.clone())?;
+        assert_refused(&database, &options, "GdsLimits::LongRecords");
+        options.limits = GdsLimits::LongRecords;
+        let bytes = encode_gds(&database, &options)?;
+        assert_eq!(records(&bytes).iter().map(|(_, payload)| payload.len()).max(), Some(size));
+
+        let destination = database.create_library("round_trip")?;
+        let map = BTreeMap::from([(GdsLayer { layer: 5, datatype: 0 }, METAL)]);
+        let report = read_gds(bytes.as_slice(), &mut database, destination, &map)?;
+        let imported = super::layout(&database, report.cells[0])?.shapes.values().next().map(|shape| shape.geometry.clone());
+        assert_eq!(imported, Some(shape), "shape {index}");
+    }
+    for limits in [GdsLimits::Release6, GdsLimits::Current] {
+        let (mut database, mut options, view) = layout("top")?;
+        options.limits = limits;
+        database.insert_shape(view, METAL, wire(&zigzag(200), 1, PathEnd::Flush))?;
+        database.insert_shape(view, METAL, label("x".repeat(512)))?;
+        encode_gds(&database, &options)?;
     }
     Ok(())
 }
@@ -155,6 +296,7 @@ fn refuses_invalid_used_layer_mappings_without_partial_output() -> Result<()> {
     assert_refused(&database, &invalid, "uses unmapped layer LayerId(27)");
     for target in [GdsLayer { layer: 64, datatype: 0 }, GdsLayer { layer: 0, datatype: 64 }] {
         let mut invalid = options.clone();
+        invalid.limits = GdsLimits::Release6;
         invalid.layer_map.insert(PIN, target);
         assert_refused(&database, &invalid, "layers and datatypes must be in 0..=63");
     }
@@ -175,13 +317,25 @@ fn refuses_malformed_or_unsupported_shapes_without_partial_output() -> Result<()
         (rect(0, 0, 0, 1), "rectangle without positive area"),
         (rect(0, 0, i64::from(i32::MAX) + 1, 1), "outside the signed 32-bit GDSII range"),
         (rect(0, i64::from(i32::MIN) - 1, 1, 0), "outside the signed 32-bit GDSII range"),
-        (polygon(&[(0, 0), (2, 0), (1, 1)]), "non-Manhattan polygon"),
         (polygon(&[(0, 0), (2, 0), (2, 0), (2, 2), (0, 2)]), "zero-length polygon edges"),
         (polygon(&[(0, 0), (2, 0), (2, 2), (0, 2), (0, 0)]), "zero-length polygon edges"),
         (polygon(&[(0, 0), (4, 0), (4, 4), (1, 4), (1, -1), (3, -1), (3, 3), (0, 3)]), "non-simple polygon"),
+        (polygon(&[(0, 0), (4, 0), (4, 4), (4, 9), (4, 4), (0, 4)]), "non-simple polygon"),
+        (polygon(&[(0, 0), (4, 0), (4, 9), (4, 4), (0, 4)]), "non-simple polygon"),
+        (polygon(&[(0, 0), (7, 0), (4, 0), (0, 4)]), "non-simple polygon"),
+        (polygon(&[(0, 0), (4, 4), (4, 0), (0, 4)]), "non-simple polygon"),
+        (polygon(&[(0, 0), (6, 0), (3, 4), (6, 8), (0, 8), (3, 4)]), "non-simple polygon"),
+        (polygon(&[(0, 0), (5, 5), (9, 9)]), "non-simple polygon"),
         (polygon(&too_many), "supports at most 199"),
-        (Geometry::Label { at: Point::default(), text: "tag".into() }, "is a label"),
-        (Geometry::Path(Path { points: vec![Point::default()], width: 2, end: PathEnd::Flush }), "is a path"),
+        (polygon(&[(0, 0), (9, 0), (0, i64::MAX)]), "outside the signed 32-bit GDSII range"),
+        (wire(&[(0, 0)], 2, PathEnd::Flush), "path with fewer than two points"),
+        (wire(&[(0, 0), (0, i64::MIN)], 2, PathEnd::Flush), "outside the signed 32-bit GDSII range"),
+        (wire(&[(0, 0), (0, 1)], 1 << 31, PathEnd::Flush), "path width of 2147483648 outside the signed 32-bit GDSII range"),
+        (wire(&[(0, 0), (0, 1)], 2, PathEnd::Extended { begin: i64::MIN, end: 0 }), "path begin extension of -9223372036854775808 outside"),
+        (wire(&[(0, 0), (0, 1)], 2, PathEnd::Extended { begin: 0, end: 1 << 31 }), "path end extension of 2147483648 outside"),
+        (label("50 µm"), "outside ASCII"),
+        (label("a\0"), "null byte"),
+        (Geometry::Label { at: Point { x: 1 << 31, y: 0 }, text: "tag".into() }, "outside the signed 32-bit GDSII range"),
     ];
     for (shape, error) in inputs {
         let mut edited = database.clone();

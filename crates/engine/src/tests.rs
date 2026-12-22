@@ -446,8 +446,13 @@ fn gds_import_fixture() -> Result<(Vec<u8>, BTreeMap<GdsLayer, LayerId>)> {
     source.insert_shape(leaf_view, layer, Geometry::Rect(rect(0, 0, 5, 7)))?;
     let array = ArraySpec { columns: 2, rows: 2, column_pitch: Point { x: -12, y: 0 }, row_pitch: Point { x: 0, y: 20 } };
     source.place_array_instance(top_view, leaf, "array", Transform::default(), array)?;
-    let options =
-        GdsOptions { library_name: "SOURCE".into(), top_cells: vec![top], db_units_per_user_unit: 1000, layer_map: BTreeMap::from([(layer, pair)]) };
+    let options = GdsOptions {
+        library_name: "SOURCE".into(),
+        top_cells: vec![top],
+        db_units_per_user_unit: 1000,
+        layer_map: BTreeMap::from([(layer, pair)]),
+        limits: GdsLimits::Release6,
+    };
     Ok((encode_gds(&source, &options)?, BTreeMap::from([(pair, LayerId(17))])))
 }
 
@@ -462,7 +467,9 @@ fn gds_import_publishes_one_undoable_edit_with_rebased_instances() -> std::resul
     let (stream, layer_map) = gds_import_fixture()?;
     let events = session.subscribe()?;
     let audit_before = session.audit_log()?.len();
-    let changes = session.import_gds("analog", stream.as_slice(), &layer_map, libraries.revision, Origin::Person)?;
+    let import = session.import_gds("analog", stream.as_slice(), &layer_map, libraries.revision, Origin::Person)?;
+    assert_eq!((import.warnings, import.not_kept), (vec![], vec![]));
+    let changes = import.changes;
     let database = session.database()?;
     let top = database.find_cell(library, "AMP")?;
     let leaf = database.find_cell(library, "DEVICE")?;
@@ -487,6 +494,54 @@ fn gds_import_publishes_one_undoable_edit_with_rebased_instances() -> std::resul
     assert_eq!(session.database()?.flatten(top_view)?, flat);
     session.save()?;
     assert_eq!(Session::open(&scratch.0)?.database()?, session.database()?);
+    Ok(())
+}
+
+#[test]
+fn gds_import_reports_what_it_did_not_keep_and_exports_the_rest() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let scratch = Scratch::new()?;
+    let mut session = Session::create(&scratch.0, "Import", None)?;
+    let changes = session.execute(transaction(Revision(0), vec![create_library("analog")]))?;
+    let (mut stream, _) = gds_import_fixture()?;
+    // Put a label with a PRESENTATION and a property before the ENDSTR and ENDLIB of the last cell.
+    stream.truncate(stream.len() - 8);
+    let property_owner = stream.len();
+    let records: [(u16, &[u8]); 9] = [
+        (0x0c00, &[]),
+        (0x0d02, &[0, 5]),
+        (0x1602, &[0, 9]),
+        (0x1701, &[0, 5]),
+        (0x1003, &[0, 0, 0, 1, 0, 0, 0, 2]),
+        (0x1906, b"bias"),
+        (0x2b02, &[0, 1]),
+        (0x2c06, b"NC"),
+        (0x1100, &[]),
+    ];
+    for (code, payload) in records.into_iter().chain([(0x0700, &[][..]), (0x0400, &[])]) {
+        stream.extend_from_slice(&(payload.len() as u16 + 4).to_be_bytes());
+        stream.extend_from_slice(&code.to_be_bytes());
+        stream.extend_from_slice(payload);
+    }
+    let layer_map = BTreeMap::from([(GdsLayer { layer: 5, datatype: 2 }, LayerId(17)), (GdsLayer { layer: 5, datatype: 9 }, LayerId(18))]);
+    let import = session.import_gds("analog", stream.as_slice(), &layer_map, changes.revision, Origin::Person)?;
+    let not_kept = |record: &str, offset: usize| UnsupportedRecord {
+        format: "GDSII",
+        record: record.into(),
+        count: 1,
+        location: format!("at byte {offset} in structure \"AMP\""),
+        preserved: false,
+    };
+    // The label's PRESENTATION follows 16 bytes. Its property follows 6 + 12 + 8 more.
+    let expected = [not_kept("PRESENTATION on TEXT", property_owner + 16), not_kept("PROPATTR and PROPVALUE on TEXT", property_owner + 42)];
+    assert_eq!(import.not_kept, expected);
+    assert!(import.warnings.is_empty());
+
+    let view = session.find_layout("analog", "AMP")?;
+    let label = Geometry::Label { at: Point { x: 1, y: 2 }, text: "bias".into() };
+    assert!(session.database()?.view(view)?.shapes.values().any(|shape| shape.layer == LayerId(18) && shape.geometry == label));
+    let outgoing = layer_map.iter().map(|(&gds, &native)| (native, gds)).collect();
+    let exported = session.export_gds("analog", "AMP", "SOURCE", outgoing, GdsLimits::default())?;
+    assert_eq!(exported.len(), stream.len() - 6 - 12, "only the PRESENTATION and the property are missing");
     Ok(())
 }
 

@@ -32,7 +32,9 @@ conducting = true
 Each `[[layers]]` entry has a unique native ID, exact name and GDS layer and datatype pair. Purpose
 is one of `drawing`, `pin`, `label`, `blockage`, `fill` or `marker`. Layer lookups use the exact name
 or GDS pair. The list retains the authored order.
-The current GDSII codec supports layer and datatype numbers from 0 through 63.
+GDS layer and datatype numbers are 0 to 65535, the 16 bits that a GDSII record holds. For labels, the
+datatype is the text type. An export that keeps to the limits of the Release 6 manual
+(`--gds-limits release-6`) accepts only 0 to 63.
 
 ## Native rules and vias
 

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use serde_json::{Value, json};
 use siliconcraft_database::{ArraySpec, Database, Geometry, ViewKind};
 use siliconcraft_engine::LayerId;
-use siliconcraft_geometry::{Point, Polygon, Rect, Rotation, Transform};
+use siliconcraft_geometry::{Path, PathEnd, Point, Polygon, Rect, Rotation, Transform};
 
 struct Sandbox(PathBuf);
 
@@ -197,6 +197,91 @@ fn failed_imports_leave_the_project_folder_intact() {
     }
 }
 
+#[test]
+fn imports_wires_labels_and_slopes_and_lists_what_was_not_kept() {
+    let sandbox = Sandbox::new();
+    let destination = import_destination(&sandbox);
+    let mut stream = Vec::new();
+    let mut record = |code: u16, payload: &[u8]| {
+        stream.extend_from_slice(&(payload.len() as u16 + 4).to_be_bytes());
+        stream.extend_from_slice(&code.to_be_bytes());
+        stream.extend_from_slice(payload);
+    };
+    let xy = |points: &[(i32, i32)]| points.iter().flat_map(|&(x, y)| [x.to_be_bytes(), y.to_be_bytes()].concat()).collect::<Vec<_>>();
+    let dates = [0; 24];
+    record(0x0002, &[2, 88]);
+    record(0x0102, &dates);
+    record(0x0206, b"LIB\0");
+    // A database unit of 5 nm: 0.005 user units and 5e-9 metres.
+    record(0x0305, &[0x3f, 0x14, 0x7a, 0xe1, 0x47, 0xae, 0x14, 0x7b, 0x3a, 0x15, 0x79, 0x8e, 0xe2, 0x30, 0x8c, 0x3a]);
+    record(0x0502, &dates);
+    record(0x0606, b"pad_cell_with_a_name_that_exceeds_32_chars");
+    let element = |record: &mut dyn FnMut(u16, &[u8]), begin: u16, kind: u16, body: &[(u16, &[u8])]| {
+        record(begin, &[]);
+        record(0x0d02, &[0, 235]);
+        record(kind, &[0, 4]);
+        for (code, payload) in body {
+            record(*code, payload);
+        }
+        record(0x1100, &[]);
+    };
+    element(&mut record, 0x0800, 0x0e02, &[(0x1003, &xy(&[(0, 0), (20, 0), (10, 30), (0, 0)]))]);
+    element(&mut record, 0x0900, 0x0e02, &[(0x2102, &[0, 1]), (0x0f03, &[0, 0, 0, 6]), (0x1003, &xy(&[(0, 0), (9, 9)]))]);
+    for name in [b"in", b"on"] {
+        element(&mut record, 0x0c00, 0x1602, &[(0x1701, &[0, 5]), (0x1003, &xy(&[(1, 2)])), (0x1906, name)]);
+    }
+    record(0x0700, &[]);
+    record(0x0400, &[]);
+    fs::write(sandbox.0.join("pad.gds"), &stream).unwrap();
+
+    let import = |library: &str, extra: &[&str]| {
+        let mut command = sandbox.cli();
+        command.args(["import-gds", "received", "pad.gds", "--library", library, "--layer-map", "7=235/4"]).args(extra);
+        command.output().unwrap()
+    };
+    let result = summary(&import("incoming", &["--json"]));
+    let (_, saved) = siliconcraft_storage::load(&destination).unwrap();
+    let library = saved.libraries().find(|library| library.name == "incoming").unwrap().id;
+    let cell = saved.find_cell(library, "pad_cell_with_a_name_that_exceeds_32_chars").unwrap();
+    let view = saved.find_view(cell, ViewKind::Layout).unwrap().unwrap();
+    // The library and structure headers take 136 bytes, the triangle 56, the wire 54, and TEXT, LAYER and TEXTTYPE 16.
+    let first = "at byte 262 in structure \"pad_cell_with_a_name_that_exceeds_32_chars\"";
+    assert_eq!(result["not_kept"], json!([{"record": "PRESENTATION on TEXT", "count": 2, "first": first}]));
+    assert_eq!(result["warnings"], json!(["coordinates were converted exactly from a database unit of 5 nm"]));
+    let shapes: Vec<_> = saved.view(view).unwrap().shapes.values().map(|shape| shape.geometry.clone()).collect();
+    let point = |x, y| Point { x, y };
+    let expected = [
+        Geometry::Polygon(Polygon { points: vec![point(0, 0), point(100, 0), point(50, 150)] }),
+        Geometry::Path(Path { points: vec![point(0, 0), point(45, 45)], width: 30, end: PathEnd::Round }),
+        Geometry::Label { at: point(5, 10), text: "in".into() },
+        Geometry::Label { at: point(5, 10), text: "on".into() },
+    ];
+    assert_eq!(shapes, expected);
+
+    stdout(&sandbox.cli().args(["add-library", "received", "again"]).output().unwrap());
+    let text = import("again", &[]);
+    let lines: Vec<_> = stdout(&text).lines().collect();
+    assert!(lines[0].starts_with("Imported \"pad_cell_with_a_name_that_exceeds_32_chars\""));
+    let rest = [
+        "The file has records that the design could not keep:".to_owned(),
+        format!("  PRESENTATION on TEXT: 2, first {first}"),
+        "Warning: coordinates were converted exactly from a database unit of 5 nm".to_owned(),
+    ];
+    assert_eq!(lines[1..], rest);
+
+    let export = |file: &str, limits: &[&str]| {
+        let mut command = sandbox.cli();
+        command.args(["export-gds", "received", "pad_cell_with_a_name_that_exceeds_32_chars", file, "--library", "incoming"]);
+        command.args(["--layer-map", "7=235/4"]).args(limits).output().unwrap()
+    };
+    stdout(&export("copy.gds", &[]));
+    stdout(&export("long.gds", &["--gds-limits", "long-records"]));
+    assert_eq!(fs::read(sandbox.0.join("copy.gds")).unwrap(), fs::read(sandbox.0.join("long.gds")).unwrap());
+    assert!(stderr(&export("strict.gds", &["--gds-limits", "release-6"])).contains("1 to 32 ASCII letters"));
+    assert!(stderr(&export("strict.gds", &["--gds-limits", "7"])).contains("must be release-6, current or long-records"));
+    assert!(!sandbox.0.join("strict.gds").exists());
+}
+
 // These fixture names contain bytes that APFS does not accept.
 #[cfg(target_os = "linux")]
 #[test]
@@ -324,7 +409,8 @@ fn refuses_invalid_export_options_before_creating_a_file() {
         (&["--library", "unknown"], "no library named"),
         (&["--library", "digital", "--layer-map", "31=5"], "<native-id>=<layer>/<datatype>"),
         (&["--library", "digital", "--layer-map", "31=5/0", "--layer-map", "31=5/7"], "native layer 31 is mapped more than once"),
-        (&["--library", "digital", "--layer-map", "31=64/0"], "in 0..=63"),
+        (&["--library", "digital", "--layer-map", "31=64/0", "--gds-limits", "release-6"], "in 0..=63"),
+        (&["--library", "digital", "--layer-map", "31=65536/0"], "<native-id>=<layer>/<datatype>"),
         (&["--library", "digital", "--layer-map", "11=5/0"], "uses unmapped layer LayerId(31)"),
     ];
     for (options, reason) in examples {

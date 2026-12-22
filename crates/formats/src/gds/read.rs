@@ -1,61 +1,78 @@
 use std::collections::BTreeMap;
 use std::fmt::Display;
-use std::io::{ErrorKind, Read};
+use std::io::Read;
+use std::ops::RangeInclusive;
 
-use siliconcraft_database::{ArraySpec, Database, Geometry, LibraryId, ViewId, ViewKind};
-use siliconcraft_geometry::{AngleClass, Point, Polygon, Rotation, Transform};
+use siliconcraft_database::{ArraySpec, CellId, Database, Geometry, LibraryId, ViewId, ViewKind};
+use siliconcraft_geometry::{Path, PathEnd, Point, Polygon, Rect, Rotation, Transform};
 use siliconcraft_pdk::{GdsLayer, LayerId};
 
-use super::{
-    ABSOLUTE_TRANSFORM, ANGLE, AREF, BGNLIB, BGNSTR, BOUNDARY, COLROW, DATATYPE, DATES, ENDEL, ENDLIB, ENDSTR, HEADER, LAYER, LIBNAME, MAG,
-    MAX_LAYER_VALUE, MAX_NAME_BYTES, MAX_VERTICES, ONE_NM_UNITS, REFLECT_X, RELEASE_6, SNAME, SREF, STRANS, STRNAME, STRUCTURE_PUNCTUATION,
-    UNIT_MAGNIFICATION, UNITS, XY, orthogonal_pitches, valid_name,
-};
+use super::*;
 use crate::{ImportReport, Refusal, Result};
 
-const WHAT: &str = "formats::read_gds";
-const RECORD_NAMES: &[(u16, &str)] = &[
-    (HEADER, "HEADER"),
-    (BGNLIB, "BGNLIB"),
-    (LIBNAME, "LIBNAME"),
-    (UNITS, "UNITS"),
-    (ENDLIB, "ENDLIB"),
-    (BGNSTR, "BGNSTR"),
-    (STRNAME, "STRNAME"),
-    (ENDSTR, "ENDSTR"),
-    (BOUNDARY, "BOUNDARY"),
-    (SREF, "SREF"),
-    (AREF, "AREF"),
-    (LAYER, "LAYER"),
-    (DATATYPE, "DATATYPE"),
-    (XY, "XY"),
-    (ENDEL, "ENDEL"),
-    (SNAME, "SNAME"),
-    (COLROW, "COLROW"),
-    (STRANS, "STRANS"),
-    (MAG, "MAG"),
-    (ANGLE, "ANGLE"),
-];
+mod findings;
+mod record;
+mod units;
 
-/// Import named Release 6 GDSII structures as editable layout cells in the destination library.
+use findings::{Finding, Findings};
+use record::{Record, Stream, record_name};
+use units::{Scale, Units, read_units};
+
+const WHAT: &str = "formats::read_gds";
+
+/// A record that may appear at some point, with its payload size when that is fixed.
+type Optional = (u16, Option<usize>);
+
+const BEFORE_LIBRARY_NAME: &[Optional] = &[(LIBDIRSIZE, None), (SRFNAME, None), (LIBSECUR, None)];
+const BEFORE_UNITS: &[Optional] =
+    &[(REFLIBS, None), (FONTS, None), (ATTRTABLE, None), (GENERATIONS, None), (FORMAT, None), (MASK, None), (ENDMASKS, None)];
+const BEFORE_FIRST_ELEMENT: &[Optional] = &[(STRCLASS, Some(2))];
+const BEFORE_ELEMENT_BODY: &[Optional] = &[(ELFLAGS, Some(2)), (PLEX, Some(4))];
+const TEXT_APPEARANCE: &[Optional] =
+    &[(PRESENTATION, Some(2)), (PATHTYPE, Some(2)), (WIDTH, Some(4)), (STRANS, Some(2)), (MAG, Some(8)), (ANGLE, Some(8))];
+
+/// Import named GDSII structures as editable layout cells in the destination library.
 ///
-/// Supports simple Manhattan boundaries and `SREF`/`AREF` elements with unit magnification,
-/// quarter-turn rotations, reflection and integer, orthogonal array pitches. References must name
-/// a structure in this stream and may point forward. Requires the conventional 1 nm database grid
-/// with micrometre user units and distinct native layers for every used GDSII pair. The stream must
-/// end immediately after `ENDLIB`. Reported cells follow stream order.
+/// The stream follows the Release 6 manual, with the wider limits current tools use: layer and type
+/// numbers are the 16 bits read without a sign (0 to 65535), structure names are any printable ASCII
+/// without spaces, and an element may have as many coordinates as one `XY` record holds (8191 pairs).
+/// It must end immediately after `ENDLIB`. Reported cells follow stream order.
 ///
-/// Any refusal leaves the destination database intact.
+/// - `BOUNDARY` becomes a counter-clockwise polygon at any angle. Repeated points and zero-width
+///   spikes are dropped. An axis-parallel boundary that touches itself, as one with a cut line to a
+///   hole does, becomes the rectangles it covers. The area never changes. A boundary that encloses
+///   nothing, crosses itself, or touches itself and has sloped edges is refused.
+/// - `PATH` becomes a wire with the same points. A missing `WIDTH` is 0 and a missing `PATHTYPE` is 0
+///   (flush), as in the manual. A missing `BGNEXTN` or `ENDEXTN` of path type 4 is 0, and either can be
+///   negative. An absolute (negative) `WIDTH` is read as its size: it only differs under a magnified
+///   reference, and those are refused.
+/// - `TEXT` becomes a label with its position and ASCII string. Its `TEXTTYPE` takes the place of the
+///   datatype in `layer_map`. Records about its appearance have no native field.
+/// - `BOX` becomes a rectangle, with its `BOXTYPE` in the place of the datatype. Its five points say
+///   exactly what it covers. The format has it as an element of its own, and an export would write a
+///   `BOUNDARY`, so the report warns of it. Any other outline is refused.
+/// - `SREF` and `AREF` keep unit magnification, quarter turns, reflection and orthogonal arrays whose
+///   pitch is a whole number of nanometres. References must name a structure in this stream and may
+///   point forward.
+///
+/// Coordinates are scaled exactly when the database unit is a whole number of nanometres. With a finer
+/// unit, such as 1/10 nm, every coordinate must still be a whole number of nanometres.
+///
+/// [`ImportReport::unsupported`] counts each kind of optional record that was read but not kept, such as
+/// properties, `ELFLAGS`, `PLEX` and `PRESENTATION`. The library name and the dates that every stream
+/// carries are not kept or reported. An element that could not be kept at all, such as `NODE`, is
+/// refused. Any refusal leaves the destination database intact.
 pub fn read_gds<R: Read>(input: R, database: &mut Database, library: LibraryId, layer_map: &BTreeMap<GdsLayer, LayerId>) -> Result<ImportReport> {
-    let mut stream = Stream { input, offset: 0 };
-    read_library_header(&mut stream)?;
+    let mut stream = Stream::new(input);
+    let mut findings = Findings::default();
+    let units = read_library_header(&mut stream, &mut findings)?;
+    let mut reader = Elements { stream, findings, scale: units.scale, layer_map, used_layers: BTreeMap::new(), structure: String::new() };
     let mut staged = database.clone();
     let mut structures = BTreeMap::new();
     let mut cells = Vec::new();
     let mut references = Vec::new();
-    let mut used_layers = BTreeMap::new();
     loop {
-        let begin = stream.record()?;
+        let begin = reader.stream.record()?;
         if begin.code == ENDLIB {
             begin.fixed::<0>()?;
             if cells.is_empty() {
@@ -64,49 +81,30 @@ pub fn read_gds<R: Read>(input: R, database: &mut Database, library: LibraryId, 
             break;
         }
         begin.expect(BGNSTR)?.fixed::<{ DATES.len() }>()?;
-        let source_name = stream.expect(STRNAME)?;
-        let cell_name = name(&source_name, "structure", STRUCTURE_PUNCTUATION)?;
+        let source_name = reader.stream.expect(STRNAME)?;
+        let cell_name = structure_name(&source_name)?;
         if structures.contains_key(&cell_name) {
             return Err(source_name.invalid(format_args!("duplicate structure name {cell_name:?}")));
         }
         let cell = staged.create_cell(library, &cell_name).map_err(|error| with_offset(source_name.offset, error))?;
         let view = staged.add_view(cell, ViewKind::Layout)?;
         cells.push(cell);
+        reader.structure.clone_from(&cell_name);
         structures.insert(cell_name, cell);
-
-        let first_reference = references.len();
-        loop {
-            let element = stream.record()?;
-            match element.code {
-                ENDSTR => {
-                    element.fixed::<0>()?;
-                    break;
-                }
-                SREF | AREF => references.push(read_reference(&mut stream, &element, view, references.len() - first_reference + 1)?),
-                _ => {
-                    let (layer, polygon) = read_boundary(&mut stream, &element, layer_map, &mut used_layers)?;
-                    staged.insert_shape(view, layer, Geometry::Polygon(polygon))?;
-                }
-            }
-        }
+        reader.read_structure(&mut staged, view, &mut references)?;
     }
-    stream.finish()?;
-
-    for reference in references {
-        let master = structures
-            .get(&reference.master)
-            .copied()
-            .ok_or_else(|| Refusal::invalid(WHAT, format!("at byte {}, unknown referenced structure {:?}", reference.offset, reference.master)))?;
-        let name = format!("reference_{}", reference.index);
-        let placed = match reference.array {
-            Some(array) => staged.place_array_instance(reference.parent, master, &name, reference.transform, array),
-            None => staged.place_instance(reference.parent, master, &name, reference.transform),
-        };
-        placed.map_err(|error| with_offset(reference.offset, error))?;
-    }
+    reader.stream.finish()?;
+    place(&mut staged, &structures, references)?;
 
     *database = staged;
-    Ok(ImportReport { cells, ..ImportReport::default() })
+    let (mut warnings, unsupported) = reader.findings.report();
+    if !units.scale.is_one() {
+        warnings.push(format!("coordinates were converted exactly from a database unit of {}", units.scale));
+    }
+    if !units.user_unit_is_micrometre {
+        warnings.push("the file displays lengths in a user unit other than the micrometre, which was not kept".to_owned());
+    }
+    Ok(ImportReport { cells, warnings, unsupported })
 }
 
 fn with_offset(offset: u64, error: Refusal) -> Refusal {
@@ -116,35 +114,54 @@ fn with_offset(offset: u64, error: Refusal) -> Refusal {
     }
 }
 
-fn read_library_header<R: Read>(stream: &mut Stream<R>) -> Result<()> {
-    let header = stream.expect(HEADER)?;
-    let version = i16::from_be_bytes(header.fixed::<2>()?);
-    if version != RELEASE_6 {
-        return Err(header.unsupported(format_args!("GDSII version {version}, expected Release 6")));
+fn place(database: &mut Database, structures: &BTreeMap<String, CellId>, references: Vec<PendingReference>) -> Result<()> {
+    for reference in references {
+        let master = structures
+            .get(&reference.master)
+            .copied()
+            .ok_or_else(|| Refusal::invalid(WHAT, format!("at byte {}, unknown referenced structure {:?}", reference.offset, reference.master)))?;
+        let name = format!("reference_{}", reference.index);
+        let placed = match reference.array {
+            Some(array) => database.place_array_instance(reference.parent, master, &name, reference.transform, array),
+            None => database.place_instance(reference.parent, master, &name, reference.transform),
+        };
+        placed.map_err(|error| with_offset(reference.offset, error))?;
     }
-    stream.expect(BGNLIB)?.fixed::<{ DATES.len() }>()?;
-    // Release 6 source library names may include a file extension such as `.DB`.
-    name(&stream.expect(LIBNAME)?, "library", b"_.")?;
-    check_units(&stream.expect(UNITS)?)
+    Ok(())
 }
 
-fn read_boundary<R: Read>(
-    stream: &mut Stream<R>,
-    element: &Record,
-    layer_map: &BTreeMap<GdsLayer, LayerId>,
-    used_layers: &mut BTreeMap<LayerId, GdsLayer>,
-) -> Result<(LayerId, Polygon)> {
-    element.expect(BOUNDARY)?.fixed::<0>()?;
-    let pair = GdsLayer { layer: layer_value(&stream.expect(LAYER)?)?, datatype: layer_value(&stream.expect(DATATYPE)?)? };
-    let layer = layer_map.get(&pair).copied().ok_or_else(|| element.invalid(format_args!("unmapped GDSII pair {pair:?}")))?;
-    if let Some(previous) = used_layers.insert(layer, pair)
-        && previous != pair
-    {
-        return Err(element.invalid(format_args!("GDSII pairs {previous:?} and {pair:?} both map to {layer:?}")));
+fn read_library_header<R: Read>(stream: &mut Stream<R>, findings: &mut Findings) -> Result<Units> {
+    let header = stream.expect(HEADER)?;
+    let version = i16::from_be_bytes(header.fixed::<2>()?);
+    // The number names the release that wrote the file. The records read here are the same in all of
+    // them, and each one is checked where it occurs.
+    if !matches!(version, 0 | 3..=7 | RELEASE_6) {
+        return Err(header.unsupported(format_args!("GDSII version {version}, expected Release 6 (600) or a release from 3 to 7")));
     }
-    let polygon = polygon(&stream.expect(XY)?)?;
-    stream.expect(ENDEL)?.fixed::<0>()?;
-    Ok((layer, polygon))
+    stream.expect(BGNLIB)?.fixed::<{ DATES.len() }>()?;
+    let mut skip_to = |code, optional| -> Result<Record> {
+        let record = skip(stream, optional, |record| {
+            findings.add(Finding::NotKept { record: record_name(record.code), element: None }, record.offset, None);
+        })?;
+        record.expect(code)?;
+        Ok(record)
+    };
+    skip_to(LIBNAME, BEFORE_LIBRARY_NAME)?;
+    read_units(&skip_to(UNITS, BEFORE_UNITS)?)
+}
+
+/// Pass each `optional` record to `note` and return the first record that is not one of them.
+fn skip<R: Read>(stream: &mut Stream<R>, optional: &[Optional], mut note: impl FnMut(&Record)) -> Result<Record> {
+    loop {
+        let record = stream.record()?;
+        let Some(&(_, size)) = optional.iter().find(|&&(code, _)| code == record.code) else {
+            return Ok(record);
+        };
+        if let Some(size) = size.filter(|&size| size != record.payload.len()) {
+            return Err(record.wrong_size(size));
+        }
+        note(&record);
+    }
 }
 
 struct PendingReference {
@@ -156,63 +173,297 @@ struct PendingReference {
     array: Option<ArraySpec>,
 }
 
-fn read_reference<R: Read>(stream: &mut Stream<R>, element: &Record, parent: ViewId, index: usize) -> Result<PendingReference> {
-    element.fixed::<0>()?;
-    let master = name(&stream.expect(SNAME)?, "structure reference", STRUCTURE_PUNCTUATION)?;
-    let mut record = stream.record()?;
-    let mut transform = Transform::default();
-    if record.code == STRANS {
-        let flags = u16::from_be_bytes(record.fixed::<2>()?);
-        if flags & !(REFLECT_X | ABSOLUTE_TRANSFORM) != 0 {
-            return Err(record.invalid("STRANS contains reserved bits"));
-        }
-        if flags & ABSOLUTE_TRANSFORM != 0 {
-            return Err(record.unsupported("absolute STRANS magnification or rotation"));
-        }
-        transform.mirror_x = flags & REFLECT_X != 0;
-        record = stream.record()?;
-        if record.code == MAG {
-            if record.real8()? != UNIT_MAGNIFICATION {
-                return Err(record.unsupported("reference magnification other than 1"));
+/// Reads the elements of one structure after another.
+struct Elements<'a, R> {
+    stream: Stream<R>,
+    findings: Findings,
+    scale: Scale,
+    layer_map: &'a BTreeMap<GdsLayer, LayerId>,
+    used_layers: BTreeMap<LayerId, GdsLayer>,
+    /// The name of the structure being read, for the report.
+    structure: String,
+}
+
+impl<R: Read> Elements<'_, R> {
+    fn read_structure(&mut self, database: &mut Database, view: ViewId, references: &mut Vec<PendingReference>) -> Result<()> {
+        let first_reference = references.len();
+        let mut element = self.skip(BEFORE_FIRST_ELEMENT, None)?;
+        while element.code != ENDSTR {
+            if !matches!(element.code, BOUNDARY | PATH | SREF | AREF | TEXT | BOX) {
+                return Err(element.unexpected("an element or ENDSTR"));
             }
-            record = stream.record()?;
+            element.fixed::<0>()?;
+            if matches!(element.code, SREF | AREF) {
+                let index = references.len() - first_reference + 1;
+                references.push(self.read_reference(&element, view, index)?);
+            } else {
+                let (layer, shapes) = self.read_shape(&element)?;
+                for shape in shapes {
+                    database.insert_shape(view, layer, shape)?;
+                }
+            }
+            element = self.stream.record()?;
         }
-        if record.code == ANGLE {
-            transform.rotation = rotation(&record)?;
-            record = stream.record()?;
+        element.fixed::<0>()?;
+        Ok(())
+    }
+
+    fn read_shape(&mut self, element: &Record) -> Result<(LayerId, Vec<Geometry>)> {
+        let kind = match element.code {
+            TEXT => TEXTTYPE,
+            BOX => BOXTYPE,
+            _ => DATATYPE,
+        };
+        let layer = self.read_layer(element, kind)?;
+        let shapes = match element.code {
+            PATH => vec![self.read_path(element)?],
+            TEXT => vec![self.read_text(element)?],
+            BOX => vec![self.read_box(element)?],
+            _ => self.read_boundary(element)?,
+        };
+        self.end_element(element)?;
+        Ok((layer, shapes))
+    }
+
+    fn read_layer(&mut self, element: &Record, kind: u16) -> Result<LayerId> {
+        let layer = self.skip(BEFORE_ELEMENT_BODY, Some(element))?;
+        // Writers that use the full 16 bits mean 0 to 65535. The manual has no negative numbers, so
+        // the sign bit cannot mean anything else, and an export writes the same bits.
+        let layer = u16::from_be_bytes(layer.expect(LAYER)?.fixed::<2>()?);
+        let datatype = u16::from_be_bytes(self.stream.expect(kind)?.fixed::<2>()?);
+        let pair = GdsLayer { layer, datatype };
+        let layer = self
+            .layer_map
+            .get(&pair)
+            .copied()
+            .ok_or_else(|| element.invalid(format_args!("unmapped GDSII pair {pair:?} on {}", record_name(element.code))))?;
+        if let Some(previous) = self.used_layers.insert(layer, pair)
+            && previous != pair
+        {
+            return Err(element.invalid(format_args!("GDSII pairs {previous:?} and {pair:?} both map to {layer:?}")));
+        }
+        Ok(layer)
+    }
+
+    fn read_boundary(&mut self, element: &Record) -> Result<Vec<Geometry>> {
+        let xy = self.stream.expect(XY)?;
+        let mut points = self.points(&xy, 4..=MAX_PAIRS, "XY must contain at least four complete coordinate pairs")?;
+        if points.first() != points.last() {
+            return Err(xy.invalid("BOUNDARY is missing its closing coordinate"));
+        }
+        points.truncate(points.len() - 1);
+        let ring = outline::cleaned(WHAT, &points)?;
+        if ring.len() != points.len() {
+            self.note(Finding::Cleaned, element.offset);
+        }
+        let degenerate = || xy.invalid("BOUNDARY is a degenerate or non-simple polygon");
+        let mut polygon = Polygon { points: ring };
+        let area = polygon.signed_area2()?;
+        if area == 0 {
+            return Err(degenerate());
+        }
+        if outline::is_simple(&polygon.points)? {
+            if area < 0 {
+                polygon.points[1..].reverse();
+            }
+            return Ok(vec![Geometry::Polygon(polygon)]);
+        }
+        if !outline::is_manhattan(&polygon.points) {
+            return Err(xy.unsupported("a BOUNDARY with sloped edges that touches or crosses itself"));
+        }
+        let rectangles = outline::rectangles(&polygon.points).ok_or_else(degenerate)?;
+        self.note(Finding::Split, element.offset);
+        Ok(rectangles.into_iter().map(Geometry::Rect).collect())
+    }
+
+    fn read_path(&mut self, element: &Record) -> Result<Geometry> {
+        let (mut path_type, mut width, mut begin, mut end) = (None, None, None, None);
+        // The manual lists these in a fixed order. Any order means the same.
+        let xy = loop {
+            let record = self.stream.record()?;
+            let repeated = match record.code {
+                PATHTYPE => path_type.replace(i16::from_be_bytes(record.fixed::<2>()?)).is_some(),
+                WIDTH => {
+                    let value = self.length(&record, "WIDTH", i32::from_be_bytes(record.fixed::<4>()?))?;
+                    if value < 0 {
+                        self.not_kept("absolute scaling of WIDTH", Some(element), record.offset);
+                    }
+                    width.replace(value.checked_abs().ok_or(Refusal::overflow(WHAT))?).is_some()
+                }
+                BGNEXTN => begin.replace(self.length(&record, "BGNEXTN", i32::from_be_bytes(record.fixed::<4>()?))?).is_some(),
+                ENDEXTN => end.replace(self.length(&record, "ENDEXTN", i32::from_be_bytes(record.fixed::<4>()?))?).is_some(),
+                _ => {
+                    record.expect(XY)?;
+                    break record;
+                }
+            };
+            if repeated {
+                return Err(record.invalid(format_args!("a second {} in one PATH", record_name(record.code))));
+            }
+        };
+        let end = match (path_type.unwrap_or(0), begin, end) {
+            (4, begin, end) => PathEnd::Extended { begin: begin.unwrap_or(0), end: end.unwrap_or(0) },
+            (0, None, None) => PathEnd::Flush,
+            (1, None, None) => PathEnd::Round,
+            (2, None, None) => PathEnd::HalfWidth,
+            (0..=2, ..) => return Err(element.invalid("BGNEXTN or ENDEXTN on a PATH whose PATHTYPE is not 4")),
+            (other, ..) => return Err(element.unsupported(format_args!("PATHTYPE {other}, expected 0, 1, 2 or 4"))),
+        };
+        let points = self.points(&xy, 2..=MAX_PAIRS, "PATH XY needs at least two complete coordinate pairs")?;
+        Ok(Geometry::Path(Path { points, width: width.unwrap_or(0), end }))
+    }
+
+    fn read_text(&mut self, element: &Record) -> Result<Geometry> {
+        let xy = self.skip(TEXT_APPEARANCE, Some(element))?;
+        let at = self.point(&xy, 0, xy.expect(XY)?.fixed::<8>()?)?;
+        let string = self.stream.expect(STRING)?;
+        let bytes = string.text();
+        if bytes.is_empty() {
+            return Err(string.unsupported("an empty TEXT string, which has no native label"));
+        }
+        if !is_label(bytes) {
+            return Err(string.unsupported("a TEXT string with a null byte or a character outside ASCII, whose encoding the format does not define"));
+        }
+        let text = String::from_utf8(bytes.to_vec()).map_err(|error| string.invalid(error))?;
+        Ok(Geometry::Label { at, text })
+    }
+
+    fn read_box(&mut self, element: &Record) -> Result<Geometry> {
+        let xy = self.stream.expect(XY)?;
+        let points = self.points(&xy, 5..=5, "BOX XY needs exactly five coordinate pairs")?;
+        let rect = match points[..] {
+            [a, b, c, d, closing] if a == closing => {
+                let (across, up) = (Point { x: c.x, y: a.y }, Point { x: a.x, y: c.y });
+                let is_rectangle = a.x != c.x && a.y != c.y && ((b, d) == (across, up) || (b, d) == (up, across));
+                is_rectangle.then(|| Rect::from_corners(a, c))
+            }
+            _ => None,
+        };
+        let rect = rect.ok_or_else(|| xy.unsupported("a BOX that is not a closed rectangle parallel to the axes"))?;
+        self.note(Finding::BoxAsRectangle, element.offset);
+        Ok(Geometry::Rect(rect))
+    }
+
+    /// Read past the properties of an element to its `ENDEL`.
+    fn end_element(&mut self, element: &Record) -> Result<()> {
+        loop {
+            let record = self.stream.record()?;
+            match record.code {
+                PROPATTR => {
+                    record.fixed::<2>()?;
+                    self.stream.expect(PROPVALUE)?;
+                    self.not_kept("PROPATTR and PROPVALUE", Some(element), record.offset);
+                }
+                XY => return Err(record.unsupported("a second XY record in one element")),
+                _ => {
+                    record.expect(ENDEL)?.fixed::<0>()?;
+                    return Ok(());
+                }
+            }
         }
     }
-    let array = if element.code == AREF {
-        let [a, b, c, d] = record.expect(COLROW)?.fixed::<4>()?;
-        let count = |bytes, axis| {
-            let value = i16::from_be_bytes(bytes);
-            u32::try_from(value)
-                .ok()
-                .filter(|&count| count > 0)
-                .ok_or_else(|| record.invalid(format_args!("AREF {axis} count {value} must be positive")))
-        };
-        let (columns, rows) = (count([a, b], "column")?, count([c, d], "row")?);
-        let xy = stream.expect(XY)?;
-        let (points, remainder) = xy.payload.as_chunks::<8>();
-        let [origin, column, row] = points else {
-            return Err(xy.invalid("AREF XY needs exactly three coordinate pairs"));
-        };
-        if !remainder.is_empty() {
-            return Err(xy.invalid("AREF XY needs exactly three coordinate pairs"));
+
+    fn read_reference(&mut self, element: &Record, parent: ViewId, index: usize) -> Result<PendingReference> {
+        let master = self.skip(BEFORE_ELEMENT_BODY, Some(element))?;
+        let master = structure_name(master.expect(SNAME)?)?;
+        let mut record = self.stream.record()?;
+        let mut transform = Transform::default();
+        if record.code == STRANS {
+            let flags = u16::from_be_bytes(record.fixed::<2>()?);
+            if flags & !(REFLECT_X | ABSOLUTE_TRANSFORM) != 0 {
+                return Err(record.invalid("STRANS contains reserved bits"));
+            }
+            if flags & ABSOLUTE_TRANSFORM != 0 {
+                return Err(record.unsupported("absolute STRANS magnification or rotation"));
+            }
+            transform.mirror_x = flags & REFLECT_X != 0;
+            record = self.stream.record()?;
+            if record.code == MAG {
+                if record.real8()? != UNIT_MAGNIFICATION {
+                    return Err(record.unsupported("reference magnification other than 1"));
+                }
+                record = self.stream.record()?;
+            }
+            if record.code == ANGLE {
+                transform.rotation = rotation(&record)?;
+                record = self.stream.record()?;
+            }
         }
-        transform.offset = point(*origin);
-        let column_pitch = pitch(&xy, transform.offset, point(*column), columns)?;
-        let row_pitch = pitch(&xy, transform.offset, point(*row), rows)?;
-        if !orthogonal_pitches(column_pitch, row_pitch) {
-            return Err(xy.unsupported("a nonorthogonal AREF lattice"));
+        let array = if element.code == AREF {
+            let [a, b, c, d] = record.expect(COLROW)?.fixed::<4>()?;
+            let count = |bytes, axis| {
+                let value = i16::from_be_bytes(bytes);
+                u32::try_from(value)
+                    .ok()
+                    .filter(|&count| count > 0)
+                    .ok_or_else(|| record.invalid(format_args!("AREF {axis} count {value} must be positive")))
+            };
+            let (columns, rows) = (count([a, b], "column")?, count([c, d], "row")?);
+            let xy = self.stream.expect(XY)?;
+            let needs = "AREF XY needs exactly three coordinate pairs";
+            let [origin, column, row] = self.points(&xy, 3..=3, needs)?[..] else {
+                return Err(xy.invalid(needs));
+            };
+            transform.offset = origin;
+            let column_pitch = pitch(&xy, origin, column, columns)?;
+            let row_pitch = pitch(&xy, origin, row, rows)?;
+            if !orthogonal_pitches(column_pitch, row_pitch) {
+                return Err(xy.unsupported("a nonorthogonal AREF lattice"));
+            }
+            Some(ArraySpec { columns, rows, column_pitch, row_pitch })
+        } else {
+            transform.offset = self.point(&record, 0, record.expect(XY)?.fixed::<8>()?)?;
+            None
+        };
+        self.end_element(element)?;
+        Ok(PendingReference { parent, index, offset: element.offset, master, transform, array })
+    }
+
+    /// The points of an `XY` record in nanometres. Refuses a record that holds part of a pair or
+    /// another number of pairs, saying what it `needs`.
+    fn points(&self, xy: &Record, count: RangeInclusive<usize>, needs: &str) -> Result<Vec<Point>> {
+        let (pairs, remainder) = xy.payload.as_chunks::<8>();
+        if !remainder.is_empty() || !count.contains(&pairs.len()) {
+            return Err(xy.invalid(needs));
         }
-        Some(ArraySpec { columns, rows, column_pitch, row_pitch })
-    } else {
-        transform.offset = point(record.expect(XY)?.fixed::<8>()?);
-        None
-    };
-    stream.expect(ENDEL)?.fixed::<0>()?;
-    Ok(PendingReference { parent, index, offset: element.offset, master, transform, array })
+        pairs.iter().enumerate().map(|(index, &pair)| self.point(xy, index, pair)).collect()
+    }
+
+    fn point(&self, xy: &Record, index: usize, [a, b, c, d, e, f, g, h]: [u8; 8]) -> Result<Point> {
+        let coordinate = |axis, bytes| self.length(xy, format_args!("the {axis} coordinate of XY pair {}", index + 1), i32::from_be_bytes(bytes));
+        Ok(Point { x: coordinate("x", [a, b, c, d])?, y: coordinate("y", [e, f, g, h])? })
+    }
+
+    /// A length in nanometres, refused when it falls between two of them.
+    fn length(&self, record: &Record, what: impl Display, value: i32) -> Result<i64> {
+        self.scale.nanometres(value).ok_or_else(|| {
+            record.unsupported(format_args!("{what} is {value} database units of {}, which is not a whole number of nanometres", self.scale))
+        })
+    }
+
+    fn skip(&mut self, optional: &[Optional], element: Option<&Record>) -> Result<Record> {
+        let Self { stream, findings, structure, .. } = self;
+        skip(stream, optional, |record| {
+            let element = element.map(|element| record_name(element.code));
+            findings.add(Finding::NotKept { record: record_name(record.code), element }, record.offset, Some(structure));
+        })
+    }
+
+    fn not_kept(&mut self, record: &'static str, element: Option<&Record>, offset: u64) {
+        self.note(Finding::NotKept { record, element: element.map(|element| record_name(element.code)) }, offset);
+    }
+
+    fn note(&mut self, finding: Finding, offset: u64) {
+        self.findings.add(finding, offset, Some(&self.structure));
+    }
+}
+
+fn structure_name(record: &Record) -> Result<String> {
+    let bytes = record.text();
+    if !is_wide_name(bytes) {
+        return Err(record.invalid("a structure name must have printable ASCII characters and no spaces"));
+    }
+    String::from_utf8(bytes.to_vec()).map_err(|error| record.invalid(error))
 }
 
 fn pitch(record: &Record, origin: Point, endpoint: Point, count: u32) -> Result<Point> {
@@ -249,184 +500,6 @@ fn rotation(record: &Record) -> Result<Rotation> {
         180 => Ok(Rotation::R180),
         270 => Ok(Rotation::R270),
         _ => Err(unsupported()),
-    }
-}
-
-fn name(record: &Record, kind: &str, punctuation: &[u8]) -> Result<String> {
-    let bytes = record.payload.strip_suffix(&[0]).unwrap_or(&record.payload);
-    if !valid_name(bytes, punctuation) {
-        return Err(
-            record.invalid(format_args!("{kind} name must have 1 to {MAX_NAME_BYTES} ASCII letters, digits, or {}", punctuation.escape_ascii()))
-        );
-    }
-    String::from_utf8(bytes.to_vec()).map_err(|error| record.invalid(error))
-}
-
-fn check_units(record: &Record) -> Result<()> {
-    let payload = record.fixed::<16>()?;
-    for (actual, expected) in payload.as_chunks::<8>().0.iter().zip(ONE_NM_UNITS.as_chunks::<8>().0) {
-        if actual[0] & 0x80 != 0 || actual[1] & 0xf0 == 0 {
-            return Err(record.invalid("UNITS must contain positive, normalized Real8 values"));
-        }
-        // Powers of 16 cannot represent these decimal units exactly. Both nominal codes
-        // lie inside their exponent range, so an adjacent code changes only the mantissa.
-        // Accept that one step in either direction for rounding through other number
-        // representations. Never apply fractional scaling to the integer coordinates.
-        if u64::from_be_bytes(*actual).abs_diff(u64::from_be_bytes(*expected)) > 1 {
-            return Err(record.unsupported("UNITS other than a 1 nm database grid with micrometre user units"));
-        }
-    }
-    Ok(())
-}
-
-fn layer_value(record: &Record) -> Result<u16> {
-    let value = i16::from_be_bytes(record.fixed::<2>()?);
-    u16::try_from(value)
-        .ok()
-        .filter(|&value| value <= MAX_LAYER_VALUE)
-        .ok_or_else(|| record.invalid(format_args!("layer and datatype numbers must be in 0..={MAX_LAYER_VALUE}, found {value}")))
-}
-
-fn point([a, b, c, d, e, f, g, h]: [u8; 8]) -> Point {
-    Point { x: i32::from_be_bytes([a, b, c, d]).into(), y: i32::from_be_bytes([e, f, g, h]).into() }
-}
-
-fn polygon(record: &Record) -> Result<Polygon> {
-    let (pairs, remainder) = record.payload.as_chunks::<8>();
-    if !remainder.is_empty() || pairs.len() < 4 {
-        return Err(record.invalid("XY must contain at least four complete coordinate pairs"));
-    }
-    if pairs.len() > MAX_VERTICES + 1 {
-        return Err(record.unsupported(format_args!("a BOUNDARY supports at most {MAX_VERTICES} vertices")));
-    }
-    let mut points: Vec<_> = pairs.iter().copied().map(point).collect();
-    if points.first() != points.last() {
-        return Err(record.invalid("BOUNDARY is missing its closing coordinate"));
-    }
-    if points.windows(2).any(|edge| edge[0] == edge[1]) {
-        return Err(record.invalid("BOUNDARY contains a zero-length edge"));
-    }
-    points.truncate(points.len() - 1);
-    let mut polygon = Polygon { points };
-    let area = polygon.signed_area2()?;
-    if area == 0 || !polygon.is_simple()? {
-        return Err(record.invalid("BOUNDARY is a degenerate or non-simple polygon"));
-    }
-    if polygon.angle_class()? != AngleClass::Manhattan {
-        return Err(record.unsupported("a non-Manhattan BOUNDARY"));
-    }
-    if area < 0 {
-        polygon.points[1..].reverse();
-    }
-    Ok(polygon)
-}
-
-struct Stream<R> {
-    input: R,
-    offset: u64,
-}
-
-impl<R: Read> Stream<R> {
-    fn record(&mut self) -> Result<Record> {
-        let offset = self.offset;
-        let mut header = [0; 4];
-        self.read_complete(&mut header, "record header")?;
-        let [a, b, c, d] = header;
-        let length = u16::from_be_bytes([a, b]);
-        let code = u16::from_be_bytes([c, d]);
-        if length < 4 || !length.is_multiple_of(2) {
-            return Err(Refusal::invalid(WHAT, format!("at byte {offset}, record {code:#06x} has invalid length {length}")));
-        }
-        let mut payload = vec![0; usize::from(length) - 4];
-        self.read_complete(&mut payload, "record payload")?;
-        self.offset = offset.checked_add(u64::from(length)).ok_or(Refusal::overflow(WHAT))?;
-        Ok(Record { offset, code, payload })
-    }
-
-    fn expect(&mut self, code: u16) -> Result<Record> {
-        let record = self.record()?;
-        record.expect(code)?;
-        Ok(record)
-    }
-
-    fn read_complete(&mut self, bytes: &mut [u8], description: &str) -> Result<()> {
-        self.input.read_exact(bytes).map_err(|error| {
-            if error.kind() == ErrorKind::UnexpectedEof {
-                Refusal::invalid(WHAT, format!("at byte {}, truncated {description}", self.offset))
-            } else {
-                Refusal::io(WHAT, format!("at byte {}, reading {description} failed ({error})", self.offset))
-            }
-        })
-    }
-
-    fn finish(&mut self) -> Result<()> {
-        loop {
-            match self.input.read(&mut [0]) {
-                Ok(0) => return Ok(()),
-                Ok(_) => return Err(Refusal::invalid(WHAT, format!("at byte {}, trailing data after ENDLIB", self.offset))),
-                Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                Err(error) => return Err(Refusal::io(WHAT, format!("at byte {}, checking the end of the stream failed ({error})", self.offset))),
-            }
-        }
-    }
-}
-
-struct Record {
-    offset: u64,
-    code: u16,
-    payload: Vec<u8>,
-}
-
-impl Record {
-    fn expect(&self, expected: u16) -> Result<&Self> {
-        if self.code == expected {
-            return Ok(self);
-        }
-        let expected_name = RECORD_NAMES.iter().find(|&&(code, _)| code == expected).map_or("record", |&(_, name)| name);
-        let found_type = self.code >> 8;
-        match RECORD_NAMES.iter().find(|&&(code, _)| code >> 8 == found_type) {
-            Some(&(code, name)) if self.code != code => {
-                Err(self.invalid(format_args!("{name} has the wrong payload type in record {:#06x}", self.code)))
-            }
-            Some(&(_, name)) => Err(self.invalid(format_args!("expected {expected_name}, found {name}"))),
-            None => {
-                let name = match found_type {
-                    0x09 => "PATH",
-                    0x0c => "TEXT",
-                    0x15 => "NODE",
-                    0x26 => "ELFLAGS",
-                    0x2b => "PROPATTR",
-                    0x2c => "PROPVALUE",
-                    0x2d => "BOX",
-                    0x2f => "PLEX",
-                    _ => "record",
-                };
-                Err(self.unsupported(format_args!("{name} {:#06x} where {expected_name} was required", self.code)))
-            }
-        }
-    }
-
-    fn fixed<const SIZE: usize>(&self) -> Result<[u8; SIZE]> {
-        self.payload
-            .as_slice()
-            .try_into()
-            .map_err(|_| self.invalid(format_args!("record {:#06x} needs a {SIZE}-byte payload, found {}", self.code, self.payload.len())))
-    }
-
-    fn real8(&self) -> Result<[u8; 8]> {
-        let bytes = self.fixed::<8>()?;
-        if bytes != [0; 8] && bytes[1] & 0xf0 == 0 {
-            return Err(self.invalid("Real8 must use a normalized mantissa"));
-        }
-        Ok(bytes)
-    }
-
-    fn invalid(&self, message: impl Display) -> Refusal {
-        Refusal::invalid(WHAT, format!("at byte {}, {message}", self.offset))
-    }
-
-    fn unsupported(&self, message: impl Display) -> Refusal {
-        Refusal::unsupported(WHAT, format!("at byte {}, {message}", self.offset))
     }
 }
 
