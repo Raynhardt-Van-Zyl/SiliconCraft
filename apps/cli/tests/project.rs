@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use serde_json::{Value, json};
 use siliconcraft_database::{ArraySpec, Database, Geometry, ViewKind};
 use siliconcraft_engine::LayerId;
-use siliconcraft_geometry::{Point, Rect, Rotation, Transform};
+use siliconcraft_geometry::{Point, Polygon, Rect, Rotation, Transform};
 
 struct Sandbox(PathBuf);
 
@@ -616,6 +616,117 @@ fn binds_and_verifies_an_installed_package_from_the_cli() {
     assert_eq!(summary(&info), opened);
 }
 
+/// A project bound to a package with the given rules. `AMP` places two 50 nm by 40 nm `LEAF`
+/// squares on layer 11, and `SLANTED` holds a diagonal polygon on the same layer.
+fn project_with_rules(sandbox: &Sandbox, rules: &str) {
+    let package = sandbox.0.join("process");
+    fs::create_dir(&package).unwrap();
+    let metadata = "schema = 1\nname = 'example'\nversion = '1.0'\nprocess = 'Test process'\ngrid_nm = 5\nrules_file = 'rules.toml'\n";
+    fs::write(package.join("pdk.toml"), metadata).unwrap();
+    let layers = "[[layers]]\nid = 11\nname = 'metal1'\ngds_layer = 5\ngds_datatype = 0\npurpose = 'drawing'\nconducting = true\n";
+    fs::write(package.join("layers.toml"), layers).unwrap();
+    fs::write(package.join("rules.toml"), rules).unwrap();
+    stdout(&sandbox.cli().args(["new", "amplifier", "--pdk", "process"]).output().unwrap());
+
+    let mut database = Database::new().unwrap();
+    let library = database.create_library("analog").unwrap();
+    let mut layout = |name: &str| {
+        let cell = database.create_cell(library, name).unwrap();
+        (cell, database.add_view(cell, ViewKind::Layout).unwrap())
+    };
+    let ((leaf, leaf_view), (_, top_view), (_, slanted_view)) = (layout("LEAF"), layout("AMP"), layout("SLANTED"));
+    let square = Rect { min: Point { x: 0, y: 0 }, max: Point { x: 50, y: 40 } };
+    database.insert_shape(leaf_view, LayerId(11), Geometry::Rect(square)).unwrap();
+    let array = ArraySpec { columns: 2, rows: 1, column_pitch: Point { x: 100, y: 0 }, row_pitch: Point { x: 0, y: 0 } };
+    database.place_array_instance(top_view, leaf, "pair", Transform::default(), array).unwrap();
+    let diagonal = Polygon { points: vec![Point { x: 0, y: 0 }, Point { x: 90, y: 0 }, Point { x: 90, y: 90 }] };
+    database.insert_shape(slanted_view, LayerId(11), Geometry::Polygon(diagonal)).unwrap();
+    siliconcraft_storage::save(&sandbox.0.join("amplifier"), &database).unwrap();
+}
+
+fn drc(sandbox: &Sandbox, cell: &str, extra: &[&str]) -> Output {
+    sandbox.cli().args(["drc", "amplifier", cell, "--library", "analog", "--pdk", "process"]).args(extra).output().unwrap()
+}
+
+fn area_rules(area: u32) -> String {
+    let width = "[[rules]]\nid = 'M1.width'\nkind = 'min_width'\nlayer = 11\nwidth_nm = 30\n";
+    format!("{width}[[rules]]\nid = 'M1.area'\nkind = 'min_area'\nlayer = 11\narea_nm2 = {area}\n")
+}
+
+#[test]
+fn drc_reports_each_violation_with_markers_coverage_and_provenance() {
+    let sandbox = Sandbox::new();
+    project_with_rules(&sandbox, &area_rules(2001));
+    let before = siliconcraft_storage::load(&sandbox.0.join("amplifier")).unwrap().1;
+    let output = drc(&sandbox, "AMP", &["--json"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stderr.is_empty());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let info = summary(&sandbox.cli().args(["info", "amplifier", "--json"]).output().unwrap());
+    let violation = |x: i64| {
+        json!({
+            "rule": "M1.area",
+            "message": "area 2000 nm^2 is below the minimum 2001 nm^2",
+            "markers_nm": [[[x, 0], [x + 50, 0], [x + 50, 40], [x, 40]]],
+        })
+    };
+    assert_eq!(
+        report,
+        json!({
+            "library": "analog",
+            "cell": "AMP",
+            "status": "failed",
+            "checked_rules": ["M1.area"],
+            "unsupported_rules": ["M1.width"],
+            "violations": [violation(0), violation(100)],
+            "revision": info["revision"],
+            "technology": info["technology"],
+            "tool": {"name": "SiliconCraft native DRC", "version": env!("CARGO_PKG_VERSION")},
+        })
+    );
+
+    let text = drc(&sandbox, "AMP", &[]);
+    assert_eq!(text.status.code(), Some(2));
+    let text = String::from_utf8(text.stdout).unwrap();
+    for expected in ["Failed: 2 violation(s)", "Unsupported rules M1.width", "marker (100, 0) (150, 0) (150, 40) (100, 40) nm"] {
+        assert!(text.contains(expected), "{text}");
+    }
+    assert_eq!(siliconcraft_storage::load(&sandbox.0.join("amplifier")).unwrap().1, before);
+}
+
+#[test]
+fn drc_passes_only_the_rules_it_checked() {
+    let sandbox = Sandbox::new();
+    project_with_rules(&sandbox, &area_rules(2000));
+    let text = drc(&sandbox, "AMP", &[]);
+    let text = stdout(&text);
+    assert!(text.contains("Passed the checked rules only") && text.contains("Unsupported rules M1.width"), "{text}");
+    assert_eq!(summary(&drc(&sandbox, "AMP", &["--json"]))["status"], "passed_covered_rules");
+
+    let unchecked = Sandbox::new();
+    project_with_rules(&unchecked, "rules = []");
+    let output = drc(&unchecked, "AMP", &["--json"]);
+    assert_eq!(output.status.code(), Some(2), "a run that checked nothing is not a pass");
+    assert_eq!(serde_json::from_slice::<Value>(&output.stdout).unwrap()["status"], "not_verified");
+}
+
+#[test]
+fn drc_refusals_exit_with_an_error_instead_of_a_report() {
+    let sandbox = Sandbox::new();
+    project_with_rules(&sandbox, &area_rules(1));
+    let slanted = drc(&sandbox, "SLANTED", &["--json"]);
+    assert_eq!(slanted.status.code(), Some(1));
+    assert!(stderr(&slanted).contains("M1.area") && stderr(&slanted).contains("non-Manhattan"), "{}", stderr(&slanted));
+    assert!(stderr(&drc(&sandbox, "MISSING", &[])).contains("MISSING"));
+    let no_pdk = sandbox.cli().args(["drc", "amplifier", "AMP", "--library", "analog"]).output().unwrap();
+    assert!(stderr(&no_pdk).contains("--pdk is required"));
+    let no_library = sandbox.cli().args(["drc", "amplifier", "AMP", "--pdk", "process"]).output().unwrap();
+    assert!(stderr(&no_library).contains("--library is required"));
+
+    fs::write(sandbox.0.join("process/rules.toml"), area_rules(2)).unwrap();
+    assert!(stderr(&drc(&sandbox, "AMP", &[])).contains("expected locked PDK example/1.0"));
+}
+
 #[test]
 fn shows_help_and_refuses_invalid_usage() {
     let sandbox = Sandbox::new();
@@ -625,6 +736,7 @@ fn shows_help_and_refuses_invalid_usage() {
     assert!(stdout(&help).contains("siliconcraft-cli add-library <dir> <name>"));
     assert!(stdout(&help).contains("siliconcraft-cli import-gds <dir> <file> --library <name>"));
     assert!(stdout(&help).contains("siliconcraft-cli export-gds <dir> <cell> <file> --library <name>"));
+    assert!(stdout(&help).contains("siliconcraft-cli drc <dir> <cell> --library <name> --pdk <dir>"));
 
     let missing_path = sandbox.cli().args(["info", "--json"]).output().unwrap();
     assert!(stderr(&missing_path).contains("a project folder is required"));

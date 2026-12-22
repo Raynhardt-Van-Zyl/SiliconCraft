@@ -3,17 +3,28 @@
 //! - Design: DESIGN_SPEC.md §13
 //! - Milestone: M1
 //! - Reuse: Draw through SolidCraft's shared viewport crates (`solidcraft-viewport`, `-viewport-gpu`, `-viewport-egui`, tangency-labs/solidcraft) as git dependencies, as PCBCraft does.
-//! - Reuse: Port PCBCraft's 2D canvas camera (tangency-labs/pcbcraft crates/app/src/canvas_camera.rs) with attribution.
+//! - Reuse: Nothing ported. The camera is SiliconCraft's own, because it has to stay accurate over the full `i64` nanometre range.
 //!
-//! **Status: architectural skeleton.** The types below are the proposed design. Every function
-//! returns [`Refusal::NotImplemented`] until someone implements it: pick one, read its spec
-//! section, and send a PR with tests (CONTRIBUTING.md, "Finding work").
-#![allow(unused_variables)] // Stub parameters. Remove once this crate's functions are implemented.
+//! **Status: partly implemented.** Working, with tests: the display [`Camera`], [`default_styles`],
+//! [`tessellate`] for Manhattan shapes and [`pick()`] for one layout view. [`visible_shapes`] is still
+//! a stub that returns [`Refusal::NotImplemented`], and its documentation says what it needs.
+//!
+//! Only the camera uses rounded floating point (DESIGN_SPEC.md §7.1). Mesh vertices and hit tests
+//! are exact, or refused.
 
-use siliconcraft_database::{Database, Geometry, ShapeId, ViewId};
+use siliconcraft_database::{Database, ShapeId, ViewId};
 use siliconcraft_geometry::{Coord, Point, Rect};
-use siliconcraft_pdk::{LayerId, Technology};
+use siliconcraft_pdk::LayerId;
 pub use siliconcraft_refusal::{Refusal, Result};
+
+mod camera;
+mod mesh;
+mod pick;
+mod styles;
+
+pub use mesh::{MAX_MESH_OFFSET, tessellate};
+pub use pick::pick;
+pub use styles::default_styles;
 
 /// How a layer is drawn.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +47,14 @@ pub enum Fill {
 }
 
 /// A 2D camera over the layout. Floating point is fine here: it is display only (§7.1).
+///
+/// Screen positions are in pixels from the top left corner of the viewport, with x to the right and
+/// y **down**. World positions are in nanometres with y **up**. The centre is drawn in the middle
+/// of the viewport, at `(width / 2, height / 2)`.
+///
+/// The centre must lie in the `i64` coordinate range. The scale and the viewport size must be
+/// positive and finite, and the size may not be a subnormal `f32`. Every method refuses a camera or
+/// viewport that breaks this.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Camera {
     pub centre_x: f64,
@@ -43,46 +62,23 @@ pub struct Camera {
     pub nm_per_pixel: f64,
 }
 
-/// Triangles for one layer, in world coordinates relative to the camera centre.
+/// Triangles for one layer, as a triangle list. A vertex `[x, y]` is the world point
+/// `(origin.x + x, origin.y + y)` in nanometres, with y up. To draw it, add the vertex to the
+/// position of `origin` relative to the camera centre.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct LayerMesh {
+    pub origin: Point,
     pub vertices: Vec<[f32; 2]>,
     pub indices: Vec<u32>,
 }
 
-impl Camera {
-    /// TODO(M1): World point under a screen pixel.
-    pub fn screen_to_world(&self, x: f32, y: f32, width: f32, height: f32) -> Result<Point> {
-        Err(Refusal::not_implemented("rendering::Camera::screen_to_world", "§13"))
-    }
-
-    /// TODO(M1): Screen pixel of a world point.
-    pub fn world_to_screen(&self, point: Point, width: f32, height: f32) -> Result<(f32, f32)> {
-        Err(Refusal::not_implemented("rendering::Camera::world_to_screen", "§13"))
-    }
-
-    /// TODO(M1): The world area currently visible.
-    pub fn visible_area(&self, width: f32, height: f32) -> Result<Rect> {
-        Err(Refusal::not_implemented("rendering::Camera::visible_area", "§13"))
-    }
-}
-
-/// TODO(M1): Default layer styles for a technology.
-pub fn default_styles(technology: &Technology) -> Result<Vec<LayerStyle>> {
-    Err(Refusal::not_implemented("rendering::default_styles", "§13"))
-}
-
 /// TODO(M1): Shapes to draw in an area, skipping cells smaller than `min_pixels` on screen (level of detail).
+///
+/// This stays a stub because its result cannot describe what to draw. A [`ShapeId`] names a shape in
+/// a cell definition, not where that cell is placed, and a skipped cell would go unreported. It needs
+/// to return placements and the cells it left out. `siliconcraft_layout::HierarchySpatialIndex`
+/// already finds the placed shapes in an area.
+#[allow(unused_variables)] // Stub parameters.
 pub fn visible_shapes(database: &Database, view: ViewId, area: &Rect, nm_per_pixel: f64, min_pixels: f32) -> Result<Vec<ShapeId>> {
     Err(Refusal::not_implemented("rendering::visible_shapes", "§13"))
-}
-
-/// TODO(M1): Triangulate geometry for the GPU.
-pub fn tessellate(geometry: &Geometry) -> Result<LayerMesh> {
-    Err(Refusal::not_implemented("rendering::tessellate", "§13"))
-}
-
-/// TODO(M1): Shapes under a point, nearest first.
-pub fn pick(database: &Database, view: ViewId, at: Point, tolerance: Coord) -> Result<Vec<ShapeId>> {
-    Err(Refusal::not_implemented("rendering::pick", "§13"))
 }
