@@ -74,8 +74,7 @@ pub fn align(database: &Database, view: ViewId, shapes: &[ShapeId], edge: AlignE
 ///
 /// - A rectangle must keep a positive width and height.
 /// - A polygon must be simple before and after, and keep its winding. A Manhattan polygon stays
-///   Manhattan, and a 45-degree polygon may not become any-angle. The checks take quadratic time in
-///   the number of vertices.
+///   Manhattan, and a 45-degree polygon may not become any-angle.
 /// - A path's centreline vertices move. Its width and end extensions never change, so the call is
 ///   refused if they leave an outline corner off the grid: the width has to be an even multiple of
 ///   the grid. The snapped path also needs a supported outline ([`Path::to_polygon`]). An end

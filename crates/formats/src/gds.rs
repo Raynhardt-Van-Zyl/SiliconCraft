@@ -366,7 +366,7 @@ fn polygon_xy(id: ShapeId, polygon: &Polygon, limits: GdsLimits) -> Result<Vec<u
     // Check coordinate bounds before calling the polygon predicates. Their i128 intermediates
     // fit for the full GDSII i32 range and this vertex limit.
     let xy = closed_xy(id, points)?;
-    if polygon.signed_area2()? == 0 || !outline::is_simple(points)? {
+    if polygon.signed_area2()? == 0 || !polygon.is_simple()? {
         return Err(Refusal::invalid(WHAT, format!("shape {id:?} is a degenerate or non-simple polygon")));
     }
     Ok(xy)

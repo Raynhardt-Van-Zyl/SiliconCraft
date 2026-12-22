@@ -265,7 +265,7 @@ impl<R: Read> Elements<'_, R> {
         if area == 0 {
             return Err(degenerate());
         }
-        if outline::is_simple(&polygon.points)? {
+        if polygon.is_simple()? {
             if area < 0 {
                 polygon.points[1..].reverse();
             }

@@ -4,7 +4,10 @@ use proptest::prelude::*;
 use proptest::test_runner::TestCaseResult;
 
 use super::*;
-use crate::Point;
+use crate::{Point, reference};
+
+mod effort;
+mod equivalence;
 
 fn p(x: Coord, y: Coord) -> Point {
     Point { x, y }
@@ -89,30 +92,17 @@ fn a_result_of_more_rectangles_than_the_limit_is_refused() -> Result<()> {
     let up: Vec<_> = (0..count).map(|column| rect(4 * column, 0, 4 * column + 2, 4 * count)).collect();
     // Every wire across is one piece, and each of the gaps above them has a piece of every wire up.
     let pieces = 20 + 20 * 20;
-    let limits = |rectangles: usize| Limits { rectangles, ..LIMITS };
-    let either = |limit: usize| sweep("test", limits(limit), &across, &up, |left, right| left || right);
-    assert_eq!(either(pieces)?.rectangles().len(), pieces);
+    let both = [across.clone(), up.clone()].concat();
+    let merged = |limit: usize| merge("test", limit, both.clone()).map(|region| region.rectangles);
+    let either = |limit: usize| combine("test", limit, &across, &up, |left, right| left || right);
+    assert_eq!(merged(pieces)?.len(), pieces);
+    assert_eq!(either(pieces)?, merged(pieces)?);
     for limit in [0, 1, pieces - 1] {
-        assert_eq!(either(limit), Err(Refusal::unsupported("test", format!("the result has more than the limit of {limit} rectangles"))));
+        let refusal = Err(Refusal::unsupported("test", format!("the result has more than the limit of {limit} rectangles")));
+        assert_eq!((merged(limit), either(limit)), (refusal.clone(), refusal));
     }
-    assert_eq!(sweep("test", limits(0), &across, &up, |_, _| false)?, Region::default());
-    assert_eq!(union(&Region::from_rectangles(across.clone())?, &Region::from_rectangles(up.clone())?)?, either(pieces)?);
-    Ok(())
-}
-
-/// Wires beside each other make no more rectangles than there are, and still take quadratic time.
-#[test]
-fn a_sweep_of_more_steps_than_the_limit_is_refused_before_it_starts() -> Result<()> {
-    let count = 20;
-    let across: Vec<_> = (0..count).map(|row| rect(0, 4 * row, 10, 4 * row + 2)).collect();
-    let up: Vec<_> = (0..count).map(|column| rect(20 + 4 * column, 0, 22 + 4 * column, 4 * count)).collect();
-    // The wires up are live in all of the slabs, and a wire across in every second one.
-    let slabs = 2 * 20;
-    let steps = slabs * 20 + 20;
-    let either = |steps: u64| sweep("test", Limits { steps, ..LIMITS }, &across, &up, |left, right| left || right);
-    assert_eq!(either(steps)?.rectangles().len(), 40);
-    let reason = format!("combining the shapes takes {steps} steps, more than the limit of {}: work on a smaller part of the layout", steps - 1);
-    assert_eq!(either(steps - 1), Err(Refusal::unsupported("test", reason)));
+    assert_eq!(combine("test", 0, &across, &up, |_, _| false)?, []);
+    assert_eq!(union(&Region::from_rectangles(across.clone())?, &Region::from_rectangles(up.clone())?)?.rectangles, either(pieces)?);
     Ok(())
 }
 

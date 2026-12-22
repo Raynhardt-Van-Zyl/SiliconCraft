@@ -9,7 +9,7 @@ use siliconcraft_pdk::LayerId;
 use crate::graph::{Dangling, Node};
 use crate::{Connectivity, PlacedShape, Refusal, Result};
 
-/// The most rectangle visits one call may spend on merging a net. The merged regions cannot have
+/// The most visits of a net that one call may merge ([`merge_visits`]). The merged regions cannot have
 /// more rectangles than that, which keeps them below 512 MiB.
 const MAX_MERGE_VISITS: u128 = 1 << 24;
 
@@ -86,10 +86,11 @@ impl Connectivity {
     /// The merged geometry of a net on each layer it uses, cuts included, in the extracted view's
     /// coordinates. Abutting cuts merge as well, so count cuts in the net's shapes instead.
     ///
-    /// Merging visits each rectangle of [`Self::net_rectangles`] once for every height between its
-    /// bottom and its top at which a rectangle of the net on the same layer starts or ends. Merged
-    /// wires that cross can take far more rectangles than the wires did, so a net that needs more
-    /// than 2^24 visits is refused before any of it is merged.
+    /// Merged wires that cross can take far more rectangles than the wires did. The limit on that counts
+    /// a visit to each rectangle of [`Self::net_rectangles`] for every height between its bottom and its
+    /// top at which a rectangle of the net on the same layer starts or ends. The merged geometry never
+    /// has more rectangles than this, and often far fewer. A net with more than 2^24 visits is refused
+    /// before any of it is merged.
     pub fn net_regions(&self, net: usize) -> Result<BTreeMap<LayerId, Region>> {
         const WHAT: &str = "connectivity::Connectivity::net_regions";
         let layers = self.rectangles_on(WHAT, net)?;
@@ -145,8 +146,8 @@ impl Connectivity {
     }
 }
 
-/// How often merging visits a rectangle. The sweep goes from one height at which a rectangle starts
-/// or ends to the next, and each time over every rectangle in between.
+/// How many rectangles there are if each is cut at every height at which one starts or ends. Merging
+/// never gives more.
 fn merge_visits(rectangles: &[Rect]) -> u128 {
     let mut heights: Vec<_> = rectangles.iter().flat_map(|rect| [rect.min.y, rect.max.y]).collect();
     heights.sort_unstable();
