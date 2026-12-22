@@ -1,5 +1,5 @@
 use siliconcraft_database::{ArraySpec, Geometry, LibraryId};
-use siliconcraft_geometry::Transform;
+use siliconcraft_geometry::{Point, Transform};
 use siliconcraft_pdk::{PdkLock, Qualification, Rule};
 
 use super::*;
@@ -135,6 +135,51 @@ fn a_run_without_checkable_rules_is_not_a_pass() -> Result<()> {
     assert!(matches!(run(&db, view, &checked, Engine::KLayout), Err(Refusal::Unsupported { .. })));
     let schematic = db.add_view(cell, ViewKind::Schematic)?;
     assert!(matches!(run(&db, schematic, &unchecked, Engine::Native), Err(Refusal::Invalid { .. })));
+    Ok(())
+}
+
+#[test]
+fn a_native_run_does_not_vouch_for_externally_covered_rules() -> Result<()> {
+    let mut db = Database::new()?;
+    let library = db.create_library("lib")?;
+    let (_, view) = layout(&mut db, library, "top", &[])?;
+    let mut report = run(&db, view, &technology(Vec::new()), Engine::Native)?;
+    report.coverage.external_only.push("M1.width".into());
+    assert_eq!(report.status(), Status::NotVerified);
+    report.engine = Engine::KLayout;
+    assert_eq!(report.status(), Status::PassedCoveredRules);
+    Ok(())
+}
+
+#[test]
+fn huge_or_out_of_range_placements_are_refused_with_the_rule() -> Result<()> {
+    let technology = technology(vec![area_rule("M1.area", METAL, 1)]);
+    let far = Transform { offset: Point { x: Coord::MAX - 1, y: 0 }, ..Transform::default() };
+    let pitch = ArraySpec { columns: u32::MAX, rows: u32::MAX, column_pitch: Point { x: 3, y: 0 }, row_pitch: Point { x: 0, y: 3 } };
+    for (transform, array, reason) in [(Transform::default(), Some(pitch), "outline corners"), (far, None, "overflow")] {
+        let mut db = Database::new()?;
+        let library = db.create_library("lib")?;
+        let (leaf, _) = layout(&mut db, library, "leaf", &[(METAL, rect(0, 0, 2, 2))])?;
+        let (_, view) = layout(&mut db, library, "top", &[])?;
+        match array {
+            Some(array) => db.place_array_instance(view, leaf, "leaf", transform, array)?,
+            None => db.place_instance(view, leaf, "leaf", transform)?,
+        };
+        let refused = run(&db, view, &technology, Engine::Native);
+        let explained = |text: &str| ["M1.area", "layer 11", reason].iter().all(|part| text.contains(part));
+        assert!(matches!(&refused, Err(Refusal::Unsupported { reason, .. }) if explained(reason)), "{refused:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn shapes_without_area_are_not_islands() -> Result<()> {
+    let mut db = Database::new()?;
+    let library = db.create_library("lib")?;
+    let (_, view) = layout(&mut db, library, "top", &[(METAL, rect(0, 0, 0, 500)), (METAL, rect(10, 0, 20, 10))])?;
+    db.insert_shape(view, METAL, Geometry::Label { at: Point { x: 0, y: 0 }, text: "net".into() })?;
+    let report = run(&db, view, &technology(vec![area_rule("M1.area", METAL, 100)]), Engine::Native)?;
+    assert_eq!(report.status(), Status::PassedCoveredRules);
     Ok(())
 }
 

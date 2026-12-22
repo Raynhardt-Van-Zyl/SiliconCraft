@@ -12,8 +12,8 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
 use siliconcraft_database::{CellId, Database, Provenance, ViewId, ViewKind};
-use siliconcraft_geometry::{Coord, Point, Polygon, Rect, Region};
-use siliconcraft_layout::layer_region;
+use siliconcraft_geometry::{Coord, Polygon, Rect, Region};
+use siliconcraft_layout::merged_layer;
 use siliconcraft_pdk::{DesignRule, LayerId, RuleCoverage, Technology};
 pub use siliconcraft_refusal::{Refusal, Result};
 
@@ -60,9 +60,11 @@ pub struct DrcReport {
 impl DrcReport {
     /// Whether the checked rules hold, and whether any were checked at all.
     pub fn status(&self) -> Status {
+        // A native run has not checked the rules that only an external engine covers.
+        let checked = !self.coverage.native.is_empty() || (self.engine != Engine::Native && !self.coverage.external_only.is_empty());
         if !self.violations.is_empty() {
             Status::Failed
-        } else if self.coverage.native.is_empty() && self.coverage.external_only.is_empty() {
+        } else if !checked {
             Status::NotVerified
         } else {
             Status::PassedCoveredRules
@@ -74,10 +76,11 @@ impl DrcReport {
 ///
 /// The native engine checks minimum-area rules, and the coverage names every other declared rule
 /// as unsupported. Rules run in declared order. Geometry that cannot be measured exactly on a
-/// checked layer refuses the whole run. Layers without a checked rule are not read.
+/// checked layer refuses the whole run, and so does a hierarchy larger than the limit of
+/// [`merged_layer`]. Labels and rectangles without width or height have no area and are not
+/// reported. Layers without a checked rule are not read.
 pub fn run(database: &Database, view: ViewId, technology: &Technology, engine: Engine) -> Result<DrcReport> {
     const WHAT: &str = "drc::run";
-    const EVERYWHERE: Rect = Rect { min: Point { x: Coord::MIN, y: Coord::MIN }, max: Point { x: Coord::MAX, y: Coord::MAX } };
     if engine != Engine::Native {
         return Err(Refusal::unsupported(WHAT, format!("the {engine:?} engine is not connected yet")));
     }
@@ -97,7 +100,7 @@ pub fn run(database: &Database, view: ViewId, technology: &Technology, engine: E
         let explain = |refusal| in_rule(WHAT, &rule.id, layer, refusal);
         let region = match regions.entry(layer) {
             Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(layer_region(database, view, layer, &EVERYWHERE).map_err(explain)?),
+            Entry::Vacant(entry) => entry.insert(merged_layer(database, view, layer).map_err(explain)?),
         };
         for island in check_area(region, area_nm2).map_err(explain)? {
             violations.push(Violation {
@@ -124,6 +127,7 @@ fn in_rule(what: &'static str, rule: &str, layer: LayerId, refusal: Refusal) -> 
     match refusal {
         Refusal::Unsupported { reason, .. } => Refusal::unsupported(what, context(reason)),
         Refusal::Invalid { reason, .. } => Refusal::invalid(what, context(reason)),
+        Refusal::Overflow { .. } => Refusal::unsupported(what, context(refusal.to_string())),
         other => other,
     }
 }

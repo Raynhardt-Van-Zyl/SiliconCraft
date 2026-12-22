@@ -102,8 +102,8 @@ cargo run -p siliconcraft-cli -- drc ./amplifier Amp --library analog --pdk ./pd
 
 Only `min_area` rules are checked today. The report lists the checked rule IDs, the declared rules it
 could not check, and marker polygons in nanometres for every undersized island. A pass covers the
-checked rules only and is not a manufacturing signoff. Unsupported geometry on a checked layer stops
-the check with an error.
+checked rules only and is not a manufacturing signoff. Unsupported geometry on a checked layer, or
+more than 2^24 placed outline corners (about four million rectangles), stops the check with an error.
 
 The exit code is 0 when every checked rule passes, 2 when a rule is broken or no rule could be
 checked, and 1 when the check could not run.
