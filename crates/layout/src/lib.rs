@@ -3,19 +3,22 @@
 //! - Design: DESIGN_SPEC.md §4.2
 //! - Milestone: M1
 //!
-//! **Status:** layer queries, layer booleans and spatial snapshots are implemented. Other editing
-//! helpers are planned.
-#![allow(unused_variables)] // Stub parameters. Remove once the other editing helpers are implemented.
+//! **Status:** layer queries, layer booleans, spatial snapshots, alignment, grid snapping, off-grid
+//! checks and point measurement are implemented. Via stacks, common-centroid placement and
+//! symmetric copies are planned.
+#![allow(unused_variables)] // Stub parameters. Remove once the planned helpers are implemented.
 
 use siliconcraft_database::{CellView, Database, Geometry, ShapeId, ViewId, ViewKind};
 use siliconcraft_geometry::{Coord, Point};
 use siliconcraft_pdk::{LayerId, Technology};
 pub use siliconcraft_refusal::{Refusal, Result};
 
+mod edit;
 mod layers;
 mod spatial;
 mod viewport;
 
+pub use edit::{align, measure_squared, off_grid, snap};
 pub use layers::{boolean_layers, layer_region, shapes_on_layer};
 pub use spatial::ViewSpatialIndex;
 pub use viewport::{HierarchySpatialIndex, PlacedShapeBounds};
@@ -55,29 +58,9 @@ pub struct ShapeEdit {
     pub geometry: Geometry,
 }
 
-/// TODO(M1): Align shapes on an edge.
-pub fn align(database: &Database, view: ViewId, shapes: &[ShapeId], edge: AlignEdge) -> Result<Vec<ShapeEdit>> {
-    Err(Refusal::not_implemented("layout::align", "§4.2"))
-}
-
-/// TODO(M1): Snap geometry to the manufacturing grid.
-pub fn snap(geometry: &Geometry, grid: Coord) -> Result<Geometry> {
-    Err(Refusal::not_implemented("layout::snap", "§4.2"))
-}
-
-/// TODO(M1): Shapes with any vertex off the technology's grid.
-pub fn off_grid(database: &Database, view: ViewId, technology: &Technology) -> Result<Vec<ShapeId>> {
-    Err(Refusal::not_implemented("layout::off_grid", "§4.2"))
-}
-
 /// TODO(M1): The shapes of a via stack from `bottom` to `top` at a point.
 pub fn via_stack(technology: &Technology, bottom: LayerId, top: LayerId, at: Point) -> Result<Vec<(LayerId, Geometry)>> {
     Err(Refusal::not_implemented("layout::via_stack", "§4.2"))
-}
-
-/// TODO(M1): Squared distance between two points, for the measure tool.
-pub fn measure_squared(a: Point, b: Point) -> Result<i128> {
-    Err(Refusal::not_implemented("layout::measure_squared", "§4.2"))
 }
 
 /// TODO(M1): Common-centroid placement for matched devices (advanced, M5).
