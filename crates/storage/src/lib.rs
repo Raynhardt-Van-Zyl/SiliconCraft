@@ -246,7 +246,7 @@ fn create_project(what: &'static str, dir: &Path, manifest: &ProjectManifest, te
             file.sync_all()
         };
         patience.retry(Step::Write, &pending, write).map_err(|e| folder::io_error(what, &pending, e))?;
-        folder::save(dir, &folder::Documents::new(), &documents::to_documents(&Database::new()?)?, patience, &mut |_| Ok(()))?;
+        folder::save(dir, &folder::Documents::new(), &documents::to_documents(&Database::new()?)?, checked, patience, &mut |_| Ok(()))?;
         if let Some(technology) = technology {
             write_technology_lock(what, dir, technology, patience)?;
         }
@@ -337,6 +337,7 @@ fn save_with(
         }
     }
     folder::recover(dir, patience, &mut |_| Ok(()))?;
+    let since = patience.waits();
     let baseline = folder::read_documents(dir, patience)?;
     if let Some((_, base)) = base {
         let current = documents::from_documents(&baseline)?;
@@ -354,7 +355,7 @@ fn save_with(
             ));
         }
     }
-    folder::save(dir, &baseline, &documents::to_documents(database)?, patience, checkpoint)?;
+    folder::save(dir, &baseline, &documents::to_documents(database)?, since, patience, checkpoint)?;
     database.revision()
 }
 

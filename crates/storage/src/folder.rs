@@ -173,7 +173,10 @@ pub(crate) fn write_atomic(
 ) -> Result<()> {
     let temporary = temporary_path(path);
     // An abandoned sibling is in the way, so unlike other cleanup this may use all the waiting that is left.
-    let _ = patience.retry(Step::Discard, &temporary, || fs::remove_file(&temporary));
+    match patience.retry(Step::Discard, &temporary, || fs::remove_file(&temporary)) {
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(io_error(what, &temporary, e)),
+        _ => {}
+    }
     write_synced(what, &temporary, bytes, patience)?;
     publish_file(what, &temporary, path, patience, since, look)
 }
@@ -219,26 +222,42 @@ pub(crate) fn reserve_dir(what: &'static str, root: &Path, prefix: &str, patienc
 }
 
 /// Publish `documents` as the folder's complete set of documents: changed ones are written, missing
-/// ones removed, files that are not documents left alone.
-pub(crate) fn save(root: &Path, baseline: &Documents, documents: &Documents, patience: &mut Patience, checkpoint: Checkpoint<'_>) -> Result<()> {
+/// ones removed, files that are not documents left alone. `since` is the wait count from before
+/// `baseline` was read. After any later wait, a document that another program changed refuses the save
+/// before its journal appears, because recovery could never finish it.
+pub(crate) fn save(
+    root: &Path,
+    baseline: &Documents,
+    documents: &Documents,
+    since: u32,
+    patience: &mut Patience,
+    checkpoint: Checkpoint<'_>,
+) -> Result<()> {
     if let Some(path) = documents.keys().find(|p| !is_document_path(p)) {
         return Err(Refusal::invalid(WHAT, format!("{path:?} is not a project document path")));
     }
     if baseline == documents {
         return Ok(());
     }
-    let files = journal_files(baseline, documents)?;
+    let edits = edits(baseline, documents);
+    let files = journal_files(&edits)?;
     let stage = reserve_dir(WHAT, root, STAGE_PREFIX, patience)?;
     let journal_dir = root.join(JOURNAL_DIR);
     let publication = stage_files(&stage, &files, patience, checkpoint).and_then(|()| {
+        let changed = |path: &str| Refusal::conflict(WHAT, format!("{path} was changed by another program during the save; nothing was saved"));
+        let checked = patience.waits();
+        if checked != since
+            && let Some(path) = foreign_change(root, &edits, |target| existing(target, patience))?
+        {
+            return Err(changed(path));
+        }
         let look = || match fs::symlink_metadata(&stage) {
-            Ok(_) => Ok(Look::Ready),
+            Ok(_) => Ok(foreign_change(root, &edits, read_regular)?.map_or(Look::Ready, |path| Look::Refuse(changed(path)))),
             // The staging folder is gone: a denied try moved it, if the journal is the one staged.
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(if holds_files(&journal_dir, &files)? { Look::Done(()) } else { Look::Ready }),
             Err(e) => Err(e),
         };
-        let since = patience.waits();
-        patience.repeat(Step::Rename, &journal_dir, since, || fs::rename(&stage, &journal_dir), look, |e| io_error(WHAT, &journal_dir, e))
+        patience.repeat(Step::Rename, &journal_dir, checked, || fs::rename(&stage, &journal_dir), look, |e| io_error(WHAT, &journal_dir, e))
     });
     if let Err(error) = publication {
         patience.discard(&stage, || fs::remove_dir_all(&stage));
@@ -250,27 +269,49 @@ pub(crate) fn save(root: &Path, baseline: &Documents, documents: &Documents, pat
     recover(root, patience, checkpoint)
 }
 
+/// A document that a save changes, with its previous and its new bytes.
+struct Edit<'a> {
+    path: &'a str,
+    before: Option<&'a Vec<u8>>,
+    after: Option<&'a Vec<u8>>,
+}
+
+fn edits<'a>(baseline: &'a Documents, documents: &'a Documents) -> Vec<Edit<'a>> {
+    let paths: BTreeSet<&String> = baseline.keys().chain(documents.keys()).collect();
+    let edits = paths.into_iter().map(|path| Edit { path, before: baseline.get(path), after: documents.get(path) });
+    edits.filter(|edit| edit.before != edit.after).collect()
+}
+
+/// The first document that holds neither its previous nor its new bytes, by the rule of [`recover`].
+fn foreign_change<'a, E>(
+    root: &Path,
+    edits: &[Edit<'a>],
+    mut read: impl FnMut(&Path) -> std::result::Result<Option<Vec<u8>>, E>,
+) -> std::result::Result<Option<&'a str>, E> {
+    for edit in edits {
+        let now = read(&relative_path(root, edit.path))?;
+        if now.as_ref() != edit.before && now.as_ref() != edit.after {
+            return Ok(Some(edit.path));
+        }
+    }
+    Ok(None)
+}
+
 /// A journal's files by name: the previous and the new bytes of every changed document, then the
 /// index that names the documents.
 type JournalFiles<'a> = Vec<(String, Cow<'a, [u8]>)>;
 
-fn journal_files<'a>(baseline: &'a Documents, documents: &'a Documents) -> Result<JournalFiles<'a>> {
+fn journal_files<'a>(edits: &[Edit<'a>]) -> Result<JournalFiles<'a>> {
     let mut files = JournalFiles::new();
     let mut changes = Vec::new();
-    let paths: BTreeSet<&String> = baseline.keys().chain(documents.keys()).collect();
-    for path in paths {
-        let (before, after) = (baseline.get(path), documents.get(path));
-        if before == after {
-            continue;
-        }
-        let index = changes.len();
-        if let Some(bytes) = before {
+    for (index, edit) in edits.iter().enumerate() {
+        if let Some(bytes) = edit.before {
             files.push((format!("{index}.old"), Cow::from(bytes)));
         }
-        if let Some(bytes) = after {
+        if let Some(bytes) = edit.after {
             files.push((format!("{index}.new"), Cow::from(bytes)));
         }
-        changes.push(Change { path: path.clone(), before: before.is_some(), after: after.is_some() });
+        changes.push(Change { path: edit.path.to_string(), before: edit.before.is_some(), after: edit.after.is_some() });
     }
     let journal = serde_json::to_vec(&Journal { version: 1, changes }).map_err(|e| Refusal::invalid(WHAT, e.to_string()))?;
     files.push(("journal.json".to_string(), Cow::from(journal)));

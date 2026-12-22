@@ -1,7 +1,7 @@
 //! File operations that Windows denies, for a moment or for good.
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -150,6 +150,107 @@ fn a_save_survives_a_brief_denial_of_every_operation() -> Result<()> {
         }
         assert!(log.waited < LIMIT);
     }
+    Ok(())
+}
+
+/// The file operations that a call hands to its [`Patience`]: the sorted paths of each kind of step. The
+/// project folder itself is ".".
+fn handed_over(call: impl FnOnce(&mut Patience) -> Result<()>) -> Result<Vec<String>> {
+    let (mut patience, log) = rehearse(|_, _| Fault::None, |_| {});
+    call(&mut patience)?;
+    let mut paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (step, path) in &log.borrow().tried {
+        paths.entry(format!("{step:?}")).or_default().push(if path.is_empty() { ".".into() } else { path.clone() });
+    }
+    paths.values_mut().for_each(|paths| paths.sort());
+    Ok(paths.into_iter().map(|(step, paths)| format!("{step}: {}", paths.join(" "))).collect())
+}
+
+/// The other tests deny only what is handed over, so they cannot see an operation that runs outside.
+#[test]
+fn every_file_operation_of_a_call_can_be_repeated() -> Result<()> {
+    let (old, new) = versions()?;
+    let dir = project(&old)?;
+    assert_eq!(
+        handed_over(|patience| save_through(&dir, &new, patience).map(drop))?,
+        [
+            "CreateFolders: . libraries",
+            "Discard: .siliconcraft-save-retired design.json.siliconcraft-tmp libraries/L3.json.siliconcraft-tmp",
+            "Read: .siliconcraft-save .siliconcraft-save .siliconcraft-save/0.new .siliconcraft-save/0.old .siliconcraft-save/1.old \
+             .siliconcraft-save/2.new .siliconcraft-save/journal.json design.json design.json layouts libraries libraries \
+             libraries/L1.json libraries/L2.json libraries/L2.json libraries/L3.json project.toml project.toml schematics views",
+            "Remove: libraries/L2.json",
+            "Rename: .siliconcraft-save .siliconcraft-save-retired/.siliconcraft-save design.json libraries/L3.json",
+            "Reserve: .siliconcraft-save-retired .siliconcraft-stage",
+            "Write: .siliconcraft-stage/0.new .siliconcraft-stage/0.old .siliconcraft-stage/1.old .siliconcraft-stage/2.new \
+             .siliconcraft-stage/journal.json design.json.siliconcraft-tmp libraries/L3.json.siliconcraft-tmp",
+        ]
+    );
+    let load = |patience: &mut Patience| load_project(dir.path(), patience).and_then(|_| read_technology_lock("test", dir.path(), patience));
+    assert_eq!(
+        handed_over(|patience| load(patience).map(drop))?,
+        ["Read: .siliconcraft-save design.json layouts libraries libraries/L1.json libraries/L3.json project.toml project.toml schematics \
+          technology.lock views"]
+    );
+    let created = Scratch::new();
+    assert_eq!(
+        handed_over(|patience| create_project("test", created.path(), &manifest(), Some(&technology()), patience))?,
+        [
+            "CreateFolders: . .",
+            "Discard: .siliconcraft-save-retired design.json.siliconcraft-tmp technology.lock.siliconcraft-tmp",
+            "Read: . .siliconcraft-save .siliconcraft-save/0.new .siliconcraft-save/journal.json design.json",
+            "Rename: .siliconcraft-save .siliconcraft-save-retired/.siliconcraft-save design.json project.toml technology.lock",
+            "Reserve: .siliconcraft-create .siliconcraft-save-retired .siliconcraft-stage",
+            "Write: .siliconcraft-create .siliconcraft-stage/0.new .siliconcraft-stage/journal.json design.json.siliconcraft-tmp \
+             technology.lock.siliconcraft-tmp",
+        ]
+    );
+    let destination = created.path().join("chip.gds");
+    assert_eq!(
+        handed_over(|patience| publish_export_with(dir.path(), &destination, b"layout", patience))?,
+        [
+            "Discard: .siliconcraft-export .siliconcraft-export/output",
+            "Link: chip.gds",
+            "Read: . .",
+            "Reserve: .siliconcraft-export",
+            "Write: .siliconcraft-export/output",
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_failed_call_repeats_its_cleanup() -> Result<()> {
+    let (old, new) = versions()?;
+    // The removal of a failed save's staging folder and of a failed creation's reservation is denied once.
+    let cleanup = |operation: &Operation| operation.0 == Step::Discard;
+    let dir = project(&old)?;
+    let mut crash = |at: &str| if at == "staged" { Err(Refusal::io("test", "simulated write error")) } else { Ok(()) };
+    let (mut patience, log) = fault_first_tries(Fault::Denied, cleanup);
+    assert!(save_with(dir.path(), None, &new, &mut patience, &mut crash).is_err());
+    assert_eq!((leftovers(dir.path()), log.borrow().faulted.len()), (Vec::new(), 1));
+
+    let dir = Scratch::new();
+    fs::create_dir(dir.path()).map_err(|e| folder::io_error("test", dir.path(), e))?;
+    write(&dir.path().join("README.md"), "existing notes")?;
+    let (mut patience, log) = fault_first_tries(Fault::Denied, cleanup);
+    assert!(create_project("test", dir.path(), &manifest(), None, &mut patience).is_err());
+    assert_eq!((leftovers(dir.path()), log.borrow().faulted.len()), (Vec::new(), 1));
+    Ok(())
+}
+
+#[test]
+fn a_technology_lock_without_the_new_text_is_not_taken_for_a_finished_write() -> Result<()> {
+    let dir = project(&versions()?.0)?;
+    let second = PdkLock { version: "2026.2".into(), ..technology() };
+    // The rename has no effect, and a cleaner removes the temporary file during the wait.
+    let temporary = folder::temporary_path(&dir.path().join(TECHNOLOGY_LOCK));
+    let (mut patience, _) = rehearse(
+        |operation, _| if *operation == (Step::Rename, TECHNOLOGY_LOCK.to_string()) { Fault::Denied(5) } else { Fault::None },
+        move |_| drop(fs::remove_file(&temporary)),
+    );
+    assert!(matches!(write_lock_with(dir.path(), &second, &mut patience), Err(Refusal::Io { .. })));
+    assert_eq!(read_lock(dir.path())?, technology());
     Ok(())
 }
 
@@ -314,6 +415,71 @@ fn a_document_changed_during_a_wait_is_not_overwritten() -> Result<()> {
 }
 
 #[test]
+fn a_design_replaced_before_the_journal_is_published_stays_usable() -> Result<()> {
+    let (old, new) = versions()?;
+    let mut foreign = old.clone();
+    foreign.create_library("foreign")?;
+    // The denied operation, during which a sync client replaces the design. Nothing is published yet, so
+    // no journal may stay behind that recovery can never finish.
+    let operations = [(Step::Reserve, ".siliconcraft-stage"), (Step::Write, ".siliconcraft-stage/journal.json"), (Step::Rename, JOURNAL_DIR)];
+    for (step, denied) in operations {
+        let dir = project(&old)?;
+        let root = dir.path().to_path_buf();
+        let replacement = documents::to_documents(&foreign)?;
+        let mut left = 1;
+        let (mut patience, _) = rehearse(
+            move |operation, _| {
+                if left == 0 || *operation != (step, denied.to_string()) {
+                    return Fault::None;
+                }
+                left -= 1;
+                Fault::Denied(32)
+            },
+            move |_| replacement.iter().for_each(|(path, bytes)| fs::write(root.join(path), bytes).unwrap()),
+        );
+        let result = save_through(&dir, &new, &mut patience);
+        assert!(matches!(&result, Err(Refusal::Conflict { reason, .. }) if reason.contains("libraries/L3.json")), "{step:?} {denied}: {result:?}");
+        assert_eq!(leftovers(dir.path()), Vec::<String>::new(), "{step:?} {denied}");
+        assert_eq!(load(dir.path())?.1, foreign, "{step:?} {denied}");
+    }
+
+    // Both readings of the old design wait. The second one has already read design.json when it is replaced.
+    let dir = project(&old)?;
+    let target = dir.path().join("design.json");
+    let (mut tries, mut waits) = (0, 0);
+    let (mut patience, _) = rehearse(
+        move |operation, _| {
+            if *operation != (Step::Read, "libraries/L1.json".to_string()) {
+                return Fault::None;
+            }
+            tries += 1;
+            if tries % 2 == 1 { Fault::Denied(32) } else { Fault::None }
+        },
+        move |_| {
+            waits += 1;
+            if waits == 2 {
+                write(&target, "written by another program").unwrap();
+            }
+        },
+    );
+    let result = save_through(&dir, &new, &mut patience);
+    assert!(matches!(&result, Err(Refusal::Conflict { reason, .. }) if reason.contains("design.json")), "{result:?}");
+    assert_eq!(leftovers(dir.path()), Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
+fn an_abandoned_temporary_file_that_stays_in_use_is_named_with_the_denial() -> Result<()> {
+    let dir = project(&versions()?.0)?;
+    let temporary = folder::temporary_path(&dir.path().join(TECHNOLOGY_LOCK));
+    write(&temporary, "left by a terminated process")?;
+    let (mut patience, _) = rehearse(|operation, _| if operation.0 == Step::Discard { Fault::Denied(32) } else { Fault::None }, |_| {});
+    let failed = reason(write_lock_with(dir.path(), &technology(), &mut patience));
+    assert_eq!(failed, format!("{}: {}", temporary.display(), std::io::Error::from_raw_os_error(32)));
+    Ok(())
+}
+
+#[test]
 fn a_document_that_already_holds_the_new_bytes_needs_no_rename() -> Result<()> {
     let (old, new) = versions()?;
     let dir = project(&old)?;
@@ -440,17 +606,43 @@ fn a_new_project_never_takes_over_foreign_files() -> Result<()> {
     assert!(matches!(&result, Err(Refusal::Invalid { reason, .. }) if reason.contains("is not empty")), "{result:?}");
     assert!(!dir.path().join(PROJECT_FILE).exists());
 
-    // Another program writes a manifest while the new one waits to be published.
+    // Another program writes a manifest while the new one, or a file written before it, waits.
+    for denied in [PROJECT_FILE, "design.json"] {
+        let dir = Scratch::new();
+        let foreign = dir.path().join(PROJECT_FILE);
+        let target = foreign.clone();
+        let mut left = 1;
+        let (mut patience, _) = rehearse(
+            move |operation, _| {
+                if left == 0 || *operation != (Step::Rename, denied.to_string()) {
+                    return Fault::None;
+                }
+                left -= 1;
+                Fault::Denied(5)
+            },
+            move |_| write(&target, "foreign").unwrap(),
+        );
+        let result = create_project("test", dir.path(), &manifest(), None, &mut patience);
+        assert!(matches!(&result, Err(Refusal::Invalid { reason, .. }) if reason.contains("is not empty")), "{denied}: {result:?}");
+        assert_eq!(fs::read_to_string(&foreign).ok().as_deref(), Some("foreign"), "{denied}");
+    }
+
+    // Another program writes a design while the reservation waits to be filled in.
     let dir = Scratch::new();
-    let foreign = dir.path().join(PROJECT_FILE);
+    let foreign = dir.path().join("design.json");
     let target = foreign.clone();
+    let mut seen = false;
     let (mut patience, _) = rehearse(
-        |operation, _| if *operation == (Step::Rename, PROJECT_FILE.to_string()) { Fault::Denied(5) } else { Fault::None },
+        move |operation, _| {
+            let first = *operation == (Step::Write, CREATE_FILE.to_string()) && !std::mem::replace(&mut seen, true);
+            if first { Fault::Denied(5) } else { Fault::None }
+        },
         move |_| write(&target, "foreign").unwrap(),
     );
     let result = create_project("test", dir.path(), &manifest(), None, &mut patience);
-    assert!(matches!(&result, Err(Refusal::Invalid { reason, .. }) if reason.contains("is not empty")), "{result:?}");
+    assert!(matches!(&result, Err(Refusal::Conflict { reason, .. }) if reason.contains("design.json")), "{result:?}");
     assert_eq!(fs::read_to_string(&foreign).ok().as_deref(), Some("foreign"));
+    assert_eq!(leftovers(dir.path()), Vec::<String>::new());
     Ok(())
 }
 

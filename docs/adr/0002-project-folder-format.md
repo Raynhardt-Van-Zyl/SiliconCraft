@@ -52,10 +52,13 @@ amplifier/
     second link to its staged file. An operation that took effect counts as done and does not run again.
   - Waiting gives other programs time to write. After any wait, each document must again hold the bytes
     that the plan was checked against before it is replaced or removed. Otherwise recovery stops
-    and keeps the journal, as above. A `project.toml` that appears while a project is being created is
-    refused in the same way. A wait while the documents are read makes storage read them again, until a
-    reading needs no wait or finds the same bytes as the one before it, so that it never mixes the
-    documents from before and after a wait.
+    and keeps the journal, as above. A save that waited before it published its journal first checks the
+    documents that it would change. If another program changed one, the save is refused without leaving a
+    journal that recovery could never finish, so the project can still be opened.
+  - A `project.toml` that appears while a project is being created is not replaced; the creation is
+    refused. A wait while the documents are read makes storage read them again, until a reading needs no
+    wait or finds the same bytes as the one before it, so that it never mixes the documents from before
+    and after a wait.
   - A file or directory that must be new is never taken over, even if a denied try may have made it. A
     save then uses another staging directory and leaves the empty one. Creating a project reports that
     the folder is not empty.
@@ -89,8 +92,8 @@ amplifier/
 - The advisory lock coordinates SiliconCraft operations. External tools should avoid replacing
   `project.toml` or modifying design files while an operation is underway.
 - A wait extends the time in which another program's change goes unnoticed, from milliseconds to at most
-  2 seconds, for documents that the save does not touch and between the documents and the technology
-  lock of a load.
+  2 seconds. This concerns documents that a save does not touch, the technology lock after a checked save
+  has compared it, and the time between reading the documents and the technology lock in a load.
 - The 2 seconds are for the whole call, so a very large save can still run out of them while every file
   is being scanned. If the journal is already published, the next save or load continues where it
   stopped. If not, the project is unchanged.
