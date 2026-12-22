@@ -70,8 +70,9 @@ struct Piece {
 /// polygons are always accepted, over the full coordinate range. A boundary that is not simple is
 /// invalid.
 ///
-/// Boundary validation compares edge pairs, O(n²) for n vertices, and the sweep visits the active
-/// edges in each slab. The number of parts grows linearly with n.
+/// Boundary validation compares edge pairs, O(n²) for n vertices. The sweep looks up every pair of
+/// active edges again in each slab, so many edges side by side with corners at many heights take
+/// O(n² log n). The number of parts grows linearly with n.
 pub fn decompose_trapezoids(polygon: &Polygon) -> Result<Vec<Polygon>> {
     let corners = simple_corners(WHAT, polygon)?;
     let mut edges = Vec::new();
