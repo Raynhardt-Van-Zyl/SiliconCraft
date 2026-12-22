@@ -51,7 +51,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `formats` | §12.1 | M1 | 6 | database, geometry, pdk | GDSII boundary and hierarchy import and export. OASIS, LEF and DEF are planned. |
 | `layout` | §4.2, §7.3 | M1 | 7 | database, geometry, pdk, spatial | Hierarchical layer queries and booleans, plus authored and placed spatial snapshots |
 | `rendering` | §13 | M1 | 7 | database, geometry, pdk | Layer styles, level of detail, tessellation, picking |
-| `netlist` | §12.2 | M2 | 5 | | SPICE and CDL netlists, SPICE numbers |
+| `netlist` | §12.2 | M2 | 1 | units | SPICE and CDL netlist parsing, writing and flattening, SPICE numbers. Parameter expressions are planned. |
 | `schematic` | §4.1 | M2 | 7 | database, geometry, netlist | Symbols, wires, nets, ERC, netlisting |
 | `connectivity` | §6.2 | M2 | 5 | database, geometry, pdk, spatial | Extracted connectivity, shorts, opens |
 | `pcell` | §9 | M2 | 8 | database, geometry, pdk | Device generators, native and scripted |
