@@ -6,8 +6,11 @@ use crate::arith::add;
 use crate::decompose::RectangleSlabs;
 use crate::{Coord, Polygon, Rect, Refusal, Result, decompose_rectangles};
 
+mod size;
 #[cfg(test)]
 mod tests;
+
+pub use size::size;
 
 /// A Manhattan region represented by canonical positive-area rectangles with disjoint interiors.
 /// The space between rectangles is uncovered and may form holes or gaps between components.
