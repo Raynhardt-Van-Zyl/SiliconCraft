@@ -56,7 +56,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `connectivity` | §6.2 | M2 | 5 | database, geometry, pdk, spatial | Extracted connectivity, shorts, opens |
 | `pcell` | §9 | M2 | 8 | database, geometry, pdk | Device generators, native and scripted |
 | `waveform` | §4.3 | M3 | 2 | | ngspice raw files, four-state VCD, measurements, run comparison and display decimation. FST and derived signals are planned. |
-| `adapters` | §15 | M3 | 9 | netlist, waveform | ngspice, KLayout, Netgen, Magic, Yosys, OpenROAD, OpenSTA |
+| `adapters` | §15 | M3 | 6 | netlist, waveform | Finds ngspice and KLayout and runs simulations and DRC decks as separate processes, with a record of each run. KLayout LVS, Netgen, Magic, Yosys, OpenROAD and OpenSTA are planned. |
 | `drc` | §4.4 | M3 | 7 | database, geometry, layout, pdk | Native minimum-area checks with rule coverage. Other rule kinds are planned. |
 | `lvs` | §4.4 | M3 | 3 | database, netlist, pdk, connectivity | Layout versus schematic |
 | `pex` | §4.4 | M3-M5 | 4 | database, netlist, pdk, connectivity | Parasitic extraction, SPEF |

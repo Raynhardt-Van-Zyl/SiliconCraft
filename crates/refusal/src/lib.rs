@@ -54,6 +54,14 @@ pub enum Refusal {
         /// The file and the operating system's error.
         reason: String,
     },
+    /// An external program failed, was stopped, or gave a result that cannot be trusted
+    /// (DESIGN_SPEC.md §15).
+    Tool {
+        /// The operation that refused.
+        what: &'static str,
+        /// What the program did, with the lines of its log that say why.
+        reason: String,
+    },
     /// The exact integer result would not fit: SiliconCraft refuses rather than wrap or round.
     Overflow {
         /// The operation that refused.
@@ -87,6 +95,11 @@ impl Refusal {
         Self::Io { what, reason: reason.into() }
     }
 
+    /// An operation that got no usable result from an external program.
+    pub fn tool(what: &'static str, reason: impl Into<String>) -> Self {
+        Self::Tool { what, reason: reason.into() }
+    }
+
     /// An operation whose exact integer result would overflow.
     pub const fn overflow(what: &'static str) -> Self {
         Self::Overflow { what }
@@ -103,6 +116,7 @@ impl fmt::Display for Refusal {
             Self::Invalid { what, reason } => write!(f, "{what} refused invalid input: {reason}"),
             Self::Conflict { what, reason } => write!(f, "{what} refused a stale request: {reason}"),
             Self::Io { what, reason } => write!(f, "{what} could not read or write a file: {reason}"),
+            Self::Tool { what, reason } => write!(f, "{what} got no usable result: {reason}"),
             Self::Overflow { what } => write!(f, "{what} would overflow exact integer arithmetic"),
         }
     }
@@ -129,6 +143,8 @@ mod tests {
             Refusal::io("storage::load", "project.toml: not found").to_string(),
             "storage::load could not read or write a file: project.toml: not found"
         );
+        let tool = Refusal::tool("adapters::run_ngspice", "ngspice exited with code 1");
+        assert_eq!(tool.to_string(), "adapters::run_ngspice got no usable result: ngspice exited with code 1");
         assert_eq!(Refusal::overflow("geometry::Rect::area").to_string(), "geometry::Rect::area would overflow exact integer arithmetic");
     }
 }

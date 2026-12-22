@@ -1,0 +1,209 @@
+//! The files of a run: hashes, size limits and the working directory.
+
+use std::fs::{self, File};
+use std::io::{self, ErrorKind, Read, Write};
+use std::path::{self, Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+
+use crate::{Refusal, Result};
+
+/// The file in the working directory that holds the tool's output.
+const LOG: &str = "tool.log";
+
+/// A file and what it held when the run used it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileRecord {
+    /// An absolute path.
+    pub path: PathBuf,
+    /// The SHA-256 of the content, in lower-case hexadecimal.
+    pub sha256: String,
+}
+
+fn io_error(what: &'static str, path: &Path, error: io::Error) -> Refusal {
+    Refusal::io(what, format!("{}: {error}", path.display()))
+}
+
+pub(crate) fn sha256(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// The absolute form of a path. It must be Unicode text, because the record of a run is, and because
+/// a tool would otherwise be given another name than the one on the disk.
+pub(crate) fn absolute(what: &'static str, path: &Path) -> Result<(PathBuf, String)> {
+    let path = path::absolute(path).map_err(|error| io_error(what, path, error))?;
+    match path.to_str() {
+        Some(text) => {
+            let text = text.to_owned();
+            Ok((path, text))
+        }
+        None => Err(Refusal::unsupported(what, format!("the path {path:?} is not Unicode text"))),
+    }
+}
+
+fn open(what: &'static str, path: &Path) -> Result<File> {
+    // Opening a named pipe would wait for its other end.
+    let metadata = path.metadata().map_err(|error| io_error(what, path, error))?;
+    if !metadata.is_file() {
+        return Err(Refusal::invalid(what, format!("{} is not a regular file", path.display())));
+    }
+    File::open(path).map_err(|error| io_error(what, path, error))
+}
+
+/// Hash a file of any size.
+pub(crate) fn hash(what: &'static str, path: &Path) -> Result<FileRecord> {
+    let (path, _) = absolute(what, path)?;
+    let mut file = open(what, &path)?;
+    let mut digest = Sha256::new();
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => digest.update(&buffer[..count]),
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(io_error(what, &path, error)),
+        }
+    }
+    Ok(FileRecord { path, sha256: format!("{:x}", digest.finalize()) })
+}
+
+/// Read a file of at most `limit` bytes.
+pub(crate) fn read(what: &'static str, path: &Path, limit: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    // One byte more than allowed tells a full file from one that is too large.
+    open(what, path)?.take(limit.saturating_add(1)).read_to_end(&mut bytes).map_err(|error| io_error(what, path, error))?;
+    if bytes.len() as u64 > limit {
+        return Err(Refusal::unsupported(what, format!("{} has more than the {limit} bytes that are read", path.display())));
+    }
+    Ok(bytes)
+}
+
+/// A directory that holds the files of one run and nothing else, so that a file found in it after
+/// the run came from the run.
+pub(crate) struct Workdir {
+    pub(crate) path: PathBuf,
+    pub(crate) text: String,
+    log: File,
+}
+
+impl Workdir {
+    /// Create the directory, or take over an empty one. Creating the log claims it: of two runs that
+    /// are given the same empty directory, one is refused.
+    pub(crate) fn claim(what: &'static str, path: &Path) -> Result<Self> {
+        let (path, text) = absolute(what, path)?;
+        let occupied = || {
+            Refusal::invalid(
+                what,
+                format!("{} is not empty; a run needs a new or empty directory, so that nothing old is overwritten or read", path.display()),
+            )
+        };
+        match fs::create_dir(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                if fs::read_dir(&path).map_err(|error| io_error(what, &path, error))?.next().is_some() {
+                    return Err(occupied());
+                }
+            }
+            Err(error) => return Err(io_error(what, &path, error)),
+        }
+        let log = match File::options().write(true).create_new(true).open(path.join(LOG)) {
+            Ok(log) => log,
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => return Err(occupied()),
+            Err(error) => return Err(io_error(what, &path.join(LOG), error)),
+        };
+        Ok(Self { path, text, log })
+    }
+
+    /// Write an input of the run.
+    pub(crate) fn write(&self, what: &'static str, name: &str, bytes: &[u8]) -> Result<FileRecord> {
+        let path = self.path.join(name);
+        let written = File::options().write(true).create_new(true).open(&path).and_then(|mut file| file.write_all(bytes));
+        written.map_err(|error| io_error(what, &path, error))?;
+        Ok(FileRecord { path, sha256: sha256(bytes) })
+    }
+
+    /// Keep the tool's output for a person to read, and return where.
+    pub(crate) fn write_log(&mut self, what: &'static str, text: &str) -> Result<PathBuf> {
+        let path = self.path.join(LOG);
+        self.log.write_all(text.as_bytes()).map_err(|error| io_error(what, &path, error))?;
+        Ok(path)
+    }
+}
+
+/// An empty directory for a program that needs none of its own. It is removed at the end.
+pub(crate) struct Scratch(pub(crate) PathBuf);
+
+impl Scratch {
+    pub(crate) fn new(what: &'static str) -> Result<Self> {
+        let parent = std::env::temp_dir();
+        for number in 0_u32..10_000 {
+            let path = parent.join(format!("siliconcraft-{}-{number}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(io_error(what, &path, error)),
+            }
+        }
+        Err(Refusal::io(what, format!("{} has too many siliconcraft directories", parent.display())))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WHAT: &str = "adapters::test";
+
+    #[test]
+    fn hashes_and_reads_within_the_limit() -> Result<()> {
+        let scratch = Scratch::new(WHAT)?;
+        let path = scratch.0.join("ä b.txt");
+        fs::write(&path, b"abc").expect("a file");
+        // The SHA-256 of "abc" from FIPS 180-4.
+        let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(hash(WHAT, &path)?, FileRecord { path: path.clone(), sha256: expected.to_owned() });
+        assert_eq!(sha256(b"abc"), expected);
+        assert_eq!(read(WHAT, &path, 3)?, b"abc");
+        assert!(matches!(read(WHAT, &path, 2), Err(Refusal::Unsupported { reason, .. }) if reason.contains("more than the 2 bytes")));
+        for refused in [hash(WHAT, &scratch.0).err(), read(WHAT, &scratch.0, 9).err()] {
+            assert!(matches!(refused, Some(Refusal::Invalid { reason, .. }) if reason.contains("not a regular file")));
+        }
+        assert!(matches!(hash(WHAT, &scratch.0.join("none")), Err(Refusal::Io { .. })));
+        Ok(())
+    }
+
+    #[test]
+    fn a_working_directory_is_new_or_empty_and_claimed_once() -> Result<()> {
+        let scratch = Scratch::new(WHAT)?;
+        let path = scratch.0.join("run 1");
+        let mut workdir = Workdir::claim(WHAT, &path)?;
+        workdir.write(WHAT, "a.txt", b"mine")?;
+        assert!(matches!(workdir.write(WHAT, "a.txt", b"other"), Err(Refusal::Io { .. })), "no file is overwritten");
+        assert_eq!(fs::read(workdir.write_log(WHAT, "said")?).expect("the log"), b"said");
+        assert!(matches!(Workdir::claim(WHAT, &path), Err(Refusal::Invalid { reason, .. }) if reason.contains("not empty")));
+        assert_eq!(fs::read(path.join("a.txt")).expect("the file"), b"mine");
+
+        let empty = scratch.0.join("run 2");
+        fs::create_dir(&empty).expect("a directory");
+        Workdir::claim(WHAT, &empty)?;
+        assert!(matches!(Workdir::claim(WHAT, &scratch.0.join("no/parent")), Err(Refusal::Io { .. })));
+        assert!(matches!(Workdir::claim(WHAT, &path.join("a.txt")), Err(Refusal::Io { .. })), "a file is not a directory");
+        Ok(())
+    }
+
+    #[test]
+    fn a_scratch_directory_is_removed() -> Result<()> {
+        let scratch = Scratch::new(WHAT)?;
+        let path = scratch.0.clone();
+        fs::write(path.join("left"), b"").expect("a file");
+        drop(scratch);
+        assert!(!path.exists());
+        Ok(())
+    }
+}
