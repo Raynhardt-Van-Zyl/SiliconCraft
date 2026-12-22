@@ -6,6 +6,7 @@
 //! entries and filesystem metadata are outside the fingerprint.
 //! File metadata and membership are checked again after reading to catch concurrent edits.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, FileType, Metadata};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -19,21 +20,24 @@ const WHAT: &str = "pdk::read_package";
 const DOMAIN: &[u8] = b"SiliconCraft PDK package v1\0";
 const MANIFEST: &str = "pdk.toml";
 const LAYERS: &str = "layers.toml";
+pub(super) const CORNERS: &str = "corners.toml";
+pub(super) const DEVICES: &str = "devices.toml";
 pub(super) const RULES: &str = "rules.toml";
 pub(super) const VIAS: &str = "vias.toml";
+
+/// Longest device or corner file that is parsed, in bytes. Parsed TOML can take several hundred
+/// times the memory of its text. The older declaration files have no limit, because packages that
+/// load today must keep loading.
+const MAX_PARSED_BYTES: u64 = 1024 * 1024;
 
 pub(super) struct HashedPackage {
     pub(super) manifest: Vec<u8>,
     pub(super) layer_map: Option<Vec<u8>>,
-    pub(super) rules: Option<Vec<u8>>,
-    pub(super) vias: Option<Vec<u8>>,
+    /// Contents of the selected declaration files that exist, by file name.
+    pub(super) declarations: BTreeMap<&'static str, Vec<u8>>,
+    /// Relative path of every hashed file, in ascending order.
+    pub(super) members: Vec<String>,
     pub(super) sha256: String,
-}
-
-#[derive(Default)]
-pub(super) struct DeclarationCapture {
-    pub(super) rules: bool,
-    pub(super) vias: bool,
 }
 
 struct PackageFile {
@@ -91,41 +95,61 @@ impl FileStamp {
 
 /// Hash a package and capture the manifest and layer map for the package metadata.
 pub(super) fn read_package(dir: &Path) -> Result<HashedPackage> {
-    read_package_with_declarations(dir, |_| DeclarationCapture::default())
+    read_package_with_declarations(dir, |_| Ok(Vec::new()))
 }
 
-/// Capture any selected declaration files from the same bytes fed into the digest.
-pub(super) fn read_package_with_declarations(dir: &Path, mut select: impl FnMut(&[u8]) -> DeclarationCapture) -> Result<HashedPackage> {
+/// Capture the declaration files that `select` names, given the manifest, from the same bytes fed
+/// into the digest. Every other file is hashed without buffering it.
+pub(super) fn read_package_with_declarations(dir: &Path, select: impl FnOnce(&[u8]) -> Result<Vec<&'static str>>) -> Result<HashedPackage> {
     let files = package_files(dir)?;
-    if !files.iter().any(|file| file.relative == MANIFEST) {
+    let Some(manifest_file) = files.iter().find(|file| file.relative == MANIFEST) else {
         return Err(Refusal::invalid(WHAT, format!("{} has no {MANIFEST}", dir.display())));
+    };
+    // Some declaration files sort before the manifest, so the selection needs a first read of it.
+    // The digest covers a second read, which must give the same bytes.
+    let selecting = read_file(manifest_file)?;
+    let selected = select(&selecting)?;
+    for file in &files {
+        let limited = [DEVICES, CORNERS].iter().any(|name| file.relative == **name && selected.contains(name));
+        if limited && file.stamp.size > MAX_PARSED_BYTES {
+            let reason = format!("{} has {} bytes, and at most {MAX_PARSED_BYTES} are supported", file.path.display(), file.stamp.size);
+            return Err(Refusal::unsupported(WHAT, reason));
+        }
     }
 
     let mut digest = Sha256::new();
     digest.update(DOMAIN);
     let mut manifest = Vec::new();
     let mut layer_map = None;
-    let mut rules = None;
-    let mut vias = None;
-    let mut declarations = DeclarationCapture::default();
+    let mut declarations = BTreeMap::new();
     let mut buffer = [0; 32 * 1024];
     for file in &files {
         let capture = match file.relative.as_str() {
             MANIFEST => Some(&mut manifest),
             LAYERS => Some(layer_map.insert(Vec::new())),
-            RULES if declarations.rules => Some(rules.insert(Vec::new())),
-            VIAS if declarations.vias => Some(vias.insert(Vec::new())),
-            _ => None,
+            other => selected.iter().find(|name| **name == other).map(|name| declarations.entry(*name).or_default()),
         };
         hash_file(file, &mut digest, &mut buffer, capture)?;
-        // Lexical order puts the captured manifest before either declaration file.
-        if file.relative == MANIFEST {
-            declarations = select(&manifest);
-        }
+    }
+    if manifest != selecting {
+        return Err(Refusal::conflict(WHAT, format!("{} changed while reading", manifest_file.path.display())));
     }
     check_package_snapshot(dir, &files)?;
-    let sha256 = format!("{:x}", digest.finalize());
-    Ok(HashedPackage { manifest, layer_map, rules, vias, sha256 })
+    let sha256 = lower_hex(digest.finalize());
+    let members = files.into_iter().map(|file| file.relative).collect();
+    Ok(HashedPackage { manifest, layer_map, declarations, members, sha256 })
+}
+
+/// Two lowercase hexadecimal digits for each byte.
+fn lower_hex(bytes: impl IntoIterator<Item = u8>) -> String {
+    bytes.into_iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Contents of a listed file, with the same checks for a concurrent change as when it is hashed.
+fn read_file(file: &PackageFile) -> Result<Vec<u8>> {
+    let mut contents = Vec::new();
+    hash_file(file, &mut Sha256::new(), &mut [0; 8 * 1024], Some(&mut contents))?;
+    Ok(contents)
 }
 
 fn package_files(dir: &Path) -> Result<Vec<PackageFile>> {
@@ -280,6 +304,13 @@ mod tests {
     }
 
     #[test]
+    fn digests_are_written_as_two_lowercase_digits_per_byte() {
+        // The SHA-256 example for the message "abc" in FIPS 180-2, appendix B.1. It has bytes below 16.
+        assert_eq!(lower_hex(Sha256::digest(b"abc")), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(lower_hex([0x00, 0x0f, 0xa0, 0xff]), "000fa0ff");
+    }
+
+    #[test]
     fn frames_sorted_paths_and_file_bytes() -> TestResult {
         let first = Scratch::new()?;
         let second = Scratch::new()?;
@@ -314,24 +345,94 @@ mod tests {
         let layers = b"layers = []\n";
         let rules = b"opaque rules\n";
         let vias = b"opaque vias\n";
-        let files: [(&str, &[u8]); 4] = [(MANIFEST, manifest), (LAYERS, layers), (RULES, rules), (VIAS, vias)];
+        let files: [(&'static str, &[u8]); 4] = [(MANIFEST, manifest), (LAYERS, layers), (RULES, rules), (VIAS, vias)];
         for (name, contents) in files.into_iter().rev() {
             fs::write(root.0.join(name), contents)?;
         }
         let checked = read_package(&root.0)?;
-        assert!(checked.rules.is_none() && checked.vias.is_none());
+        assert!(checked.declarations.is_empty());
         assert_eq!(checked.layer_map.as_deref(), Some(layers.as_slice()));
         assert_eq!(checked.sha256, "b337804734a5568f113dd983c47b25ceb1416496bc59ebcffdff5a069454c735");
 
-        for (capture_rules, capture_vias) in [(true, false), (false, true), (true, true)] {
+        for selected in [vec![RULES], vec![VIAS], vec![VIAS, RULES]] {
             let loaded = read_package_with_declarations(&root.0, |bytes| {
                 assert_eq!(bytes, manifest);
-                DeclarationCapture { rules: capture_rules, vias: capture_vias }
+                Ok(selected.clone())
             })?;
-            assert_eq!(loaded.rules.as_deref(), capture_rules.then_some(rules.as_slice()));
-            assert_eq!(loaded.vias.as_deref(), capture_vias.then_some(vias.as_slice()));
+            assert_eq!(
+                loaded.declarations,
+                files.into_iter().filter(|(name, _)| selected.contains(name)).map(|(name, bytes)| (name, bytes.to_vec())).collect()
+            );
             assert_eq!(loaded.layer_map, checked.layer_map);
             assert_eq!(loaded.sha256, checked.sha256);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn captures_declarations_that_sort_before_the_manifest() -> TestResult {
+        let root = Scratch::new()?;
+        fs::create_dir(root.0.join("nested"))?;
+        for (name, contents) in [(MANIFEST, "manifest"), (CORNERS, "corners"), (DEVICES, "devices"), ("nested/devices.toml", "other")] {
+            fs::write(root.0.join(name), contents)?;
+        }
+        let checked = read_package(&root.0)?;
+        assert_eq!(checked.members, [CORNERS, DEVICES, "nested/devices.toml", MANIFEST]);
+        let loaded = read_package_with_declarations(&root.0, |_| Ok(vec![CORNERS, DEVICES, RULES]))?;
+        assert_eq!(loaded.declarations, BTreeMap::from([(CORNERS, b"corners".to_vec()), (DEVICES, b"devices".to_vec())]));
+        assert_eq!(loaded.sha256, checked.sha256);
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_a_manifest_rewritten_after_it_chose_the_declarations() -> TestResult {
+        let root = Scratch::new()?;
+        let manifest = root.0.join(MANIFEST);
+        fs::write(&manifest, b"old\n")?;
+        set_modified(&manifest, 1_000_000_000)?;
+        let result = read_package_with_declarations(&root.0, |bytes| {
+            assert_eq!(bytes, b"old\n");
+            // The same length and modification time, which is all that Windows reports.
+            fs::write(&manifest, b"new\n").and_then(|()| set_modified(&manifest, 1_000_000_000)).map_err(|error| io_error(&manifest, error))?;
+            Ok(Vec::new())
+        });
+        assert!(matches!(result, Err(Refusal::Conflict { reason, .. }) if reason.contains(MANIFEST)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_manifest_edited_after_the_listing_is_a_conflict() -> TestResult {
+        let root = Scratch::new()?;
+        let manifest = root.0.join(MANIFEST);
+        fs::write(&manifest, b"schema = 1\n")?;
+        let listed = package_files(&root.0)?;
+        assert_eq!(read_file(&listed[0])?, b"schema = 1\n");
+        // An editor that is still saving leaves part of the text, which would read as a broken manifest.
+        fs::write(&manifest, b"sch")?;
+        assert!(matches!(read_file(&listed[0]), Err(Refusal::Conflict { reason, .. }) if reason.contains(MANIFEST)));
+        Ok(())
+    }
+
+    #[test]
+    fn long_device_and_corner_files_are_refused_unless_they_are_only_hashed() -> TestResult {
+        const LIMIT: u64 = 1024 * 1024;
+        for name in [DEVICES, CORNERS, RULES] {
+            let root = Scratch::new()?;
+            fs::write(root.0.join(MANIFEST), b"manifest")?;
+            let file = File::create(root.0.join(name))?;
+            file.set_len(LIMIT)?;
+            assert_eq!(read_package_with_declarations(&root.0, |_| Ok(vec![name]))?.declarations[name].len(), 1024 * 1024);
+            file.set_len(LIMIT + 1)?;
+            drop(file);
+            let loaded = read_package_with_declarations(&root.0, |_| Ok(vec![name]));
+            if name == RULES {
+                // Packages could have long rule files before this limit.
+                assert!(loaded.is_ok());
+            } else {
+                let refused = matches!(&loaded, Err(Refusal::Unsupported { reason, .. }) if [name, "1048577", "1048576"].iter().all(|part| reason.contains(part)));
+                assert!(refused, "{name}: {:?}", loaded.err());
+            }
+            assert!(read_package(&root.0)?.declarations.is_empty());
         }
         Ok(())
     }

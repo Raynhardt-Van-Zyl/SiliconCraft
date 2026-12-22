@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
+use crate::{Corner, DeviceKind, SizeLimits};
 
 const LAYERS: &str = r#"
 [[layers]]
@@ -290,5 +291,108 @@ fn verification_hashes_declared_files_without_interpreting_them() -> std::result
     assert!(verify(&lock, root)?);
     fs::create_dir(root.join("layers.toml"))?;
     assert!(matches!(verify(&lock, root), Err(Refusal::Invalid { reason, .. }) if reason.contains("layers.toml")));
+    Ok(())
+}
+
+/// Fenced blocks of the package format page that start with a comment naming their file.
+fn documented_files() -> Vec<(&'static str, &'static str)> {
+    let mut files = Vec::new();
+    for (fence, comment) in [("```toml\n", "# "), ("```spice\n", "* ")] {
+        for block in include_str!("../../../../docs/pdk-package-format.md").split(fence).skip(1) {
+            let text = block.split("```").next().unwrap();
+            files.push((text.lines().next().unwrap().strip_prefix(comment).unwrap(), text));
+        }
+    }
+    files
+}
+
+fn write_documented(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir(dir.join("models"))?;
+    documented_files().into_iter().try_for_each(|(name, text)| fs::write(dir.join(name), text))
+}
+
+#[test]
+fn the_documented_package_loads_with_its_devices_and_corners() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let scratch = Scratch::new()?;
+    write_documented(&scratch.0)?;
+    let names: Vec<_> = documented_files().iter().map(|(name, _)| *name).collect();
+    assert_eq!(names, ["pdk.toml", "layers.toml", "rules.toml", "vias.toml", "devices.toml", "corners.toml", "models/core.lib"]);
+    let technology = load(&scratch.0)?;
+    assert!(verify(&technology.lock, &scratch.0)?);
+
+    assert_eq!(technology.devices.iter().map(|device| device.name.as_str()).collect::<Vec<_>>(), ["nmos_core", "pmos_low_vt", "gate_resistor"]);
+    let nmos = technology.device("nmos_core")?;
+    let layout = nmos.mos_layout()?;
+    assert_eq!(nmos, &technology.devices[0]);
+    assert_eq!(technology.via(&layout.source_drain_via)?.bottom, layout.active);
+    assert_eq!(technology.via(&layout.gate_via)?.bottom, layout.gate);
+    assert_eq!(layout.width, SizeLimits { min: 200, max: Some(10_000) });
+    assert_eq!(technology.device("pmos_low_vt")?.mos_layout()?.markers, [technology.layer("low_vt")?.id]);
+    assert!(matches!(technology.device("gate_resistor")?.mos_layout(), Err(Refusal::Unsupported { reason, .. }) if reason.contains("gate_resistor")));
+    for name in ["NMOS_CORE", "nmos", ""] {
+        assert!(matches!(technology.device(name), Err(Refusal::Invalid { reason, .. }) if reason.contains(&format!("unknown device {name:?}"))));
+    }
+    assert!(matches!(technology.via("contact"), Err(Refusal::Invalid { reason, .. }) if reason.contains("unknown via \"contact\"")));
+    assert_eq!(technology.devices_of_kind(DeviceKind::Pmos), [&technology.devices[1]]);
+    assert!(technology.devices_of_kind(DeviceKind::Npn).is_empty());
+
+    let corner = |name: &str, section: &str| Corner { name: name.into(), model_library: "models/core.lib".into(), section: section.into() };
+    assert_eq!(technology.corners, [corner("typical", "tt"), corner("slow", "ss")]);
+    Ok(())
+}
+
+#[test]
+fn load_reports_the_declaration_file_that_breaks_a_reference() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let scratch = Scratch::new()?;
+    let root = &scratch.0;
+    write_documented(root)?;
+    let lock = load(root)?.lock;
+    for (file, old, new, diagnostic) in [
+        ("devices.toml", "gate = 2", "gate = 99", "devices.toml: device \"nmos_core\" layout: gate refers to unknown layer ID 99"),
+        ("devices.toml", "\"gate_contact\"", "\"none\"", "devices.toml: device \"nmos_core\" layout: gate_via refers to unknown via \"none\""),
+        ("vias.toml", "name = \"gate_contact\"", "name = \"renamed\"", "gate_via refers to unknown via \"gate_contact\""),
+        ("pdk.toml", "vias_file = \"vias.toml\"\n", "", "source_drain_via refers to unknown via \"active_contact\""),
+        ("pdk.toml", "grid_nm = 5", "grid_nm = 7", "min_width_nm must be a multiple of the 7 nm manufacturing grid"),
+        ("corners.toml", "models/core.lib", "models/none.lib", "corners.toml: corner \"typical\" has model_library \"models/none.lib\""),
+    ] {
+        let path = root.join(file);
+        let original = fs::read_to_string(&path)?;
+        fs::write(&path, original.replace(old, new))?;
+        let result = load(root);
+        assert!(matches!(&result, Err(Refusal::Invalid { reason, .. }) if reason.contains(diagnostic)), "{diagnostic}: {result:?}");
+        assert!(!verify(&lock, root)?);
+        fs::write(&path, original)?;
+    }
+    assert_eq!(load(root)?.lock, lock);
+
+    for file in ["devices.toml", "corners.toml"] {
+        let original = fs::read(root.join(file))?;
+        fs::write(root.join(file), b"\xff")?;
+        assert!(matches!(load(root), Err(Refusal::Invalid { reason, .. }) if reason.starts_with(file)));
+        fs::remove_file(root.join(file))?;
+        assert!(matches!(load(root), Err(Refusal::Invalid { reason, .. }) if reason.contains(&format!("declares {file} but the file is missing"))));
+        fs::write(root.join(file), original)?;
+    }
+    fs::remove_file(root.join("models/core.lib"))?;
+    assert!(matches!(load(root), Err(Refusal::Invalid { reason, .. }) if reason.contains("corners.toml") && reason.contains("models/core.lib")));
+    Ok(())
+}
+
+#[test]
+fn packages_without_device_and_corner_settings_keep_their_fingerprint() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let scratch = Scratch::new()?;
+    let root = &scratch.0;
+    write_release(root, "example", "1")?;
+    for file in ["devices.toml", "corners.toml"] {
+        fs::write(root.join(file), b"opaque companion \xff")?;
+    }
+    let technology = load(root)?;
+    assert!(technology.devices.is_empty() && technology.corners.is_empty());
+    // Computed outside this crate from the framing in the package format page.
+    assert_eq!(technology.lock.sha256, "1e056d99f2f3b6bfba7106d8cf28b8bf384d38cfaf4353d62631a511e9174ba4");
+    for (setting, file) in [("devices_file", "../devices.toml"), ("corners_file", "corner.toml")] {
+        fs::write(root.join("pdk.toml"), format!("{}{setting} = {file:?}\n", manifest("example", "1")))?;
+        assert!(matches!(load(root), Err(Refusal::Unsupported { reason, .. }) if reason.contains(setting)));
+    }
     Ok(())
 }
