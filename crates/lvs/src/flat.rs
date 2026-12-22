@@ -110,7 +110,7 @@ impl<'a> Hierarchy<'a> {
         let open_words = |&at: &usize| {
             let own: HashSet<String> = own(at).collect();
             let is_open = |(name, _): &(String, Word<'_>)| defined.contains(name) && !own.contains(name);
-            words(&circuits[at]).map(|word| (folded(word.text), word)).filter(is_open).collect()
+            words(&circuits[at]).map(|word| (folded(word.name), word)).filter(is_open).collect()
         };
         let open: Vec<Vec<(String, Word<'_>)>> = self.order.iter().map(open_words).collect();
 
@@ -127,11 +127,12 @@ impl<'a> Hierarchy<'a> {
             let mut outside = vec![0_u64; circuits.len()];
             for (place, &at) in self.order.iter().enumerate() {
                 if let Some(found) = read[place].iter().position(|&number| outside[at] & bit(number) != 0) {
-                    let (Word { card, field, text }, circuit) = (&open[place][found].1, &circuits[at].name);
+                    let (Word { card, field, text, name }, circuit) = (&open[place][found].1, &circuits[at].name);
                     let card = card.map(|card| format!(" of {card:?}")).unwrap_or_default();
+                    let which = if name == text { "which".to_owned() } else { format!("in which {name:?}") };
                     let reason = format!("has a value only outside {circuit:?}, and simulators differ on whether that counts");
                     return Err(format!(
-                        "{field:?}{card} in subcircuit {circuit:?} is the word {text:?}, which {reason}; give {circuit:?} a parameter for it"
+                        "{field:?}{card} in subcircuit {circuit:?} is the word {text:?}, {which} {reason}; give {circuit:?} a parameter for it"
                     ));
                 }
                 let seen = given[place].iter().fold(outside[at], |seen, &number| seen | bit(number));
@@ -148,18 +149,25 @@ struct Word<'a> {
     card: Option<&'a str>,
     field: &'a str,
     text: &'a str,
+    /// What could have a value: the whole text, or a name in a model.
+    name: &'a str,
 }
 
 /// Every text in a circuit that can be a word, which a `.param` definition cannot. In `R1 a b rval` the model is
-/// one, because some simulators take it as the value.
+/// one, because some simulators take it as the value. They would also calculate `rval*2`, so there each name counts,
+/// as it does in `flatten`.
 fn words(circuit: &Subcircuit) -> impl Iterator<Item = Word<'_>> {
     fn given<'a>(card: Option<&'a str>, parameters: &'a [(String, String)]) -> impl Iterator<Item = Word<'a>> {
-        parameters.iter().map(move |(name, text)| Word { card, field: name, text })
+        parameters.iter().map(move |(name, text)| Word { card, field: name, text, name: text })
     }
     let devices = circuit.devices.iter().flat_map(|device| {
         let model = device.model.as_deref().filter(|_| device.value.is_none() && matches!(device.element, 'R' | 'C' | 'L'));
         let card = Some(device.name.as_str());
-        model.map(|text| Word { card, field: "model", text }).into_iter().chain(given(card, &device.parameters))
+        let names = model.into_iter().flat_map(move |text| {
+            let names = text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+            names.map(move |name| Word { card, field: "model", text, name })
+        });
+        names.chain(given(card, &device.parameters))
     });
     let instances = circuit.instances.iter().flat_map(|instance| given(Some(&instance.name), &instance.parameters));
     given(None, &circuit.parameters).chain(devices).chain(instances)

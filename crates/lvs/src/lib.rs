@@ -55,7 +55,8 @@
 //! - A word is refused where only a number will do, such as `w=wide` if nothing defines `wide`, and so is text
 //!   that starts as a number does and is none or has two readings, such as `3x` or `10A`.
 //! - Below the top, a word is also refused if a circuit further out has a parameter of that name, or if it is
-//!   `m`. Some simulators would use the value from there, so equal words could be different values.
+//!   `m`. Some simulators would use the value from there, so equal words could be different values. This includes
+//!   each name in the model of an `R`, `C` or `L` without a value, as in `R1 a b rval` or `R1 a b rval*2`.
 //! - The value of a parameter that the caller ignores ([`Check::Ignored`]) is not read, whatever it is.
 //! - A value given by position is the parameter `r`, `c` or `l` of an `R`, `C` or `L`, and `area` of a `Q`
 //!   or `D`.

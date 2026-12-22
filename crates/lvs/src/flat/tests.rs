@@ -286,6 +286,9 @@ fn a_word_with_a_value_further_out_is_refused() {
         (format!("kind=dvt{cards}"), "\"kind\" in subcircuit \"cell\" is the word \"dvt\""),
         (format!("kind=y{cards} kind=dvt"), "\"kind\" of \"X9\" in subcircuit \"cell\" is the word \"dvt\""),
         ("\nR1 p 0 dvt".into(), "\"model\" of \"R1\" in subcircuit \"cell\" is the word \"dvt\""),
+        // Without a value, this could be one. `flatten` refuses it if `cell` itself has `dvt`.
+        ("\nR1 p 0 dvt*2".into(), "\"model\" of \"R1\" in subcircuit \"cell\" is the word \"dvt*2\", in which \"dvt\" has a value only outside"),
+        ("\nC1 p 0 x-DVT ic=1".into(), "\"model\" of \"C1\" in subcircuit \"cell\" is the word \"x-DVT\", in which \"DVT\" has a value only outside"),
         ("\nR1 p 0 1 note=m".into(), "\"note\" of \"R1\" in subcircuit \"cell\" is the word \"m\""),
     ] {
         refused(&(text(&cell, "", "dvt=1") + leaf), &free, reason);
