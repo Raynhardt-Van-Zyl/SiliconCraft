@@ -25,9 +25,10 @@ impl Session {
     /// verified technology, as [`siliconcraft_layout::snap`] does, in one undoable transaction.
     ///
     /// Either every selected shape ends up on the grid or none changes. A refusal names the shape
-    /// that cannot be snapped, the lowest ID first. Shapes already on the grid are left alone. If
-    /// none moves, as with an empty selection, the change set is empty, at the current revision. A
-    /// repeated shape and a shape outside the view are refused.
+    /// that cannot be snapped, the lowest ID first. Valid shapes already on the grid are left alone.
+    /// A degenerate one, such as a rectangle without width, is refused there too. If none moves, as
+    /// with an empty selection, the change set is empty, at the current revision. A repeated shape
+    /// and a shape outside the view are refused.
     pub fn snap_shapes(&mut self, view: ViewId, shapes: &[ShapeId], base: Revision, origin: Origin) -> Result<ChangeSet> {
         const WHAT: &str = "engine::Session::snap_shapes";
         self.check_base(WHAT, "the snap", base)?;
@@ -53,7 +54,7 @@ impl Session {
 
     /// The shapes authored in a layout view that are off the manufacturing grid of the verified
     /// technology, in ID order. [`siliconcraft_layout::off_grid`] says what counts: labels and placed
-    /// instances are not checked.
+    /// instances are not checked. A refusal names the shape that cannot be checked.
     pub fn off_grid_shapes(&self, view: ViewId) -> Result<Vec<ShapeId>> {
         layout::off_grid(&self.database, view, self.technology()?)
     }

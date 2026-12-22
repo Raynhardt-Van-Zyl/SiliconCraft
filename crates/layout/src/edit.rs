@@ -18,7 +18,7 @@ use crate::{AlignEdge, Refusal, Result, ShapeEdit, layout_view};
 ///
 /// Bounds are [`Geometry::bounding_box`], as in the spatial snapshots: a path is bounded by its
 /// outline, with its width and end extensions, and a label by its anchor. A path whose outline is
-/// unsupported is refused.
+/// unsupported or leaves the coordinate range is refused, and the refusal names it.
 ///
 /// The edits are in shape ID order, whatever the selection order, and leave out shapes already in
 /// place. If any shape needs a shift that is not a whole nanometre, the call is refused and names
@@ -31,7 +31,7 @@ pub fn align(database: &Database, view: ViewId, shapes: &[ShapeId], edge: AlignE
     let mut combined: Option<Rect> = None;
     for &id in shapes {
         let shape = layout.shapes.get(&id).ok_or_else(|| Refusal::invalid(WHAT, format!("{id:?} is not a shape in {view:?}")))?;
-        let bounds = shape.geometry.bounding_box().map_err(|refusal| in_context(WHAT, format!("{id:?}"), refusal))?;
+        let bounds = shape.geometry.bounding_box().map_err(|refusal| about_shape(WHAT, id, refusal))?;
         if selected.insert(id, (&shape.geometry, bounds)).is_some() {
             return Err(Refusal::invalid(WHAT, format!("{id:?} is selected more than once")));
         }
@@ -118,7 +118,7 @@ pub fn snap(geometry: &Geometry, grid: Coord) -> Result<Geometry> {
 ///
 /// If the centreline is on the grid but the outline is otherwise unsupported
 /// ([`Path::to_polygon`]), the corners are unknown, so the whole call is refused. The refusal names
-/// the shape, unless the outline leaves the coordinate range.
+/// the shape.
 pub fn off_grid(database: &Database, view: ViewId, technology: &Technology) -> Result<Vec<ShapeId>> {
     const WHAT: &str = "layout::off_grid";
     let layout = layout_view(database, view, WHAT)?;
@@ -131,7 +131,7 @@ pub fn off_grid(database: &Database, view: ViewId, technology: &Technology) -> R
         let on_grid = match &shape.geometry {
             Geometry::Rect(rect) => all_on_grid(&[rect.min, rect.max], grid)?,
             Geometry::Polygon(polygon) => all_on_grid(&polygon.points, grid)?,
-            Geometry::Path(path) => path_on_grid(path, grid).map_err(|refusal| in_context(WHAT, format!("{:?}", shape.id), refusal))?,
+            Geometry::Path(path) => path_on_grid(path, grid).map_err(|refusal| about_shape(WHAT, shape.id, refusal))?,
             Geometry::Label { .. } => true,
         };
         if !on_grid {
@@ -151,8 +151,17 @@ pub fn measure_squared(a: Point, b: Point) -> Result<i128> {
     squared(a.x, b.x).zip(squared(a.y, b.y)).and_then(|(x, y)| x.checked_add(y)).ok_or(Refusal::overflow("layout::measure_squared"))
 }
 
-/// The refusal as this operation's own, saying which shape it is about. An overflow has no reason
-/// to add to and passes through.
+/// The refusal of one shape in a design, always with its ID. An overflow has no reason to add the ID
+/// to, so it becomes an unsupported shape.
+fn about_shape(what: &'static str, shape: ShapeId, refusal: Refusal) -> Refusal {
+    match refusal {
+        Refusal::Overflow { .. } => Refusal::unsupported(what, format!("{shape:?}: {refusal}")),
+        other => in_context(what, format!("{shape:?}"), other),
+    }
+}
+
+/// The refusal as this operation's own, saying what it is about. An overflow has no reason to add to
+/// and passes through.
 fn in_context(what: &'static str, subject: String, refusal: Refusal) -> Refusal {
     match refusal {
         Refusal::Unsupported { reason, .. } => Refusal::unsupported(what, format!("{subject}: {reason}")),

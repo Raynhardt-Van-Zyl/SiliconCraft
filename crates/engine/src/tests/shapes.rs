@@ -143,6 +143,27 @@ fn a_shape_that_cannot_snap_keeps_the_whole_selection_in_place_and_is_named() ->
 }
 
 #[test]
+fn a_wire_that_leaves_the_coordinate_range_is_named_by_every_refusal() -> TestResult {
+    let scratch = Scratch::new()?;
+    // The centreline is on the 5 nm grid, and one side of the wire lies beyond the last coordinate.
+    let edge =
+        Geometry::Path(WirePath { points: vec![Point { x: i64::MAX - 2, y: 0 }, Point { x: i64::MAX - 2, y: 50 }], width: 10, end: PathEnd::Flush });
+    let (mut session, view, ids) = project(&scratch, vec![Geometry::Rect(rect(0, 0, 52, 40)), edge], false)?;
+    let (before, base) = (session.database()?.clone(), session.database()?.revision()?);
+    let refusals = [
+        session.off_grid_shapes(view).err(),
+        session.snap_shapes(view, &ids, base, Origin::Person).err(),
+        session.align_shapes(view, &ids, AlignEdge::Left, base, Origin::Person).err(),
+    ];
+    for refusal in refusals {
+        let refusal = refusal.ok_or("the wire has no outline")?.to_string();
+        assert!(refusal.contains(&format!("{:?}: ", ids[1])) && refusal.contains("overflow"), "{refusal}");
+    }
+    assert_eq!(session.database()?, &before);
+    Ok(())
+}
+
+#[test]
 fn an_uneven_centre_keeps_the_whole_selection_in_place() -> TestResult {
     let scratch = Scratch::new()?;
     let shapes = vec![Geometry::Rect(rect(0, 0, 4, 4)), Geometry::Rect(rect(0, 0, 20, 4)), Geometry::Rect(rect(0, 0, 3, 4))];

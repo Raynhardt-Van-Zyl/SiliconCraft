@@ -908,10 +908,15 @@ fn a_grid_check_that_cannot_run_is_an_error_and_not_a_result() {
     let sandbox = Sandbox::new();
     project_with_rules(&sandbox, "rules = []");
     let [round] = add_shapes(&sandbox, "SLANTED", &[vertical_wire(0, 10, PathEnd::Round)])[..] else { panic!("expected one shape") };
+    // One side of this wire lies beyond the last coordinate.
+    let [edge] = add_shapes(&sandbox, "LEAF", &[vertical_wire(i64::MAX - 2, 10, PathEnd::Flush)])[..] else { panic!("expected one shape") };
     for command in ["off-grid", "snap"] {
         let unsupported = on_cell(&sandbox, command, "SLANTED", &PDK);
         assert_eq!(unsupported.status.code(), Some(1));
         assert!(stderr(&unsupported).contains(&format!("{round:?}")), "{}", stderr(&unsupported));
+        let too_far = on_cell(&sandbox, command, "LEAF", &PDK);
+        assert_eq!(too_far.status.code(), Some(1));
+        assert!(stderr(&too_far).contains(&format!("{edge:?}")), "{}", stderr(&too_far));
         assert!(stderr(&on_cell(&sandbox, command, "MISSING", &PDK)).contains("MISSING"));
         assert!(stderr(&on_cell(&sandbox, command, "AMP", &[])).contains("--pdk is required"));
         let no_library = sandbox.cli().args([command, "amplifier", "AMP"]).args(PDK).output().unwrap();
