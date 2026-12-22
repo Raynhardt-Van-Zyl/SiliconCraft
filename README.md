@@ -92,6 +92,22 @@ the entire import together and reports the resulting revision and cell IDs. Choo
 library with no conflicting cell names. The shared Rust session applies the import as one undoable
 transaction.
 
+## Checking design rules
+
+Check a layout cell and its placed hierarchy against the project's installed package:
+
+```sh
+cargo run -p siliconcraft-cli -- drc ./amplifier Amp --library analog --pdk ./pdks/example/1.0.0 --json
+```
+
+Only `min_area` rules are checked today. The report lists the checked rule IDs, the declared rules it
+could not check, and marker polygons in nanometres for every undersized island. A pass covers the
+checked rules only and is not a manufacturing signoff. Unsupported geometry on a checked layer stops
+the check with an error.
+
+The exit code is 0 when every checked rule passes, 2 when a rule is broken or no rule could be
+checked, and 1 when the check could not run.
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md).
