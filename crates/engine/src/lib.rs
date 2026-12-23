@@ -5,7 +5,8 @@
 //! - Reuse: Follow PCBCraft's `pcbcraft-engine` Session (tangency-labs/pcbcraft crates/engine): one session type that the app, CLI and MCP server share.
 //!
 //! Sessions open native project folders and route all changes through the shared command history.
-//! Undo, redo and audit history last for the lifetime of an open session.
+//! Undo, redo and audit history last for the lifetime of an open session. A session can also combine
+//! layers, align shapes and snap them to the manufacturing grid, each as one undoable transaction.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -14,17 +15,20 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use siliconcraft_commands::{AuditEntry, ChangeSet, History, LayoutDefinition, LayoutPlacement, Preview};
 pub use siliconcraft_commands::{Command, Origin, Transaction};
-use siliconcraft_database::{CellId, Database, Geometry, Library, Revision, SCHEMA_VERSION, ViewId, ViewKind};
+use siliconcraft_database::{CellId, Database, Library, Revision, SCHEMA_VERSION, ViewId, ViewKind};
+pub use siliconcraft_database::{Geometry, Shape, ShapeId};
 use siliconcraft_drc as drc;
 pub use siliconcraft_drc::{DrcReport, Status as DrcStatus, Violation};
-use siliconcraft_formats::{GdsOptions, encode_gds, read_gds};
+pub use siliconcraft_formats::{GdsLimits, UnsupportedRecord};
+use siliconcraft_formats::{GdsOptions, ImportReport, encode_gds, read_gds};
 use siliconcraft_layout::boolean_layers;
-pub use siliconcraft_layout::{BooleanOp, HierarchySpatialIndex, PlacedShapeBounds, ViewSpatialIndex};
+pub use siliconcraft_layout::{AlignEdge, BooleanOp, HierarchySpatialIndex, PlacedShapeBounds, ViewSpatialIndex};
 use siliconcraft_pdk::{self as pdk, PdkLock, Technology};
 pub use siliconcraft_pdk::{GdsLayer, LayerId};
 pub use siliconcraft_refusal::{Refusal, Result};
 use siliconcraft_storage::{self as storage, ProjectIdentity, ProjectManifest};
 
+mod shapes;
 #[cfg(test)]
 mod tests;
 
@@ -49,6 +53,16 @@ pub struct ProjectSummary {
     pub revision: Revision,
     pub technology: Option<PdkLock>,
     pub libraries: Vec<String>,
+}
+
+/// What a GDSII import added to the design, and what the file said that the design does not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GdsImport {
+    pub changes: ChangeSet,
+    /// What the design represents in another way than the file did, with the same geometry.
+    pub warnings: Vec<String>,
+    /// Kinds of optional record in the file that have no place in the design, with how often each occurs.
+    pub not_kept: Vec<UnsupportedRecord>,
 }
 
 /// Append the result of a layer boolean to the same layout view as its inputs.
@@ -137,11 +151,12 @@ impl Session {
         })
     }
 
-    /// Commit a transaction through the shared command path.
+    /// Commit a transaction through the shared command path. A transaction that changes nothing
+    /// publishes no event.
     pub fn execute(&mut self, transaction: Transaction) -> Result<ChangeSet> {
-        let has_commands = !transaction.commands.is_empty();
+        let base = transaction.base;
         let changes = self.history.commit(&mut self.database, transaction)?;
-        if has_commands {
+        if changes.revision != base {
             self.publish_changes(&changes);
         }
         Ok(changes)
@@ -153,17 +168,10 @@ impl Session {
     /// undoable transaction. Either input layer may also be the output layer. An empty result
     /// returns an empty change set at the current revision.
     pub fn apply_layer_boolean(&mut self, edit: LayerBooleanEdit, base: Revision, origin: Origin) -> Result<ChangeSet> {
-        const WHAT: &str = "engine::Session::apply_layer_boolean";
-        let current = self.database.revision()?;
-        if base != current {
-            return Err(Refusal::conflict(
-                WHAT,
-                format!("the layer boolean was written against revision {}, and the design is at revision {}", base.0, current.0),
-            ));
-        }
+        self.check_base("engine::Session::apply_layer_boolean", "the layer boolean", base)?;
         let result = boolean_layers(&self.database, edit.view, edit.left, edit.right, edit.operation)?;
         if result.is_empty() {
-            return Ok(ChangeSet { revision: current, ..ChangeSet::default() });
+            return Ok(ChangeSet { revision: base, ..ChangeSet::default() });
         }
         let commands = result
             .rectangles()
@@ -172,6 +180,16 @@ impl Session {
             .collect();
         let label = format!("Layer boolean {:?} into layer {}", edit.operation, edit.output.0);
         self.execute(Transaction { label, origin, base, commands })
+    }
+
+    /// Refuse a request that was written against another revision of the design.
+    fn check_base(&self, what: &'static str, request: &str, base: Revision) -> Result<()> {
+        let current = self.database.revision()?;
+        if base != current {
+            let reason = format!("{request} was written against revision {}, and the design is at revision {}", base.0, current.0);
+            return Err(Refusal::conflict(what, reason));
+        }
+        Ok(())
     }
 
     /// Validate a proposed transaction and report what it would change.
@@ -258,6 +276,10 @@ impl Session {
     }
 
     /// Append layouts from a GDSII stream to the named project library in one undoable transaction.
+    ///
+    /// The result lists every kind of optional record in the stream that the design could not keep. Show
+    /// it to the person who asked for the import: the audit log and the design do not record it. The
+    /// library name and the dates that every stream carries are not kept, and are not in the list.
     pub fn import_gds<R: Read>(
         &mut self,
         library: &str,
@@ -265,7 +287,7 @@ impl Session {
         layer_map: &BTreeMap<GdsLayer, LayerId>,
         base: Revision,
         origin: Origin,
-    ) -> Result<ChangeSet> {
+    ) -> Result<GdsImport> {
         const WHAT: &str = "engine::Session::import_gds";
         let current = self.database.revision()?;
         if base != current {
@@ -279,23 +301,32 @@ impl Session {
             return Err(Refusal::invalid(WHAT, format!("library {library:?} is read-only")));
         }
         let library_id = target.id;
-        let layouts = decode_layouts(input, layer_map)?;
-        self.execute(Transaction {
+        let (layouts, report) = decode_layouts(input, layer_map)?;
+        let changes = self.execute(Transaction {
             label: format!("Import GDSII into {library:?}"),
             origin,
             base,
             commands: vec![Command::AppendLayouts { library: library_id, layouts }],
-        })
+        })?;
+        Ok(GdsImport { changes, warnings: report.warnings, not_kept: report.unsupported })
     }
 
     /// Encode one layout cell and its reachable masters on the native 1 nm GDSII grid.
-    /// The library and cell names select an exact cell in this session's design.
-    pub fn export_gds(&self, library: &str, cell: &str, gds_library: &str, layer_map: BTreeMap<LayerId, GdsLayer>) -> Result<Vec<u8>> {
+    /// The library and cell names select an exact cell in this session's design. `limits` selects the
+    /// record sizes, names and layer numbers the stream may use.
+    pub fn export_gds(
+        &self,
+        library: &str,
+        cell: &str,
+        gds_library: &str,
+        layer_map: BTreeMap<LayerId, GdsLayer>,
+        limits: GdsLimits,
+    ) -> Result<Vec<u8>> {
         let library = self.library_named("engine::Session::export_gds", library)?;
         let cell = self.database.find_cell(library.id, cell)?;
         encode_gds(
             &self.database,
-            &GdsOptions { library_name: gds_library.to_owned(), top_cells: vec![cell], db_units_per_user_unit: 1000, layer_map },
+            &GdsOptions { library_name: gds_library.to_owned(), top_cells: vec![cell], db_units_per_user_unit: 1000, layer_map, limits },
         )
     }
 
@@ -307,9 +338,10 @@ impl Session {
         cell: &str,
         gds_library: &str,
         layer_map: BTreeMap<LayerId, GdsLayer>,
+        limits: GdsLimits,
         destination: &Path,
     ) -> Result<usize> {
-        let bytes = self.export_gds(library, cell, gds_library, layer_map)?;
+        let bytes = self.export_gds(library, cell, gds_library, layer_map, limits)?;
         storage::publish_export(&self.dir, destination, &bytes)?;
         Ok(bytes.len())
     }
@@ -345,17 +377,18 @@ impl Session {
     }
 }
 
-fn decode_layouts<R: Read>(input: R, layer_map: &BTreeMap<GdsLayer, LayerId>) -> Result<Vec<LayoutDefinition>> {
+/// The layouts of a stream, ready to append, and what the import reported about them.
+fn decode_layouts<R: Read>(input: R, layer_map: &BTreeMap<GdsLayer, LayerId>) -> Result<(Vec<LayoutDefinition>, ImportReport)> {
     const WHAT: &str = "engine::Session::import_gds";
     // Decode without copying the caller's project. History stages only the final append.
     let mut incoming = Database::new()?;
     let library = incoming.create_library("import")?;
     let report = read_gds(input, &mut incoming, library, layer_map)?;
     let indices: BTreeMap<_, _> = report.cells.iter().enumerate().map(|(index, &cell)| (cell, index)).collect();
-    report
+    let layouts = report
         .cells
-        .into_iter()
-        .map(|cell_id| {
+        .iter()
+        .map(|&cell_id| {
             let cell = incoming.cell(cell_id)?;
             let view_id = incoming.find_view(cell_id, ViewKind::Layout)?.ok_or_else(|| Refusal::invalid(WHAT, "the imported cell has no layout"))?;
             let view = incoming.view(view_id)?;
@@ -371,7 +404,8 @@ fn decode_layouts<R: Read>(input: R, layer_map: &BTreeMap<GdsLayer, LayerId>) ->
                 .collect::<Result<Vec<_>>>()?;
             Ok(LayoutDefinition { name: cell.name.clone(), shapes, placements })
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    Ok((layouts, report))
 }
 
 fn absolute_dir(what: &'static str, dir: &Path) -> Result<PathBuf> {

@@ -44,36 +44,36 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `geometry` | §7 | M0-M1 | done | | Exact polygons, paths, transforms, Manhattan region booleans and sizing, trapezoid decomposition and triangulation |
 | `spatial` | §7.3 | M1 | done | geometry | Balanced incremental bounds index with exact range and nearest queries |
 | `pdk` | §8 | M2 | 2 | geometry, units | Installed package locks, layer maps, and native rule, via, device and corner declarations. Rule coverage and installation are planned. |
-| `database` | §6 | M0 | done | geometry, pdk | Libraries, cells, views, instances, shapes, nets, revisions |
-| `commands` | §14.2 | M0 | done | database, geometry, pdk | Commands, transactions, undo, redo, audit |
+| `database` | §6 | M0 | done | geometry, pdk | Libraries, cells, views, instances, shapes, nets, ports, revisions |
+| `commands` | §14.2 | M0 | done | database, geometry, pdk | Commands that create, change and remove design objects, transactions, undo, redo, audit |
 | `storage` | §12.3 | M0 | 4 | database, pdk | Project folders, deterministic saves, recovery, archives |
-| `engine` | §5 | M0-M2 | done | everything below the apps | Project sessions, commands, events, transactional layer Boolean edits, layout snapshots, verified PDK binding and native DRC |
-| `formats` | §12.1 | M1 | 6 | database, geometry, pdk | GDSII boundary and hierarchy import and export. OASIS, LEF and DEF are planned. |
+| `engine` | §5 | M0-M2 | done | everything below the apps | Project sessions, commands, events, transactional layer Boolean, alignment and grid snapping edits, layout snapshots, verified PDK binding and native DRC |
+| `formats` | §12.1 | M1 | 6 | database, geometry, pdk | GDSII import and export of boundaries, wires, labels and hierarchy. OASIS, LEF and DEF are planned. |
 | `layout` | §4.2, §7.3 | M1 | 3 | database, geometry, pdk, spatial | Hierarchical layer queries and booleans, authored and placed spatial snapshots, alignment, grid snapping, off-grid checks and measuring. Via stacks and matching are planned. |
 | `rendering` | §13 | M1 | 1 | database, geometry, layout, pdk | Display camera, default layer styles, exact Manhattan triangles and picking. Level of detail is planned. |
-| `netlist` | §12.2 | M2 | 1 | units | SPICE and CDL netlist parsing, writing and flattening, SPICE numbers. Parameter expressions are planned. |
+| `netlist` | §12.2 | M2 | done | units | SPICE and CDL netlist parsing, writing and flattening, exact parameter expressions, SPICE numbers |
 | `schematic` | §4.1 | M2 | 1 | database, geometry, netlist, pdk | Stored form of schematics and symbols, exact nets, junctions, generated symbols, ERC and hierarchical netlisting. Cross-probing to layout is planned. |
-| `connectivity` | §6.2 | M2 | 5 | database, geometry, pdk, spatial | Extracted connectivity, shorts, opens |
+| `connectivity` | §6.2 | M2 | 1 | database, geometry, pdk | Nets extracted through the placed hierarchy, with shorts and opens. Incremental updates are planned. |
 | `pcell` | §9 | M2 | 8 | database, geometry, pdk | Device generators, native and scripted |
 | `waveform` | §4.3 | M3 | 2 | | ngspice raw files, four-state VCD, measurements, run comparison and display decimation. FST and derived signals are planned. |
 | `adapters` | §15 | M3 | 9 | netlist, waveform | ngspice, KLayout, Netgen, Magic, Yosys, OpenROAD, OpenSTA |
 | `drc` | §4.4 | M3 | 7 | database, geometry, layout, pdk | Native minimum-area checks with rule coverage. Other rule kinds are planned. |
 | `lvs` | §4.4 | M3 | 3 | database, netlist, pdk, connectivity | Layout versus schematic |
-| `pex` | §4.4 | M3-M5 | 4 | database, netlist, pdk, connectivity | Parasitic extraction, SPEF |
+| `pex` | §4.4, §12.1 | M3-M5 | 1 | database, netlist, pdk, connectivity, units | SPEF reading and writing, back-annotation of a netlist with parasitics. Extraction from layout is planned. |
 | `spice` | §10 | M3-M5 | 7 | netlist, waveform | Analyses and the native simulator |
-| `optimisation` | §4.3 | M5 | 4 | | Sweeps, Monte Carlo, optimisation |
+| `optimisation` | §4.3, §11.2 | M5 | done | | Full-factorial sweeps, seeded search against objectives and constraints, Monte Carlo seeds and Pareto fronts over a caller's evaluation |
 | `synthesis` | §4.5 | M6 | 7 | | Verilog, synthesis, Liberty, mapping |
 | `floorplan` | §11.1 | M6 | 3 | geometry, pdk, synthesis, database | Die, rows, IO, power grid |
 | `placement` | §11.1 | M6 | 5 | geometry, floorplan, synthesis | Global, legal and detailed placement, clock trees |
 | `routing` | §11.1 | M2-M6 | 4 | geometry, pdk, database, synthesis, placement, floorplan | Analog routes, global and detailed routing |
 | `timing` | §11.1 | M6 | 3 | synthesis, pex | Static timing analysis |
 | `plugins` | §14.2 | M7 | 3 | | Plugin manifests and permissions |
-| `apps/cli` | §19 | M0-M1 | done | engine, storage, formats, drc, lvs, adapters | Project creation, library creation, inspection, hierarchical GDSII import and export, and native DRC. |
+| `apps/cli` | §19 | M0-M1 | done | engine, storage, formats, drc, lvs, adapters | Project creation, library creation, inspection, shape listing, grid checks and snapping, hierarchical GDSII import and export, and native DRC. |
 | `apps/mcp` | §14 | M2 | 4 | engine, commands | `siliconcraft-mcp` |
 | `apps/desktop` | §13 | M1 | 1 | engine, rendering | `siliconcraft` |
 | `apps/web` | §13.3 | M1 | 1 | engine, rendering | Browser build |
 
-98 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
+88 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
 dependency graph above is declared before code uses it; set it back to `warn` once the crates are
 implemented.
 

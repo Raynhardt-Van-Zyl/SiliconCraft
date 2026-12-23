@@ -86,7 +86,7 @@ impl Bench {
         Ok(view)
     }
 
-    /// Add a port with its net record. The database has no editing method for ports yet.
+    /// Add a port with its net record.
     pub(crate) fn port(&mut self, view: ViewId, name: &str, direction: PortDirection) -> Result<PortId> {
         let net = self.db.create_net(view, name)?;
         let mut added = PortId(0);

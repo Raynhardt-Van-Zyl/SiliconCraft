@@ -1,6 +1,6 @@
 [package]
 name = "siliconcraft-connectivity"
-description = "Connectivity extracted from layout geometry, updated incrementally, with shorts and opens"
+description = "Connectivity extracted from layout geometry, with shorts and opens"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,4 +16,6 @@ siliconcraft-refusal = { workspace = true }
 siliconcraft-database = { workspace = true }
 siliconcraft-geometry = { workspace = true }
 siliconcraft-pdk = { workspace = true }
-siliconcraft-spatial = { workspace = true }
+
+[dev-dependencies]
+proptest = { version = "1.12", default-features = false, features = ["std"] }
