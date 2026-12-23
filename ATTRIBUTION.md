@@ -13,7 +13,7 @@ but it is not made, endorsed or maintained by Tangency Labs.
 | Project | Repository | Licence | Revision read | How SiliconCraft uses it |
 | --- | --- | --- | --- | --- |
 | PCBCraft | <https://github.com/tangency-labs/pcbcraft> | MIT OR Apache-2.0 | `94de587cd2fd09d391d1f5565225e5022cc6e6a4` | Workspace conventions, contributor rules, ported crates (below) |
-| SolidCraft | <https://github.com/tangency-labs/solidcraft> | MIT OR Apache-2.0; brand and icon artwork under the SolidCraft Brand Licence | `646061fe14418fe9e37a9209d5234ee273a4c2c5` | Planned git dependencies on its shared crates (DESIGN_SPEC.md §5.4) |
+| SolidCraft | <https://github.com/tangency-labs/solidcraft> | MIT OR Apache-2.0; brand and icon artwork under the SolidCraft Brand Licence | `646061fe14418fe9e37a9209d5234ee273a4c2c5`; the ported MCP server at `6fc7c8262cbb9e9fc5b3a422383a502256fde73f` | Ported MCP protocol code (below) and planned git dependencies on its shared crates (DESIGN_SPEC.md §5.4) |
 | solidcore | <https://github.com/tangency-labs/solidcore> (mirror of `solidcraft/solidcore`) | Apache-2.0 (a port of NVIDIA's USD BRep SMLib) | `d0689e4255dcfad646b134097df645ef37eab376` | Not used yet; candidate for 3D die and package views (DESIGN_SPEC.md §5.4) |
 
 Copyright: PCBCraft is copyright 2026 PCBCraft contributors. SolidCraft is copyright 2026 SolidCraft
@@ -41,6 +41,22 @@ contributors.
   the `micron` and `µm` spellings, makes the micrometre the default, replaces the two-unit
   `toggled` with `Unit::ALL`, and rewrites the tests for IC-scale values.
 
+### MCP protocol (`apps/mcp/src/protocol`)
+
+The files in `apps/mcp/src/protocol` are ported from SolidCraft's `solidcraft-mcp-server`
+(`crates/mcp-server`) at revision `6fc7c8262cbb9e9fc5b3a422383a502256fde73f`, MIT OR Apache-2.0,
+copyright 2026 SolidCraft contributors. `apps/mcp/src/protocol/NOTICE` carries the part of its NOTICE
+that covers this code and its MIT licence text.
+
+- `server.rs` comes from `src/server.rs` and `src/content.rs`. It keeps the JSON-RPC framing, bounded
+  lines, batches, version negotiation and the tool methods. HTTP, resources, prompts, completions,
+  images, progress and cancellation are left out. SiliconCraft requires one `initialize` with a client
+  name, returns arguments that break a schema as a tool error, explains tools that are switched off,
+  and limits batches to 16 messages.
+- `schema.rs` comes from `src/schema.rs`. The argument check covers ranges, lengths, patterns and
+  nested values, and null or a quoted boolean no longer passes. SolidCraft's own hints are left out.
+- `tests.rs` adapts the cases of `src/tests.rs` for the methods that remain, and adds more.
+
 ## Designs followed, without code
 
 - `crates/commands` follows the session and undo design of PCBCraft's `pcbcraft-engine` (`Session` in
@@ -61,13 +77,16 @@ open project manifest on Windows. [Crates.io](https://crates.io/crates/winapi-ut
 
 ## Geometry and spatial tests
 
-`siliconcraft-geometry` and `siliconcraft-spatial` use `proptest` 1.12.0 (MIT OR Apache-2.0) to check
-geometric invariants and spatial queries across generated inputs. [Crates.io](https://crates.io/crates/proptest/1.12.0)
+`siliconcraft-geometry`, `siliconcraft-spatial`, `siliconcraft-layout` and `siliconcraft-formats` use
+`proptest` 1.12.0 (MIT OR Apache-2.0) to check geometric invariants, spatial queries and GDSII round trips
+across generated inputs. [Crates.io](https://crates.io/crates/proptest/1.12.0)
 
 ## GDSII stream format
 
 The GDSII reader and writer follow the public translation of the Calma GDSII Stream Format Release 6 manual
-at revision `9b181ad`. The generated streams were checked with GDSTK 1.0.0 (BSL-1.0).
+at revision `9b181ad`. Exports of axis-parallel boundaries were checked with GDSTK 1.0.0 (BSL-1.0), and a
+reader test has placement records from it. Wires, labels and sloped boundaries have not been compared with
+another tool.
 [Stream format reference](https://github.com/nescirem/GDSII_Stream_Format/blob/9b181ad6b57037acca16f6f69e23407fa06d74e4/README.md)
 · [GDSTK release](https://github.com/heitzmann/gdstk/releases/tag/v1.0.0)
 

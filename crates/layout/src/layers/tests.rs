@@ -144,6 +144,65 @@ fn refuses_hierarchies_beyond_the_corner_limit_before_expanding_them() -> Result
     Ok(())
 }
 
+/// A large array of a deep chain of cells has few corners and very many placed cells.
+#[test]
+fn refuses_to_walk_through_more_placed_cells_than_the_limit() -> Result<()> {
+    let mut db = Database::new()?;
+    let library = db.create_library("lib")?;
+    let (mut below, leaf_view) = layout_cell(&mut db, library, "leaf")?;
+    // Without the limit, the first leaf that is placed overflows, so the walk ends at once.
+    db.insert_shape(leaf_view, METAL, Geometry::Rect(rect(i64::MAX - 1, 0, i64::MAX, 1)))?;
+    let side = |columns: u32| ArraySpec { columns, rows: 2048, column_pitch: point(0, 0), row_pitch: point(0, 0) };
+    let mut walked = 1;
+    for level in 0..64 {
+        let (cell, view) = layout_cell(&mut db, library, &format!("level {level}"))?;
+        let offset = point(i64::from(level == 0), 0);
+        db.place_instance(view, below, "below", Transform { offset, ..Transform::default() })?;
+        below = cell;
+        walked += 1;
+    }
+    let (_, most) = layout_cell(&mut db, library, "most")?;
+    db.place_array_instance(most, below, "array", Transform::default(), side(2016))?;
+    assert!(walked * 2016 * 2048 < 1 << 28 && walked * 2048 * 2048 > 1 << 28);
+    assert!(matches!(merged_layer(&db, most, METAL), Err(Refusal::Overflow { .. })), "this many are walked");
+    let (_, beyond) = layout_cell(&mut db, library, "beyond")?;
+    db.place_array_instance(beyond, below, "array", Transform::default(), side(2048))?;
+    let refused = format!("places {} cells above the queried layers, more than the limit of 268435456", walked * 2048 * 2048 + 1);
+    assert!(matches!(merged_layer(&db, beyond, METAL), Err(Refusal::Unsupported { reason, .. }) if reason.contains(&refused)));
+    // Cells that hold nothing on the layer are not walked.
+    assert!(merged_layer(&db, beyond, CUT)?.is_empty());
+    Ok(())
+}
+
+/// The outlines of a merged layer do not know their shapes any more, but whoever has to fix one does
+/// need to know which it is.
+#[test]
+fn a_refused_outline_is_named() -> Result<()> {
+    let mut db = Database::new()?;
+    let library = db.create_library("lib")?;
+    let (leaf, view) = layout_cell(&mut db, library, "leaf")?;
+    let (_, top) = layout_cell(&mut db, library, "top")?;
+    db.place_instance(top, leaf, "leaf", Transform { offset: point(7, 0), ..Transform::default() })?;
+    db.insert_shape(view, METAL, polygon(&[(0, 0), (4, 0), (4, 4), (0, 4)]))?;
+    let wire = |points: Vec<Point>, width| Geometry::Path(Path { points, width, end: PathEnd::Flush });
+    let cases = [
+        (polygon(&[(0, 0), (4, 0), (4, 4)]), "non-Manhattan"),
+        (polygon(&[(0, 0), (4, 0), (4, 4), (2, 4), (2, -2), (0, -2)]), "simple boundary"),
+        (wire(vec![point(0, 0), point(4, 4)], 2), "non-Manhattan"),
+        (wire(vec![point(0, 0), point(4, 0)], 3), "odd width"),
+    ];
+    for (geometry, reason) in cases {
+        let shape = db.insert_shape(view, METAL, geometry)?;
+        for result in [merged_layer(&db, top, METAL), boolean_layers(&db, top, CUT, METAL, BooleanOp::Union)] {
+            let refusal = result.err().map(|refusal| refusal.to_string()).unwrap_or_default();
+            assert!(refusal.contains(&format!("{shape:?} in cell \"leaf\": ")) && refusal.contains(reason), "{refusal}");
+        }
+        db.remove_shape(view, shape)?;
+    }
+    assert_eq!(merged_layer(&db, top, METAL)?.area()?, 16);
+    Ok(())
+}
+
 #[test]
 fn refuses_unsupported_selected_geometry_and_missing_layouts() -> Result<()> {
     let mut db = Database::new()?;

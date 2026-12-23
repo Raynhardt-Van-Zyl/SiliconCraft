@@ -1,0 +1,449 @@
+//! Listing the nets of a layout cell, with the shorts, opens and loose ends found in it.
+
+use std::collections::BTreeMap;
+use std::fmt::Display;
+use std::ops::Range;
+use std::path::Path;
+
+use serde_json::{Value, json};
+use siliconcraft_engine::{
+    Connectivity, DanglingCut, ExtractedNet, Instance, LayerId, NameCoverage, NetStatus, Open, PlacedShape, Result, Session, Short, UnattachedLabel,
+    UnattachedReason,
+};
+
+/// The most entries of one kind that the text report lists.
+const LISTED: usize = 20;
+/// How many entries the text report gives from each end of a longer chain of shapes or instance path.
+const ENDS: usize = 5;
+/// The most characters of a name that the text report shows.
+const NAME_LENGTH: usize = 200;
+/// The JSON report stops listing after this many bytes. The entry that reaches the limit is complete.
+const JSON_LISTS: usize = 64 << 20;
+
+const SCOPE: &str = "This is the connectivity of the drawn conductors and the cuts between them. It is not LVS. \
+                     Diffusion stays connected under a gate, so a chain of shapes through a transistor counts as a short.";
+const HIGHER_CELLS: &str = "A cell that places this one could still connect the pieces of an open, or complete the via of a cut.";
+
+/// A report of the nets of a cell, and whether the names could be checked and nothing was found.
+pub(crate) fn list(dir: &Path, library: &str, cell: &str, pdk: &Path, json: bool) -> Result<(String, bool)> {
+    let session = Session::open_with_pdk(dir, pdk)?;
+    let found = session.extract_nets(session.find_layout(library, cell)?)?;
+    let layers = session.technology()?.layers.iter().map(|layer| (layer.id, layer.name.as_str())).collect();
+    let mut anchors = BTreeMap::new();
+    for (net, extracted) in found.nets().iter().enumerate() {
+        for label in extracted.naming_labels() {
+            anchors.entry((net, &*label.text)).or_insert([label.at.x, label.at.y]);
+        }
+    }
+    let report = Report { session: &session, found: &found, layers, anchors, library, cell };
+    let output = if json { report.json(JSON_LISTS)? } else { report.text()? };
+    Ok((output, found.status() == NetStatus::NothingFound))
+}
+
+struct Report<'a> {
+    session: &'a Session,
+    found: &'a Connectivity,
+    layers: BTreeMap<LayerId, &'a str>,
+    /// Where the first label of the cell gives a net its name.
+    anchors: BTreeMap<(usize, &'a str), [i64; 2]>,
+    library: &'a str,
+    cell: &'a str,
+}
+
+impl Report<'_> {
+    fn text(&self) -> Result<String> {
+        let found = self.found;
+        let (shorts, opens) = (found.shorts()?, found.opens()?);
+        let (labels, cuts, lines_without_area) = (found.unattached_labels(), found.dangling_cuts(), found.without_area());
+        let loose = labels.len() + cuts.len() + lines_without_area.len();
+        let named: Vec<_> = named_nets(found).collect();
+        let provenance = found.provenance();
+        let NameCoverage { names, repeated } = found.coverage();
+        let mut lines = vec![
+            format!("Nets of cell {:?} in library {:?} at revision {}", self.cell, self.library, provenance.revision.0),
+            match found.status() {
+                NetStatus::Found => format!("Found {} short(s), {} open(s) and {loose} loose end(s)", shorts.len(), opens.len()),
+                NetStatus::NotChecked => {
+                    "Not checked: the labels of this cell name a net in fewer than two places, so no short or open could have shown".to_owned()
+                }
+                // Only what the names could show counts as looked for.
+                NetStatus::NothingFound => {
+                    let absent = match (names, repeated) {
+                        (0 | 1, _) => "open in",
+                        (_, 0) => "short between",
+                        _ => "short or open between",
+                    };
+                    format!("Found no {absent} the names of this cell, and no loose ends")
+                }
+            },
+        ];
+        lines.push(match names {
+            0 | 1 => format!("Shorts not checked: they show between two names, and the labels of this cell give {names}"),
+            _ => format!("Shorts checked between {names} names"),
+        });
+        lines.push(match repeated {
+            0 => "Opens not checked: they show for a name with labels on conductors in two places, and this cell has none".to_owned(),
+            _ => format!("Opens checked for {repeated} name(s) with labels in more than one place"),
+        });
+        lines.push(format!("{} net(s), {} with a name", found.nets().len(), named.len()));
+
+        section(&mut lines, "Named nets", &named, |&(number, net)| {
+            Ok(format!("net {number} {}: {} shape(s)", listing(net.names.iter().map(|name| quoted(name))), net.shapes.len()))
+        })?;
+        section(&mut lines, "Shorts", &shorts, |short| self.short_text(short))?;
+        section(&mut lines, "Opens", &opens, |open| Ok(self.open_text(open)))?;
+        section(&mut lines, "Labels on no net", labels, |label| self.label_text(label))?;
+        section(&mut lines, "Cuts that leave a conductor apart or cover none", cuts, |cut| self.cut_text(cut))?;
+        section(&mut lines, "Shapes without area, which connect nothing", lines_without_area, |shape| self.shape_text(shape))?;
+
+        if !opens.is_empty() || !cuts.is_empty() {
+            lines.push(HIGHER_CELLS.to_owned());
+        }
+        let inside = labels_in_placed_cells(found);
+        if inside > 0 {
+            lines.push(format!("{inside} label(s) inside placed cells name no net here. Run nets on those cells to check them"));
+        }
+        if named.len() < found.nets().len() {
+            lines.push(format!("{} net(s) without a name are not listed. Use --json to list them", found.nets().len() - named.len()));
+        }
+        lines.push(SCOPE.to_owned());
+        lines.push(format!("Technology {} {} (SHA-256 {})", provenance.pdk.name, provenance.pdk.version, provenance.pdk.sha256));
+        lines.push(format!("Tool {} {}", provenance.tool, provenance.tool_version));
+        Ok(lines.join("\n"))
+    }
+
+    fn short_text(&self, short: &Short) -> Result<String> {
+        let Short { net, names, between: [from, to], path } = short;
+        let names = listing(names.iter().map(|name| quoted(name)));
+        let mut lines = vec![format!("net {net} has the names {names}. {} shape(s) from {} to {}:", path.len(), quoted(from), quoted(to))];
+        let hidden = middle(path.len());
+        for (index, shape) in path.iter().enumerate() {
+            if !hidden.contains(&index) {
+                lines.push(format!("    {}", self.shape_text(shape)?));
+            } else if index == hidden.start {
+                lines.push(format!("    and {} more in between. Use --json to list them", hidden.len()));
+            }
+        }
+        Ok(lines.join("\n"))
+    }
+
+    fn open_text(&self, open: &Open) -> String {
+        let pieces = open.nets.iter().map(|&net| match self.anchors.get(&(net, &open.name)) {
+            Some([x, y]) => format!("net {net} at ({x}, {y}) nm"),
+            None => format!("net {net}"),
+        });
+        format!("{} is in {} pieces: {}", quoted(&open.name), open.islands(), listing(pieces))
+    }
+
+    fn label_text(&self, UnattachedLabel { label, reason }: &UnattachedLabel) -> Result<String> {
+        let reason = match reason {
+            UnattachedReason::LayerNotConducting => "its layer does not conduct".to_owned(),
+            UnattachedReason::NoConductor => "no conductor of its layer is there".to_owned(),
+            UnattachedReason::BetweenNets([first, second]) => format!("nets {first} and {second} meet there without connecting"),
+        };
+        Ok(format!("{} at ({}, {}) nm, {}: {reason}", quoted(&label.text), label.at.x, label.at.y, self.name(&label.placed)?))
+    }
+
+    fn cut_text(&self, DanglingCut { cut, lands_on, joins }: &DanglingCut) -> Result<String> {
+        let names = |layers: &[LayerId]| listing(layers.iter().map(|&layer| self.layer(layer)));
+        let apart: Vec<_> = lands_on.iter().copied().filter(|layer| !joins.contains(layer)).collect();
+        let what = match (&lands_on[..], &joins[..]) {
+            ([], _) => "covers no conductor".to_owned(),
+            (_, []) => format!("covers {} and joins nothing", names(lands_on)),
+            _ => format!("joins {} and leaves {} apart", names(joins), names(&apart)),
+        };
+        Ok(format!("{}: {what}", self.shape_text(cut)?))
+    }
+
+    /// The name of a placed shape with its bounds, unless it has no area.
+    fn shape_text(&self, shape: &PlacedShape) -> Result<String> {
+        let name = self.name(shape)?;
+        Ok(match self.bounds(shape)? {
+            Some([[left, bottom], [right, top]]) => format!("{name}, ({left}, {bottom}) to ({right}, {top}) nm"),
+            None => name,
+        })
+    }
+
+    /// The instances on the way down, with the column and row of an array element, then the shape. The
+    /// middle of a long path is counted, because small designs can nest cells thousands of levels deep.
+    fn name(&self, placed: &PlacedShape) -> Result<String> {
+        let instances = self.session.instances_on_path(self.found.view(), &placed.path)?;
+        let hidden = middle(instances.len());
+        let mut name = String::new();
+        for (index, (instance, step)) in instances.iter().zip(&placed.path).enumerate() {
+            if hidden.contains(&index) {
+                if index == hidden.start {
+                    name += &format!("({} more)/", hidden.len());
+                }
+                continue;
+            }
+            name += &plain(&instance.name);
+            if instance.array.is_some() {
+                name += &format!("[{},{}]", step.column, step.row);
+            }
+            name.push('/');
+        }
+        name += &format!("shape {}", placed.shape.0);
+        if let Some(instance) = instances.last() {
+            let (library, cell) = self.master(instance)?;
+            name += &format!(" of cell {}", quoted(cell));
+            if library != self.library {
+                name += &format!(" in library {}", quoted(library));
+            }
+        }
+        Ok(format!("{name} on {}", self.layer(placed.layer)))
+    }
+
+    /// The names of the library and the cell that an instance places. Cell names are unique only in
+    /// their own library.
+    fn master(&self, instance: &Instance) -> Result<(&str, &str)> {
+        let database = self.session.database()?;
+        let cell = database.cell(instance.master)?;
+        Ok((&database.library(cell.library)?.name, &cell.name))
+    }
+
+    fn layer(&self, layer: LayerId) -> String {
+        self.layers.get(&layer).map_or_else(|| format!("layer {}", layer.0), |name| plain(name))
+    }
+
+    /// The box around a conductor or cut, in the coordinates of the listed cell.
+    fn bounds(&self, shape: &PlacedShape) -> Result<Option<[[i64; 2]; 2]>> {
+        let Some((first, rest)) = self.found.rectangles_of(shape)?.split_first() else {
+            return Ok(None);
+        };
+        let bounds = rest.iter().try_fold(*first, |bounds, piece| bounds.union(piece))?;
+        Ok(Some([[bounds.min.x, bounds.min.y], [bounds.max.x, bounds.max.y]]))
+    }
+
+    /// The lists stop once they hold `limit` bytes together. They are filled in order of interest, so
+    /// nets without a name are the first to be left out.
+    fn json(&self, limit: usize) -> Result<String> {
+        let found = self.found;
+        let (shorts, opens) = (found.shorts()?, found.opens()?);
+        let (labels, cuts, without_area) = (found.unattached_labels(), found.dangling_cuts(), found.without_area());
+        let mut lists = Lists { room: limit, left_out: BTreeMap::new() };
+        let net = |_: &mut Lists, (number, net): (usize, &ExtractedNet)| self.net_json(number, net);
+        let named = named_nets(found);
+        let unnamed = found.nets().iter().enumerate().filter(|(_, net)| net.names.is_empty());
+        let arrays = [
+            ("named_nets", lists.array("named_nets", named, net)?),
+            ("opens", lists.array("opens", &opens, |_, open| Ok(self.open_json(open)))?),
+            ("shorts", lists.array("shorts", &shorts, |lists, short| self.short_json(lists, short))?),
+            ("labels_on_no_net", lists.array("labels_on_no_net", labels, |_, label| self.label_json(label))?),
+            ("dangling_cuts", lists.array("dangling_cuts", cuts, |_, cut| self.cut_json(cut))?),
+            ("shapes_without_area", lists.array("shapes_without_area", without_area, |_, shape| Ok(self.shape_json(shape)?.to_string()))?),
+            ("unnamed_nets", lists.array("unnamed_nets", unnamed, net)?),
+        ];
+        let (NameCoverage { names, repeated }, provenance) = (found.coverage(), found.provenance());
+        let named = named_nets(found).count();
+        let members = json!({
+            "library": self.library,
+            "cell": self.cell,
+            "status": match found.status() {
+                NetStatus::Found => "found",
+                NetStatus::NotChecked => "not_checked",
+                NetStatus::NothingFound => "nothing_found",
+            },
+            "coverage": { "names": names, "names_in_several_places": repeated },
+            "counts": {
+                "nets": found.nets().len(),
+                "shorts": shorts.len(),
+                "opens": opens.len(),
+                "labels_on_no_net": labels.len(),
+                "dangling_cuts": cuts.len(),
+                "shapes_without_area": without_area.len(),
+                "named_nets": named,
+                "unnamed_nets": found.nets().len() - named,
+                "labels_in_placed_cells": labels_in_placed_cells(found),
+            },
+            "left_out": lists.left_out,
+            "scope": [SCOPE, HIGHER_CELLS],
+            "revision": provenance.revision.0,
+            "technology": provenance.pdk,
+            "tool": { "name": provenance.tool, "version": provenance.tool_version },
+        });
+        Ok(object(&members, &arrays))
+    }
+
+    fn net_json(&self, number: usize, net: &ExtractedNet) -> Result<String> {
+        let first = net.shapes.first().map(|shape| self.shape_json(shape)).transpose()?;
+        Ok(json!({ "net": number, "names": net.names, "shape_count": net.shapes.len(), "first_shape": first }).to_string())
+    }
+
+    fn short_json(&self, lists: &mut Lists, short: &Short) -> Result<String> {
+        let chain = lists.array("chain_shapes", &short.path, |_, shape| Ok(self.shape_json(shape)?.to_string()))?;
+        let members = json!({ "net": short.net, "names": short.names, "between": short.between, "chain_length": short.path.len() });
+        Ok(object(&members, &[("chain", chain)]))
+    }
+
+    fn open_json(&self, open: &Open) -> String {
+        let pieces = open.nets.iter().map(|&net| json!({ "net": net, "label_at_nm": self.anchors.get(&(net, &open.name)) }));
+        json!({ "name": open.name, "pieces": pieces.collect::<Vec<_>>() }).to_string()
+    }
+
+    fn label_json(&self, UnattachedLabel { label, reason }: &UnattachedLabel) -> Result<String> {
+        let mut entry = self.name_json(&label.placed)?;
+        entry["text"] = json!(*label.text);
+        entry["at_nm"] = json!([label.at.x, label.at.y]);
+        entry["reason"] = json!(match reason {
+            UnattachedReason::LayerNotConducting => "layer_not_conducting",
+            UnattachedReason::NoConductor => "no_conductor",
+            UnattachedReason::BetweenNets(_) => "between_nets",
+        });
+        if let UnattachedReason::BetweenNets(nets) = reason {
+            entry["nets"] = json!(nets);
+        }
+        Ok(entry.to_string())
+    }
+
+    fn cut_json(&self, DanglingCut { cut, lands_on, joins }: &DanglingCut) -> Result<String> {
+        let mut entry = self.shape_json(cut)?;
+        let ids = |layers: &[LayerId]| layers.iter().map(|layer| layer.0).collect::<Vec<_>>();
+        entry["covers_layers"] = json!(ids(lands_on));
+        entry["joins_layers"] = json!(ids(joins));
+        Ok(entry.to_string())
+    }
+
+    /// The members that `shapes` gives, for a shape that may be inside a placed cell. Bounds are null
+    /// for a shape without area.
+    fn shape_json(&self, shape: &PlacedShape) -> Result<Value> {
+        let mut entry = self.name_json(shape)?;
+        entry["bounds_nm"] = json!(self.bounds(shape)?);
+        Ok(entry)
+    }
+
+    fn name_json(&self, placed: &PlacedShape) -> Result<Value> {
+        let instances = self.session.instances_on_path(self.found.view(), &placed.path)?;
+        let (library, cell) = instances.last().map_or(Ok((self.library, self.cell)), |instance| self.master(instance))?;
+        let steps = instances.iter().zip(&placed.path).map(|(instance, step)| match instance.array {
+            Some(_) => json!({ "instance": instance.name, "column": step.column, "row": step.row }),
+            None => json!({ "instance": instance.name }),
+        });
+        Ok(json!({
+            "path": steps.collect::<Vec<_>>(),
+            "library": library,
+            "cell": cell,
+            "id": placed.shape.0,
+            "layer": placed.layer.0,
+            "layer_name": self.layers.get(&placed.layer),
+        }))
+    }
+}
+
+fn named_nets(found: &Connectivity) -> impl Iterator<Item = (usize, &ExtractedNet)> {
+    found.nets().iter().enumerate().filter(|(_, net)| !net.names.is_empty())
+}
+
+/// The labels under the cell that are not its own. Attached or not, they name no net of this cell.
+fn labels_in_placed_cells(found: &Connectivity) -> usize {
+    let attached = found.nets().iter().map(|net| net.labels.len() - net.naming_labels().count()).sum::<usize>();
+    attached + found.unattached_labels().iter().filter(|label| !label.label.placed.path.is_empty()).count()
+}
+
+/// Add a titled list of at most [`LISTED`] entries, and say how many more there are.
+fn section<T>(lines: &mut Vec<String>, title: &str, items: &[T], entry: impl Fn(&T) -> Result<String>) -> Result<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    lines.push(title.to_owned());
+    for item in items.iter().take(LISTED) {
+        lines.push(format!("  {}", entry(item)?));
+    }
+    if items.len() > LISTED {
+        lines.push(format!("  and {} more. Use --json to list them", items.len() - LISTED));
+    }
+    Ok(())
+}
+
+/// At most [`LISTED`] items on one line, and how many more there are.
+fn listing(items: impl ExactSizeIterator<Item = impl Display>) -> String {
+    let more = items.len().saturating_sub(LISTED);
+    let shown = items.take(LISTED).map(|item| item.to_string()).collect::<Vec<_>>().join(", ");
+    if more > 0 { format!("{shown} and {more} more") } else { shown }
+}
+
+/// The entries between the [`ENDS`] of a sequence. Nothing is left out for the sake of one entry.
+fn middle(length: usize) -> Range<usize> {
+    if length > 2 * ENDS + 1 { ENDS..length - ENDS } else { 0..0 }
+}
+
+/// A name in quotes, with control characters escaped. A long one is cut, because a label can hold
+/// any amount of text.
+fn quoted(name: &str) -> String {
+    match name.char_indices().nth(NAME_LENGTH) {
+        Some((end, _)) => format!("{:?}...", &name[..end]),
+        None => format!("{name:?}"),
+    }
+}
+
+/// A name without quotes if it cannot be mistaken for anything else in the name of a placed shape.
+fn plain(name: &str) -> String {
+    let simple = |c: char| c.is_ascii_alphanumeric() || "_-.$".contains(c);
+    if name.len() <= NAME_LENGTH && name.chars().all(simple) { name.to_owned() } else { quoted(name) }
+}
+
+/// The arrays of a JSON report, as text. Each entry is dropped once it is written, so memory stays
+/// near the limit.
+struct Lists {
+    /// The bytes that may still be listed.
+    room: usize,
+    /// How many entries of each kind came after the limit.
+    left_out: BTreeMap<&'static str, usize>,
+}
+
+impl Lists {
+    /// An array of rendered entries. An entry may hold an array of its own.
+    fn array<T>(&mut self, kind: &'static str, items: impl IntoIterator<Item = T>, entry: impl Fn(&mut Self, T) -> Result<String>) -> Result<String> {
+        let mut text = String::from("[");
+        for item in items {
+            if self.room == 0 {
+                *self.left_out.entry(kind).or_default() += 1;
+                continue;
+            }
+            let before = self.room;
+            let rendered = entry(self, item)?;
+            self.room = before.saturating_sub(rendered.len());
+            if text.len() > 1 {
+                text.push(',');
+            }
+            text += &rendered;
+        }
+        text.push(']');
+        Ok(text)
+    }
+}
+
+/// A JSON object with these members, followed by arrays that are JSON text already.
+fn object(members: &Value, arrays: &[(&str, String)]) -> String {
+    let mut text = members.to_string();
+    // The arrays go in front of the closing brace.
+    text.pop();
+    for (name, array) in arrays {
+        text += &format!(",{}:{array}", json!(name));
+    }
+    text.push('}');
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_lists_stop_at_the_limit_and_count_what_is_missing() -> Result<()> {
+        let mut lists = Lists { room: 20, left_out: BTreeMap::new() };
+        let number = |_: &mut Lists, number: u32| Ok(number.to_string());
+        // Two of the outer entries hold ten bytes and more each. The third finds no room.
+        let outer = lists.array("outer", [3, 9, 1], |lists, length| Ok(format!("{{\"n\":{}}}", lists.array("inner", 0..length, number)?)))?;
+        assert_eq!(outer, "[{\"n\":[0,1,2]},{\"n\":[0,1,2,3,4,5,6]}]");
+        assert_eq!(lists.array("late", 0..4, number)?, "[]");
+        assert_eq!(lists.left_out, BTreeMap::from([("inner", 2), ("outer", 1), ("late", 4)]));
+        Ok(())
+    }
+
+    #[test]
+    fn an_object_is_valid_json_with_its_arrays() {
+        let text = object(&json!({ "a": "}" }), &[("b", "[1,2]".to_owned()), ("c\"", "[]".to_owned())]);
+        assert_eq!(serde_json::from_str::<Value>(&text).ok(), Some(json!({ "a": "}", "b": [1, 2], "c\"": [] })));
+    }
+}

@@ -1,68 +1,381 @@
-//! Connectivity extracted from layout geometry, updated incrementally, with shorts and opens
+//! Connectivity extracted from layout geometry, with shorts and opens
 //!
 //! - Design: DESIGN_SPEC.md §6.2
 //! - Milestone: M2
 //!
-//! **Status: architectural skeleton.** The types below are the proposed design. Every function
-//! returns [`Refusal::NotImplemented`] until someone implements it: pick one, read its spec
-//! section, and send a PR with tests (CONTRIBUTING.md, "Finding work").
-#![allow(unused_variables)] // Stub parameters. Remove once this crate's functions are implemented.
+//! **Status:** extraction through the placed hierarchy, net lookup by point or shape, the geometry
+//! of a net, shorts and opens are implemented. Incremental updates are planned.
+//!
+//! This is connectivity of declared conductors, not device extraction. The technology does not
+//! declare devices yet, so a diffusion shape that runs under a gate stays one conductor and joins
+//! the source and drain of its transistor.
+//!
+//! # What connects
+//!
+//! - A conductor is a shape with area on a layer the technology declares conducting. Two of them
+//!   on one layer connect when they overlap or share an edge of positive length. Contact at a
+//!   point does not connect.
+//! - A cut is a shape with area on the cut layer of a via definition. It completes a via where it
+//!   covers positive area of a conductor on the bottom layer and of one on the top layer. It then
+//!   joins every conductor it covers on those two layers, wherever each of them meets the cut. A
+//!   cut that completes several vias joins all their layers.
+//! - A cut that completes no via joins nothing, even where it lies on two separate conductors of
+//!   one layer. A cut that completes a via can also cover a conductor on a layer of another via,
+//!   which it does not complete. That conductor stays apart. Both are reported as a
+//!   [`DanglingCut`]. Each cut shape stands alone, so two abutting cuts that each cover one layer
+//!   are two dangling cuts.
+//! - Layers are taken as declared. Pin and drawing layers are separate conductors even when they
+//!   share a GDS layer number, and only a via definition joins two layers. A shape on a layer that
+//!   neither conducts nor is the cut of a declared via is not read or reported, so a via missing
+//!   from the technology shows up as opens.
+//! - The intended net recorded on an authored shape is not used (DESIGN_SPEC.md §6.2).
 
-use siliconcraft_database::{Database, ShapeId, ViewId};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use siliconcraft_database::{Database, PathStep, Provenance, ShapeId, ViewId, ViewKind};
 use siliconcraft_geometry::Point;
 use siliconcraft_pdk::{LayerId, Technology};
 pub use siliconcraft_refusal::{Refusal, Result};
 
-/// A net found from geometry. Kept apart from the intended (schematic) nets until LVS (§6.2).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExtractedNet {
-    pub labels: Vec<String>,
-    pub shapes: Vec<ShapeId>,
+use expand::{Placed, expand};
+use graph::{ChainSearch, Graph};
+use members::Members;
+
+mod expand;
+mod graph;
+mod layers;
+mod members;
+#[cfg(test)]
+mod tests;
+mod tree;
+
+/// One occurrence of an authored shape under the extracted view. The shape ID names the source
+/// definition and the path tells its placements apart. The path is empty for a shape directly in
+/// the extracted view. Occurrences order by path, then shape.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PlacedShape {
+    pub path: Vec<PathStep>,
+    pub shape: ShapeId,
+    pub layer: LayerId,
 }
 
-/// Two or more labelled nets joined by geometry.
+/// One occurrence of a label, with its anchor in the extracted view's coordinates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlacedLabel {
+    pub placed: PlacedShape,
+    pub at: Point,
+    pub text: Arc<str>,
+}
+
+/// A net found from geometry. Kept apart from the intended (schematic) nets until LVS (§6.2).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ExtractedNet {
+    /// The different names given by labels of the extracted view itself, sorted. More than one
+    /// name is a [`Short`]. The text of a label is its exact name.
+    pub names: Vec<String>,
+    /// Every label on the net's conductors, in path and shape order. A label inside a placed cell
+    /// is listed here and gives no name. It is local to that cell: each placement of an inverter
+    /// has its own `OUT`, so taking it as a name would report false opens and shorts.
+    pub labels: Vec<PlacedLabel>,
+    /// The net's conductors and the cuts that join them, in path and shape order.
+    pub shapes: Vec<PlacedShape>,
+}
+
+/// Why a label is on no net.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnattachedReason {
+    /// Its layer does not conduct. The technology does not say which conductor a text layer
+    /// annotates, so none is assumed.
+    LayerNotConducting,
+    /// No conductor on its layer covers the anchor or has it on its boundary.
+    NoConductor,
+    /// These two nets meet at the anchor without connecting, and the label could name either.
+    BetweenNets([usize; 2]),
+}
+
+/// A label that could not be attached to a net.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnattachedLabel {
+    pub label: PlacedLabel,
+    pub reason: UnattachedReason,
+}
+
+/// A cut that covers a conductor it does not join, or no conductor at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DanglingCut {
+    pub cut: PlacedShape,
+    /// The layers on which it covers a conductor, among those its vias could join.
+    pub lands_on: Vec<LayerId>,
+    /// The layers in `lands_on` that it joins, as the bottom or top of a via it completes. Empty
+    /// for a cut that completes no via. Conductors on the other layers stay apart.
+    pub joins: Vec<LayerId>,
+}
+
+/// A net with more than one name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Short {
-    pub labels: Vec<String>,
-    pub path: Vec<ShapeId>,
+    pub net: usize,
+    /// Every name on the net, sorted.
+    pub names: Vec<String>,
+    /// The names at the two ends of `path`: the first of `names`, and the nearest other name.
+    pub between: [String; 2],
+    /// A chain of connected shapes from a label with the first name to one with the second. No
+    /// chain from the first name to any other name has fewer shapes. Cuts count as shapes. Ties
+    /// go to the shapes that come first in the net, compared from the end of the chain.
+    pub path: Vec<PlacedShape>,
 }
 
-/// One label whose shapes are not connected.
+/// One name on several nets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Open {
-    pub label: String,
-    pub islands: usize,
+    pub name: String,
+    /// The nets with this name, in ascending order. Each one is an island.
+    pub nets: Vec<usize>,
 }
 
-/// The extracted connectivity of one view.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+impl Open {
+    /// How many separate pieces the named net has.
+    pub fn islands(&self) -> usize {
+        self.nets.len()
+    }
+}
+
+/// The names given by the labels of the extracted view itself. They are all that shorts and opens
+/// can be found from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NameCoverage {
+    /// How many different names are on a net. Only two different names can show a short.
+    pub names: usize,
+    /// How many of them have labels in more than one place, which is a layer and a point. Only such
+    /// a name can show an open, because labels in one place are on one net.
+    pub repeated: usize,
+}
+
+/// What an extraction shows about the view (DESIGN_SPEC.md §16.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    /// There is a short, an open or a loose end. A loose end is a label on no net, a dangling cut or
+    /// a rectangle without area, in the view or in a cell placed under it.
+    Found,
+    /// Nothing was found, but the labels of the view name a net in fewer than two places. Neither a
+    /// short nor an open could have shown.
+    NotChecked,
+    /// Nothing was found from the names in the [`NameCoverage`].
+    NothingFound,
+}
+
+/// The extracted connectivity of one layout view and everything placed under it.
+///
+/// An owned snapshot of one design revision, which stays usable after the design changes. Net
+/// numbers are indices into [`Connectivity::nets`].
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Connectivity {
-    pub nets: Vec<ExtractedNet>,
+    view: ViewId,
+    provenance: Provenance,
+    nets: Vec<ExtractedNet>,
+    unattached_labels: Vec<UnattachedLabel>,
+    dangling_cuts: Vec<DanglingCut>,
+    without_area: Vec<PlacedShape>,
+    graph: Graph,
+    members: Members,
 }
 
 impl Connectivity {
+    /// The extracted view, whose coordinates every point here uses.
+    pub fn view(&self) -> ViewId {
+        self.view
+    }
+
+    /// The design revision, PDK and tool version behind this result.
+    pub fn provenance(&self) -> &Provenance {
+        &self.provenance
+    }
+
+    /// The nets, ordered by their first shape.
+    pub fn nets(&self) -> &[ExtractedNet] {
+        &self.nets
+    }
+
+    /// Labels on no net, in path and shape order. Every label under the view is either here or in
+    /// the `labels` of one net.
+    pub fn unattached_labels(&self) -> &[UnattachedLabel] {
+        &self.unattached_labels
+    }
+
+    /// Cuts that leave a conductor they cover apart, or cover none, in path and shape order. One
+    /// that completes no via is on no net, unless its layer conducts and it is a conductor as well.
+    pub fn dangling_cuts(&self) -> &[DanglingCut] {
+        &self.dangling_cuts
+    }
+
+    /// Rectangles without width or height on conducting and cut layers. They connect nothing and
+    /// are on no net.
+    pub fn without_area(&self) -> &[PlacedShape] {
+        &self.without_area
+    }
+
     /// TODO(M2): Update after shapes changed, without re-extracting the whole view (DB-006).
+    #[allow(unused_variables)] // Stub parameters.
     pub fn update(&mut self, database: &Database, changed: &[ShapeId]) -> Result<()> {
         Err(Refusal::not_implemented("connectivity::Connectivity::update", "§6.2"))
     }
 
-    /// TODO(M2): The net touching a point on a layer.
-    pub fn net_at(&self, database: &Database, layer: LayerId, at: Point) -> Result<Option<usize>> {
-        Err(Refusal::not_implemented("connectivity::Connectivity::net_at", "§6.2"))
+    /// The net whose conductors on `layer` cover the point, boundary included.
+    ///
+    /// Two nets can meet at a point without connecting. Neither is a better answer there, so that
+    /// point is refused with both net numbers. A layer that does not conduct is refused as well:
+    /// a cut's net is found through the conductors it joins.
+    pub fn net_at(&self, layer: LayerId, at: Point) -> Result<Option<usize>> {
+        const WHAT: &str = "connectivity::Connectivity::net_at";
+        if !self.graph.conducts(layer) {
+            return Err(Refusal::invalid(WHAT, format!("the technology declares no conducting layer {}", layer.0)));
+        }
+        match self.graph.nets_at(&self.members.net_of, (layer, at))[..] {
+            [] => Ok(None),
+            [net] => Ok(Some(net)),
+            [first, second, ..] => {
+                Err(Refusal::unsupported(WHAT, format!("nets {first} and {second} meet at {at:?} on layer {} without connecting", layer.0)))
+            }
+        }
     }
 
-    /// TODO(M2): Labelled nets joined by geometry.
+    /// Nets with several names, in net order. Names compare exactly.
     pub fn shorts(&self) -> Result<Vec<Short>> {
-        Err(Refusal::not_implemented("connectivity::Connectivity::shorts", "§6.2"))
+        const WHAT: &str = "connectivity::Connectivity::shorts";
+        let mut shorts = Vec::new();
+        if self.nets.iter().all(|net| net.names.len() < 2) {
+            return Ok(shorts);
+        }
+        let mut search = ChainSearch::new(&self.graph);
+        for (number, net) in self.nets.iter().enumerate() {
+            let [first, _, ..] = &net.names[..] else {
+                continue;
+            };
+            // Naming labels are in shape order, so equal names stay in that order.
+            let mut others: Vec<_> = net.naming_labels().collect();
+            others.sort_by(|a, b| a.text.cmp(&b.text));
+            let ends = others.split_off(others.partition_point(|label| *label.text == **first));
+            let anchors = |labels: &[&PlacedLabel]| labels.iter().map(|label| (label.placed.layer, label.at)).collect::<Vec<_>>();
+            let Some((chain, end)) = search.shortest(&anchors(&others), &anchors(&ends)) else {
+                return Err(Refusal::invalid(WHAT, format!("no chain of shapes joins the names on net {number}")));
+            };
+            shorts.push(Short {
+                net: number,
+                names: net.names.clone(),
+                between: [first.clone(), ends[end].text.to_string()],
+                path: chain.into_iter().map(|node| self.placed(node).clone()).collect(),
+            });
+        }
+        Ok(shorts)
     }
 
-    /// TODO(M2): Labels split into islands.
+    /// Names on several nets, sorted by name. Names compare exactly.
     pub fn opens(&self) -> Result<Vec<Open>> {
-        Err(Refusal::not_implemented("connectivity::Connectivity::opens", "§6.2"))
+        let mut nets: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (number, net) in self.nets.iter().enumerate() {
+            for name in &net.names {
+                nets.entry(name).or_default().push(number);
+            }
+        }
+        Ok(nets.into_iter().filter(|(_, nets)| nets.len() > 1).map(|(name, nets)| Open { name: name.to_owned(), nets }).collect())
+    }
+
+    /// The names that shorts and opens were found from.
+    pub fn coverage(&self) -> NameCoverage {
+        // The first place of each name, and whether it has another.
+        let mut names = BTreeMap::new();
+        for label in self.nets.iter().flat_map(ExtractedNet::naming_labels) {
+            let place = (label.placed.layer, label.at);
+            let (first, repeated) = names.entry(&*label.text).or_insert((place, false));
+            *repeated |= *first != place;
+        }
+        NameCoverage { names: names.len(), repeated: names.values().filter(|(_, repeated)| *repeated).count() }
+    }
+
+    /// Whether anything was found, and whether there was anything to find it from.
+    pub fn status(&self) -> Status {
+        let NameCoverage { names, repeated } = self.coverage();
+        let shorted = self.nets.iter().any(|net| net.names.len() > 1);
+        // A name on several nets counts once for each of them.
+        let open = self.nets.iter().map(|net| net.names.len()).sum::<usize>() > names;
+        if shorted || open || !self.unattached_labels.is_empty() || !self.dangling_cuts.is_empty() || !self.without_area.is_empty() {
+            Status::Found
+        } else if names < 2 && repeated == 0 {
+            Status::NotChecked
+        } else {
+            Status::NothingFound
+        }
     }
 }
 
-/// TODO(M2): Extract connectivity through conducting layers and vias, hierarchically.
+impl ExtractedNet {
+    /// The labels that name the net: those of the extracted view itself.
+    pub fn naming_labels(&self) -> impl Iterator<Item = &PlacedLabel> {
+        self.labels.iter().filter(|label| label.placed.path.is_empty())
+    }
+}
+
+/// Extract the nets of a layout view and everything placed under it.
+///
+/// The result is exact for Manhattan geometry over the full coordinate range. These inputs refuse
+/// the whole call, because leaving them out could hide a short or invent an open:
+///
+/// - a polygon or path without a supported exact Manhattan outline on a conducting or cut layer.
+///   The refusal names the shape. Such geometry on other layers is not read;
+/// - a shape on a layer the technology does not declare;
+/// - a technology without a conducting layer, or with several and no via;
+/// - a placed cell without a layout, or one whose origin or geometry is placed outside the
+///   coordinate range;
+/// - a hierarchy that places more than 2^21 rectangles and labels, or whose placement paths have
+///   more than 2^24 steps in all. A polygon counts as the rectangles it divides into, and a cut's
+///   rectangle once for each layer its vias could join, and once more if its own layer conducts.
+///   The count runs before anything is placed.
+///
+/// Checking the outline of a polygon or path takes time quadratic in its number of points.
 pub fn extract(database: &Database, view: ViewId, technology: &Technology) -> Result<Connectivity> {
-    Err(Refusal::not_implemented("connectivity::extract", "§6.2"))
+    const WHAT: &str = "connectivity::extract";
+    let top = database.view(view)?;
+    if top.kind != ViewKind::Layout {
+        return Err(Refusal::invalid(WHAT, format!("{view:?} is a {:?} view, expected a layout", top.kind)));
+    }
+    let layers = layers::read_layers(WHAT, technology)?;
+    let mut placed = expand(WHAT, database, top, &layers)?;
+    let (graph, dangling) = Graph::new(&mut placed, &layers);
+    let (net_of, count) = graph.trace();
+    let members = Members::new(net_of, count, &dangling);
+    let Placed { shapes, labels, without_area, .. } = placed;
+    let dangling_cuts =
+        dangling.into_iter().map(|cut| DanglingCut { cut: shapes[cut.node].clone(), lands_on: cut.lands_on, joins: cut.joins }).collect();
+    let mut nets = vec![ExtractedNet::default(); count];
+    for (shape, net) in shapes.into_iter().zip(&members.net_of) {
+        if let Some(net) = *net {
+            nets[net].shapes.push(shape);
+        }
+    }
+    let mut unattached_labels = Vec::new();
+    for label in labels {
+        let layer = label.placed.layer;
+        let reason = match graph.nets_at(&members.net_of, (layer, label.at))[..] {
+            _ if !graph.conducts(layer) => UnattachedReason::LayerNotConducting,
+            [] => UnattachedReason::NoConductor,
+            [net] => {
+                nets[net].labels.push(label);
+                continue;
+            }
+            [first, second, ..] => UnattachedReason::BetweenNets([first, second]),
+        };
+        unattached_labels.push(UnattachedLabel { label, reason });
+    }
+    for net in &mut nets {
+        let names: BTreeSet<_> = net.naming_labels().map(|label| label.text.to_string()).collect();
+        net.names = names.into_iter().collect();
+    }
+    let provenance = Provenance {
+        revision: database.revision()?,
+        pdk: technology.lock.clone(),
+        tool: "SiliconCraft connectivity".to_owned(),
+        tool_version: env!("CARGO_PKG_VERSION").to_owned(),
+    };
+    Ok(Connectivity { view, provenance, nets, unattached_labels, dangling_cuts, without_area, graph, members })
 }

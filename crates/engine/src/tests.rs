@@ -3,10 +3,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::TryRecvError;
 
 use siliconcraft_commands::{AuditAction, Command, Created};
-use siliconcraft_database::{ArraySpec, PathStep, ViewKind};
+use siliconcraft_database::{ArraySpec, ViewKind};
 use siliconcraft_geometry::{Path as WirePath, PathEnd, Point, Polygon, Rect, Rotation, Transform};
+use siliconcraft_pcell::{GeneratedCell, MosParams};
 
 use super::*;
+
+mod nets;
+mod shapes;
 
 struct Scratch(PathBuf);
 
@@ -100,6 +104,26 @@ fn events_and_audit_follow_successful_history_operations() -> std::result::Resul
         audit.iter().map(|entry| entry.action).collect::<Vec<_>>(),
         [AuditAction::Commit, AuditAction::Commit, AuditAction::Undo, AuditAction::Redo]
     );
+    Ok(())
+}
+
+#[test]
+fn undo_and_redo_record_who_asked_and_the_saved_revision_follows_saves() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let scratch = Scratch::new()?;
+    let mut session = Session::create(&scratch.0, "Amplifier", None)?;
+    let agent = Origin::Agent { client: "layout agent".into() };
+    assert_eq!(session.undo_as(agent.clone())?, None);
+    session.execute(transaction(Revision(0), vec![create_library("analog")]))?;
+    let undone = session.undo_as(agent.clone())?.ok_or("missing undo")?;
+    let redone = session.redo_as(agent.clone())?.ok_or("missing redo")?;
+    session.undo()?.ok_or("missing undo")?;
+    let origins: Vec<_> = session.audit_log()?.into_iter().map(|entry| entry.origin).collect();
+    assert_eq!(origins, [Origin::Script { name: "engine test".into() }, agent.clone(), agent, Origin::Person]);
+
+    assert!(undone.revision < redone.revision);
+    assert_eq!(session.saved_revision()?, Revision(0));
+    let saved = session.save()?;
+    assert_eq!((session.saved_revision()?, saved), (saved, session.database()?.revision()?));
     Ok(())
 }
 
@@ -315,6 +339,21 @@ fn layer_boolean_appends_one_undoable_transaction_and_persists() -> std::result:
     Ok(())
 }
 
+/// A few crossing wires can make very many rectangles, and each would become a shape.
+#[test]
+fn a_layer_boolean_of_too_many_rectangles_adds_nothing() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let scratch = Scratch::new()?;
+    let (mut session, edit) = boolean_project(&scratch.0, false)?;
+    let before = session.database()?.clone();
+    let base = before.revision()?;
+    let refused = session.apply_layer_boolean_within(3, edit, base, Origin::Person);
+    assert!(matches!(&refused, Err(Refusal::Unsupported { reason, .. }) if reason.contains("4 rectangles, more than the limit of 3")), "{refused:?}");
+    assert_eq!(session.database()?, &before);
+    assert!(session.audit_log()?.is_empty());
+    assert_eq!(session.apply_layer_boolean_within(4, edit, base, Origin::Person)?.created.len(), 4);
+    Ok(())
+}
+
 #[test]
 fn layer_boolean_refusals_leave_the_session_intact() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let scratch = Scratch::new()?;
@@ -446,8 +485,13 @@ fn gds_import_fixture() -> Result<(Vec<u8>, BTreeMap<GdsLayer, LayerId>)> {
     source.insert_shape(leaf_view, layer, Geometry::Rect(rect(0, 0, 5, 7)))?;
     let array = ArraySpec { columns: 2, rows: 2, column_pitch: Point { x: -12, y: 0 }, row_pitch: Point { x: 0, y: 20 } };
     source.place_array_instance(top_view, leaf, "array", Transform::default(), array)?;
-    let options =
-        GdsOptions { library_name: "SOURCE".into(), top_cells: vec![top], db_units_per_user_unit: 1000, layer_map: BTreeMap::from([(layer, pair)]) };
+    let options = GdsOptions {
+        library_name: "SOURCE".into(),
+        top_cells: vec![top],
+        db_units_per_user_unit: 1000,
+        layer_map: BTreeMap::from([(layer, pair)]),
+        limits: GdsLimits::Release6,
+    };
     Ok((encode_gds(&source, &options)?, BTreeMap::from([(pair, LayerId(17))])))
 }
 
@@ -462,7 +506,9 @@ fn gds_import_publishes_one_undoable_edit_with_rebased_instances() -> std::resul
     let (stream, layer_map) = gds_import_fixture()?;
     let events = session.subscribe()?;
     let audit_before = session.audit_log()?.len();
-    let changes = session.import_gds("analog", stream.as_slice(), &layer_map, libraries.revision, Origin::Person)?;
+    let import = session.import_gds("analog", stream.as_slice(), &layer_map, libraries.revision, Origin::Person)?;
+    assert_eq!((import.warnings, import.not_kept), (vec![], vec![]));
+    let changes = import.changes;
     let database = session.database()?;
     let top = database.find_cell(library, "AMP")?;
     let leaf = database.find_cell(library, "DEVICE")?;
@@ -487,6 +533,54 @@ fn gds_import_publishes_one_undoable_edit_with_rebased_instances() -> std::resul
     assert_eq!(session.database()?.flatten(top_view)?, flat);
     session.save()?;
     assert_eq!(Session::open(&scratch.0)?.database()?, session.database()?);
+    Ok(())
+}
+
+#[test]
+fn gds_import_reports_what_it_did_not_keep_and_exports_the_rest() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let scratch = Scratch::new()?;
+    let mut session = Session::create(&scratch.0, "Import", None)?;
+    let changes = session.execute(transaction(Revision(0), vec![create_library("analog")]))?;
+    let (mut stream, _) = gds_import_fixture()?;
+    // Put a label with a PRESENTATION and a property before the ENDSTR and ENDLIB of the last cell.
+    stream.truncate(stream.len() - 8);
+    let property_owner = stream.len();
+    let records: [(u16, &[u8]); 9] = [
+        (0x0c00, &[]),
+        (0x0d02, &[0, 5]),
+        (0x1602, &[0, 9]),
+        (0x1701, &[0, 5]),
+        (0x1003, &[0, 0, 0, 1, 0, 0, 0, 2]),
+        (0x1906, b"bias"),
+        (0x2b02, &[0, 1]),
+        (0x2c06, b"NC"),
+        (0x1100, &[]),
+    ];
+    for (code, payload) in records.into_iter().chain([(0x0700, &[][..]), (0x0400, &[])]) {
+        stream.extend_from_slice(&(payload.len() as u16 + 4).to_be_bytes());
+        stream.extend_from_slice(&code.to_be_bytes());
+        stream.extend_from_slice(payload);
+    }
+    let layer_map = BTreeMap::from([(GdsLayer { layer: 5, datatype: 2 }, LayerId(17)), (GdsLayer { layer: 5, datatype: 9 }, LayerId(18))]);
+    let import = session.import_gds("analog", stream.as_slice(), &layer_map, changes.revision, Origin::Person)?;
+    let not_kept = |record: &str, offset: usize| UnsupportedRecord {
+        format: "GDSII",
+        record: record.into(),
+        count: 1,
+        location: format!("at byte {offset} in structure \"AMP\""),
+        preserved: false,
+    };
+    // The label's PRESENTATION follows 16 bytes. Its property follows 6 + 12 + 8 more.
+    let expected = [not_kept("PRESENTATION on TEXT", property_owner + 16), not_kept("PROPATTR and PROPVALUE on TEXT", property_owner + 42)];
+    assert_eq!(import.not_kept, expected);
+    assert!(import.warnings.is_empty());
+
+    let view = session.find_layout("analog", "AMP")?;
+    let label = Geometry::Label { at: Point { x: 1, y: 2 }, text: "bias".into() };
+    assert!(session.database()?.view(view)?.shapes.values().any(|shape| shape.layer == LayerId(18) && shape.geometry == label));
+    let outgoing = layer_map.iter().map(|(&gds, &native)| (native, gds)).collect();
+    let exported = session.export_gds("analog", "AMP", "SOURCE", outgoing, GdsLimits::default())?;
+    assert_eq!(exported.len(), stream.len() - 6 - 12, "only the PRESENTATION and the property are missing");
     Ok(())
 }
 
@@ -539,5 +633,72 @@ fn a_successful_import_cannot_save_over_another_sessions_edit() -> std::result::
     assert!(matches!(importing.save(), Err(Refusal::Conflict { .. })));
     assert_eq!(Session::open(&scratch.0)?.database()?, existing.database()?);
     assert!(importing.undo()?.is_some());
+    Ok(())
+}
+
+/// Write the package that docs/pdk-package-format.md describes.
+fn write_documented_pdk(dir: &Path) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fs::create_dir_all(dir.join("models"))?;
+    for (fence, comment) in [("```toml\n", "# "), ("```spice\n", "* ")] {
+        for block in include_str!("../../../docs/pdk-package-format.md").split(fence).skip(1) {
+            let text = block.split("```").next().ok_or("an open block")?;
+            let name = text.lines().next().and_then(|line| line.strip_prefix(comment)).ok_or("a block without a file name")?;
+            fs::write(dir.join(name), text)?;
+        }
+    }
+    Ok(())
+}
+
+/// The devices of a CMOS inverter, from an empty project to a saved layout and a GDSII file.
+#[test]
+fn generated_transistors_become_cells_that_can_be_placed_saved_and_exported() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let scratch = Scratch::new()?;
+    let (package, project) = (scratch.0.join("package"), scratch.0.join("inverter"));
+    write_documented_pdk(&package)?;
+    let mut session = Session::create(&project, "Inverter", Some(&package))?;
+    let library = session.execute(transaction(Revision(0), vec![create_library("analog")]))?;
+    let [Created::Library(id)] = library.created[..] else { return Err("expected a library".into()) };
+
+    let nmos = MosParams { device: "nmos_core".into(), finger_width: 300, length: 150, fingers: 2, multiplier: 1, bulk_contact: true };
+    let pmos = MosParams { device: "pmos_low_vt".into(), ..nmos.clone() };
+    let cells = [siliconcraft_pcell::nmos(session.technology()?, &nmos)?, siliconcraft_pcell::pmos(session.technology()?, &pmos)?];
+    let [first, second] = &cells;
+    let define = |name: &str, cell: &GeneratedCell| LayoutDefinition { name: name.into(), shapes: cell.shapes.clone(), placements: vec![] };
+    let place = |name: &str, master, y| LayoutPlacement {
+        name: name.into(),
+        master,
+        transform: Transform { offset: Point { x: 0, y }, ..Transform::default() },
+        array: None,
+    };
+
+    // On its own in a transaction, the cell and its view come first, so a pin's shape is easy to find.
+    let layouts = vec![define("NMOS", first)];
+    let alone = session.execute(transaction(library.revision, vec![Command::AppendLayouts { library: id, layouts }]))?;
+    let view = session.find_layout("analog", "NMOS")?;
+    for island in first.pins.iter().flat_map(|pin| &pin.islands) {
+        let Created::Shape(shape) = alone.created[2 + island.shape] else { return Err("expected a shape".into()) };
+        let shape = &session.database()?.view(view)?.shapes[&shape];
+        assert_eq!((shape.layer, &shape.geometry), (island.layer, &Geometry::Rect(island.area)));
+    }
+    let undone = session.undo()?.ok_or("nothing to undo")?;
+
+    let top = LayoutDefinition { name: "INV".into(), shapes: vec![], placements: vec![place("MN", 0, 0), place("MP", 1, 3000)] };
+    let layouts = vec![define("NMOS", first), define("PMOS", second), top];
+    session.execute(transaction(undone.revision, vec![Command::AppendLayouts { library: id, layouts }]))?;
+    session.save()?;
+
+    let reopened = Session::open_with_pdk(&project, &package)?;
+    assert_eq!(reopened.database()?, session.database()?);
+    for (name, cell) in ["NMOS", "PMOS"].into_iter().zip(&cells) {
+        let view = reopened.database()?.view(reopened.find_layout("analog", name)?)?;
+        let saved: Vec<_> = view.shapes.values().map(|shape| (shape.layer, shape.geometry.clone())).collect();
+        assert_eq!(saved, cell.shapes, "{name}");
+    }
+    let view = reopened.find_layout("analog", "INV")?;
+    assert_eq!(reopened.database()?.flatten(view)?.len(), first.shapes.len() + second.shapes.len());
+    let report = reopened.run_drc(view)?;
+    assert_eq!((report.status(), report.coverage.native.as_slice()), (DrcStatus::PassedCoveredRules, &["M1.area".to_owned()][..]));
+    let layer_map: BTreeMap<_, _> = reopened.technology()?.layers.iter().map(|layer| (layer.id, layer.gds)).collect();
+    assert!(!reopened.export_gds("analog", "INV", "INVERTER", layer_map, GdsLimits::default())?.is_empty());
     Ok(())
 }

@@ -9,13 +9,19 @@
 //!
 //! **Status: implemented for M0.** A [`Transaction`] applies all of its commands or none. It names the
 //! revision it was written against, and a transaction written against an older revision is refused as
-//! a [`Refusal::Conflict`]. [`History`] keeps undo and redo as snapshots of the whole database, which
-//! is simple and exact; sharing structure between snapshots is a later optimisation.
+//! a [`Refusal::Conflict`]. One that changes nothing, such as moving an instance to where it already is,
+//! leaves the revision, the history and the audit log as they were. [`History`] keeps undo and redo as
+//! snapshots of the whole database, which is simple and exact. Snapshots share the cells and views that
+//! did not change between them, and an edited view is copied whole. So many edits of a very large view can
+//! undo fewer transactions than [`UNDO_LIMIT`].
 
 use std::collections::BTreeSet;
 
-use siliconcraft_database::{ArraySpec, CellId, Database, Geometry, InstanceId, LibraryId, NetId, Revision, ShapeId, ViewId, ViewKind};
-use siliconcraft_geometry::Transform;
+use siliconcraft_database::{
+    ArraySpec, Cell, CellId, CellView, Database, Geometry, Instance, InstanceId, LibraryId, Net, NetId, Port, PortDirection, PortId, Revision, Shape,
+    ShapeId, ViewId, ViewKind,
+};
+use siliconcraft_geometry::{Point, Transform};
 use siliconcraft_pdk::LayerId;
 pub use siliconcraft_refusal::{Refusal, Result};
 
@@ -25,7 +31,16 @@ mod tests;
 /// How many transactions [`History`] can undo. Older ones are dropped.
 pub const UNDO_LIMIT: usize = 200;
 
+/// About how many bytes the snapshots for undo may take. Older ones are dropped beyond it, but never
+/// the last, so the last transaction can always be undone. Editing a view of a million rectangles takes
+/// about 200 MB for each step, because an edited view is copied whole.
+const UNDO_BYTES: usize = 1 << 30;
+
 /// Every change to a design. Each variant's [`Command::name`] is its MCP tool name (DESIGN_SPEC.md §14.1).
+///
+/// The commands that set one value of a shape or an instance keep its id and everything else about it.
+/// Setting a value that is already there changes nothing. Array pitches are in the parent view's
+/// coordinates. A port is on a net of its own view, and removing a shape or a port keeps its net.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Command {
@@ -34,12 +49,18 @@ pub enum Command {
     AddView { cell: CellId, kind: ViewKind },
     AddShape { view: ViewId, layer: LayerId, geometry: Geometry },
     AppendLayouts { library: LibraryId, layouts: Vec<LayoutDefinition> },
+    SetShapeGeometry { view: ViewId, shape: ShapeId, geometry: Geometry },
+    SetShapeLayer { view: ViewId, shape: ShapeId, layer: LayerId },
     RemoveShape { view: ViewId, shape: ShapeId },
     PlaceInstance { view: ViewId, master: CellId, name: String, transform: Transform },
+    PlaceArray { view: ViewId, master: CellId, name: String, transform: Transform, array: ArraySpec },
     MoveInstance { view: ViewId, instance: InstanceId, transform: Transform },
+    RemoveInstance { view: ViewId, instance: InstanceId },
     SetParameter { view: ViewId, instance: InstanceId, name: String, value: String },
     CreateNet { view: ViewId, name: String },
     AssignNet { view: ViewId, shape: ShapeId, net: Option<NetId> },
+    CreatePort { view: ViewId, name: String, net: NetId, direction: PortDirection },
+    RemovePort { view: ViewId, port: PortId },
 }
 
 /// A new layout cell and its contents, ready to append to a library.
@@ -97,6 +118,7 @@ pub enum Created {
     Shape(ShapeId),
     Instance(InstanceId),
     Net(NetId),
+    Port(PortId),
 }
 
 /// What a committed transaction changed: drives undo, result invalidation and the audit log.
@@ -141,19 +163,79 @@ pub struct AuditEntry {
 struct Step {
     label: String,
     state: Database,
+    /// What `state` takes, from [`snapshot_bytes`].
+    bytes: usize,
     cells: Vec<CellId>,
     views: Vec<ViewId>,
 }
 
 /// Undo and redo stacks and the audit log for one session. Every change to the database should go
 /// through one `History`, which refuses to undo over changes it did not make.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct History {
     undo: Vec<Step>,
     redo: Vec<Step>,
     audit: Vec<AuditEntry>,
     /// The revision this history last left the database at.
     current: Option<Revision>,
+    /// About how many bytes `undo` may take after a commit.
+    undo_bytes: usize,
+}
+
+impl Default for History {
+    fn default() -> Self {
+        Self { undo: Vec::new(), redo: Vec::new(), audit: Vec::new(), current: None, undo_bytes: UNDO_BYTES }
+    }
+}
+
+/// About how many bytes a snapshot takes that differs from the next one in these cells and views. The two
+/// share everything else, for which each has a pointer.
+fn snapshot_bytes(database: &Database, cells: &[CellId], views: &[ViewId]) -> usize {
+    // The nodes of a map are about half full when its keys were added in order.
+    const fn entry<T>() -> usize {
+        2 * size_of::<T>()
+    }
+    let shared = |count: usize| count * entry::<(u64, usize)>();
+    let mut bytes = 0;
+    for library in database.libraries() {
+        // A library is copied when it gets a cell: its list of cells, and the index of their names.
+        bytes += shared(1) + library.cells.len() * (size_of::<CellId>() + entry::<(u64, CellId)>());
+        let placed = library.cells.iter().filter_map(|&cell| database.cell(cell).ok());
+        bytes += placed.map(|cell| shared(1 + cell.views.len())).sum::<usize>();
+    }
+    bytes += cells.iter().filter_map(|&cell| database.cell(cell).ok()).map(|cell| entry::<Cell>() + cell.name.len()).sum::<usize>();
+    for view in views.iter().filter_map(|&view| database.view(view).ok()) {
+        bytes += entry::<CellView>();
+        bytes += view.shapes.len() * entry::<Shape>() + view.instances.len() * entry::<Instance>();
+        bytes += view.nets.len() * entry::<Net>() + view.ports.len() * entry::<Port>();
+        for shape in view.shapes.values() {
+            bytes += match &shape.geometry {
+                Geometry::Rect(_) => 0,
+                Geometry::Polygon(polygon) => polygon.points.len() * size_of::<Point>(),
+                Geometry::Path(path) => path.points.len() * size_of::<Point>(),
+                Geometry::Label { text, .. } => text.len(),
+            };
+        }
+        for instance in view.instances.values() {
+            let parameters = instance.parameters.iter().map(|(name, value)| size_of::<(String, String)>() + name.len() + value.len());
+            bytes += instance.name.len() + parameters.sum::<usize>();
+        }
+        bytes += view.nets.values().map(|net| net.name.len()).chain(view.ports.values().map(|port| port.name.len())).sum::<usize>();
+    }
+    bytes
+}
+
+/// Say which of several commands was refused. An overflow has no reason to add it to.
+fn about_command(index: usize, commands: &[Command], refusal: Refusal) -> Refusal {
+    let Some(name) = commands.get(index).filter(|_| commands.len() > 1).and_then(|command| command.name().ok()) else {
+        return refusal;
+    };
+    let named = |reason: String| format!("command {} of {} ({name}): {reason}", index + 1, commands.len());
+    match refusal {
+        Refusal::Invalid { what, reason } => Refusal::invalid(what, named(reason)),
+        Refusal::Unsupported { what, reason } => Refusal::unsupported(what, named(reason)),
+        other => other,
+    }
 }
 
 /// Cells and views a command touches, gathered across a transaction.
@@ -171,6 +253,12 @@ impl Touched {
         Ok(())
     }
 
+    fn extend(&mut self, other: Touched) {
+        self.cells.extend(other.cells);
+        self.views.extend(other.views);
+        self.created.extend(other.created);
+    }
+
     fn into_changes(self, revision: Revision) -> ChangeSet {
         ChangeSet { revision, cells: self.cells.into_iter().collect(), views: self.views.into_iter().collect(), created: self.created }
     }
@@ -185,12 +273,18 @@ impl Command {
             Command::AddView { .. } => "cell.add_view",
             Command::AddShape { .. } => "layout.create_shape",
             Command::AppendLayouts { .. } => "layout.append",
+            Command::SetShapeGeometry { .. } => "layout.set_shape_geometry",
+            Command::SetShapeLayer { .. } => "layout.set_shape_layer",
             Command::RemoveShape { .. } => "layout.remove_shape",
             Command::PlaceInstance { .. } => "cell.place_instance",
+            Command::PlaceArray { .. } => "cell.place_array",
             Command::MoveInstance { .. } => "cell.move_instance",
+            Command::RemoveInstance { .. } => "cell.remove_instance",
             Command::SetParameter { .. } => "cell.set_parameter",
             Command::CreateNet { .. } => "net.create",
             Command::AssignNet { .. } => "net.assign_shape",
+            Command::CreatePort { .. } => "port.create",
+            Command::RemovePort { .. } => "port.remove",
         })
     }
 
@@ -225,6 +319,14 @@ impl Command {
                 touched.view(database, *view)?;
             }
             Command::AppendLayouts { library, layouts } => append_layouts(database, *library, layouts, touched)?,
+            Command::SetShapeGeometry { view, shape, geometry } => {
+                database.set_shape_geometry(*view, *shape, geometry.clone())?;
+                touched.view(database, *view)?;
+            }
+            Command::SetShapeLayer { view, shape, layer } => {
+                database.set_shape_layer(*view, *shape, *layer)?;
+                touched.view(database, *view)?;
+            }
             Command::RemoveShape { view, shape } => {
                 database.remove_shape(*view, *shape)?;
                 touched.view(database, *view)?;
@@ -233,8 +335,16 @@ impl Command {
                 touched.created.push(Created::Instance(database.place_instance(*view, *master, name, *transform)?));
                 touched.view(database, *view)?;
             }
+            Command::PlaceArray { view, master, name, transform, array } => {
+                touched.created.push(Created::Instance(database.place_array_instance(*view, *master, name, *transform, *array)?));
+                touched.view(database, *view)?;
+            }
             Command::MoveInstance { view, instance, transform } => {
                 database.move_instance(*view, *instance, *transform)?;
+                touched.view(database, *view)?;
+            }
+            Command::RemoveInstance { view, instance } => {
+                database.remove_instance(*view, *instance)?;
                 touched.view(database, *view)?;
             }
             Command::SetParameter { view, instance, name, value } => {
@@ -247,6 +357,14 @@ impl Command {
             }
             Command::AssignNet { view, shape, net } => {
                 database.assign_net(*view, *shape, *net)?;
+                touched.view(database, *view)?;
+            }
+            Command::CreatePort { view, name, net, direction } => {
+                touched.created.push(Created::Port(database.create_port(*view, name, *net, *direction)?));
+                touched.view(database, *view)?;
+            }
+            Command::RemovePort { view, port } => {
+                database.remove_port(*view, *port)?;
                 touched.view(database, *view)?;
             }
         }
@@ -322,8 +440,14 @@ impl History {
         }
         let mut next = database.clone();
         let mut touched = Touched::default();
-        for command in &transaction.commands {
-            command.apply(&mut next, &mut touched)?;
+        for (index, command) in transaction.commands.iter().enumerate() {
+            let before = next.revision()?;
+            let mut step = Touched::default();
+            command.apply(&mut next, &mut step).map_err(|refusal| about_command(index, &transaction.commands, refusal))?;
+            // A command that set a value the object already had makes no result stale.
+            if next.revision()? != before {
+                touched.extend(step);
+            }
         }
         let revision = next.revision()?;
         Ok((next, touched.into_changes(revision)))
@@ -342,11 +466,12 @@ impl History {
     }
 
     /// Apply a transaction atomically and record it for undo. A refused command leaves the database,
-    /// the history and the audit log as they were. An empty transaction changes nothing and is not
-    /// recorded.
+    /// the history and the audit log as they were. So does a transaction that changes nothing, because
+    /// it is empty or sets only values that are already there: its change set is empty, at the
+    /// revision it was written against.
     pub fn commit(&mut self, database: &mut Database, transaction: Transaction) -> Result<ChangeSet> {
         let (next, changes) = Self::plan(database, &transaction)?;
-        if transaction.commands.is_empty() {
+        if changes.revision == transaction.base {
             return Ok(changes);
         }
         // Changes made outside this history make its older steps unsafe to return to.
@@ -355,9 +480,11 @@ impl History {
             self.redo.clear();
         }
         let before = std::mem::replace(database, next);
-        self.undo.push(Step { label: transaction.label.clone(), state: before, cells: changes.cells.clone(), views: changes.views.clone() });
-        if self.undo.len() > UNDO_LIMIT {
-            self.undo.remove(0);
+        let bytes = snapshot_bytes(&before, &changes.cells, &changes.views);
+        self.undo.push(Step { label: transaction.label.clone(), state: before, bytes, cells: changes.cells.clone(), views: changes.views.clone() });
+        let mut kept: usize = self.undo.iter().map(|step| step.bytes).sum();
+        while self.undo.len() > UNDO_LIMIT || (self.undo.len() > 1 && kept > self.undo_bytes) {
+            kept -= self.undo.remove(0).bytes;
         }
         self.redo.clear();
         self.current = Some(changes.revision);
@@ -368,7 +495,12 @@ impl History {
     /// What a transaction would change, without changing anything.
     pub fn preview(&self, database: &Database, transaction: &Transaction) -> Result<Preview> {
         let (_, changes) = Self::plan(database, transaction)?;
-        let warnings = if transaction.commands.is_empty() { vec!["the transaction has no commands".to_string()] } else { Vec::new() };
+        let mut warnings = Vec::new();
+        if transaction.commands.is_empty() {
+            warnings.push("the transaction has no commands".to_string());
+        } else if changes.revision == transaction.base {
+            warnings.push("the transaction changes nothing: the design already has these values".to_string());
+        }
         Ok(Preview { changes, warnings })
     }
 
@@ -393,7 +525,8 @@ impl History {
         let now = database.clone();
         database.restore(step.state)?;
         let revision = database.revision()?;
-        to.push(Step { label: step.label.clone(), state: now, cells: step.cells.clone(), views: step.views.clone() });
+        let bytes = snapshot_bytes(&now, &step.cells, &step.views);
+        to.push(Step { label: step.label.clone(), state: now, bytes, cells: step.cells.clone(), views: step.views.clone() });
         self.current = Some(revision);
         self.audit.push(AuditEntry { revision, action, label: step.label, origin });
         Ok(Some(ChangeSet { revision, cells: step.cells, views: step.views, created: Vec::new() }))
