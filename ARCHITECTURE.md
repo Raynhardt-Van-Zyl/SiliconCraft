@@ -52,11 +52,11 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `layout` | §4.2, §7.3 | M1 | 3 | database, geometry, pdk, spatial | Hierarchical layer queries and booleans, authored and placed spatial snapshots, alignment, grid snapping, off-grid checks and measuring. Via stacks and matching are planned. |
 | `rendering` | §13 | M1 | 1 | database, geometry, layout, pdk | Display camera, default layer styles, exact Manhattan triangles and picking. Level of detail is planned. |
 | `netlist` | §12.2 | M2 | done | units | SPICE and CDL netlist parsing, writing and flattening, exact parameter expressions, SPICE numbers |
-| `schematic` | §4.1 | M2 | 7 | database, geometry, netlist | Symbols, wires, nets, ERC, netlisting |
+| `schematic` | §4.1 | M2 | 1 | database, geometry, netlist, pdk | Stored form of schematics and symbols, exact nets, junctions, generated symbols, ERC and hierarchical netlisting. Cross-probing to layout is planned. |
 | `connectivity` | §6.2 | M2 | 1 | database, geometry, pdk | Nets extracted through the placed hierarchy, with shorts and opens. Incremental updates are planned. |
 | `pcell` | §9 | M2 | 3 | database, geometry, pdk | MOS transistors, via arrays and guard rings drawn from the declared rules and measured against them. Resistors, capacitors and scripted generators are planned. |
 | `waveform` | §4.3 | M3 | 2 | | ngspice raw files, four-state VCD, measurements, run comparison and display decimation. FST and derived signals are planned. |
-| `adapters` | §15 | M3 | 9 | netlist, waveform | ngspice, KLayout, Netgen, Magic, Yosys, OpenROAD, OpenSTA |
+| `adapters` | §15 | M3 | 6 | netlist, waveform | Finds ngspice and KLayout and runs simulations and DRC decks as separate processes, with a record of each run. KLayout LVS, Netgen, Magic, Yosys, OpenROAD and OpenSTA are planned. |
 | `drc` | §4.4 | M3 | 7 | database, geometry, layout, pdk | Native minimum-area checks with rule coverage. Other rule kinds are planned. |
 | `lvs` | §4.4 | M3 | 3 | database, netlist, pdk, connectivity | Layout versus schematic |
 | `pex` | §4.4, §12.1 | M3-M5 | 1 | database, netlist, pdk, connectivity, units | SPEF reading and writing, back-annotation of a netlist with parasitics. Extraction from layout is planned. |
@@ -73,7 +73,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `apps/desktop` | §13 | M1 | 1 | engine, rendering | `siliconcraft` |
 | `apps/web` | §13.3 | M1 | 1 | engine, rendering | Browser build |
 
-89 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
+80 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
 dependency graph above is declared before code uses it; set it back to `warn` once the crates are
 implemented.
 
@@ -82,8 +82,8 @@ implemented.
 Each crate's header names what it reuses. In short (DESIGN_SPEC.md §5.4):
 
 - **Ported from PCBCraft, with attribution:** `units` (done); the designs of `commands` and the
-  `storage` crash-safe save (done, no code copied); planned for `engine` and `schematic`. The camera
-  in `rendering` is SiliconCraft's own.
+  `storage` crash-safe save (done, no code copied); planned for `engine`. The camera in `rendering`
+  and the model in `schematic` are SiliconCraft's own.
 - **Git dependencies on SolidCraft's shared crates:** UI kit, theme, text and viewport crates for
   `apps/desktop` and `apps/web`; `solidcraft-mcp-server` and `solidcraft-control` for `apps/mcp`;
   `craft-script` for scripted PCells; `craft-plugin` for `plugins`.
