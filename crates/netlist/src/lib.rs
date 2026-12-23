@@ -110,6 +110,7 @@ mod resolve;
 mod scope;
 mod write;
 
+pub use card::is_name;
 pub use flatten::flatten;
 pub use number::parse_spice_number;
 pub use parse::parse;

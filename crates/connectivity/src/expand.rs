@@ -30,6 +30,9 @@ pub(crate) struct Placed {
     pub(crate) starts: Vec<usize>,
     pub(crate) labels: Vec<PlacedLabel>,
     pub(crate) without_area: Vec<PlacedShape>,
+    /// How much of [`MAX_PLACED`] and [`MAX_PATH_STEPS`] this uses.
+    pub(crate) rectangles: u128,
+    pub(crate) steps: u128,
 }
 
 /// One cell's shapes, read and cut into rectangles once however often it is placed.
@@ -193,7 +196,7 @@ pub(crate) fn expand(what: &'static str, database: &Database, top: &CellView, la
             definitions.insert(*cell, definition);
         }
     }
-    place(what, top.cell, &definitions)
+    Ok(Placed { rectangles: placed, steps, ..place(what, top.cell, &definitions)? })
 }
 
 /// A placed cell on the way down to the current one, and the next element to visit in it.

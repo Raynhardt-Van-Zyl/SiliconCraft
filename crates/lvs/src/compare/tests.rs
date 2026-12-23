@@ -705,6 +705,7 @@ proptest! {
             Verdict::Matched(mapping) => prop_assert_eq!(mapping.devices.len(), left.len()),
             Verdict::Mismatched { mismatches, .. } => prop_assert!(!mismatches.is_empty()),
             Verdict::Undecided { .. } => prop_assert!(false, "undecided"),
+            Verdict::Incomplete { .. } => prop_assert!(false, "only a layout can be incomplete"),
         }
         prop_assert_eq!(matches!(verdict, Verdict::Matched(_)), isomorphic(ports, &left, &right));
     }
@@ -730,6 +731,7 @@ proptest! {
             Verdict::Matched(_) => prop_assert!(fits(&left, &right)),
             Verdict::Mismatched { .. } => prop_assert!(!fits(&left, &right)),
             Verdict::Undecided { .. } => prop_assert!(!fits(&left, &right), "a pairing by value exists"),
+            Verdict::Incomplete { .. } => prop_assert!(false, "only a layout can be incomplete"),
         }
     }
 }

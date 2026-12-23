@@ -2,6 +2,7 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use siliconcraft_geometry::{Rect, Region};
 use siliconcraft_pdk::LayerId;
@@ -56,22 +57,44 @@ impl Members {
 
 impl Connectivity {
     /// The net of a placed conductor or cut. `None` for a cut that joins nothing and does not
-    /// conduct, and for a rectangle without area.
+    /// conduct, for a rectangle without area, and for a conductor in [`Self::covered`].
     ///
     /// This is a binary search that copies nothing: at most 22 path comparisons in the largest
-    /// result, and as many again for a rectangle without area or a refused shape. An occurrence that
-    /// the extraction did not place is refused, and so are a label and a shape on a layer that takes
-    /// no part. For a label, ask [`Self::net_at`] about its anchor.
+    /// result, and as many again for a rectangle without area or a refused shape. It takes up to
+    /// three times as many in a result of [`extract_separated`](crate::extract_separated). An
+    /// occurrence that the extraction did not place is refused, and so are a label and a shape on a
+    /// layer that takes no part. For a label, ask [`Self::net_at`] about its anchor.
+    ///
+    /// A shape that a separation cut into parts on several nets has no one net. It is refused with
+    /// the net numbers. [`Self::net_on_square`] tells its parts apart.
     pub fn net_of(&self, shape: &PlacedShape) -> Result<Option<usize>> {
-        Ok(self.find("connectivity::Connectivity::net_of", shape)?.and_then(|node| self.members.net_of[node]))
+        const WHAT: &str = "connectivity::Connectivity::net_of";
+        let mut nets: Vec<_> = self.find(WHAT, shape)?.filter_map(|node| self.members.net_of[node]).collect();
+        nets.sort_unstable();
+        nets.dedup();
+        match nets[..] {
+            [] => Ok(None),
+            [net] => Ok(Some(net)),
+            _ => {
+                const NAMED: usize = 8;
+                let named: Vec<_> = nets.iter().take(NAMED).map(ToString::to_string).collect();
+                let more = if nets.len() > NAMED { format!(" and {} more", nets.len() - NAMED) } else { String::new() };
+                let PlacedShape { shape, layer, .. } = shape;
+                let reason = format!("shape {} on layer {} was cut into parts on {} nets: {}{more}", shape.0, layer.0, nets.len(), named.join(", "));
+                Err(Refusal::unsupported(WHAT, reason))
+            }
+        }
     }
 
     /// The rectangles that a placed conductor or cut divides into, in the extracted view's
-    /// coordinates. Their interiors are disjoint. Empty for a rectangle without area.
+    /// coordinates. Their interiors are disjoint. Empty for a rectangle without area and for a
+    /// conductor in [`Self::covered`]. A shape that a separation cut has those of all its parts.
     ///
-    /// Costs the same as [`Self::net_of`] and refuses the same shapes.
+    /// Costs the same as [`Self::net_of`] and refuses a shape that the extraction did not place.
     pub fn rectangles_of(&self, shape: &PlacedShape) -> Result<&[Rect]> {
-        Ok(self.find("connectivity::Connectivity::rectangles_of", shape)?.map_or(&[], |node| self.graph.pieces_of(node)))
+        let nodes = self.find("connectivity::Connectivity::rectangles_of", shape)?;
+        // The parts of one shape follow each other.
+        Ok(self.graph.pieces_of_all(nodes))
     }
 
     /// The rectangles of a net on each layer it uses, cuts included, in the extracted view's
@@ -117,23 +140,39 @@ impl Connectivity {
         Ok(layers)
     }
 
-    /// The shape in the graph with this path, ID and layer. `None` for a rectangle without area.
-    fn find(&self, what: &'static str, shape: &PlacedShape) -> Result<Option<Node>> {
+    /// The nodes of the graph with this path, ID and layer: one for each part. There is none for a
+    /// rectangle without area and for a covered conductor.
+    fn find(&self, what: &'static str, shape: &PlacedShape) -> Result<Range<Node>> {
         let (mut start, mut end) = (0, self.members.net_of.len());
         while start < end {
             let middle = start + (end - start) / 2;
             match self.placed(middle).cmp(shape) {
                 Ordering::Less => start = middle + 1,
-                Ordering::Equal => return Ok(Some(middle)),
+                Ordering::Equal if self.separations.is_empty() => return Ok(middle..middle + 1),
+                Ordering::Equal => {
+                    let first = self.first_not(start..middle, |placed| placed < shape);
+                    return Ok(first..self.first_not(middle + 1..end, |placed| placed == shape));
+                }
                 Ordering::Greater => end = middle,
             }
         }
-        if self.without_area.binary_search(shape).is_ok() {
-            return Ok(None);
+        if self.without_area.binary_search(shape).is_ok() || self.covered.binary_search(shape).is_ok() {
+            return Ok(0..0);
         }
         let PlacedShape { path, shape, layer } = shape;
         let reason = format!("no conductor or cut with ID {} on layer {} was extracted at the path {path:?}", shape.0, layer.0);
         Err(Refusal::invalid(what, reason))
+    }
+
+    /// The first of these nodes whose shape does not satisfy the condition, or their end. The shapes
+    /// that satisfy it come first.
+    fn first_not(&self, nodes: Range<Node>, condition: impl Fn(&PlacedShape) -> bool) -> Node {
+        let (mut start, mut end) = (nodes.start, nodes.end);
+        while start < end {
+            let middle = start + (end - start) / 2;
+            if condition(self.placed(middle)) { start = middle + 1 } else { end = middle }
+        }
+        start
     }
 
     pub(crate) fn placed(&self, node: Node) -> &PlacedShape {
@@ -147,7 +186,7 @@ impl Connectivity {
 
 /// How often merging visits a rectangle. The sweep goes from one height at which a rectangle starts
 /// or ends to the next, and each time over every rectangle in between.
-fn merge_visits(rectangles: &[Rect]) -> u128 {
+pub(crate) fn merge_visits(rectangles: &[Rect]) -> u128 {
     let mut heights: Vec<_> = rectangles.iter().flat_map(|rect| [rect.min.y, rect.max.y]).collect();
     heights.sort_unstable();
     heights.dedup();

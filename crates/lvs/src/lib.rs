@@ -3,15 +3,61 @@
 //! - Design: DESIGN_SPEC.md §4.4, §16.1 and §16.3
 //! - Milestones: M3 and M5
 //!
-//! **Status: partly implemented.** Working, with tests: [`compare`] and [`reduce`].
-//! [`extract_netlist`] returns [`Refusal::NotImplemented`]: send a PR with tests (CONTRIBUTING.md,
-//! "Finding work"). Results have not been compared with a reference tool.
+//! **Status: partly implemented.** Working, with tests: [`compare`], [`reduce`], [`extract_netlist`] for MOS
+//! transistors, and [`compare_layout`]. Resistors, capacitors, diodes, bipolar devices and inductors are not
+//! recognised, and every result lists the declared devices that it did not look for. Results have not been
+//! compared with a reference tool, and a match is not a sign-off result.
+//!
+//! # Transistors in a layout
+//!
+//! [`extract_netlist`] reads the merged shapes of the whole placed hierarchy, so it does not matter which cell a
+//! shape is in. The technology says which layers make a device ([`MosLayout`](siliconcraft_pdk::MosLayout)).
+//!
+//! - A channel is a connected piece of active under a gate. It is a device if it is one rectangle under one
+//!   gate layer, with diffusion along the whole of two opposite sides and none at the other two. Its width is
+//!   the length of such a side and its length is the distance between them, in exact nanometres.
+//! - The implants, wells and markers that cover the channel with its source and drain have to be those of
+//!   exactly one declaration. A layer that covers a part of it is reported, however small the part is.
+//! - Each finger is a device. [`CompareOptions::reduction`] can merge them.
+//! - A device is named after the lower left corner of its channel, such as `M_100_n120`, so an edit elsewhere does
+//!   not rename it. The source is the end at the lower coordinate, which [`compare`] may exchange with the drain.
+//! - Only `w` and `l` are written, if the device declares them, as `300n` for 300 nm. [`LayoutScope::not_given`]
+//!   lists the other declared parameters, `m`, `nf` and `ad` included. A schematic that sets one of those
+//!   mismatches unless the caller ignores it, but a missing `m` is 1. A size that varies and is not declared as a
+//!   parameter is reported, because no comparison would see it.
+//! - The size limits of a device are checked and never choose between two declarations.
+//! - A gate that ends exactly at the edge of the active gives a device. It lacks an end cap, which is for design
+//!   rule checking to find: run DRC as well.
+//!
+//! # Nets and bulk
+//!
+//! - Nets are those of [`extract_separated`](siliconcraft_connectivity::extract_separated) with every active layer
+//!   cut under every gate. Only labels of the extracted view name them, and never join them.
+//! - The ports are those of the layout view, each on the net with a label of its name. If the view has none, every
+//!   labelled net is a port.
+//! - The bulk of a device in a declared well is that connected well, and of any other device the substrate, which
+//!   is one p-type body for the whole view. A body is on the net of its taps. Those are pieces of diffusion beside
+//!   no channel, under the layers of a declared tap, that something connects to. A label or the name of a
+//!   global net cannot take the place of a tap, so a cell without its own taps is never complete.
+//!
+//! # What is not understood
+//!
+//! Whatever the technology or the layout leaves open is a [`Finding`] with its place and reason: bent and ring
+//! gates, layers that fit no device or several, partial covers, connected diffusion that is no source, drain or
+//! tap, bodies without a tap or with taps on different nets, shorted and repeated names, cuts that join nothing
+//! ([`Problem`] has them all). Then [`Extraction::netlist`] refuses, and [`compare_layout`] answers
+//! [`Verdict::Incomplete`], even if everything else matches. Nothing is left out or guessed without one.
+//!
+//! What does not prevent a match, but limits what it says, is in the [`LayoutScope`] of the report: layers that no
+//! device declares, devices without a layout, and models that several devices share. A resistor drawn in poly or
+//! diffusion is a wire here.
 //!
 //! # What a match means
 //!
 //! [`Verdict::Matched`] carries a one-to-one [`Mapping`] of devices and nets. A separate check walks
-//! every device under that mapping before it is reported. A match covers what the two netlists say, not
-//! the layout they came from, and the [`LvsReport`] holds the options and default parameters it depends on.
+//! every device under that mapping before it is reported. The [`LvsReport`] holds the options and default
+//! parameters it depends on. A match of [`compare`] covers what two netlists say. Only [`compare_layout`] knows
+//! what the layout netlist leaves out.
 //!
 //! # What corresponds
 //!
@@ -46,6 +92,9 @@
 //!   [`CompareOptions::reduction`] can merge those that are transistors or capacitors, if the subcircuit has no nets
 //!   of its own.
 //! - An instance of a subcircuit with nothing in it is refused, because flattening would drop it.
+//! - A transistor that a model library defines as a subcircuit is compared as an `M` if
+//!   [`CompareOptions::device_subcircuits`] names it. An instance of anything else that the netlist does not define
+//!   is refused.
 //!
 //! # Parameters
 //!
@@ -72,7 +121,9 @@ mod align;
 mod circuit;
 mod compare;
 mod explain;
+mod extract;
 mod flat;
+mod layout;
 mod partition;
 mod problem;
 mod reduce;
@@ -80,11 +131,13 @@ mod report;
 mod search;
 mod verify;
 
-use siliconcraft_database::{Database, ViewId};
 use siliconcraft_netlist::Netlist;
-use siliconcraft_pdk::Technology;
 
 pub use compare::compare;
+pub use extract::{
+    Body, BodyKind, ExtractedDevice, Extraction, Finding, LayoutScope, NetPlace, Place, PortSource, Problem, Unrecognised, extract_netlist,
+};
+pub use layout::compare_layout;
 pub use reduce::{Merge, ParallelTransistors, Reduced, Reduction, reduce};
 pub use report::{
     Check, CompareOptions, DesignRevision, LvsReport, Mapping, Mismatch, NetRef, Pair, ParameterRule, Side, Terminal, TextParameter, Verdict,
@@ -97,10 +150,4 @@ pub struct Source<'a> {
     pub netlist: &'a Netlist,
     /// The name of the subcircuit. The two sides of a comparison may use different names.
     pub top: &'a str,
-}
-
-/// TODO(M5): Recognise devices in layout geometry and netlist them.
-#[allow(unused_variables)] // Stub parameters.
-pub fn extract_netlist(database: &Database, view: ViewId, technology: &Technology) -> Result<Netlist> {
-    Err(Refusal::not_implemented("lvs::extract_netlist", "§4.4"))
 }

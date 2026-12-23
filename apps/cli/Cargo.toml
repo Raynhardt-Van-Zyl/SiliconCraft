@@ -23,8 +23,10 @@ siliconcraft-storage = { workspace = true }
 siliconcraft-formats = { workspace = true }
 siliconcraft-drc = { workspace = true }
 siliconcraft-lvs = { workspace = true }
+siliconcraft-netlist = { workspace = true }
+siliconcraft-geometry = { workspace = true }
 siliconcraft-adapters = { workspace = true }
 
 [dev-dependencies]
 siliconcraft-database = { workspace = true }
-siliconcraft-geometry = { workspace = true }
+siliconcraft-pdk = { workspace = true }
