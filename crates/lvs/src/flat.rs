@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use siliconcraft_netlist::{Netlist, Subcircuit, flatten};
+use siliconcraft_netlist::{DeviceInstance, Netlist, Subcircuit, SubcircuitInstance, flatten};
 
 use crate::circuit::{Rules, folded, locate, positional};
 use crate::{Refusal, Result, Source};
@@ -27,6 +27,51 @@ pub(crate) fn flat(source: Source<'_>, rules: &Rules, what: &'static str, place:
         return Err(unsupported(format!("the model {:?} {reason}; define it outside the subcircuits", model.name)));
     }
     Ok(circuit)
+}
+
+/// The netlist with an `M` in place of every instance of a subcircuit that `models` lists, with the same name,
+/// nets and parameters. The model library describes each of them as one transistor, so there is nothing in the
+/// netlist to flatten. A netlist that contradicts that is refused.
+pub(crate) fn with_transistors<'a>(netlist: &'a Netlist, models: &[String], what: &'static str, place: &str) -> Result<Cow<'a, Netlist>> {
+    let models: HashSet<String> = models.iter().map(|model| folded(model)).collect();
+    if models.is_empty() {
+        return Ok(Cow::Borrowed(netlist));
+    }
+    let invalid = |reason: String| Err(Refusal::invalid(what, format!("{place}{reason}")));
+    let is_listed = |name: &str| models.contains(&folded(name));
+    if let Some(circuit) = netlist.subcircuits.iter().find(|circuit| is_listed(&circuit.name)) {
+        return invalid(format!("the netlist defines subcircuit {:?}, which the options list as one transistor of a model library", circuit.name));
+    }
+    for circuit in &netlist.subcircuits {
+        let is_wrong = |device: &&DeviceInstance| device.element == 'M' && device.model.as_deref().is_some_and(is_listed);
+        if let Some(device) = circuit.devices.iter().find(is_wrong) {
+            let model = device.model.as_deref().unwrap_or_default();
+            return invalid(format!("{:?} in {:?} uses {model:?} as a model, but it is a subcircuit and needs an X line", device.name, circuit.name));
+        }
+        if let Some(instance) = circuit.instances.iter().find(|instance| is_listed(&instance.subcircuit) && instance.connections.len() != 4) {
+            let (name, count) = (&instance.name, instance.connections.len());
+            return invalid(format!(
+                "{name:?} in {:?} connects {count} nets to the transistor {:?}, which has 4: drain, gate, source and bulk",
+                circuit.name, instance.subcircuit
+            ));
+        }
+    }
+    let mut netlist = netlist.clone();
+    for circuit in &mut netlist.subcircuits {
+        let (transistors, others) = std::mem::take(&mut circuit.instances).into_iter().partition(|instance| is_listed(&instance.subcircuit));
+        circuit.instances = others;
+        let transistors: Vec<SubcircuitInstance> = transistors;
+        circuit.devices.extend(transistors.into_iter().map(|SubcircuitInstance { name, subcircuit, connections, parameters }| DeviceInstance {
+            name,
+            element: 'M',
+            terminals: connections,
+            value: None,
+            model: Some(subcircuit),
+            stimulus: None,
+            parameters,
+        }));
+    }
+    Ok(Cow::Owned(netlist))
 }
 
 /// The netlist with a plain number in place of every value that is ignored, so that no fault in one is found.

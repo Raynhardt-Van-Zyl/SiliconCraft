@@ -7,7 +7,8 @@
 //! Sessions open native project folders and route all changes through the shared command history.
 //! Undo, redo and audit history last for the lifetime of an open session. A session can also combine
 //! layers, align shapes and snap them to the manufacturing grid, each as one undoable transaction.
-//! It runs the native design rule checks and extracts the nets of a layout with the verified PDK.
+//! It runs the native design rule checks, extracts the nets and the transistors of a layout, and compares them
+//! with a netlist, all with the verified PDK.
 //!
 //! It draws schematics too: devices of the PDK, wires, labels, ports and symbols, each edit as one undoable
 //! transaction that connects only what was asked for. It checks the electrical rules of a schematic
@@ -35,6 +36,7 @@ use siliconcraft_formats::{GdsOptions, ImportReport, encode_gds, read_gds};
 pub use siliconcraft_geometry::{Point, Rotation, Transform};
 use siliconcraft_layout::boolean_layers;
 pub use siliconcraft_layout::{AlignEdge, BooleanOp, HierarchySpatialIndex, PlacedShapeBounds, ViewSpatialIndex};
+pub use siliconcraft_lvs::{CompareOptions, Extraction, LvsReport, Source as LvsSource};
 use siliconcraft_pdk::{self as pdk, PdkLock, Technology};
 pub use siliconcraft_pdk::{GdsLayer, LayerId};
 pub use siliconcraft_refusal::{Refusal, Result};
@@ -47,6 +49,7 @@ use siliconcraft_storage::{self as storage, ProjectIdentity, ProjectManifest};
 /// every undo step, so this is far below the limit on the rectangles of a region.
 const MAX_BOOLEAN_SHAPES: usize = 1 << 20;
 
+mod lvs;
 mod nets;
 mod schematics;
 mod shapes;

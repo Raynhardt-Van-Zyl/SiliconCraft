@@ -45,13 +45,16 @@ struct Shape {
 }
 
 struct Model {
-    /// Conductors and cuts with area, in path and shape order.
+    /// Conductors and cuts with area, in path and shape order. A separated conductor has one entry for
+    /// each part, by lowest and then leftmost square.
     shapes: Vec<Shape>,
     /// Labels: where, what and on which layer.
     labels: Vec<(PlacedShape, Point, String)>,
     /// For each shape, the layers it joins as a cut.
     joins: Vec<BTreeSet<LayerId>>,
     islands: BTreeMap<Site, usize>,
+    /// The conductors with no part left.
+    covered: Vec<PlacedShape>,
 }
 
 fn placed(flat: &FlatShape) -> PlacedShape {
@@ -62,8 +65,24 @@ fn beside((x, y): Square) -> [Square; 4] {
     [(x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)]
 }
 
+/// The groups of squares that connect over their sides, by lowest and then leftmost square.
+fn parts(mut squares: BTreeSet<Square>) -> Vec<BTreeSet<Square>> {
+    let mut parts = Vec::new();
+    while let Some(first) = squares.iter().copied().min_by_key(|&(x, y)| (y, x)) {
+        let (mut part, mut pending) = (BTreeSet::new(), vec![first]);
+        while let Some(square) = pending.pop() {
+            if squares.remove(&square) {
+                part.insert(square);
+                pending.extend(beside(square));
+            }
+        }
+        parts.push(part);
+    }
+    parts
+}
+
 impl Model {
-    fn new(design: &Design, view: ViewId) -> Result<Self> {
+    fn new(design: &Design, view: ViewId, separations: &[Separation]) -> Result<Self> {
         let mut flat = design.database.flatten(view)?;
         flat.sort_by_key(placed);
         let mut shapes = Vec::new();
@@ -75,6 +94,25 @@ impl Model {
                 shapes.push(Shape { placed: placed(shape), squares: squares(&shape.shape.geometry) });
             }
         }
+        let on = |layer| shapes.iter().filter(move |shape: &&Shape| shape.placed.layer == layer).flat_map(|shape| shape.squares.iter().copied());
+        let mut away: BTreeMap<LayerId, BTreeSet<Square>> = BTreeMap::new();
+        for separation in separations {
+            away.entry(separation.conductor).or_default().extend(on(separation.by));
+        }
+        let mut gone = Vec::new();
+        let mut left = Vec::new();
+        for Shape { placed, squares } in shapes {
+            let Some(away) = away.get(&placed.layer).filter(|away| !away.is_disjoint(&squares)) else {
+                left.push(Shape { placed, squares });
+                continue;
+            };
+            let parts = parts(squares.difference(away).copied().collect());
+            if parts.is_empty() {
+                gone.push(placed.clone());
+            }
+            left.extend(parts.into_iter().map(|squares| Shape { placed: placed.clone(), squares }));
+        }
+        let shapes = left;
         let covered: BTreeSet<Site> = shapes.iter().flat_map(|shape| shape.squares.iter().map(|&square| (shape.placed.layer, square))).collect();
         let sites: BTreeSet<Site> = covered.iter().copied().filter(|(layer, _)| CONDUCTORS.contains(layer)).collect();
 
@@ -114,7 +152,7 @@ impl Model {
                 pending.extend(links.get(&site).into_iter().flatten());
             }
         }
-        Ok(Self { shapes, labels, joins, islands })
+        Ok(Self { shapes, labels, joins, islands, covered: gone })
     }
 
     /// The island of a shape. A cut has the island of what it joins.
@@ -172,8 +210,14 @@ fn filled(rectangles: &[Rect]) -> Option<BTreeSet<Square>> {
 }
 
 fn check(design: &Design, view: ViewId) -> TestCaseResult {
-    let extracted = design.extract(view)?;
-    let model = Model::new(design, view)?;
+    prop_assert_eq!(design.extract(view)?, extract_separated(&design.database, view, &design.technology, &[])?);
+    check_separated(design, view, &[])
+}
+
+fn check_separated(design: &Design, view: ViewId, separations: &[Separation]) -> TestCaseResult {
+    let extracted = extract_separated(&design.database, view, &design.technology, separations)?;
+    let model = Model::new(design, view, separations)?;
+    prop_assert_eq!(extracted.covered(), &model.covered[..]);
 
     // The same shapes in the same nets, numbered by first shape.
     let mut numbers = BTreeMap::new();
@@ -189,23 +233,46 @@ fn check(design: &Design, view: ViewId) -> TestCaseResult {
 
     // Every shape leads back to its net and to the squares it covers.
     let mut covered = vec![BTreeMap::<LayerId, BTreeSet<Square>>::new(); extracted.nets().len()];
+    let mut occurrences: BTreeMap<&PlacedShape, (BTreeSet<usize>, BTreeSet<Square>)> = BTreeMap::new();
     for (index, shape) in model.shapes.iter().enumerate() {
         let net = model.island(index).map(|island| numbers[&island]);
-        prop_assert_eq!(extracted.net_of(&shape.placed)?, net);
-        prop_assert_eq!(filled(extracted.rectangles_of(&shape.placed)?), Some(shape.squares.clone()));
+        let (nets, squares) = occurrences.entry(&shape.placed).or_default();
+        nets.extend(net);
+        squares.extend(&shape.squares);
         if let Some(net) = net {
             covered[net].entry(shape.placed.layer).or_default().extend(&shape.squares);
         }
     }
+    for (placed, (nets, squares)) in occurrences {
+        match (extracted.net_of(placed), nets.len()) {
+            (net, 0 | 1) => prop_assert_eq!(net, Ok(nets.first().copied())),
+            (Err(Refusal::Unsupported { reason, .. }), count) => {
+                let expected = format!("{count} nets: {}", nets.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "));
+                prop_assert!(reason.contains(&expected), "{:?} is not in {:?}", expected, reason);
+            }
+            (net, _) => prop_assert!(false, "{:?} instead of {:?}", net, nets),
+        }
+        prop_assert_eq!(filled(extracted.rectangles_of(placed)?), Some(squares));
+    }
+    for placed in &model.covered {
+        prop_assert_eq!(extracted.net_of(placed), Ok(None));
+        prop_assert_eq!(extracted.rectangles_of(placed)?, &[]);
+    }
     for (net, covered) in covered.iter().enumerate() {
         let regions = extracted.net_regions(net)?.into_iter().map(|(layer, region)| (layer, filled(region.rectangles())));
         prop_assert_eq!(regions.collect::<BTreeMap<_, _>>(), covered.iter().map(|(&layer, squares)| (layer, Some(squares.clone()))).collect());
+        let rectangles = extracted.net_rectangles(net)?;
+        let squares = |rects: &[Rect]| rects.iter().flat_map(|rect| filled(&[*rect]).unwrap_or_default()).collect::<BTreeSet<_>>();
+        prop_assert_eq!(&rectangles.iter().map(|(&layer, rects)| (layer, squares(rects))).collect::<BTreeMap<_, _>>(), covered);
+        if !separations.is_empty() {
+            continue; // The rectangles of a cut shape can be on several nets.
+        }
         let shapes = extracted.nets()[net].shapes.iter();
         let mut drawn = BTreeMap::<_, Vec<_>>::new();
         for shape in shapes {
             drawn.entry(shape.layer).or_default().extend_from_slice(extracted.rectangles_of(shape)?);
         }
-        prop_assert_eq!(extracted.net_rectangles(net)?, drawn);
+        prop_assert_eq!(rectangles, drawn);
     }
 
     // A cut joins every layer it covers, or is reported.
@@ -248,6 +315,8 @@ fn check(design: &Design, view: ViewId) -> TestCaseResult {
 
     for layer in CONDUCTORS {
         for (x, y) in (-14..=14).flat_map(|x| (-14..=14).map(move |y| (x, y))) {
+            let island = model.islands.get(&(layer, (x, y)));
+            prop_assert_eq!(extracted.net_on_square(layer, p(x, y)), Ok(island.map(|island| numbers[island])));
             let islands: Vec<_> = model.islands_at(layer, p(x, y)).into_iter().map(|island| numbers[&island]).collect();
             match (extracted.net_at(layer, p(x, y)), &islands[..]) {
                 (found, []) => prop_assert_eq!(found, Ok(None)),
@@ -370,4 +439,46 @@ proptest! {
         }
         check(&design, cells[2].1)?;
     }
+
+    #[test]
+    fn separated_extraction_matches_the_flood_fill_with_the_covered_squares_taken_out(
+        leaf in prop::collection::vec(prop_oneof![4 => wire(), 1 => label()], 0..5),
+        top in prop::collection::vec(wire(), 0..12),
+        labels in prop::collection::vec(label(), 0..6),
+        placements in prop::collection::vec(placement(), 0..3),
+        chosen in prop::sample::subsequence(vec![(DIFFUSION, POLY), (POLY, DIFFUSION), (METAL1, METAL2), (METAL1, VIA1), (METAL2, POLY)], 1..4),
+    ) {
+        let mut design = Design::new()?;
+        let (leaf_cell, leaf_view) = design.cell("leaf")?;
+        let (_, view) = design.cell("top")?;
+        for (view, shapes) in [(leaf_view, leaf), (view, top.into_iter().chain(labels).collect())] {
+            for (layer, geometry) in shapes {
+                design.database.insert_shape(view, layer, geometry)?;
+            }
+        }
+        for (index, (transform, array)) in placements.into_iter().enumerate() {
+            design.database.place_array_instance(view, leaf_cell, &format!("leaf{index}"), transform, array)?;
+        }
+        let separations: Vec<_> = chosen.into_iter().map(|(conductor, by)| Separation { conductor, by }).collect();
+        check_separated(&design, view, &separations)?;
+
+        // Where nothing covers a separated conductor, separating it changes nothing.
+        let whole = Model::new(&design, view, &[])?;
+        let squares = |layer| whole.shapes.iter().filter(move |shape| shape.placed.layer == layer).flat_map(|shape| &shape.squares).collect::<BTreeSet<_>>();
+        if separations.iter().all(|&Separation { conductor, by }| squares(conductor).is_disjoint(&squares(by))) {
+            let separated = extract_separated(&design.database, view, &design.technology, &separations)?;
+            prop_assert_eq!(separated.separations().len(), separations.len());
+            prop_assert_eq!(Connectivity { separations: Vec::new(), ..separated }, design.extract(view)?);
+        }
+    }
+}
+
+/// An area on the grid, with many long wires on the layers that separate and are separated.
+fn wire() -> impl Strategy<Value = (LayerId, Geometry)> {
+    let layer = prop::sample::select(vec![POLY, DIFFUSION, METAL1, METAL2]);
+    let long = (layer, 0i64..7, 1i64..8, any::<bool>()).prop_map(|(layer, track, length, upright)| {
+        let wire = if upright { rect(track, 0, track + 1, length) } else { rect(0, track, length, track + 1) };
+        (layer, Geometry::Rect(wire))
+    });
+    prop_oneof![area(), long]
 }

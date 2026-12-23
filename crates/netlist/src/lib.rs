@@ -180,6 +180,7 @@ mod source;
 mod token;
 mod write;
 
+pub use card::is_name;
 pub use directive::{Directive, FrequencySpacing, Sweep};
 pub use flatten::flatten;
 pub use model::Model;

@@ -123,6 +123,23 @@ impl Tree {
         None
     }
 
+    /// Add the number of every remaining item that satisfies the condition to `found`, and stop once it
+    /// holds more than `most`.
+    pub(crate) fn list(&self, condition: impl Fn(&Rect) -> bool, most: usize, found: &mut Vec<usize>) {
+        let mut pending = if self.nodes.is_empty() { Vec::new() } else { vec![0] };
+        while let Some(index) = pending.pop() {
+            let node = &self.nodes[index];
+            if found.len() > most || !node.bounds.is_some_and(|bounds| condition(&bounds)) {
+                continue;
+            }
+            if let Some(second) = node.second {
+                pending.extend([second, index + 1]);
+            } else {
+                found.extend(self.items[node.start..node.end].iter().filter(|(rect, _)| condition(rect)).map(|&(_, number)| number));
+            }
+        }
+    }
+
     /// Remove every item that satisfies the condition and add its number to `taken`.
     pub(crate) fn take(&mut self, condition: impl Fn(&Rect) -> bool, taken: &mut Vec<usize>) {
         if !self.nodes.is_empty() {
@@ -156,7 +173,8 @@ impl Tree {
     }
 }
 
-fn around(rects: impl Iterator<Item = Rect>) -> Option<Rect> {
+/// The box around the rectangles.
+pub(crate) fn around(rects: impl Iterator<Item = Rect>) -> Option<Rect> {
     rects.reduce(|a, b| Rect {
         min: Point { x: a.min.x.min(b.min.x), y: a.min.y.min(b.min.y) },
         max: Point { x: a.max.x.max(b.max.x), y: a.max.y.max(b.max.y) },

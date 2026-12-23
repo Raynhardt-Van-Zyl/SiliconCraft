@@ -168,9 +168,10 @@ A shape inside a placed cell is named by the instances on the way down, such as
 `X1/bars[2,0]/shape 17 of cell "LEAF" on metal1`, with the column and row of an array element. The
 library is added when it is not the listed cell's.
 
-This is not LVS. It follows conductors and knows no devices: diffusion stays connected under a gate, so a
-chain of shapes through a transistor counts as a short. A cell that places this one can still connect
-the pieces of an open. Labels inside placed cells name no net, so run the command on those cells too.
+This is not LVS, which has [a command of its own](#comparing-a-layout-with-a-netlist). It follows
+conductors and knows no devices: diffusion stays connected under a gate, so a chain of shapes through a
+transistor counts as a short. A cell that places this one can still connect the pieces of an open. Labels
+inside placed cells name no net, so run the command on those cells too.
 
 The exit code is 0 when nothing was found, 2 when there is a short, an open or a loose end, and 1 when
 the command could not run. It is also 2 when labels name a net in fewer than two places, because no
@@ -187,6 +188,46 @@ shape count and first shape, whole chains and paths, and every finding. It stops
 
 The shared Rust session returns the same nets for a design that is not saved yet. It can look up the net
 at a point or of a placed shape, and the rectangles or merged geometry of a net on each layer.
+
+## Comparing a layout with a netlist
+
+Find the MOS transistors of a layout cell and the cells placed in it, and compare them and their nets with a
+subcircuit of an ngspice netlist file (layout versus schematic):
+
+```sh
+cargo run -p siliconcraft-cli -- lvs ./amplifier Amp --library analog --pdk ./pdks/example/1.0.0 --netlist ./amp.cir --top amp
+```
+
+The package's devices say which layers make a transistor. Its channel has to be a rectangle with diffusion
+along two opposite sides, under exactly the implants, wells and markers of one device. The net of its bulk
+comes from the taps in its well or in the substrate. The cell's own labels name the nets, without regard to
+case. The ports are those of the layout view, or every labelled net if it has none.
+
+Everything that this leaves open is a finding with its place and reason, such as a bent gate, a layer that
+covers half a transistor, a transistor in a well without a tap, or one name on two nets. While there is a
+finding the result is incomplete and never a match. The report then shows how the rest compares, which proves
+nothing.
+
+Each finger is one transistor. If the schematic has one transistor for all fingers, `--merge multipliers`
+combines equal ones for `m=2`, and `--merge widths` adds up their widths. Only `w` and `l` are compared, and a
+schematic that sets another parameter, such as `nf`, mismatches.
+
+The report lists what the verdict depends on, such as merges, default parameters, the ports and the net of the
+substrate. It also lists what it does not cover: declared devices that cannot be recognised, models that several
+devices share, layers that took no part, and wells with neither a transistor nor a tap. Differences come with
+the channels of the layout transistors they are about, or of the first one after a merge. The text has up to 20
+entries of each kind and `--json` up to 64 MiB of them. The first line of the netlist is its title and is shown,
+because a device on that line is not read.
+
+The netlist may be a testbench: models, sources and analyses beside the compared subcircuit play no part, and
+models are compared by name alone. A source inside it is refused, because no layout has one.
+
+The exit code is 0 only for a match. It is 2 when the two differ, when the comparison is undecided or when the
+layout is not understood, and 1 when the command could not run, as for a netlist of more than 16 MiB.
+
+Resistors, capacitors, diodes and bipolar devices are not recognised, and a drawn resistor counts as a wire. A
+gate that does not reach beyond the active still counts as a transistor, so run `drc` as well. The results have
+not been compared with a reference LVS tool, and a match is not a sign-off result.
 
 ## Editing shapes
 

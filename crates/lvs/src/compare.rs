@@ -7,6 +7,7 @@ use siliconcraft_database::Provenance;
 use crate::align::{Pairing, align};
 use crate::circuit::{Circuit, Globals, Kinds, Rules, Value, name_at_end, parameter_differences};
 use crate::explain::{differences, size};
+use crate::flat::with_transistors;
 use crate::partition::Partition;
 use crate::problem::{Level, Problem};
 use crate::reduce::reduce_side;
@@ -57,7 +58,10 @@ const MAX_MISMATCHES: usize = 100;
 /// - What [`flatten`](siliconcraft_netlist::flatten) refuses, except for faults in values that are ignored. This
 ///   includes a value that cannot be worked out exactly, a parameter that a subcircuit does not have, and a
 ///   subcircuit that is not defined. So a device that a PDK describes in a file of its own, called by an `X`
-///   line, needs that subcircuit in the netlist.
+///   line, needs that subcircuit in the netlist, or a transistor its name in
+///   [`CompareOptions::device_subcircuits`].
+/// - A netlist that defines a subcircuit listed there, uses its name as the model of an `M`, or gives it another
+///   number of connections than 4.
 /// - A netlist with `.include` files, because they are not read and could change the circuit.
 /// - An instance of a subcircuit with nothing in it, which flattening would drop.
 /// - A word that has a value only in a circuit further out, and the model of an `M`, `Q` or `D` with the name of a
@@ -75,7 +79,11 @@ fn compare_within(layout: Source<'_>, schematic: Source<'_>, options: &CompareOp
     let rules = Rules::new(&options.parameters, WHAT)?;
     let (layout_defaults, schematic_defaults) = (defaults(layout), defaults(schematic));
     let globals = Globals::new([layout.netlist, schematic.netlist]);
-    let read = |source, side: Side| reduce_side(source, &options.reduction, &rules, &globals, WHAT, &format!("{side}: "));
+    let read = |source: Source<'_>, side: Side| {
+        let place = format!("{side}: ");
+        let netlist = with_transistors(source.netlist, &options.device_subcircuits, WHAT, &place)?;
+        reduce_side(Source { netlist: &netlist, ..source }, &options.reduction, &rules, &globals, WHAT, &place)
+    };
     let (layout, schematic) = (read(layout, Side::Layout)?, read(schematic, Side::Schematic)?);
     if layout.circuit.devices.is_empty() && schematic.circuit.devices.is_empty() {
         return Err(Refusal::invalid(WHAT, "neither circuit has a device, so there is nothing to compare"));
@@ -103,6 +111,7 @@ fn compare_within(layout: Source<'_>, schematic: Source<'_>, options: &CompareOp
         layout_merges: layout.merges,
         schematic_merges: schematic.merges,
         provenance,
+        layout: None,
     })
 }
 

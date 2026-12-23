@@ -141,6 +141,18 @@ pub(crate) fn comment_markers(line: &str) -> impl Iterator<Item = usize> {
     })
 }
 
+/// Whether `text` can stand in a netlist as the name of a net, device or subcircuit, by the rules under
+/// "Names" in the [crate documentation](crate). A name that is taken, or that a circuit gives a meaning
+/// to, such as the net `0`, is still a name.
+pub fn is_name(text: &str) -> bool {
+    comment_markers(text).next().is_none() && text != "/" && is_word(text)
+}
+
+fn is_word(text: &str) -> bool {
+    let is_whole = |token: Token| matches!(token, Token::Word(word) if word == text);
+    Tokens::read(text, Punctuation::Refused).is_ok_and(|mut tokens| tokens.next().is_some_and(is_whole) && tokens.next().is_none())
+}
+
 /// Elements whose value comes before their model.
 pub(crate) fn is_passive(element: char) -> bool {
     matches!(element, 'R' | 'C' | 'L')
