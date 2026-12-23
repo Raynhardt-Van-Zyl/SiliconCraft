@@ -24,3 +24,4 @@ winapi-util = "0.1.11"
 
 [dev-dependencies]
 siliconcraft-geometry = { workspace = true }
+proptest = { version = "1.12", default-features = false, features = ["std"] }

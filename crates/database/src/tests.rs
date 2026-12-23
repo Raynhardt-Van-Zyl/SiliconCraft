@@ -82,6 +82,7 @@ fn edits_refuse_to_change_an_exhausted_revision() -> Result<()> {
     let instance = db.place_instance(view, leaf, "i0", Transform::default())?;
     let net = db.create_net(view, "vdd")?;
     db.set_parameter(view, instance, "w", "1u")?;
+    let port = db.create_port(view, "vdd", net, PortDirection::Supply)?;
 
     let mut parts = db.to_parts();
     parts.revision = Revision(u64::MAX - 1);
@@ -104,6 +105,10 @@ fn edits_refuse_to_change_an_exhausted_revision() -> Result<()> {
         ("replace parameter", db.set_parameter(view, instance, "w", "2u").map(|_| ())),
         ("assign net", db.assign_net(view, shape, Some(net)).map(|_| ())),
         ("create net", db.create_net(view, "out").map(|_| ())),
+        ("set geometry", db.set_shape_geometry(view, shape, rect(0, 0, 2, 2)).map(|_| ())),
+        ("set layer", db.set_shape_layer(view, shape, LayerId(2)).map(|_| ())),
+        ("create port", db.create_port(view, "out", net, PortDirection::Output).map(|_| ())),
+        ("remove port", db.remove_port(view, port).map(|_| ())),
     ];
     for (operation, result) in attempts {
         assert!(matches!(result, Err(Refusal::Overflow { .. })), "{operation} returned {result:?}");
@@ -145,6 +150,129 @@ fn shapes_are_validated_and_removed() -> Result<()> {
     assert_eq!(db.remove_shape(view, shape)?.geometry, rect(0, 0, 10, 10));
     assert!(matches!(db.remove_shape(view, shape), Err(Refusal::Invalid { .. })));
     assert!(matches!(db.insert_shape(ViewId(999), METAL1, rect(0, 0, 1, 1)), Err(Refusal::Invalid { .. })));
+    Ok(())
+}
+
+/// Geometry that no shape may have, with the reason a refusal gives.
+fn invalid_geometry() -> [(Geometry, &'static str); 5] {
+    let origin = Point::default();
+    [
+        (rect(5, 0, 0, 5), "inverted rectangle"),
+        (Geometry::Polygon(Polygon { points: vec![origin, Point { x: 1, y: 0 }] }), "polygon with 2 points"),
+        (Geometry::Path(Path { points: vec![], width: 2, end: PathEnd::Flush }), "path with no points"),
+        (Geometry::Path(Path { points: vec![origin], width: -1, end: PathEnd::Flush }), "path of negative width"),
+        (Geometry::Label { at: origin, text: String::new() }, "empty label"),
+    ]
+}
+
+#[test]
+fn a_shape_changes_in_place_under_the_same_id_and_net() -> Result<()> {
+    let mut db = Database::new()?;
+    let lib = db.create_library("lib")?;
+    let (_, view) = layout_cell(&mut db, lib, "top")?;
+    let (_, other_view) = layout_cell(&mut db, lib, "other")?;
+    let shape = db.insert_shape(view, METAL1, rect(0, 0, 10, 10))?;
+    let neighbour = db.insert_shape(view, METAL1, rect(20, 0, 30, 10))?;
+    let net = db.create_net(view, "out")?;
+    db.assign_net(view, shape, Some(net))?;
+    let before = db.clone();
+
+    // The full coordinate range is stored as it is, and a shape may become another kind of shape.
+    let wire = Path { points: vec![Point { x: i64::MIN, y: 0 }, Point { x: i64::MAX, y: 0 }], width: 2, end: PathEnd::Flush };
+    assert_eq!(db.set_shape_geometry(view, shape, Geometry::Path(wire.clone()))?, rect(0, 0, 10, 10));
+    assert_eq!(db.set_shape_layer(view, shape, LayerId(7))?, METAL1);
+    assert_eq!(db.revision()?, Revision(before.revision()?.0 + 2));
+    let expected = Shape { id: shape, layer: LayerId(7), geometry: Geometry::Path(wire), net: Some(net) };
+    assert_eq!(db.view(view)?.shapes[&shape], expected);
+    assert_eq!(db.view(view)?.shapes[&neighbour], before.view(view)?.shapes[&neighbour]);
+
+    let changed = db.clone();
+    for (geometry, reason) in invalid_geometry() {
+        for result in [db.set_shape_geometry(view, shape, geometry.clone()).map(|_| ()), db.insert_shape(view, METAL1, geometry).map(|_| ())] {
+            assert!(matches!(&result, Err(Refusal::Invalid { reason: found, .. }) if found.contains(reason)), "{reason}: {result:?}");
+        }
+    }
+    for (place, id) in [(view, ShapeId(999)), (other_view, shape), (ViewId(999), shape)] {
+        assert!(matches!(db.set_shape_geometry(place, id, rect(0, 0, 1, 1)), Err(Refusal::Invalid { .. })));
+        assert!(matches!(db.set_shape_layer(place, id, METAL1), Err(Refusal::Invalid { .. })));
+    }
+    assert_eq!(db, changed, "a refused change leaves the design as it was");
+    Ok(())
+}
+
+#[test]
+fn setting_a_value_again_keeps_the_revision_but_is_still_checked() -> Result<()> {
+    let mut db = Database::new()?;
+    let lib = db.create_library("lib")?;
+    let (leaf, _) = layout_cell(&mut db, lib, "leaf")?;
+    let (_, view) = layout_cell(&mut db, lib, "top")?;
+    let shape = db.insert_shape(view, METAL1, rect(0, 0, 10, 10))?;
+    let net = db.create_net(view, "out")?;
+    let instance = db.place_instance(view, leaf, "l0", at(5, 5))?;
+    db.set_parameter(view, instance, "w", "1u")?;
+    db.assign_net(view, shape, Some(net))?;
+    let mut parts = db.to_parts();
+    parts.revision = Revision(u64::MAX);
+    // Without a change there is no need for another revision, even when none is left.
+    for start in [db.clone(), Database::from_parts(parts)?] {
+        let mut db = start.clone();
+        assert_eq!(db.set_shape_geometry(view, shape, rect(0, 0, 10, 10))?, rect(0, 0, 10, 10));
+        assert_eq!(db.set_shape_layer(view, shape, METAL1)?, METAL1);
+        assert_eq!(db.move_instance(view, instance, at(5, 5))?, at(5, 5));
+        assert_eq!(db.set_parameter(view, instance, "w", "1u")?, Some("1u".to_string()));
+        assert_eq!(db.assign_net(view, shape, Some(net))?, Some(net));
+        db.set_read_only(lib, false)?;
+        assert_eq!(db, start);
+    }
+    db.set_read_only(lib, true)?;
+    let locked = db.clone();
+    for (operation, result) in [
+        ("set geometry", db.set_shape_geometry(view, shape, rect(0, 0, 10, 10)).map(|_| ())),
+        ("set layer", db.set_shape_layer(view, shape, METAL1).map(|_| ())),
+        ("move instance", db.move_instance(view, instance, at(5, 5)).map(|_| ())),
+    ] {
+        assert!(matches!(&result, Err(Refusal::Invalid { reason, .. }) if reason.contains("read-only")), "{operation}: {result:?}");
+    }
+    assert_eq!(db, locked);
+    Ok(())
+}
+
+#[test]
+fn ports_name_a_net_of_their_own_view_and_leave_it_when_removed() -> Result<()> {
+    let mut db = Database::new()?;
+    let lib = db.create_library("lib")?;
+    let (cell, layout) = layout_cell(&mut db, lib, "amp")?;
+    let schematic = db.add_view(cell, ViewKind::Schematic)?;
+    let net = db.create_net(schematic, "in")?;
+    let elsewhere = db.create_net(layout, "in")?;
+    let port = db.create_port(schematic, "inp", net, PortDirection::Input)?;
+    // Two pins may reach the same net, and another view has its own names.
+    let second = db.create_port(schematic, "inn", net, PortDirection::InOut)?;
+    db.create_port(layout, "inp", elsewhere, PortDirection::Input)?;
+    assert_eq!(db.view(schematic)?.ports[&port], Port { id: port, name: "inp".into(), net, direction: PortDirection::Input });
+
+    let before = db.clone();
+    for (view, name, net) in
+        [(schematic, "inp", net), (schematic, "", net), (schematic, " out", net), (schematic, "out", elsewhere), (schematic, "out", NetId(999))]
+    {
+        assert!(matches!(db.create_port(view, name, net, PortDirection::Output), Err(Refusal::Invalid { .. })), "{name:?} on {net:?}");
+    }
+    assert!(matches!(db.remove_port(layout, port), Err(Refusal::Invalid { .. })), "a port of another view");
+    assert_eq!(db, before, "a refused change leaves the design as it was");
+
+    assert_eq!(db.remove_port(schematic, port)?.name, "inp");
+    assert_eq!(db.revision()?, Revision(before.revision()?.0 + 1));
+    assert!(matches!(db.remove_port(schematic, port), Err(Refusal::Invalid { .. })));
+    assert!(db.view(schematic)?.nets.contains_key(&net), "the net stays");
+    assert!(db.create_port(schematic, "inp", net, PortDirection::Input)? > second, "the name is free, the id is not");
+    assert!(db.dangling_references()?.is_empty());
+    assert_eq!(Database::from_parts(db.to_parts())?, db);
+
+    db.set_read_only(lib, true)?;
+    let locked = db.clone();
+    assert!(matches!(db.create_port(schematic, "out", net, PortDirection::Output), Err(Refusal::Invalid { .. })));
+    assert!(matches!(db.remove_port(schematic, second), Err(Refusal::Invalid { .. })));
+    assert_eq!(db, locked);
     Ok(())
 }
 
@@ -285,6 +413,36 @@ fn array_placement_refusals_leave_identifiers_and_revision_intact() -> Result<()
     let before = db.clone();
     assert!(matches!(db.place_array_instance(parent_view, master, "locked", transform, array), Err(Refusal::Invalid { .. })));
     assert_eq!(db, before);
+    Ok(())
+}
+
+#[test]
+fn a_schematic_draws_the_symbols_it_places_and_descends_into_schematics() -> Result<()> {
+    let mut db = Database::new()?;
+    let lib = db.create_library("lib")?;
+    let device = db.create_cell(lib, "nch")?;
+    let device_symbol = db.add_view(device, ViewKind::Symbol)?;
+    db.insert_shape(device_symbol, METAL1, rect(-1, -1, 1, 1))?;
+    let child = db.create_cell(lib, "inv")?;
+    let schematic = db.add_view(child, ViewKind::Schematic)?;
+    db.insert_shape(schematic, METAL1, rect(-9000, -9000, 9000, 9000))?;
+    db.place_instance(schematic, device, "M1", Transform::default())?;
+    let top = db.create_cell(lib, "top")?;
+    let top_view = db.add_view(top, ViewKind::Schematic)?;
+    let instance = db.place_instance(top_view, child, "X1", at(1000, 0))?;
+    for refused in [db.flatten(top_view).map(|_| ()), db.bounding_box(top_view).map(|_| ())] {
+        assert!(
+            matches!(&refused, Err(Refusal::Invalid { reason, .. }) if reason.contains("\"inv\" is placed but has no Symbol view")),
+            "{refused:?}"
+        );
+    }
+
+    let symbol = db.add_view(child, ViewKind::Symbol)?;
+    let body = db.insert_shape(symbol, METAL1, rect(0, 0, 400, 300))?;
+    let flat: Vec<_> = db.flatten(top_view)?.into_iter().map(|f| (f.path, f.shape.id, f.shape.geometry)).collect();
+    assert_eq!(flat, [(vec![PathStep { instance, column: 0, row: 0 }], body, rect(1000, 0, 1400, 300))]);
+    assert_eq!(db.bounding_box(top_view)?, bounds(1000, 0, 1400, 300));
+    assert_eq!(db.hierarchy(top_view)?, vec![(top, 0), (child, 1), (device, 2)]);
     Ok(())
 }
 
