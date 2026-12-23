@@ -600,6 +600,7 @@ dependencies = [
 name = "siliconcraft-spice"
 version = "0.0.1"
 dependencies = [
+ "proptest",
  "siliconcraft-netlist",
  "siliconcraft-refusal",
  "siliconcraft-waveform",
