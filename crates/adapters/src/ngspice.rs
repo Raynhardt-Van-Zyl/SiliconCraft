@@ -1,6 +1,6 @@
 //! Simulation with ngspice in batch mode.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use siliconcraft_netlist::{Dialect, Netlist, Subcircuit, parse_spice_number, write};
@@ -96,7 +96,9 @@ pub struct NgspiceJob<'a> {
 /// A name can have one meaning. Refused are a model, a subcircuit, a parameter and an option that a file of
 /// models gives a value and the circuit or another of these files does too: ngspice would use one of them
 /// without saying which. So is a net that a file of models makes global and a subcircuit of the netlist has as a
-/// net of its own, unless the netlist makes it global as well.
+/// net of its own, unless the netlist makes it global as well, and the same the other way round. And so is a parameter
+/// of a subcircuit of the circuit that places others, if a file of models has one of that name outside its
+/// subcircuits: ngspice 42 would use the value of the circuit in the devices of the library.
 ///
 /// This is not a sandbox. ngspice itself, the start-up file of its installation, `tool` and
 /// [`RunOptions::environment`] are trusted, and so is the caller's choice of `models`.
@@ -190,11 +192,26 @@ fn include(model: &ModelFile, bytes: &[u8], name: &str) -> Result<String> {
 
 /// Refuse a name that means one thing in a file of models and another in the circuit or in a second file.
 fn refuse_second_meanings<'a>(own: &Definitions, netlist: &Netlist, models: impl Iterator<Item = (&'a ModelFile, &'a [u8])>) -> Result<()> {
+    // These two are the ground everywhere.
+    let own_globals = own.globals.iter().filter(|net| !matches!(net.as_str(), "0" | "gnd")).cloned().collect();
     let mut known: BTreeMap<(cards::Kind, String), &Path> = BTreeMap::new();
     for (model, bytes) in models {
         let place = model.path.display();
-        let found = cards::definitions(bytes, model.section.as_deref())?;
+        let found = cards::definitions(bytes, model.section.as_deref(), &own_globals)?;
+        if let Some(net) = found.nets.difference(&found.globals).next() {
+            let net = quoted(net);
+            let reason = format!("the circuit makes {net} one net in every subcircuit, but {place} has a subcircuit with that name in it; rename it");
+            return Err(Refusal::invalid(WHAT, reason));
+        }
         for name in found.names {
+            if name.0 == cards::Kind::Parameter && own.passed_on.contains(&name.1) {
+                let name = quoted(&name.1);
+                let reason = format!(
+                    "{place} defines the parameter {name}, and a subcircuit of the circuit that places others has a parameter of that name, \
+                     which ngspice would use in the devices of {place} too; rename it"
+                );
+                return Err(Refusal::invalid(WHAT, reason));
+            }
             let other =
                 if own.names.contains(&name) { Some("the circuit".to_owned()) } else { known.get(&name).map(|path| path.display().to_string()) };
             if let Some(other) = other {
@@ -233,10 +250,12 @@ fn circuit(job: &NgspiceJob, models: &str, analysis: &str) -> Result<(String, Ve
     let netlist = netlist.strip_suffix(".end\n").unwrap_or(netlist);
     let mut saved = cards::check_written(netlist, "the netlist")?;
     saved.extend(cards::check(job.testbench.as_bytes(), Role::Circuit, "the testbench")?);
-    let mut defined = cards::definitions(netlist.as_bytes(), None)?;
-    let testbench = cards::definitions(job.testbench.as_bytes(), None)?;
+    let no_nets = BTreeSet::new();
+    let mut defined = cards::definitions(netlist.as_bytes(), None, &no_nets)?;
+    let testbench = cards::definitions(job.testbench.as_bytes(), None, &no_nets)?;
     defined.names.extend(testbench.names);
     defined.globals.extend(testbench.globals);
+    defined.passed_on.extend(testbench.passed_on);
     Ok((format!("{TITLE}\n{models}{netlist}{}\n{analysis}\n.end\n", job.testbench), saved, defined))
 }
 

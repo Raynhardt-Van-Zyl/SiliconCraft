@@ -249,6 +249,56 @@ fn a_name_has_one_meaning_in_a_circuit_and_its_models() -> Result<()> {
     Ok(())
 }
 
+/// ngspice 42 shows a subcircuit the parameters of the circuits that place it, before those outside every subcircuit.
+/// So `vtn` of a circuit around a transistor of the library would be the threshold voltage of that transistor.
+#[test]
+fn a_circuit_around_a_library_device_does_not_set_its_parameters() -> Result<()> {
+    let library = b".param vtn=0.5 shift=0\n.subckt nfet d g s b w=1u\n.model core nmos (vto={vtn})\nM1 d g s b core w={w}\n.ends\n";
+    let run = |netlist: &str, testbench: &str| {
+        let netlist = parse(&format!("title\n{netlist}\n"), Dialect::Ngspice)?;
+        let job = NgspiceJob { netlist: &netlist, testbench, models: &[], analysis: &Analysis::OperatingPoint };
+        let (_, _, defined) = circuit(&job, "", ".op")?;
+        let model = ModelFile { path: "core.lib".into(), sha256: None, section: None };
+        refuse_second_meanings(&defined, &netlist, std::iter::once((&model, &library[..])))
+    };
+    let cell = ".subckt cell a y\nX1 y a 0 0 nfet\n.ends";
+    for wrapper in [".subckt around a y VTN=0.1\nX1 a y cell\n.ends", ".subckt around a y\nX1 a y cell\n.param r=1 vtn=0.1\n.ends"] {
+        for (netlist, testbench) in [(format!("{cell}\n{wrapper}"), ""), (cell.to_owned(), wrapper)] {
+            let refused = run(&netlist, testbench).expect_err("another transistor").to_string();
+            assert!(refused.contains("core.lib defines the parameter \"vtn\", and a subcircuit of the circuit"), "{refused}");
+        }
+    }
+    // Nothing of the library is in the first one, and the names of the others are their own.
+    for own in [".subckt load a b vtn=1k\nR1 a b {vtn}\n.ends", ".subckt around a y w=2u\n.param core=1\nX1 a y cell\n.ends"] {
+        assert_eq!(run(&format!("{cell}\n{own}"), ""), Ok(()), "{own}");
+    }
+    Ok(())
+}
+
+/// ngspice 42 connects a net or port `b` of a library subcircuit to the net that the circuit makes global, and not to
+/// the net on the line that places it.
+#[test]
+fn a_global_net_is_not_one_that_the_library_has_for_itself() -> Result<()> {
+    let library = b".lib tt\n.model other r\n.subckt nfet d g s b w=1u\nM1 d g ss b core w = {w}\nRs ss s 1\nB1 d s i=v(deep,s)*1\n.ends\n.endl\n\
+        .lib ss\n.subckt only_ss q\nR1 q 0 1\n.ends\n.endl\n";
+    let run = |global: &str| {
+        let netlist = parse(&format!("title\n.global {global}\nR1 vdd 0 1k\n"), Dialect::Ngspice)?;
+        let job = NgspiceJob { netlist: &netlist, testbench: "", models: &[], analysis: &Analysis::OperatingPoint };
+        let (_, _, defined) = circuit(&job, "", ".op")?;
+        let model = ModelFile { path: "core.lib".into(), sha256: None, section: Some("tt".into()) };
+        refuse_second_meanings(&defined, &netlist, std::iter::once((&model, &library[..])))
+    };
+    for net in ["b", "SS", "deep"] {
+        let refused = run(&format!("vdd {net}")).expect_err("a net of the library").to_string();
+        let expected = format!("the circuit makes {:?} one net in every subcircuit, but core.lib has a subcircuit", net.to_ascii_lowercase());
+        assert!(refused.contains(&expected), "{refused}");
+    }
+    for net in ["vdd", "gnd", "q", "w", "other", "nfet"] {
+        assert_eq!(run(net), Ok(()), "{net}");
+    }
+    Ok(())
+}
+
 #[test]
 fn reads_only_the_documented_version_line() {
     let banner =

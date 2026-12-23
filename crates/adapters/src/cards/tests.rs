@@ -179,16 +179,16 @@ fn collects_what_a_text_defines_at_its_top_level() -> Result<()> {
 .model outside d
 ";
     check(library.as_bytes(), Role::Models, "the text")?;
-    let found = definitions(library.as_bytes(), Some("TT"))?;
+    let found = definitions(library.as_bytes(), Some("TT"), &BTreeSet::new())?;
     let names = |kind: Kind| found.names.iter().filter(|(of, _)| *of == kind).map(|(_, name)| name.as_str()).collect::<Vec<_>>();
     assert_eq!(names(Kind::Parameter), ["chosen", "dvt", "f", "g", "l", "last", "late", "mc_sw", "w"]);
     assert_eq!(names(Kind::Model), [".7", "d.x", "either", "nch", "or"]);
     assert_eq!(names(Kind::Subcircuit), ["cell"]);
     assert_eq!(names(Kind::Option), ["method", "reltol", "savecurrents", "temp"]);
     assert_eq!(found.globals, ["vpb!".to_owned(), "vsubs".to_owned()].into());
-    let slow = definitions(library.as_bytes(), Some("ss"))?;
+    let slow = definitions(library.as_bytes(), Some("ss"), &BTreeSet::new())?;
     assert_eq!(slow.names, [(Kind::Model, "slow".to_owned())].into());
-    let whole = definitions(b".model d1 d\n.subckt a b\n.ends\n.param x=1", None)?;
+    let whole = definitions(b".model d1 d\n.subckt a b\n.ends\n.param x=1", None, &BTreeSet::new())?;
     assert_eq!(whole.names.len(), 3);
     Ok(())
 }

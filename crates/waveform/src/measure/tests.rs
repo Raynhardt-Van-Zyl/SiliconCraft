@@ -83,6 +83,35 @@ fn values_extremes_and_average_follow_the_samples() -> Result<()> {
     Ok(())
 }
 
+/// ngspice adds up the steps of a sweep, so one from 0 to 1.8 V by 0.1 mV ends a little below 1.8 V. The value there
+/// can still be asked for.
+#[test]
+fn an_end_of_a_sweep_that_was_added_up_has_a_value() -> Result<()> {
+    let mut points = vec![0.0_f64];
+    for index in 0..18_000 {
+        points.push(points[index] + 1e-4);
+    }
+    // As ngspice 42 writes it.
+    assert_eq!(points.last(), Some(&1.7999999999998182));
+    let mut samples: Vec<f64> = points.iter().map(|point| 2.0 - point).collect();
+    let up = set(Quantity::Voltage, &points, &[("v", &samples)]);
+    assert_eq!(measure(&up, &value_at(1.8))?, samples[18_000]);
+    assert!(reason(&up, &value_at(1.8 + 1e-6)).contains("outside the sweep"), "a hundredth of a step is not rounding");
+    points.reverse();
+    samples.reverse();
+    let down = set(Quantity::Voltage, &points, &[("v", &samples)]);
+    assert_eq!(measure(&down, &value_at(1.8))?, samples[0]);
+    assert!(reason(&down, &value_at(-1e-6)).contains("outside the sweep"));
+
+    // The last time of a transient to 3.3 us by 0.1 us.
+    let end = transient(&[0.0, 1e-6, 3.2999999999999997e-6], &[0.0, 1.0, 2.0]);
+    assert_eq!(measure(&end, &value_at(3.3e-6))?, 2.0);
+    assert!(reason(&end, &value_at(3.3001e-6)).contains("outside the sweep"));
+    let widest = transient(&[-f64::MAX, f64::MAX], &[1.0, 2.0]);
+    assert!(reason(&widest, &value_at(f64::INFINITY)).contains("outside the sweep"));
+    Ok(())
+}
+
 #[test]
 fn rise_time_spans_the_first_complete_transition() -> Result<()> {
     // A glitch to 3, back to 1 and then the real edge, followed by a second edge.

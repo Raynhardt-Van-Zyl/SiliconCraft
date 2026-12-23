@@ -120,13 +120,15 @@ impl Session {
     ///
     /// - No `X` line in the main circuit leads to the cell, or one has another number of nets than the cell has ports.
     /// - The testbench defines a subcircuit of the design, or a model or subcircuit that a device of the package is.
-    ///   ngspice would use one of the two. The adapter refuses the other names that the testbench and the corner share.
+    ///   ngspice would use one of the two. The adapter refuses the other names that the testbench and the corner share,
+    ///   such as a parameter of a circuit around the cell that is one of the model library too.
     /// - An `X` line gives a drawn cell a parameter, which it does not have, or gives `m` to a circuit with a drawn
     ///   cell in it. ngspice 42 would use that `m` in the place of the `m` of a drawn device, and not multiply the two.
     /// - `.options` has `scale`, `defl` or another option that changes the size of a device, or `.param` has the name
-    ///   of the model of a drawn one, which some element cards read as a value.
-    /// - `.global` names a net of a drawn cell, which would connect it to every other net of that name.
-    /// - The first line is a card with a value. SPICE takes the first line for the title, so the element would be lost.
+    ///   of a drawn cell, or of the model or subcircuit of a drawn device, which some cards read as a value.
+    /// - `.global` names a net of a drawn cell, or of a subcircuit of the model library, which would connect it to every
+    ///   other net of that name.
+    /// - The first line looks like a card. SPICE takes the first line for the title, so the element would be lost.
     /// - An AC analysis has no source with an AC magnitude, so that every signal would be zero.
     ///
     /// # The corner
@@ -242,20 +244,31 @@ fn refuse_cards_with_advice(text: &str) -> Result<()> {
     Ok(())
 }
 
-/// SPICE takes the first line for the title, even if it is a card. An element there would be missing from the circuit
-/// without a word. Most titles that read as an element have no value, such as `Inverter transfer curve`.
+/// SPICE takes the first line for the title, even if it is an element, which would be missing from the circuit without
+/// a word. The parser refuses a card with a dot there. Most titles that read as an element, such as `Inverter transfer
+/// curve`, have no number for a name, as `R1` has, and no value: a number, or the name of a parameter or model.
 fn check_title(circuit: &Netlist, drawn: &Netlist) -> Result<()> {
     let title = circuit.title.trim();
-    let Ok(card) = netlist::parse(&format!("title\n{title}\n"), Dialect::Ngspice) else {
-        return Ok(());
-    };
-    let is_value = |word: &str| word.starts_with(['{', '\'']) || parse_spice_number(word).is_ok();
-    // An element has a name and at least two nets before its value.
-    let has_value = title.split(|c: char| c.is_ascii_whitespace() || "=(,".contains(c)).filter(|word| !word.is_empty()).skip(3).any(is_value);
-    let known = |instance: &SubcircuitInstance| {
+    let mut words = title.split(|c: char| c.is_ascii_whitespace() || "=(,".contains(c)).filter(|word| !word.is_empty());
+    let name = words.next().unwrap_or_default();
+    let number = name.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+    let is_numbered = name.len() == number.len() + 1 && !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit());
+    let drawn_models = drawn.subcircuits.iter().flat_map(|cell| &cell.devices).filter_map(|device| device.model.as_deref());
+    let own = circuit.parameters.iter().map(|(name, _)| name.as_str()).chain(circuit.models.iter().map(|model| without_bin(&model.name)));
+    let named: BTreeSet<String> = own.chain(drawn_models).map(folded).collect();
+    let is_value = |word: &str| word.starts_with(['{', '\'']) || parse_spice_number(word).is_ok() || named.contains(&folded(word));
+    // An element has at least two nets before its value.
+    let has_value = words.skip(2).any(is_value);
+    let is_defined = |instance: &SubcircuitInstance| {
         circuit.subcircuits.iter().chain(&drawn.subcircuits).any(|defined| defined.name.eq_ignore_ascii_case(&instance.subcircuit))
     };
-    if !card.devices.is_empty() && has_value || card.instances.iter().any(known) {
+    let is_element = match netlist::parse(&format!("title\n{title}\n"), Dialect::Ngspice) {
+        Ok(card) if card.devices.is_empty() => card.instances.iter().any(|instance| is_numbered || is_defined(instance)),
+        Ok(_) => is_numbered || has_value,
+        // Such as a controlled source, which is refused in every other line.
+        Err(_) => is_numbered && has_value,
+    };
+    if is_element {
         let reason = format!(
             "the first line, {}, looks like an element, but SPICE takes the first line for the title and leaves it out of the circuit. \
              Put a title above it, or a * in front of it if it is the title",
@@ -302,9 +315,13 @@ fn check_names(circuit: &Netlist, drawn: &Netlist) -> Result<()> {
             format!("it defines the {kind} {}, which the drawn devices take from the corner of the PDK. Give yours another name", quoted(name));
         return Err(invalid(reason));
     }
-    if let Some((name, _)) = circuit.parameters.iter().find(|(name, _)| models.contains(&folded(name))) {
-        let reason = format!("it defines the parameter {}, which is also the model of a drawn device. Give it another name", quoted(name));
-        return Err(invalid(reason));
+    // ngspice 42 reads the name of a subcircuit on an X line as a parameter first.
+    let meanings = [(&models, "model of a drawn device"), (&cells, "name of a drawn cell"), (&subcircuits, "subcircuit of a drawn device")];
+    for (name, _) in &circuit.parameters {
+        if let Some((_, meaning)) = meanings.iter().find(|(names, _)| names.contains(&folded(name))) {
+            let reason = format!("it defines the parameter {}, which is also the {meaning}. Give it another name", quoted(name));
+            return Err(invalid(reason));
+        }
     }
     let options = circuit.directives.iter().filter_map(|card| if let Directive::Options(options) = card { Some(options) } else { None }).flatten();
     if let Some((option, _)) = options.into_iter().find(|(option, _)| SIZES.contains(&folded(option).as_str())) {

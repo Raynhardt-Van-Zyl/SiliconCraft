@@ -16,7 +16,8 @@ pub enum Measurement {
     /// The value in a result without a sweep, such as an operating point.
     Value { signal: String },
     /// The value at a point of the sweep: the sample itself, or a linear interpolation between its
-    /// two neighbours.
+    /// two neighbours. A simulator adds up its steps, so a sweep to 1.8 can end at 1.7999999999998. A point that
+    /// is outside the sweep by no more than the rounding of such a sum has the value of that end.
     ValueAt { signal: String, at: f64 },
     /// The smallest sample.
     Min { signal: String },
@@ -195,12 +196,17 @@ fn value_at(sweep: &[f64], direction: Direction, values: &[f64], at: f64) -> Res
         Direction::Ascending => sweep.partition_point(|&point| point <= at),
         Direction::Descending => sweep.partition_point(|&point| point >= at),
     };
-    let outside = || Refusal::invalid(WHAT, format!("{at} is outside the sweep, {first} to {last}"));
-    let index = passed.checked_sub(1).ok_or_else(outside)?;
+    // Each addition is off by half of the last digit of its result at most.
+    let rounding = sweep.len() as f64 * f64::EPSILON * first.abs().max(last.abs());
+    let at_end = |end: usize| {
+        let reached = (at - sweep[end]).abs() <= rounding;
+        if reached { Ok(values[end]) } else { Err(Refusal::invalid(WHAT, format!("{at} is outside the sweep, {first} to {last}"))) }
+    };
+    let Some(index) = passed.checked_sub(1) else { return at_end(0) };
     if sweep[index] == at {
         return Ok(values[index]);
     }
-    let next = *sweep.get(passed).ok_or_else(outside)?;
+    let Some(&next) = sweep.get(passed) else { return at_end(index) };
     Ok(interpolate(values[index], values[passed], fraction(sweep[index], next, at)))
 }
 

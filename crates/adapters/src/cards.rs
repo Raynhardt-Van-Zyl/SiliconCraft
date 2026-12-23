@@ -205,14 +205,34 @@ pub(crate) struct Definitions {
     pub(crate) names: BTreeSet<(Kind, String)>,
     /// The nets that are one net in every subcircuit.
     pub(crate) globals: BTreeSet<String>,
+    /// The parameters of its subcircuits that place others. ngspice 42 shows them to what is placed there, before
+    /// those outside every subcircuit, and so on at every level.
+    pub(crate) passed_on: BTreeSet<String>,
+    /// Those of the nets that were asked for which its subcircuits have as a port or a net.
+    pub(crate) nets: BTreeSet<String>,
+}
+
+/// The words on the card of an element or subcircuit that can be nets, and some more: the name of a model, and each
+/// word of an expression that can name a voltage. The name that the card starts with is not one of them.
+fn possible_nets<'a>(head: &str, rest: &'a str) -> impl Iterator<Item = &'a str> {
+    let is_expression = head.starts_with(['b', 'e', 'f', 'g', 'h']);
+    // The last word before the first equal sign is the name of a parameter.
+    let nets = match rest.split_once('=') {
+        Some((nets, _)) if !is_expression => nets.trim_end().rsplit_once([' ', '\t']).map_or("", |(nets, _)| nets),
+        _ => rest,
+    };
+    nets.split(move |c: char| c.is_ascii_whitespace() || c == ',' || is_expression && "=(){}'\"*/+-?:<>&|!^".contains(c))
 }
 
 /// Collect the definitions of a text that [`check`] has accepted: those of one of its `.lib` sections, or
-/// all if it has none. Both branches of an `.if` count.
-pub(crate) fn definitions(text: &[u8], section: Option<&str>) -> Result<Definitions> {
+/// all if it has none. Both branches of an `.if` count. `nets` are the nets to look for in its subcircuits.
+pub(crate) fn definitions(text: &[u8], section: Option<&str>, nets: &BTreeSet<String>) -> Result<Definitions> {
     let mut found = Definitions::default();
     let mut inside = section.is_none();
     let mut depth = 0_usize;
+    // The parameters of the subcircuit that is being read, and whether it places another one.
+    let mut parameters = Vec::new();
+    let mut places = false;
     each_card(text, "the text", |card| {
         let card = card.to_ascii_lowercase();
         let (head, rest) = card.split_once([' ', '\t']).unwrap_or((&card, ""));
@@ -222,13 +242,29 @@ pub(crate) fn definitions(text: &[u8], section: Option<&str>) -> Result<Definiti
             ".endl" => inside = section.is_none(),
             _ if !inside => {}
             ".subckt" => {
+                let (name, rest) = rest.trim_start().split_once([' ', '\t']).unwrap_or((rest.trim_start(), ""));
                 if depth == 0 {
-                    found.names.insert((Kind::Subcircuit, first().to_owned()));
+                    found.names.insert((Kind::Subcircuit, name.to_owned()));
+                    parameters.clear();
+                    places = false;
                 }
+                parameters.extend(assigned(rest));
+                found.nets.extend(possible_nets(head, rest).filter(|word| nets.contains(*word)).map(str::to_owned));
                 depth += 1;
             }
-            ".ends" => depth = depth.saturating_sub(1),
-            _ if depth > 0 => {}
+            ".ends" => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && places {
+                    found.passed_on.extend(parameters.drain(..));
+                }
+            }
+            ".param" if depth > 0 => parameters.extend(assigned(rest)),
+            _ if depth > 0 => {
+                places |= head.starts_with('x');
+                if !head.starts_with('.') {
+                    found.nets.extend(possible_nets(head, rest).filter(|word| nets.contains(*word)).map(str::to_owned));
+                }
+            }
             ".model" => {
                 let name = first();
                 let bin =

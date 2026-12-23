@@ -155,6 +155,8 @@ fn a_testbench_that_would_not_simulate_the_drawn_circuit_is_refused() -> TestRes
             changed(instance, "X1 a y vdd 0 INV\n.param PMOS_core_model=1\n"),
             "the parameter \"PMOS_core_model\", which is also the model of a drawn device",
         ),
+        // ngspice 42 would look for a subcircuit with the value of the parameter for its name.
+        (changed(instance, "X1 a y vdd 0 INV\n.param inv=1\n"), "the parameter \"inv\", which is also the name of a drawn cell"),
         (changed(instance, "X1 a y vdd 0 INV\n.global VDD\n"), ".global makes \"VDD\" one net in every subcircuit, but the drawn cell \"INV\""),
         // Another circuit than the drawn one.
         (changed(" INV", " INV m=2"), "\"X1\" has m= for a circuit with a drawn cell in it"),
@@ -181,6 +183,15 @@ fn a_testbench_that_would_not_simulate_the_drawn_circuit_is_refused() -> TestRes
         (changed("Inverter transfer curve\n", ""), "the first line, \"VDD vdd 0 1.8\", looks like an element"),
         (changed("Inverter transfer curve\n", "Vb b 0 DC {vb}\n"), "the first line, \"Vb b 0 DC {vb}\", looks like an element"),
         (changed("Inverter transfer curve\nVDD vdd 0 1.8\n", "xother a y2 vdd 0 inv\nVDD vdd 0 1.8\n"), "looks like an element"),
+        (changed("Inverter transfer curve\n", ".temp 85\n"), "would lose \".temp 85\"; put a title line before it"),
+        (changed("Inverter transfer curve\n", "Rload y 0 RL\n.param rl=1k\n"), "the first line, \"Rload y 0 RL\", looks like an element"),
+        (changed("Inverter transfer curve\nVDD vdd 0 1.8\n", "Vdd vdd 0 Vsup\n.param vsup=1.8\n"), "looks like an element"),
+        (changed("Inverter transfer curve\n", "R1 y 0 rl\n"), "the first line, \"R1 y 0 rl\", looks like an element"),
+        (changed("Inverter transfer curve\n", "Mload y a 0 0 NMOS_core_model\n"), "looks like an element"),
+        (changed("Inverter transfer curve\n", "Dclamp y vdd dd\n.model dd d\n"), "looks like an element"),
+        (changed("Inverter transfer curve\n", "X9 a y vdd 0 INVX\n"), "looks like an element"),
+        // A controlled source is refused in any other line.
+        (changed("Inverter transfer curve\n", "E1 y2 0 y 0 10\n"), "the first line, \"E1 y2 0 y 0 10\", looks like an element"),
         // The analysis.
         (changed(".dc VA 0 1.8 1m\n", ""), "it has no analysis. Add one card"),
         (changed(".save", ".tran 1n 10n\n.op\n.save"), "it has 3 analyses (.dc, .tran, .op), and a run has one"),
@@ -229,6 +240,8 @@ fn what_a_testbench_may_hold_besides_the_cell() -> TestResult {
         ("Inverter transfer curve", "Ring oscillator 5 stages"),
         ("Inverter transfer curve", "* V1 a 0 1.8"),
         ("Inverter transfer curve", ""),
+        ("Inverter transfer curve", "V2 amplifier"),
+        ("Inverter transfer curve", "Example circuit version 2"),
         // An inverter in a circuit of the testbench, an instance number of its own, and what the cell does not know about.
         ("X1 a y vdd 0 INV", "X1 a y vdd 0 two m=1\nX2 a y2 vdd 0 inv\n.subckt two a y d s\nR1 a y 1k\n.ends"),
         ("X1 a y vdd 0 INV", "X1 a y vdd 0 two\n.subckt two a y d s\nXa a b d s INV\nXb b y d s inv\n.ends"),
