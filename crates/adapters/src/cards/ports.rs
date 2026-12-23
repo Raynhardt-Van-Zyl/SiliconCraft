@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 use siliconcraft_netlist::is_ground;
 
-use super::{each_card, possible_nets};
+use super::{each_card_of, possible_nets, without_comment};
 use crate::Result;
 use crate::log::quoted;
 
@@ -83,12 +83,14 @@ fn refuse_within(texts: &[Text<'_>], limit: usize) -> Result<()> {
     Ok(())
 }
 
-/// Call a function with every card in the section of a text: the card, and in lower case its first word and the rest.
+/// Call a function with every card in the section of a text, without comments: the card, and in lower case its first word and
+/// the rest. The last word of an instance says what it places, so a comment after it would hide that.
 fn each_in_section(text: &Text<'_>, mut each: impl FnMut(&str, &str, &str) -> std::result::Result<(), String>) -> Result<()> {
     let mut inside = text.section.is_none();
-    each_card(text.bytes, text.place, |card| {
+    each_card_of(text.bytes, text.place, without_comment, |card| {
         let lower = card.to_ascii_lowercase();
-        let (head, rest) = lower.split_once([' ', '\t']).unwrap_or((&lower, ""));
+        // ngspice ends the name of an instance at a bracket or comma as well: `X1,a b s` is `X1 a b s`.
+        let (head, rest) = lower.split_at(lower.find([' ', '\t', '(', ',']).unwrap_or(lower.len()));
         match head {
             ".lib" => {
                 let name = rest.split_ascii_whitespace().next().unwrap_or_default();

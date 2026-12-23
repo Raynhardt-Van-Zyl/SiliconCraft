@@ -383,6 +383,15 @@ impl<'a> Circuit<'a> {
         Ok(Self { source, nets, devices, named })
     }
 
+    /// Add the ground without a device on it, if the circuit does not have the ground yet.
+    pub(crate) fn add_ground(&mut self) {
+        let net = self.nets.len() as u32;
+        self.named.entry(net_key("0")).or_insert_with(|| {
+            self.nets.push("0");
+            Named { net, port: false }
+        });
+    }
+
     pub(crate) fn device_name(&self, device: u32) -> &'a str {
         &self.source.devices[device as usize].name
     }

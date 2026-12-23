@@ -72,17 +72,19 @@ const MAX_MISMATCHES: usize = 100;
 /// - Two circuits without devices, because a match would say nothing.
 /// - Contradicting parameter rules, or a tolerance of 1,000,000 ppm or more.
 pub fn compare(layout: Source<'_>, schematic: Source<'_>, options: &CompareOptions) -> Result<LvsReport> {
-    compare_within(layout, schematic, options, true, EFFORT)
+    compare_within(layout, schematic, options, None, EFFORT)
 }
 
 /// As [`compare`], for a layout whose labels are its ports. They do not say whether the ground is one, so it is if it is a
-/// port of the schematic.
-pub(crate) fn compare_labelled(layout: Source<'_>, schematic: Source<'_>, options: &CompareOptions) -> Result<LvsReport> {
-    compare_within(layout, schematic, options, false, EFFORT)
+/// port of the schematic. `has_ground` says whether a net of the layout is labelled as the ground: a net `0` without a
+/// device is not in its netlist.
+pub(crate) fn compare_labelled(layout: Source<'_>, schematic: Source<'_>, options: &CompareOptions, has_ground: bool) -> Result<LvsReport> {
+    compare_within(layout, schematic, options, Some(has_ground), EFFORT)
 }
 
-/// Compare two circuits. `is_port_certain` says whether the layout knows if the ground is one of its ports.
-fn compare_within(layout: Source<'_>, schematic: Source<'_>, options: &CompareOptions, is_port_certain: bool, effort: Effort) -> Result<LvsReport> {
+/// Compare two circuits. `labelled` is that of [`compare_labelled`], or nothing if the layout knows whether the ground is
+/// one of its ports.
+fn compare_within(layout: Source<'_>, schematic: Source<'_>, options: &CompareOptions, labelled: Option<bool>, effort: Effort) -> Result<LvsReport> {
     let rules = Rules::new(&options.parameters, WHAT)?;
     let (layout_defaults, schematic_defaults) = (defaults(layout), defaults(schematic));
     let globals = Globals::new([layout.netlist, schematic.netlist]);
@@ -101,11 +103,15 @@ fn compare_within(layout: Source<'_>, schematic: Source<'_>, options: &CompareOp
     let mut kinds = Kinds::default();
     let mut number = |circuit, side| Circuit::new(circuit, side, &mut kinds, &rules, &globals);
     let mut circuits = [number(&layout.circuit, Side::Layout)?, number(&schematic.circuit, Side::Schematic)?];
-    if !is_port_certain {
+    if let Some(has_ground) = labelled {
         let [layout, schematic] = &mut circuits;
-        let grounds = (layout.named.get_mut(&net_key("0")), schematic.named.get(&net_key("0")));
-        if let (Some(ground), Some(other)) = grounds {
-            ground.port = other.port;
+        if let Some(other) = schematic.named.get(&net_key("0")) {
+            if has_ground {
+                layout.add_ground();
+            }
+            if let Some(ground) = layout.named.get_mut(&net_key("0")) {
+                ground.port = other.port;
+            }
         }
     }
     let problem = Problem::new(circuits, kinds, rules);

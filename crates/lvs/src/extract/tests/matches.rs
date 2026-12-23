@@ -192,6 +192,33 @@ fn a_net_labelled_gnd_or_0_is_the_ground_of_the_schematic() -> Result<()> {
     Ok(())
 }
 
+/// The net `0` cannot be a port of the extracted netlist, and without a device nothing else there names it.
+#[test]
+fn a_ground_without_a_device_is_a_port_if_the_schematic_has_it() -> Result<()> {
+    let circuit = |port: &str| {
+        format!(
+            "open\n.subckt inv in out vdd vss {port}\nXP out in vdd vdd pmos_low_vt w=0.3u l=150n\nMN out in vss vss nmos_core_model l=0.1u w=0.24u\n.ends\n"
+        )
+    };
+    for label in ["gnd", "0"] {
+        let mut drawing = inverter().with(METAL1, rect(5000, 5000, 5400, 5400));
+        drawing.labels.push((METAL1, p(5200, 5200), label));
+        let extraction = drawing.extract()?;
+        assert_eq!(extraction.findings(), []);
+        for port in ["gnd", "GND"] {
+            let report = compared(&extraction, &circuit(port), &CompareOptions::default())?;
+            let Verdict::Matched(mapping) = &report.verdict else { panic!("{label} {port}: {:?}", report.verdict) };
+            assert!(mapping.nets.iter().any(|pair| (&*pair.layout, &*pair.schematic) == (label, port)), "{:?}", mapping.nets);
+            names_lead_back(&extraction, &report);
+        }
+        // A port that no net has is still missing.
+        assert!(!matched(&extraction, &circuit("gnd sub")));
+    }
+    // Without a label there is no ground.
+    assert!(!matched(&inverter().extract()?, &circuit("gnd")));
+    Ok(())
+}
+
 /// With the names taken as two nets on both sides, or as one net without a look at the metal, this would match.
 #[test]
 fn an_open_between_gnd_and_0_never_matches() -> Result<()> {

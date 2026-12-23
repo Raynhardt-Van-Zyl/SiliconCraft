@@ -118,9 +118,15 @@ pub(crate) fn check_written(text: &str, place: &str) -> Result<Vec<String>> {
     Ok(names)
 }
 
-/// Call a function with every card, its continuation lines joined to it. Comments and blank lines are left
-/// out, and a line that readers could take for something else is refused.
-fn each_card(text: &[u8], place: &str, mut each: impl FnMut(&str) -> std::result::Result<(), String>) -> Result<()> {
+/// Call a function with every card, its continuation lines joined to it. Comment lines and blank lines are left
+/// out, and a line that readers could take for something else is refused. A comment at the end of a line stays, because
+/// readers differ in where one starts, and what it hides from one can be a card to another.
+fn each_card(text: &[u8], place: &str, each: impl FnMut(&str) -> std::result::Result<(), String>) -> Result<()> {
+    each_card_of(text, place, |line| line, each)
+}
+
+/// As [`each_card`], with the part of each line that `read` returns.
+fn each_card_of(text: &[u8], place: &str, read: impl Fn(&str) -> &str, mut each: impl FnMut(&str) -> std::result::Result<(), String>) -> Result<()> {
     // The card being read and the line it starts on.
     let mut card: Option<(usize, String)> = None;
     // Whether a line that starts with + could belong to a blank line or a *# line before it.
@@ -158,6 +164,7 @@ fn each_card(text: &[u8], place: &str, mut each: impl FnMut(&str) -> std::result
         if line.is_empty() {
             continue;
         }
+        let line = read(&line);
         if let Some(rest) = line.strip_prefix('+') {
             // A reader that joins it to the line above would see a card or a command of its own.
             if loose || rest.trim_start().starts_with('#') {
@@ -170,7 +177,7 @@ fn each_card(text: &[u8], place: &str, mut each: impl FnMut(&str) -> std::result
             card.push_str(rest);
             continue;
         }
-        if let Some((start, card)) = card.replace((number, line.into_owned())) {
+        if let Some((start, card)) = card.replace((number, line.to_owned())) {
             each(&card).map_err(|reason| locate(start, reason))?;
         }
     }
@@ -178,6 +185,25 @@ fn each_card(text: &[u8], place: &str, mut each: impl FnMut(&str) -> std::result
         each(&card).map_err(|reason| locate(start, reason))?;
     }
     Ok(())
+}
+
+/// A line without the comment at its end, as ngspice 42 reads it. `;` and `//` start one anywhere, and `$` only after a
+/// blank or a comma: `n$1` is a name.
+fn without_comment(line: &str) -> &str {
+    let mut before = ' ';
+    for (at, character) in line.char_indices() {
+        let is_start = match character {
+            ';' => true,
+            '/' => line[at..].starts_with("//"),
+            '$' => matches!(before, ' ' | '\t' | ','),
+            _ => false,
+        };
+        if is_start {
+            return &line[..at];
+        }
+        before = character;
+    }
+    line
 }
 
 /// What a name stands for. Each kind has names of its own.

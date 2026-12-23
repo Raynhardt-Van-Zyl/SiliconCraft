@@ -663,7 +663,7 @@ fn memory_arrays_without_ports_need_no_exhaustive_search() {
     let sides = [&layout, &schematic].map(|cards| top("vdd vss", &cards.join("\n")));
     let [layout_side, schematic_side] = sides.each_ref().map(|netlist| Source { netlist, top: "top" });
     let little = Effort { fixed: 0, per_terminal: 64 };
-    assert!(compare_within(layout_side, schematic_side, &CompareOptions::default(), true, little).unwrap().matched());
+    assert!(compare_within(layout_side, schematic_side, &CompareOptions::default(), None, little).unwrap().matched());
 
     // Move one access transistor to another word line.
     let mut moved = layout.clone();
@@ -707,7 +707,7 @@ fn a_chained_tolerance_does_not_make_equal_parts_hard_to_pair() {
     let schematic = top("vdd vss", &cards.join("\n"));
     let compared = |layout: &Netlist, effort: Effort| {
         let [layout, schematic] = [layout, &schematic].map(|netlist| Source { netlist, top: "top" });
-        compare_within(layout, schematic, &five_percent, true, effort).unwrap().verdict
+        compare_within(layout, schematic, &five_percent, None, effort).unwrap().verdict
     };
     let little = Effort { fixed: 0, per_terminal: 64 };
     let layout: Vec<_> = cards.iter().rev().map(|card| card.replace(" 1k", " 1.01k")).collect();
@@ -732,14 +732,14 @@ fn a_search_beyond_the_limit_is_undecided() {
     let (layout, schematic) = (circulant(40, &[1, 5]), circulant(40, &[1, 7]));
     assert!(matches!(report(&layout, &schematic).verdict, Verdict::Mismatched { .. }));
     let [layout, schematic] = [&layout, &schematic].map(|netlist| Source { netlist, top: "top" });
-    let limited = compare_within(layout, schematic, &CompareOptions::default(), true, Effort { fixed: 100, per_terminal: 0 }).unwrap();
+    let limited = compare_within(layout, schematic, &CompareOptions::default(), None, Effort { fixed: 100, per_terminal: 0 }).unwrap();
     assert!(!limited.matched());
     assert!(matches!(&limited.verdict, Verdict::Undecided { reason } if reason.contains("reached its limit")), "{limited:?}");
     // Circuits with different ports differ, however far the search gets.
     let mut named = layout.netlist.clone();
     named.subcircuits[0].ports.push("n0".into());
     let named = Source { netlist: &named, top: "top" };
-    let limited = compare_within(named, schematic, &CompareOptions::default(), true, Effort { fixed: 100, per_terminal: 0 }).unwrap();
+    let limited = compare_within(named, schematic, &CompareOptions::default(), None, Effort { fixed: 100, per_terminal: 0 }).unwrap();
     assert!(matches!(&limited.verdict, Verdict::Mismatched { mismatches, .. } if matches!(mismatches[0], Mismatch::Ports { .. })), "{limited:?}");
 }
 

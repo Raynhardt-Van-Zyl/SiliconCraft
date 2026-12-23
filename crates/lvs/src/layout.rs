@@ -38,8 +38,11 @@ pub fn compare_layout(layout: &Extraction, schematic: Source<'_>, options: &Comp
             options.device_subcircuits.push(model.clone());
         }
     }
-    let compare = if layout.scope().ports == PortSource::Labels { compare_labelled } else { compare };
-    let mut report = compare(Source { netlist: layout.partial_netlist(), top: layout.top() }, schematic, &options)?;
+    let extracted = Source { netlist: layout.partial_netlist(), top: layout.top() };
+    let mut report = match layout.scope().ports {
+        PortSource::Labels => compare_labelled(extracted, schematic, &options, layout.net("0").is_some())?,
+        PortSource::ViewPorts => compare(extracted, schematic, &options)?,
+    };
     report.layout = Some(layout.scope().clone());
     if !layout.is_complete() {
         let found = report.verdict;

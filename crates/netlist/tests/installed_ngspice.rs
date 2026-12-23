@@ -234,10 +234,13 @@ const GROUND_PORTS: [(&str, f64, f64); 5] = [
 
 /// Main circuits with a voltage `v(p)` for which the word `gnd` is read as `0`, or stands for another net or value. Those
 /// that [`parse`] refuses have the reason.
-const WORDS: [(&str, f64, Option<&str>); 11] = [
+const WORDS: [(&str, f64, Option<&str>); 13] = [
     ("I1 0 p 1\nR1 p gnd 2", 2.0, None),
     ("I1 GND p 1\nR1 p Gnd 2\n.global gnd", 2.0, None),
     ("I1 0 p 1\nR1 p gnd! 2\nR2 gnd! 0 3", 5.0, None),
+    // A comment on the line of an instance is no part of it. The adapter for ngspice relies on this to find such a port.
+    ("I1 0 p 1\nX1 p n s ; a note\nR1 n 0 3\n.subckt s p gnd ; the supply\nR1 p gnd 2\n.ends", 2.0, None),
+    ("I1 0 p 1\nX1 p // two nets\n+ n $ and the cell\n+ s // w=1\nR1 n 0 3\n.subckt s p gnd\nR1 p gnd 2\n.ends", 2.0, None),
     ("I1 0 p 1\nR1 p x.gnd 2\nR2 x.gnd gnd.x 3\nR3 gnd.x 00 4\nR4 00 0 5", 14.0, None),
     ("I1 0 p 1\nX1 p n s\nR1 n 0 3\n.subckt s a 0\nR1 a 0 2\n.ends", 2.0, Some("has port 0, which is always ground")),
     ("I1 0 p 1\nX1 p n1 n2 s\nR1 n1 0 3\nR2 n2 0 3\n.subckt s a gnd GND\nR1 a gnd 2\n.ends", 2.0, Some("has port \"GND\" twice")),

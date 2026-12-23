@@ -34,6 +34,10 @@ fn only_a_ground_port_on_another_net_is_refused() {
         ("X1 a y vdd gnd inv\nX2 a y vdd gnd! inv w=1 l = 2", 5, "connects \"gnd!\""),
         ("X1 (a y vdd vss) inv params: w=1", 4, "connects \"vss\""),
         ("X1 a y\n* a note\n+ vdd vss\n+ inv params:", 4, "connects \"vss\""),
+        // The name of the instance ends at the first bracket or comma as well.
+        ("X1,a y vdd vss inv", 4, "connects \"vss\""),
+        ("X1( a y vdd vss ) inv", 4, "connects \"vss\""),
+        ("X1(a y vdd vss) inv", 4, "connects \"vss\""),
         (
             ".subckt two a y vdd vss\nX1 a y vdd vss inv\n.ends\nX1 a y vdd gnd two\nX2 a y vdd vee two",
             5,
@@ -53,6 +57,32 @@ fn only_a_ground_port_on_another_net_is_refused() {
             "{found}"
         );
     }
+}
+
+/// ngspice 42 leaves out what follows `;`, `//`, and a `$` after a blank or a comma, on each line before it joins them. The
+/// cards that have a comment here connect `vss` to the port as well.
+#[test]
+fn a_comment_at_the_end_of_a_line_hides_no_connection() {
+    for cards in [
+        "X1 a y vdd vss inv ; the first stage",
+        "X1 a y vdd vss inv;note",
+        "X1 a y vdd vss inv // w=1 in the layout",
+        "X1 a y vdd vss inv $ note",
+        "X1 a y vdd vss inv\t$note",
+        "X1 a y vdd vss inv m=2 ; m = 3",
+        "X1 a y ; the supplies follow\n+ vdd vss $ both\n+ inv // note",
+    ] {
+        let found = refusal(&[text(&format!("{INVERTER}{cards}"), "the netlist")]).expect(cards);
+        assert!(found.contains("connects \"vss\" to the port \"gnd\" of \"inv\""), "{cards}: {found}");
+    }
+    // A comment has no ports, and a `$` inside a word starts none.
+    for cards in ["X1 a y vdd 0 inv ; not vss", "X1 a y vdd gnd inv $ vss inv", "X1 a y vdd vss inv$a"] {
+        assert_eq!(refusal(&[text(&format!("{INVERTER}{cards}"), "the netlist")]), None, "{cards}");
+    }
+    let other = ".subckt load a b ; the port gnd is called b\nR1 a b 1\n.ends\nX1 a y vdd vss load";
+    assert_eq!(refusal(&[text(other, "the netlist")]), None);
+    let commented = INVERTER.replace("GND\n", "$ supply\n+ GND // ground\n");
+    assert!(refusal(&[text(&format!("{commented}X1 a y vdd vss inv"), "the netlist")]).is_some());
 }
 
 /// The library has the cells, the netlist places them, and the testbench can place the circuit.
