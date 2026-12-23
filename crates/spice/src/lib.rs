@@ -57,6 +57,12 @@
 //! 2^20 devices and sources, and its factors at most 2^23 entries. A transient has at most 2^20 steps,
 //! repeats included, and 2^20 source corners. The results of a job hold at most 2^26 numbers (512 MiB).
 //! Whatever can be counted is counted before the work starts.
+//!
+//! Each source corner takes about 45 steps, so a clock runs for some 5,000 cycles and not more.
+//!
+//! Time has no limit, and a run cannot be interrupted. A ladder of 10,000 stages is solved in a fraction
+//! of a second, but a square mesh fills the factors: 90,000 nets took 37 s for one solution, and
+//! an AC analysis needs one for each frequency.
 
 use siliconcraft_netlist::Netlist;
 pub use siliconcraft_refusal::{Refusal, Result};
@@ -95,9 +101,11 @@ struct Limits {
     steps: usize,
     /// Corners of the sources in a transient.
     corners: usize,
+    /// How often a transient is repeated with smaller steps when its accumulated error is too large.
+    repeats: usize,
 }
 
-const LIMITS: Limits = Limits { elements: 1 << 20, factor_entries: 1 << 23, values: 1 << 26, steps: 1 << 20, corners: 1 << 20 };
+const LIMITS: Limits = Limits { elements: 1 << 20, factor_entries: 1 << 23, values: 1 << 26, steps: 1 << 20, corners: 1 << 20, repeats: 4 };
 
 /// What to simulate. All numbers are in SI base units.
 #[derive(Debug, Clone, PartialEq)]
@@ -281,13 +289,6 @@ pub fn simulate(job: &SimulationJob) -> Result<Vec<WaveformSet>> {
     simulate_within(job, &LIMITS)
 }
 
-/// An analysis that passed every check that needs no solving.
-enum Plan {
-    OperatingPoint,
-    Ac(Vec<f64>),
-    Transient(transient::Plan),
-}
-
 fn simulate_within(job: &SimulationJob, limits: &Limits) -> Result<Vec<WaveformSet>> {
     let SimulationJob { netlist, top, sources, analyses, corner, temperature_c, monte_carlo_runs } = job;
     if let Some(corner) = corner {
@@ -305,39 +306,46 @@ fn simulate_within(job: &SimulationJob, limits: &Limits) -> Result<Vec<WaveformS
     let mna = circuit::build_within(netlist, top.as_deref(), sources, limits)?;
 
     let mut values = limits.values;
-    let mut plans = Vec::with_capacity(analyses.len());
     for (index, analysis) in analyses.iter().enumerate() {
-        plans.push(plan(&mna, analysis, limits, &mut values).map_err(|refusal| locate(refusal, index, analysis))?);
+        check(&mna, analysis, limits, &mut values).map_err(|refusal| locate(refusal, index, analysis))?;
     }
-    let mut results = Vec::with_capacity(plans.len());
-    for (index, (plan, analysis)) in plans.iter().zip(analyses).enumerate() {
-        let result = match plan {
-            Plan::OperatingPoint => dc::solve(&mna, limits),
-            Plan::Ac(frequencies) => ac::solve(&mna, frequencies, limits),
-            Plan::Transient(plan) => plan.run(&mna, limits, &mut values),
-        };
-        results.push(result.map_err(|refusal| locate(refusal, index, analysis))?);
+    let mut results = Vec::new();
+    for (index, analysis) in analyses.iter().enumerate() {
+        results.push(run(&mna, analysis, limits, &mut values).map_err(|refusal| locate(refusal, index, analysis))?);
     }
     Ok(results)
 }
 
-/// Check an analysis, and take the numbers it will store from `values` where they can be counted.
-fn plan(mna: &Mna, analysis: &Analysis, limits: &Limits, values: &mut usize) -> Result<Plan> {
+/// Check what needs no solving, and take the numbers the analysis will store from `values` where they can
+/// be counted. Nothing else is kept, because a job can have many analyses: the source corners of one
+/// transient take up to 25 MB.
+fn check(mna: &Mna, analysis: &Analysis, limits: &Limits, values: &mut usize) -> Result<()> {
     match analysis {
         Analysis::OperatingPoint => {
             dc::check(mna)?;
             let left = values.checked_sub(mna.unknowns().len());
             *values = left.ok_or_else(|| Refusal::unsupported(SIMULATE, format!("the job needs more than {} numbers", limits.values)))?;
-            Ok(Plan::OperatingPoint)
         }
         Analysis::Ac(grid) => {
             let each = ac::values_per_frequency(mna);
             let frequencies = grid.frequencies_within(*values / each)?;
             ac::check(mna, &frequencies, *values)?;
             *values -= frequencies.len() * each;
-            Ok(Plan::Ac(frequencies))
         }
-        Analysis::Transient(setup) => Ok(Plan::Transient(transient::Plan::new(mna, setup, limits)?)),
+        Analysis::Transient(setup) => {
+            transient::Plan::new(mna, setup, limits)?;
+        }
+        Analysis::DcSweep { .. } | Analysis::Noise { .. } => return Err(unimplemented(analysis)),
+    }
+    Ok(())
+}
+
+/// Run an analysis that passed [`check`]. `values` is the room left for a transient.
+fn run(mna: &Mna, analysis: &Analysis, limits: &Limits, values: &mut usize) -> Result<WaveformSet> {
+    match analysis {
+        Analysis::OperatingPoint => dc::solve(mna, limits),
+        Analysis::Ac(grid) => ac::solve(mna, &grid.frequencies()?, limits),
+        Analysis::Transient(setup) => transient::Plan::new(mna, setup, limits)?.run(mna, limits, values),
         Analysis::DcSweep { .. } | Analysis::Noise { .. } => Err(unimplemented(analysis)),
     }
 }
@@ -367,8 +375,8 @@ fn locate(refusal: Refusal, index: usize, analysis: &Analysis) -> Refusal {
     }
 }
 
-/// The problems that make an analysis refuse this circuit, at most 16. Empty means that the checks
-/// below pass.
+/// The problems that make an analysis refuse this circuit, at most 16, and fewer once the loops among
+/// them name 65,536 elements. Empty means that the checks below pass.
 ///
 /// Structural problems come first, and are all that is reported when there are any. Otherwise the
 /// operating point, the start of the transient or every frequency of the AC analysis is solved, and the
@@ -376,7 +384,7 @@ fn locate(refusal: Refusal, index: usize, analysis: &Analysis) -> Refusal {
 /// be refused for its step or error limits.
 ///
 /// Refused: settings that are wrong in themselves, such as a frequency grid without points or a circuit
-/// without a source, and the analyses that are not implemented.
+/// without a source, analyses that pass a limit, and those that are not implemented.
 pub fn diagnose_convergence(mna: &Mna, analysis: &Analysis) -> Result<Vec<Problem>> {
     const WHAT: &str = "spice::diagnose_convergence";
     let mut problems = Vec::new();
@@ -399,12 +407,12 @@ pub fn diagnose_convergence(mna: &Mna, analysis: &Analysis) -> Result<Vec<Proble
             dc::start(mna, &held, &LIMITS).map(|_| true).or_else(&mut collect)?;
         }
         Analysis::Ac(grid) => {
-            let frequencies = grid.frequencies()?;
-            let structural = ac::structure_at(mna, &frequencies);
+            let frequencies = grid.frequencies_within(LIMITS.values / ac::values_per_frequency(mna))?;
+            let (_, structural) = ac::structure_at(mna, &frequencies);
             if !structural.is_empty() {
                 return Ok(structural);
             }
-            ac::check(mna, &frequencies, usize::MAX)?;
+            ac::check(mna, &frequencies, LIMITS.values)?;
             for frequency in frequencies {
                 if !ac::solve_at(mna, frequency, &LIMITS).map(|_| true).or_else(&mut collect)? {
                     break;

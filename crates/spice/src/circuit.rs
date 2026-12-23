@@ -378,22 +378,32 @@ impl Mna {
         })
     }
 
-    /// Solve a system of this circuit and refuse an answer that rounding decides.
-    pub(crate) fn solve<T: Scalar>(&self, system: &System<T>, frequency_hz: Option<f64>, limits: &Limits) -> std::result::Result<Vec<Wide<T>>, Stop> {
+    /// Solve a system of this circuit and refuse an answer that rounding decides. `held` is what the
+    /// system was made with, and empty without [`Storage::Still`].
+    pub(crate) fn solve<T: Scalar>(
+        &self,
+        system: &System<T>,
+        held: &[Option<f64>],
+        frequency_hz: Option<f64>,
+        limits: &Limits,
+    ) -> std::result::Result<Vec<Wide<T>>, Stop> {
         let solve = || {
             let factors = Lu::new(system.size, &system.terms, limits.factor_entries)?;
             let x = refine(system, &factors, vec![Wide::ZERO; system.size])?;
             check_sensitivity(system, &factors, &x)?;
             Ok(x)
         };
-        solve().map_err(|failure| self.explain(failure, frequency_hz))
+        solve().map_err(|failure| self.explain(failure, held, frequency_hz))
     }
 
-    pub(crate) fn explain(&self, failure: Failure, frequency_hz: Option<f64>) -> Stop {
+    pub(crate) fn explain(&self, failure: Failure, held: &[Option<f64>], frequency_hz: Option<f64>) -> Stop {
         match failure {
             Failure::IllConditioned { unknown, movement } => {
-                // After the unknowns come the currents of the capacitors held at the start of a transient.
-                let unknown = self.unknowns.get(unknown).cloned().unwrap_or_else(|| "the current of a capacitor with an initial voltage".into());
+                // After the unknowns come the currents of the held capacitors.
+                let capacitors =
+                    self.elements.iter().zip(held).filter(|(element, held)| held.is_some() && matches!(element.kind, Kind::Capacitor(_)));
+                let currents = capacitors.map(|(element, _)| format!("i({})", element.name.to_ascii_lowercase()));
+                let unknown = self.unknowns.iter().cloned().chain(currents).nth(unknown).unwrap_or_default();
                 Stop::Problem(Problem::IllConditioned { unknown, frequency_hz, movement })
             }
             Failure::TooLarge { limit } => Stop::Limit(too_large(limit)),

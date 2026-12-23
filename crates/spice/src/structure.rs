@@ -13,6 +13,9 @@ use crate::circuit::{Element, Mna};
 pub(crate) const MAX_PROBLEMS: usize = 16;
 /// A message lists at most this many names.
 const MAX_NAMES: usize = 8;
+/// Once the loops of an analysis name this many elements, no further one is listed: each can lead through
+/// every inductor of the circuit.
+const MAX_LOOPED: usize = 1 << 16;
 
 /// One reason why an analysis refuses a circuit.
 ///
@@ -33,7 +36,8 @@ pub enum Problem {
     Loop { elements: Vec<String> },
     /// Rounding decides the value of an unknown.
     IllConditioned {
-        /// A signal, such as `v(out)`.
+        /// A signal, such as `v(out)`. In the start of a transient, also the current of a capacitor with
+        /// an initial voltage, such as `i(c1)`.
         unknown: String,
         /// For an AC analysis.
         frequency_hz: Option<f64>,
@@ -98,7 +102,8 @@ pub(crate) enum Role {
     Open,
 }
 
-/// The first [`MAX_PROBLEMS`] problems of a circuit: missing ground, then nets, then loops.
+/// The first [`MAX_PROBLEMS`] problems of a circuit: missing ground, then nets, then loops, of which
+/// there are fewer when they are long.
 pub(crate) fn problems(mna: &Mna, role: impl Fn(usize, &Element) -> Role) -> Vec<Problem> {
     let ground = mna.nets.len();
     let ends = |element: &Element| element.terminals.map(|net| net.map_or(ground, |net| net as usize));
@@ -155,9 +160,15 @@ pub(crate) fn problems(mna: &Mna, role: impl Fn(usize, &Element) -> Role) -> Vec
             }
         }
     }
+    let mut looped = 0;
     for (last, from, to) in closing {
+        if looped >= MAX_LOOPED {
+            break;
+        }
         let loop_elements = path(&trees, from, to).into_iter().chain([last]);
-        problems.push(Problem::Loop { elements: loop_elements.map(|index| mna.elements[index].name.clone()).collect() });
+        let elements: Vec<_> = loop_elements.map(|index| mna.elements[index].name.clone()).collect();
+        looped += elements.len();
+        problems.push(Problem::Loop { elements });
     }
     problems
 }

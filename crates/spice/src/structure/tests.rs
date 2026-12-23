@@ -31,8 +31,8 @@ fn closed(elements: &[&str]) -> Problem {
 fn series_capacitors_float_only_without_a_frequency() {
     let circuit = bench("C1 a b 1e-9\nC2 b 0 1e-9", &[wave("V1", "a", "0", 1.0, 0.0)]);
     assert_eq!(still(&circuit), [no_path(&["b"], &["C1", "C2"])]);
-    assert_eq!(ac::structure_at(&circuit.mna(), &[1.0]), []);
-    assert_eq!(ac::structure_at(&circuit.mna(), &[0.0, 1.0]), [no_path(&["b"], &["C1", "C2"])]);
+    assert_eq!(ac::structure_at(&circuit.mna(), &[1.0]).1, []);
+    assert_eq!(ac::structure_at(&circuit.mna(), &[0.0, 1.0]).1, [no_path(&["b"], &["C1", "C2"])]);
     assert_eq!(start(&circuit, &[]), [no_path(&["b"], &["C1", "C2"])]);
     assert_eq!(start(&circuit, &[("c2", 0.0)]), []);
     assert_eq!(start(&circuit, &[("C1", 0.0)]), []);
@@ -43,7 +43,7 @@ fn series_capacitors_float_only_without_a_frequency() {
 fn an_inductor_across_a_source_is_a_loop_only_without_a_frequency() {
     let circuit = bench("L1 a 0 1e-6", &[wave("V1", "a", "0", 1.0, 0.0)]);
     assert_eq!(still(&circuit), [closed(&["L1", "V1"])]);
-    assert_eq!(ac::structure_at(&circuit.mna(), &[1.0]), []);
+    assert_eq!(ac::structure_at(&circuit.mna(), &[1.0]).1, []);
     assert_eq!(start(&circuit, &[("L1", 0.0)]), []);
 }
 
@@ -51,7 +51,7 @@ fn an_inductor_across_a_source_is_a_loop_only_without_a_frequency() {
 fn voltage_sources_in_parallel_are_always_a_loop() {
     let circuit = bench("R1 a 0 1", &[wave("V1", "a", "0", 1.0, 0.0), dc("V2", "0", "a", 1.0)]);
     assert_eq!(still(&circuit), [closed(&["V1", "V2"])]);
-    assert_eq!(ac::structure_at(&circuit.mna(), &[1.0]), [closed(&["V1", "V2"])]);
+    assert_eq!(ac::structure_at(&circuit.mna(), &[1.0]).1, [closed(&["V1", "V2"])]);
     assert_eq!(start(&circuit, &[]), [closed(&["V1", "V2"])]);
 }
 
@@ -72,10 +72,10 @@ fn an_element_on_one_net_is_a_loop_if_it_fixes_a_voltage() {
 fn cut_sets_of_current_sources_and_capacitors_are_named() {
     let circuit = bench("C1 a 0 1e-9", &[wave("I1", "0", "a", 1.0, 0.0)]);
     assert_eq!(still(&circuit), [no_path(&["a"], &["C1", "I1"])]);
-    assert_eq!(ac::structure_at(&circuit.mna(), &[1.0]), []);
+    assert_eq!(ac::structure_at(&circuit.mna(), &[1.0]).1, []);
     // Two current sources in series cut a net off at every frequency.
     let circuit = bench("R1 a 0 1", &[wave("I1", "a", "m", 1.0, 0.0), wave("I2", "m", "0", 1.0, 0.0)]);
-    for problems in [still(&circuit), ac::structure_at(&circuit.mna(), &[1.0]), start(&circuit, &[])] {
+    for problems in [still(&circuit), ac::structure_at(&circuit.mna(), &[1.0]).1, start(&circuit, &[])] {
         assert_eq!(problems, [no_path(&["m"], &["I1", "I2"])]);
     }
     // An inductor held at a current is a current source at the start.
@@ -102,6 +102,18 @@ fn problems_are_listed_together_up_to_16() {
     let loops: Vec<_> = (0..40).map(|index| format!("L{index} a 0 1")).collect();
     let circuit = bench(&loops.join("\n"), &[dc("V1", "a", "0", 1.0)]);
     assert_eq!(still(&circuit).len(), MAX_PROBLEMS);
+}
+
+/// Each of 20 sources closes a loop through all inductors. A netlist of 800 bytes can place a million of
+/// them, and 16 lists of their names took 2 GB.
+#[test]
+fn long_loops_are_listed_only_until_they_name_enough() {
+    let stages = 8192;
+    let chain: Vec<_> = (1..=stages).map(|k| format!("L{k} n{} {} 1", k - 1, if k == stages { "0".into() } else { format!("n{k}") })).collect();
+    let sources: Vec<_> = (0..20).map(|index| dc(&format!("V{index}"), "n0", "0", 1.0)).collect();
+    let problems = still(&bench(&chain.join("\n"), &sources));
+    let named = problems.iter().map(|problem| if let Problem::Loop { elements } = problem { elements.len() } else { 0 });
+    assert_eq!(named.collect::<Vec<_>>(), [8193; 8], "the eighth loop passes 65536 names");
 }
 
 #[test]

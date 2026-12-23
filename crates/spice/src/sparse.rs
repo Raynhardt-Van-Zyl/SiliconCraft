@@ -37,6 +37,11 @@ const NOISE: f64 = 4.0 * f64::EPSILON * f64::EPSILON;
 /// decimal, of `1/R` and of `2*pi*f*C`.
 const ROUNDING: f64 = 2.0 * f64::EPSILON;
 
+/// What counts as 0 in every unit. It is far below anything the numbers of a job can make, and far above
+/// the end of the range of `f64`, where a correction has no digits left and never becomes small beside
+/// what it corrects. What rounding leaves in a circuit whose source has returned to 0 V gets there.
+const NOTHING: f64 = 1e-250;
+
 /// One element current, or one voltage in the equation of a branch:
 /// `coefficient * (x[columns[0]] - x[columns[1]] - offset)`, added to equation `rows[0]` and
 /// subtracted from equation `rows[1]`. `None` is ground.
@@ -152,12 +157,12 @@ impl<T: Scalar> System<T> {
 impl<T: Scalar> Balance<T> {
     /// Kirchhoff's laws, to 1e-12 of the currents that meet at a net. Where the currents are 0, because
     /// two voltages are equal or no current reaches a net, rounding is all there is: 1e-28 of the largest
-    /// sum of products at any net covers it. The last part only keeps the limit above 0.
+    /// sum of products at any net covers it.
     fn worst(&self, nets: usize) -> Option<usize> {
         let largest = |rows: &[f64]| rows.iter().copied().fold(0.0, f64::max);
         let (net_rows, branch_rows) = self.products.split_at(nets);
         let noise = [1e-28 * largest(net_rows), 1e-28 * largest(branch_rows)];
-        let limits = self.currents.iter().enumerate().map(|(row, currents)| 1e-12 * currents + noise[usize::from(row >= nets)] + 1e-250);
+        let limits = self.currents.iter().enumerate().map(|(row, currents)| 1e-12 * currents + noise[usize::from(row >= nets)] + NOTHING);
         // In the total order a NaN without a sign is above every number, so it is found too.
         let excess = self.rest.iter().zip(limits).map(|(rest, limit)| (rest.magnitude() / limit).abs()).enumerate();
         let (row, excess) = excess.max_by(|(_, a), (_, b)| a.total_cmp(b))?;
@@ -167,7 +172,8 @@ impl<T: Scalar> Balance<T> {
 }
 
 /// An entry of a matrix during elimination, and what rounding can have changed in it (a running error
-/// analysis, to first order).
+/// analysis). The product of two errors counts too: where a pivot is small beside the error of another
+/// entry in its column, that product is the largest part, and without it a singular matrix passed.
 ///
 /// The error of each operation is computed, not bounded: most operations with the entries 1 and -1 of a
 /// circuit are exact, and a bound would refuse a loop of inductors at a low frequency.
@@ -188,14 +194,14 @@ impl<T: Scalar> Rounded<T> {
     /// Subtract a product of two others.
     fn minus_product(self, a: Self, b: Self) -> Self {
         let rest = Wide::new(self.value).minus(a.value.times_wide(Wide::new(b.value)));
-        let carried = a.value.magnitude() * b.error + a.error * b.value.magnitude();
+        let carried = a.value.magnitude() * b.error + a.error * (b.value.magnitude() + b.error);
         Self { value: rest.hi, error: self.error + carried + rest.lo.magnitude() }
     }
 
     fn over(self, pivot: Self) -> Self {
         let value = self.value.over(pivot.value);
         let rest = Wide::new(self.value).minus(value.times_wide(Wide::new(pivot.value)));
-        Self { value, error: (self.error + value.magnitude() * pivot.error + rest.hi.magnitude()) / pivot.value.magnitude() }
+        Self { value, error: (self.error + value.magnitude() * pivot.error + rest.hi.magnitude()) / (pivot.value.magnitude() - pivot.error) }
     }
 
     /// Whether at least the first bit is right.
@@ -385,7 +391,7 @@ pub(crate) fn refine<T: Scalar>(system: &System<T>, factors: &Lu<T>, mut x: Vec<
         let scales = system.scales(&x, &balance);
         let unsettled = x.iter().zip(&correction).enumerate().position(|(unknown, (x, correction))| {
             let kind = usize::from(unknown >= system.nets);
-            correction.magnitude() > 1e-12 * x.hi.magnitude() + 1e-18 * scales[kind] + noise[kind]
+            correction.magnitude() > 1e-12 * x.hi.magnitude() + 1e-18 * scales[kind] + noise[kind] + NOTHING
         });
         let unbalanced = balance.worst(system.nets);
         let Some(unknown) = unsettled.or(unbalanced) else { return Ok(x) };
@@ -458,7 +464,7 @@ fn largest_movement<T: Scalar>(factors: &Lu<T>, flows: &[([Option<u32>; 2], f64)
     let weigh = |values: &mut [T]| {
         for (value, limit) in values.iter_mut().zip(limits) {
             // Below that the quotient could overflow.
-            *value = if *limit > 1e-250 { value.times(T::real(ROUNDING / limit)) } else { T::ZERO };
+            *value = if *limit > NOTHING { value.times(T::real(ROUNDING / limit)) } else { T::ZERO };
         }
     };
     // From a combination of unknowns to the flows, and the 1-norm of the result.

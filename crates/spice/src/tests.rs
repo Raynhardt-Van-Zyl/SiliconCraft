@@ -92,6 +92,17 @@ fn every_analysis_is_checked_before_the_first_one_runs() {
     refused(simulate_within(&job(analyses(-1.0)), &limits), "Invalid", &["analysis 3 (transient): ", "stop time"]);
 }
 
+/// A job can list thousands of transients, and the source corners of one can take 25 MB. So the checks
+/// before the first run keep nothing.
+#[test]
+fn checking_a_transient_keeps_nothing() -> Result<()> {
+    let mna = bench("R1 a 0 1", &[dc("V1", "a", "0", 1.0)]).mna();
+    let mut values = LIMITS.values;
+    let nothing: () = check(&mna, &Analysis::Transient(TransientSetup::new(1.0)), &LIMITS, &mut values)?;
+    assert_eq!((nothing, values), ((), LIMITS.values));
+    Ok(())
+}
+
 #[test]
 fn the_analyses_of_a_job_share_the_room_for_results() {
     let run = |values| simulate_within(&job(vec![Analysis::OperatingPoint, Analysis::Ac(GRID)]), &Limits { values, ..LIMITS });
@@ -129,6 +140,11 @@ fn diagnosis_lists_every_problem_of_an_analysis() -> Result<()> {
     // Rounding decides this one at every frequency. A grid can have millions, so the first 16 end it.
     let circuit = bench("R1 a b 0.1\nR2 b 0 1e17", &[wave("I1", "0", "a", 1e-17, 0.0)]);
     assert_eq!(diagnose_convergence(&circuit.mna(), &Analysis::Ac(grid(100)))?.len(), MAX_PROBLEMS);
+
+    // What an analysis refuses for its size, its diagnosis does too.
+    let chain: Vec<_> = (0..1000).map(|index| format!("R{index} n{index} 0 1")).collect();
+    let circuit = bench(&(chain.join("\n") + "\nRa a b 0.1\nRb b 0 1e17"), &[wave("I1", "0", "a", 1e-17, 0.0)]);
+    refused(diagnose_convergence(&circuit.mna(), &Analysis::Ac(grid(40_000))), "Unsupported", &["about 40000 points", "room for 33470"]);
 
     refused(diagnose_convergence(&bench("R1 a 0 1", &[]).mna(), &Analysis::OperatingPoint), "Invalid", &["no source"]);
     refused(diagnose_convergence(&circuit.mna(), &Analysis::Transient(TransientSetup::new(0.0))), "Invalid", &["stop time"]);

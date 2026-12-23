@@ -94,10 +94,12 @@ fn an_rc_circuit_follows_its_closed_form() {
         close(expected(time), value, 1e-11);
     }
     for (rise, c, tau) in [(1e-9, 1e-12, 1e-9), (1e-6, 1e-6, 1e-3)] {
-        for relative in [1e-2, 1e-3, 1e-4] {
+        for relative in [1e-2, 5e-3, 2e-3, 1e-3, 5e-4, 2e-4, 1e-4] {
             let set = solved(&rc(rise, c), &setup(10.0 * tau, relative));
-            let [_, line] = errors(&set, "v(out)", lag(tau, rise));
-            assert!(line <= relative + 1e-6, "{line:e} at {relative:e}, rise {rise:e}");
+            let [samples, line] = errors(&set, "v(out)", lag(tau, rise));
+            // Half of the tolerance each for the samples and for the distance from the curve to the line.
+            let half = (relative + 1e-6) / 2.0;
+            assert!(samples <= half && line - samples <= half, "{samples:e} {line:e} at {relative:e}, rise {rise:e}");
         }
     }
 }
@@ -139,6 +141,12 @@ fn the_reported_error_is_close_to_the_true_one() {
     let actual = pass.times.iter().zip(&pass.columns[1]).map(|(time, value)| (value - exact(*time)).abs()).fold(0.0, f64::max);
     let ratio = pass.errors[1] / actual;
     assert!((1.0..3.0).contains(&ratio), "{:e} for {actual:e}", pass.errors[1]);
+
+    // And so is the one that the result states, as a part of the tolerance.
+    let set = transient(&mna, &TransientSetup::new(1e-8)).expect("the transient must run");
+    let stated = set.commands[1].split_once("at most ").and_then(|(_, text)| text.split(' ').next()).and_then(|part| part.parse().ok());
+    let ratio = stated.unwrap_or(0.0) * (1e-3 + 1e-6) / actual;
+    assert!((1.0..3.0).contains(&ratio), "{} for {actual:e}", set.commands[1]);
 }
 
 /// Every step is accurate enough for itself, and still the errors of thousands of steps add up. Only
@@ -150,8 +158,8 @@ fn a_long_oscillation_keeps_its_phase() {
     let damping = 1e-6 / 2e-6;
     let wave = |time: f64| (omega * time).cos() * (-damping * time).exp();
     let setup = with_initial(20.0 * 2.0 * PI / omega, &[("C1", 1.0), ("L1", 0.0)]);
-    let [_, line] = errors(&solved(&circuit, &setup), "v(a)", wave);
-    assert!(line <= 1e-3 + 1e-6, "{line:e}");
+    let [samples, line] = errors(&solved(&circuit, &setup), "v(a)", wave);
+    assert!(samples <= 0.5e-3 && line <= 1e-3 + 1e-6, "{samples:e} {line:e}");
 
     let mna = circuit.mna();
     let plan = Plan::new(&mna, &setup, &LIMITS).expect("the setup is valid");
@@ -230,7 +238,7 @@ fn a_voltage_that_jumps_does_not_stop_the_run() {
     let circuit = bench("L1 a b 1e-9\nR1 b 0 50", &[ramp("I1", "0", "a", 1e-9, 1e-3)]);
     let mna = circuit.mna();
     assert_eq!(mna.unknowns(), ["v(a)", "v(b)", "i(l1)"]);
-    assert_eq!(covered(&mna), [1, 2]);
+    assert_eq!(watched(&mna), ["v(b)", "i(l1)"]);
     let set = solved(&circuit, &TransientSetup::new(3e-9));
     let drops = real(&set, "v(a)").iter().zip(real(&set, "v(b)")).map(|(a, b)| a - b);
     for (time, drop) in sweep(&set).iter().zip(drops).skip(1) {
@@ -239,17 +247,33 @@ fn a_voltage_that_jumps_does_not_stop_the_run() {
     }
 }
 
+fn watched(mna: &Mna) -> Vec<String> {
+    covered(mna).iter().map(|signal| signal.name(mna)).collect()
+}
+
 #[test]
 fn the_tolerance_covers_what_cannot_jump() {
-    let names = |circuit: &Bench| {
-        let mna = circuit.mna();
-        covered(&mna).into_iter().map(|unknown| mna.unknowns()[unknown].clone()).collect::<Vec<_>>()
-    };
+    let names = |circuit: &Bench| watched(&circuit.mna());
     assert_eq!(names(&bench("C1 a 0 1", &[dc("V1", "a", "0", 1.0)])), ["v(a)"], "a source current can jump");
     assert_eq!(names(&bench("L1 a 0 1", &[dc("I1", "0", "a", 1.0)])), ["i(l1)"], "so can the voltage of an inductor");
     let text = "R1 a b 1\nC1 b c 1\nL1 c d 1\nR2 d e 1\nL2 e 0 1";
     let circuit = bench(text, &[dc("V1", "a", "0", 1.0), dc("V2", "e", "f", 1.0), dc("I1", "f", "0", 1.0)]);
-    assert_eq!(names(&circuit), ["v(a)", "v(b)", "v(c)", "i(l1)", "i(l2)"]);
+    assert_eq!(names(&circuit), ["v(a)", "v(b)", "v(c)", "v(e) - v(d)", "v(f) - v(d)", "i(l1)", "i(l2)"]);
+}
+
+/// 1 kohm and 1 nF between an inductor and a current source. Both nets jump when the current starts and
+/// stops to rise, but the voltage across the capacitor does not, and nothing else shows how it settles: it
+/// was off by 24 times the tolerance, in a result that gave its error as 0.000 of it.
+#[test]
+fn a_capacitor_behind_an_inductor_is_within_the_tolerance() {
+    let circuit = bench("R1 a b 1e3\nC1 a b 1e-9\nL1 b 0 1e-6", &[ramp("I1", "0", "a", 1e-9, 1e-3)]);
+    for relative in [1e-2, 1e-3, 1e-4] {
+        let mut set = solved(&circuit, &setup(1e-5, relative));
+        let across: Vec<_> = real(&set, "v(a)").iter().zip(real(&set, "v(b)")).map(|(a, b)| a - b).collect();
+        set.signals[0].values = Values::Real(across);
+        let [_, line] = errors(&set, "v(a)", lag(1e-6, 1e-9));
+        assert!(line <= relative + 1e-6, "{line:e} at {relative:e}");
+    }
 }
 
 #[test]
@@ -286,6 +310,14 @@ fn an_initial_voltage_settles_a_floating_net() {
     close(voltages[voltages.len() - 1], 0.75, 1e-12);
 }
 
+/// The current of a capacitor that is held at the start is an unknown there, but no signal of the result.
+#[test]
+fn a_held_capacitor_whose_current_is_lost_is_named() {
+    let text = "R1 b 0 1e-19\nR2 a 0 1e20\nR3 c a 1e-14\nR4 d a 1e20\nC1 a a 1e-9\nCx d b 1e-9";
+    let circuit = bench(text, &[dc("I1", "0", "a", 1e-3)]);
+    refused(transient(&circuit.mna(), &with_initial(1e-3, &[("CX", 0.0)])), "Unsupported", &["at the start: ", "rounding decides i(cx)"]);
+}
+
 #[test]
 fn initial_conditions_are_checked() {
     let mna = bench("R1 a b 1\nC1 b 0 1e-9\nC2 a 0 1e-9", &[dc("V1", "a", "0", 1.0)]).mna();
@@ -294,7 +326,7 @@ fn initial_conditions_are_checked() {
     refused(run(&[("R1", 1.0)]), "Invalid", &["\"R1\"", "only a capacitor"]);
     refused(run(&[("V1", 1.0)]), "Invalid", &["\"V1\"", "only a capacitor"]);
     refused(run(&[("C1", 1.0), ("c1", 1.0)]), "Invalid", &["\"c1\"", "twice"]);
-    refused(run(&[("C2", 1.0)]), "Invalid", &["\"C2\", \"V1\"", "closed loop"]);
+    refused(run(&[("C2", 1.0)]), "Invalid", &["at the start: ", "\"C2\", \"V1\"", "closed loop"]);
     refused(run(&[("C1", f64::NAN)]), "Invalid", &["\"C1\"", "NaN"]);
     refused(transient(&bench("R1 a 0 1", &[]).mna(), &TransientSetup::new(1.0)), "Invalid", &["no source and no initial condition"]);
 }
@@ -333,6 +365,29 @@ fn every_corner_is_a_sample_and_steps_stay_short() {
     let sine = SourceValue::Sine { offset: 0.0, amplitude: 1e-9, frequency_hz: 1e9, delay: 0.0 };
     let set = solved(&bench("R1 in 0 1e3", &[source("V1", "in", "0", sine)]), &TransientSetup::new(1e-8));
     assert!(sweep(&set).windows(2).all(|pair| pair[1] - pair[0] <= 1.0001 / 64e9));
+}
+
+/// The step from the corner at 0.2 s ends at 0.2 + (0.9 - 0.2), which `f64` rounds to another number than
+/// 0.9.
+#[test]
+fn a_corner_is_a_sample_to_the_last_bit() {
+    let (first, second): (f64, f64) = (0.2, 0.9);
+    assert_ne!(first + (second - first), second);
+    let line = SourceValue::PiecewiseLinear(vec![(0.0, 0.0), (first, 1.0), (second, 2.0)]);
+    let set = solved(&bench("R1 a 0 1", &[source("V1", "a", "0", line)]), &TransientSetup::new(1.0));
+    for (corner, value) in [(first, 1.0), (second, 2.0), (1.0, 2.0)] {
+        let index = sweep(&set).iter().position(|time| *time == corner).expect("the corner is a sample");
+        assert_eq!(real(&set, "v(a)")[index], value);
+    }
+}
+
+/// 1 uA in a circuit of 1 uV: the voltages are not resolved, but the current is, by its own tolerance.
+#[test]
+fn a_small_current_is_held_to_the_tolerance_for_currents() {
+    let circuit = bench("R1 in out 1\nL1 out 0 1e-9", &[ramp("V1", "in", "0", 1e-9, 1e-6)]);
+    let current = lag(1e-9, 1e-9);
+    let [_, line] = errors(&solved(&circuit, &TransientSetup::new(1e-8)), "i(l1)", |time| 1e-6 * current(time));
+    assert!(line <= 1e-9 + 1e-12, "{line:e}");
 }
 
 #[test]
@@ -429,7 +484,10 @@ fn limits_stop_a_run_with_the_time_reached() {
     let mut values = LIMITS.values;
     let plan = Plan::new(&mna, &TransientSetup::new(1e-8), &LIMITS).expect("the setup is valid");
     plan.run(&mna, &LIMITS, &mut values).expect("the full limits are enough");
-    assert_eq!(LIMITS.values - values, 4 * sweep(&set).len());
+    let needed = 4 * sweep(&set).len();
+    assert_eq!(LIMITS.values - values, needed);
+    assert!(run(Limits { values: needed, ..LIMITS }).is_ok());
+    refused(run(Limits { values: needed - 1, ..LIMITS }), "Unsupported", &["stored numbers"]);
 }
 
 #[test]
@@ -438,12 +496,37 @@ fn runs_that_cannot_end_are_refused_before_the_first_step() {
     let sine = SourceValue::Sine { offset: 0.0, amplitude: 1.0, frequency_hz: 1e9, delay: 0.0 };
     let circuit = |value| bench("R1 a 0 1", &[source("V1", "a", "0", value)]).mna();
     refused(transient(&circuit(pulse), &TransientSetup::new(3e-4)), "Unsupported", &["1.200e6 corners"]);
-    refused(transient(&circuit(sine), &TransientSetup::new(1.0)), "Unsupported", &["steps", "limit of 1048576"]);
+    refused(transient(&circuit(sine), &TransientSetup::new(1.0)), "Unsupported", &["a 64th of the period of \"V1\"", "limit of 1048576"]);
     let short = TransientSetup { max_step: Some(1e-15), ..TransientSetup::new(1.0) };
-    refused(transient(&circuit(SourceValue::Dc(1.0)), &short), "Unsupported", &["steps", "limit of 1048576"]);
+    refused(transient(&circuit(SourceValue::Dc(1.0)), &short), "Unsupported", &["the largest step", "limit of 1048576"]);
+    // A sine that starts after the stop time asks for no steps.
+    let late = SourceValue::Sine { offset: 1.0, amplitude: 1.0, frequency_hz: 1e9, delay: 2.0 };
+    assert!(sweep(&transient(&circuit(late), &TransientSetup::new(1.0)).expect("the source is constant")).len() < 50);
 }
 
-/// When the tolerance asks for more than `f64` time can give, or for more runs than allowed.
+/// The errors of 20 periods add up to more than the tolerance in the first run, and one repeat mends that.
+#[test]
+fn a_run_that_misses_the_tolerance_is_repeated_or_refused() {
+    let mna = bench("C1 a 0 1e-9\nL1 a b 1e-6\nR1 b 0 1e-6", &[]).mna();
+    let setup = with_initial(4e-6, &[("C1", 1.0), ("L1", 0.0)]);
+    let run = |limits: Limits| Plan::new(&mna, &setup, &limits)?.run(&mna, &limits, &mut LIMITS.values.clone());
+    refused(run(Limits { repeats: 0, ..LIMITS }), "Unsupported", &["reached 4e-6 s", "times half of the tolerance", "after 0 repeats"]);
+    let [accepted, tried] = steps(&run(Limits { repeats: 1, ..LIMITS }).expect("one repeat is enough"));
+    assert!(tried > accepted + accepted / 20, "{tried} steps include those of the first run, {accepted}");
+    // The limit on steps counts both runs.
+    refused(run(Limits { steps: tried - 1, ..LIMITS }), "Unsupported", &["repeats included"]);
+    assert!(run(Limits { steps: tried, ..LIMITS }).is_ok());
+}
+
+/// In steps this short, 1 F hides the 1 Tohm that ties it to ground.
+#[test]
+fn a_step_too_short_for_the_circuit_is_named() {
+    let circuit = bench("R1 in a 1e12\nC1 a b 1\nR2 b 0 1e12", &[ramp("V1", "in", "0", 1e-12, 1.0)]);
+    let parts = ["reached 0", "in a step of 9.766e-16 s rounding decides v("];
+    refused(transient(&circuit.mna(), &TransientSetup::new(1e-12)), "Unsupported", &parts);
+}
+
+/// When the tolerance asks for more than `f64` time can give.
 #[test]
 fn a_tolerance_that_cannot_be_met_is_refused() {
     // A step this small sees the fast mode of a circuit that starts far from rest.
@@ -510,6 +593,21 @@ fn a_time_constant_far_above_the_stop_time_does_not_stop_the_run() {
     let set = solved(&circuit, &TransientSetup::new(1e-6));
     let [_, line] = errors(&set, "v(b)", |time| (time / 1e-7).min(1.0) / 1.001);
     assert!(line <= 1e-3, "{line:e}");
+}
+
+/// Only R3 and L1 lead from the capacitors to ground, and in the shortest steps the inductor lets nothing
+/// through. Which steps `f64` cannot solve was misjudged: the shortest of all seemed fine, so the run began
+/// there and was refused on the way to longer ones.
+#[test]
+fn capacitors_behind_an_inductor_do_not_stop_the_run() {
+    let text = "R1 a b 9.6e4\nR2 c a 64\nC1 c a 8.2e-9\nR3 d a 6.7e3\nR4 e c 8.2e4\nC2 b e 9.6e-10\nL1 d g 1.9e-8\nR5 g 0 25";
+    let circuit = bench(text, &[ramp("I1", "0", "d", 3.75e-7, 4e-3)]);
+    let set = solved(&circuit, &TransientSetup::new(2e-6));
+    close(real(&set, "v(g)")[sweep(&set).len() - 1], 0.1, 1e-4);
+    // Whatever the circuit is, steps shorter than one that is lost are lost too.
+    let mna = circuit.mna();
+    let solved: Vec<_> = (20..110).map(|halvings| Stepper::new(&mna, length(1.0, halvings), &LIMITS).is_ok()).collect();
+    assert!(solved[0] && solved.is_sorted_by(|longer, shorter| longer >= shorter), "{solved:?}");
 }
 
 /// The voltage across the inductor rises to 0.35 mV within 4e-14 s, on a net that reaches 16 kV. That is
@@ -599,7 +697,7 @@ proptest! {
         };
         let mut x: Vec<_> = reference.unknowns.iter().map(|name| real(&set, name)[0]).collect();
         let mut before = right(0);
-        let watched = covered(&circuit.mna());
+        let watched: Vec<_> = covered(&circuit.mna()).iter().map(|signal| signal.unknown).collect();
         let sample = |name: &str, time: f64| {
             let (times, values) = (sweep(&set), real(&set, name));
             let next = times.partition_point(|sample| *sample < time).clamp(1, times.len() - 1);
@@ -640,6 +738,23 @@ fn currents_add_up_at_every_sample() {
             // The voltages are rounded to `f64`, which 50 ohm turns into up to 1e-17 A.
             let size = currents.iter().map(|current| current.abs()).sum::<f64>();
             assert!(currents.iter().sum::<f64>().abs() <= 1e-12 * size + 1e-17, "{currents:?} at {time:e}");
+        }
+    }
+}
+
+/// A clock that is at 0 V half of the time drives a divider with a net that carries no current. At 0 V,
+/// what rounding has left of the voltages shrinks with each step to the end of the range of `f64`. The run
+/// was refused there, for equations that are singular.
+#[test]
+fn a_circuit_whose_source_returns_to_zero_goes_on() {
+    let clock = SourceValue::Pulse { initial: 0.0, pulsed: 1.8, delay: 1e-9, rise: 1e-10, width: 4.9e-9, fall: 1e-10, period: Some(1e-8) };
+    let circuit = bench("R1 in a 50\nR2 a 0 5.6\nR3 b a 62", &[source("V1", "in", "0", clock)]);
+    let set = solved(&circuit, &TransientSetup::new(4e-8));
+    for (index, time) in sweep(&set).iter().enumerate() {
+        let input = real(&set, "v(in)")[index];
+        close(real(&set, "v(b)")[index], input * 5.6 / 55.6, 1e-15);
+        if (6.1e-9..=1.1e-8).contains(time) {
+            assert_eq!(input, 0.0, "at {time:e}");
         }
     }
 }

@@ -111,6 +111,15 @@ fn a_tiny_resistance_does_not_hide_the_currents_elsewhere() {
     }
 }
 
+/// No current reaches R5, so `v(a)` is 0. It came out as 20 times the largest voltage in the circuit: both
+/// large resistors were taken for the ones that settle the voltages, because the error analysis left out
+/// that the entries beside them were lost altogether.
+#[test]
+fn entries_that_are_lost_in_rounding_do_not_pass_for_zeros() {
+    let text = "R1 a b 9.2e3\nR2 c a 5.7e-15\nR3 d c 4.4e5\nR4 b d 7.2e-27\nR5 a 0 1e24";
+    refuse(&bench(text, &[dc("I1", "a", "c", 1e-3)]), &["rounding decides", "singular"]);
+}
+
 /// All of these have currents or voltages of exactly 0, where a relative test has nothing to hold on to.
 #[test]
 fn results_of_zero_are_not_refused() {

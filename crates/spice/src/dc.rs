@@ -26,7 +26,7 @@ pub(crate) fn check(mna: &Mna) -> Result<()> {
     if mna.sources.is_empty() {
         return Err(Refusal::invalid(WHAT, "the circuit has no source, so every result would be 0"));
     }
-    refuse_first(WHAT, structure(mna, &unheld(mna)))
+    refuse_first(WHAT, "", structure(mna, &unheld(mna)))
 }
 
 pub(crate) fn solve(mna: &Mna, limits: &Limits) -> Result<WaveformSet> {
@@ -53,7 +53,7 @@ pub(crate) fn solve_still<T: Scalar>(
     limits: &Limits,
 ) -> std::result::Result<Vec<Wide<T>>, Stop> {
     let (system, _) = mna.system(Storage::Still(held), values.map(Wide::new));
-    mna.solve(&system, frequency_hz, limits)
+    mna.solve(&system, held, frequency_hz, limits)
 }
 
 pub(crate) fn unheld(mna: &Mna) -> Vec<Option<f64>> {
@@ -69,15 +69,15 @@ pub(crate) fn structure(mna: &Mna, held: &[Option<f64>]) -> Vec<Problem> {
     })
 }
 
-/// Refuse with the first problem and the number of the others.
-pub(crate) fn refuse_first(what: &'static str, problems: Vec<Problem>) -> Result<()> {
+/// Refuse with the first problem, after the text of `place`, and the number of the others.
+pub(crate) fn refuse_first(what: &'static str, place: &str, problems: Vec<Problem>) -> Result<()> {
     let Some(first) = problems.first() else { return Ok(()) };
     let others = match problems.len() - 1 {
         0 => String::new(),
         others if problems.len() == MAX_PROBLEMS => format!("; diagnose_convergence lists {others} of the others"),
         others => format!("; diagnose_convergence lists {others} more"),
     };
-    Err(Refusal::invalid(what, format!("{first}{others}")))
+    Err(Refusal::invalid(what, format!("{place}{first}{others}")))
 }
 
 #[cfg(test)]

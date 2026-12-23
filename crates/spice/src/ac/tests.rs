@@ -98,7 +98,8 @@ fn capacitors_in_series_divide_without_a_dc_path() {
     for sample in complex(&set, "v(b)") {
         near(*sample, 0.5, 0.0, 1e-15);
     }
-    refused(ac(&circuit.mna(), &[0.0, 1.0]), "Invalid", &["net \"b\""]);
+    // Only 0 Hz is at fault, and a linear grid often starts there.
+    refused(ac(&circuit.mna(), &[0.0, 1.0]), "Invalid", &["at 0 Hz: ", "net \"b\""]);
 }
 
 #[test]
@@ -142,6 +143,16 @@ fn frequencies_and_stimuli_are_checked() {
     let twenty: Vec<_> = (1..=20).map(f64::from).collect();
     assert_eq!(check(&mna, &twenty, 100), Ok(()));
     refused(check(&mna, &twenty, 99), "Unsupported", &["20 frequencies of 2 signals", "99"]);
+}
+
+/// The limit on the numbers of a result is a limit on memory only if its lists do not grow by doubling.
+#[test]
+fn samples_take_no_more_room_than_counted() {
+    let set = solved(&bench("R1 a b 1\nR2 b 0 1", &[wave("V1", "a", "0", 1.0, 0.0)]), &[1.0, 2.0, 3.0, 4.0, 5.0]);
+    for signal in &set.signals {
+        let Values::Complex(values) = &signal.values else { panic!("{} is not complex", signal.name) };
+        assert_eq!((values.len(), values.capacity()), (5, 5), "{}", signal.name);
+    }
 }
 
 #[test]

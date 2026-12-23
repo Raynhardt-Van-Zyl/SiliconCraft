@@ -52,23 +52,28 @@ pub(crate) fn check(mna: &Mna, frequencies: &[f64], values: usize) -> Result<()>
     if mna.sources.iter().all(|source| source.ac.is_none_or(|ac| ac.magnitude == 0.0)) {
         return Err(Refusal::invalid(WHAT, "no source has an AC magnitude, so every result would be 0"));
     }
-    refuse_first(WHAT, structure_at(mna, frequencies))
+    let (place, problems) = structure_at(mna, frequencies);
+    refuse_first(WHAT, place, problems)
 }
 
-pub(crate) fn structure_at(mna: &Mna, frequencies: &[f64]) -> Vec<Problem> {
+/// The structural problems, after the text that says where: those at 0 Hz need not hold at any other
+/// frequency.
+pub(crate) fn structure_at(mna: &Mna, frequencies: &[f64]) -> (&'static str, Vec<Problem>) {
     let still = if frequencies.first() == Some(&0.0) { structure(mna, &unheld(mna)) } else { Vec::new() };
     if !still.is_empty() || frequencies.last() == Some(&0.0) {
-        return still;
+        return ("at 0 Hz: ", still);
     }
-    problems(mna, |_, element| match element.kind {
+    let moving = problems(mna, |_, element| match element.kind {
         Kind::Resistor(_) | Kind::Capacitor(_) | Kind::Inductor(_) => Role::Joint,
         Kind::Voltage => Role::Short,
         Kind::Current => Role::Open,
-    })
+    });
+    ("", moving)
 }
 
 pub(crate) fn solve(mna: &Mna, frequencies: &[f64], limits: &Limits) -> Result<WaveformSet> {
-    let mut columns = vec![Vec::with_capacity(frequencies.len()); mna.unknowns().len()];
+    // Not `vec![..; n]`: the copies of an empty list have no room.
+    let mut columns: Vec<_> = mna.unknowns().iter().map(|_| Vec::with_capacity(frequencies.len())).collect();
     for &frequency in frequencies {
         let x = solve_at(mna, frequency, limits).map_err(|stop| stop.refusal(WHAT, ""))?;
         for (column, x) in columns.iter_mut().zip(x) {
@@ -87,7 +92,7 @@ pub(crate) fn solve_at(mna: &Mna, frequency: f64, limits: &Limits) -> std::resul
     }
     let rate = Complex { re: 0.0, im: TAU * frequency };
     let (system, _) = mna.system(Storage::Rate(rate), values.map(Wide::new));
-    mna.solve(&system, Some(frequency), limits)
+    mna.solve(&system, &[], Some(frequency), limits)
 }
 
 /// The phasor of a stimulus. The angle is reduced to within 45 degrees of a multiple of 90, so that

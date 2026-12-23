@@ -25,6 +25,7 @@ use crate::wide::{Arithmetic, Wide};
 use crate::{Accuracy, InitialCondition, LIMITS, Limits, Refusal, Result, SourceValue, TransientSetup};
 
 const WHAT: &str = "spice::transient";
+const AT_START: &str = "at the start: ";
 
 /// The end of the trapezoidal stage, as a fraction of the step: `2 - sqrt(2)`, with which both stages
 /// share one matrix.
@@ -56,8 +57,6 @@ const SPARE: u32 = 10;
 const SMALLEST: f64 = 1.0 / (1u64 << 48) as f64;
 /// Steps in one period of a sine source, at least.
 const PER_PERIOD: f64 = 64.0;
-/// How often a run is repeated with smaller steps when its global error is too large.
-const REPEATS: usize = 4;
 
 /// The voltages and currents over time, from 0 to `setup.stop`.
 ///
@@ -84,10 +83,16 @@ const REPEATS: usize = 4;
 /// step is longer in a circuit with time constants so far above the stop time that `f64` cannot solve
 /// such a step.
 ///
-/// The tolerance covers inductor currents, and the voltages of nets that a path of resistors,
-/// capacitors and voltage sources joins to ground. The currents of voltage sources, and the voltages
-/// of nets that only inductors and current sources join to ground, can jump at a corner. They fulfil
-/// Kirchhoff's laws at every sample like all others, but do not control the steps.
+/// So each corner takes about 45 steps, and a run with more than about 20,000 corners, such as a clock of
+/// 5,000 cycles, passes the limit on steps. While a sine source is there, also during its delay, a step is
+/// at most a 64th of its period.
+///
+/// The tolerance covers the signals that cannot jump: inductor currents, and the voltages of nets that a
+/// path of resistors, capacitors and voltage sources joins to ground. When such paths join some nets to
+/// each other but only inductors and current sources lead from them to ground, it covers the voltages
+/// between these nets, from the first of them to each other one. Their voltages to ground, and the currents
+/// of voltage sources, can jump at a corner. They fulfil Kirchhoff's laws at every sample like all others,
+/// but do not control the steps, and the estimated error in the result does not count them.
 ///
 /// # Samples
 ///
@@ -135,17 +140,20 @@ impl Plan {
         if mna.sources.is_empty() && initial.is_empty() {
             return Err(Refusal::invalid(WHAT, "the circuit has no source and no initial condition, so every result would be 0"));
         }
-        refuse_first(WHAT, structure(mna, &held))?;
+        refuse_first(WHAT, AT_START, structure(mna, &held))?;
 
         let timeline = Timeline::new(WHAT, &mna.sources, stop, limits.corners)?;
         let sines = mna.sources.iter().filter_map(|source| match source.value {
-            SourceValue::Sine { frequency_hz, .. } => Some(1.0 / (PER_PERIOD * frequency_hz)),
+            SourceValue::Sine { frequency_hz, delay, .. } if delay < stop => Some((1.0 / (PER_PERIOD * frequency_hz), Some(&source.name))),
             _ => None,
         });
-        let longest = sines.chain(*max_step).fold(f64::INFINITY, f64::min);
+        let shortest = sines.chain(max_step.map(|step| (step, None))).min_by(|(a, _), (b, _)| a.total_cmp(b));
+        let (longest, sine) = shortest.unwrap_or((f64::INFINITY, None));
         let steps = timeline.corners.windows(2).map(|pair| ((pair[1] - pair[0]) / longest).log2().ceil().max(0.0).exp2()).sum::<f64>();
         if steps > limits.steps as f64 {
-            let reason = format!("steps of at most {longest:.3e} s up to {stop:?} s are {}, more than the limit of {}", about(steps), limits.steps);
+            let cause = sine.map_or("the largest step".into(), |name| format!("a 64th of the period of {name:?}"));
+            let (steps, limit) = (about(steps), limits.steps);
+            let reason = format!("steps of at most {longest:.3e} s, {cause}, up to {stop:?} s are {steps}, more than the limit of {limit}");
             return Err(Refusal::unsupported(WHAT, reason));
         }
         Ok(Self { stop, accuracy: *accuracy, held, timeline, longest })
@@ -158,28 +166,56 @@ impl Plan {
         let mut strictness = 1.0;
         let mut tried = 0;
         let mut excess = f64::INFINITY;
-        for _ in 0..=REPEATS {
+        for _ in 0..=limits.repeats {
             let pass = run.pass(strictness, &mut tried, *values)?;
-            let excesses = run.covered.iter().map(|&unknown| 2.0 * pass.errors[unknown] / self.tolerance(mna, unknown, pass.peaks[unknown]));
-            excess = excesses.fold(0.0, f64::max);
+            let extremes = pass.errors.iter().zip(&pass.peaks);
+            excess =
+                run.covered.iter().zip(extremes).map(|(signal, (error, peak))| 2.0 * error / self.tolerance(mna, *signal, *peak)).fold(0.0, f64::max);
             if excess <= 1.0 {
                 *values -= pass.times.len() * (mna.unknowns().len() + 1);
                 let mut set = mna.waveforms("Transient Analysis", pass.columns.into_iter().map(Values::Real).collect());
                 let (accepted, part) = (pass.times.len() - 1, excess / 2.0);
-                set.commands.push(format!("{accepted} steps, {tried} tried, estimated error at the samples at most {part:.3} of the tolerance"));
+                let error = format!("estimated error at the samples at most {part:.3} of the tolerance, not counting signals that can jump");
+                set.commands.push(format!("{accepted} steps, {tried} tried, {error}"));
                 set.sweep = Some(Sweep { name: "time".into(), quantity: Quantity::Time, attributes: Vec::new(), values: pass.times });
                 return Ok(set);
             }
             strictness /= 1.5 * excess;
         }
-        let part = excess / 2.0;
-        let reason = format!("reached {:?} s, but the estimated error is still {part:.3} times the tolerance after {REPEATS} repeats", self.stop);
+        let (stop, repeats) = (self.stop, limits.repeats);
+        let share = "half of the tolerance, which is what the samples may have";
+        let reason =
+            format!("reached {stop:?} s, but the estimated error at the samples is still {excess:.3} times {share}, after {repeats} repeats");
         Err(Refusal::unsupported(WHAT, reason))
     }
 
-    /// The error allowed for an unknown with this largest magnitude.
-    fn tolerance(&self, mna: &Mna, unknown: usize, peak: f64) -> f64 {
-        self.accuracy.relative * peak + if unknown < mna.nets.len() { self.accuracy.voltage } else { self.accuracy.current }
+    /// The error allowed for a signal with this largest magnitude.
+    fn tolerance(&self, mna: &Mna, signal: Covered, peak: f64) -> f64 {
+        self.accuracy.relative * peak + if signal.unknown < mna.nets.len() { self.accuracy.voltage } else { self.accuracy.current }
+    }
+}
+
+/// A signal that the tolerance covers: an unknown, or the voltage between two nets.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Covered {
+    unknown: usize,
+    /// The net that the voltage is measured from, if not ground.
+    from: Option<usize>,
+}
+
+impl Covered {
+    fn of(self, values: &[f64]) -> f64 {
+        values[self.unknown] - self.from.map_or(0.0, |from| values[from])
+    }
+
+    /// The magnitude of the signal in a solution.
+    fn size(self, x: &[Wide<f64>]) -> f64 {
+        x[self.unknown].minus(self.from.map_or(Wide::ZERO, |from| x[from])).hi.abs()
+    }
+
+    fn name(self, mna: &Mna) -> String {
+        let name = |unknown: usize| &mna.unknowns()[unknown];
+        self.from.map_or(name(self.unknown).clone(), |from| format!("{} - {}", name(self.unknown), name(from)))
     }
 }
 
@@ -189,12 +225,12 @@ struct Run<'a> {
     mna: &'a Mna,
     limits: &'a Limits,
     start: Vec<Wide<f64>>,
-    covered: Vec<usize>,
+    covered: Vec<Covered>,
 }
 
 impl<'a> Run<'a> {
     fn new(plan: &'a Plan, mna: &'a Mna, limits: &'a Limits) -> Result<Self> {
-        let start = start(mna, &plan.held, limits).map_err(|stop| stop.refusal(WHAT, "at the start: "))?;
+        let start = start(mna, &plan.held, limits).map_err(|stop| stop.refusal(WHAT, AT_START))?;
         Ok(Self { plan, mna, limits, start, covered: covered(mna) })
     }
 
@@ -227,8 +263,8 @@ impl<'a> Run<'a> {
         let mut pass = Pass {
             times: vec![0.0],
             columns: start.iter().map(|x| vec![x.hi + 0.0]).collect(),
-            errors: vec![0.0; size],
-            peaks: start.iter().map(|x| x.hi.abs()).collect(),
+            errors: vec![0.0; covered.len()],
+            peaks: covered.iter().map(|signal| signal.size(start)).collect(),
         };
         let mut moment: Option<Moment> = None;
         let mut error = vec![0.0; size];
@@ -244,8 +280,9 @@ impl<'a> Run<'a> {
             while position < 1 << halvings {
                 let time = from + span * fraction(position, halvings);
                 let refuse = |reason: String| Refusal::unsupported(WHAT, format!("reached {time:.6e} s of {:?} s, then {reason}", stop));
-                let explain = |failure: Failure| match mna.explain(failure, None) {
-                    Stop::Problem(problem) => refuse(problem.to_string()),
+                let explain = |failure: Failure| match mna.explain(failure, &[], None) {
+                    // The step is named because it can be the cause: see `first`.
+                    Stop::Problem(problem) => refuse(format!("in a step of {:.3e} s {problem}", length(span, halvings))),
                     Stop::Limit(reason) => refuse(reason),
                 };
                 if *tried >= limits.steps {
@@ -273,29 +310,29 @@ impl<'a> Run<'a> {
                 let mut worst = (0.0, 0);
                 let mut ratios = [0.0f64; 2];
                 let mut fits = true;
-                for &unknown in covered {
-                    let reached = step.end.x[unknown].hi.abs().max(ahead.as_ref().map_or(0.0, |ahead| ahead[unknown]));
-                    let peak = pass.peaks[unknown].max(reached);
-                    let allowed = strictness * plan.tolerance(mna, unknown, peak) / 2.0;
-                    let both = [SAFETY * step.local[unknown].abs() / allowed, step.line[unknown] / allowed];
+                for (index, signal) in covered.iter().enumerate() {
+                    let reached = signal.size(&step.end.x).max(ahead.as_ref().map_or(0.0, |ahead| ahead[index]));
+                    let peak = pass.peaks[index].max(reached);
+                    let allowed = strictness * plan.tolerance(mna, *signal, peak) / 2.0;
+                    let both = [SAFETY * signal.of(&step.local).abs() / allowed, signal.of(&step.line).abs() / allowed];
                     // Written so that a NaN does not fit.
                     fits &= both[0] <= 1.0 && both[1] <= 1.0;
                     ratios = [ratios[0].max(both[0]), ratios[1].max(both[1])];
                     if both[0].max(both[1]) > worst.0 {
-                        worst = (both[0].max(both[1]), unknown);
+                        worst = (both[0].max(both[1]), index);
                     }
                 }
                 if !fits {
                     if length(span, halvings + 1) < SMALLEST * stop {
-                        let name = &mna.unknowns()[worst.1];
-                        return Err(refuse(format!("a step below 2^-48 of the stop time would be needed, for {name}")));
+                        let name = covered.get(worst.1).map(|signal| format!(", for {}", signal.name(mna))).unwrap_or_default();
+                        return Err(refuse(format!("a step below 2^-48 of the stop time would be needed{name}")));
                     }
                     halvings += 1;
                     position *= 2;
                     continue;
                 }
                 if ahead.is_none() {
-                    ahead = Some(step.end.x.iter().map(|x| x.hi.abs()).collect());
+                    ahead = Some(covered.iter().map(|signal| signal.size(&step.end.x)).collect());
                     if first > halvings {
                         halvings = first;
                         continue;
@@ -306,11 +343,11 @@ impl<'a> Run<'a> {
                 if error.iter().any(|error| !error.is_finite()) {
                     return Err(refuse("the estimated error passed the range of f64".into()));
                 }
-                for (largest, error) in pass.errors.iter_mut().zip(&error) {
-                    *largest = largest.max(error.abs());
+                for (signal, (largest, peak)) in covered.iter().zip(pass.errors.iter_mut().zip(&mut pass.peaks)) {
+                    *largest = largest.max(signal.of(&error).abs());
+                    *peak = peak.max(signal.size(&step.end.x));
                 }
-                for ((peak, column), x) in pass.peaks.iter_mut().zip(&mut pass.columns).zip(&step.end.x) {
-                    *peak = peak.max(x.hi.abs());
+                for (column, x) in pass.columns.iter_mut().zip(&step.end.x) {
                     column.push(x.hi + 0.0);
                 }
                 position += 1;
@@ -344,9 +381,9 @@ struct Pass {
     times: Vec<f64>,
     /// One for each unknown.
     columns: Vec<Vec<f64>>,
-    /// The largest estimated error of each unknown at a sample, accumulated from the start.
+    /// The largest estimated error of each covered signal at a sample, accumulated from the start.
     errors: Vec<f64>,
-    /// The largest magnitude of each unknown.
+    /// The largest magnitude of each covered signal.
     peaks: Vec<f64>,
 }
 
@@ -383,9 +420,13 @@ pub(crate) fn try_start(mna: &Mna, setup: &TransientSetup, limits: &Limits) -> R
     Ok(start(mna, &held(mna, &setup.initial)?, limits))
 }
 
-/// The unknowns that cannot jump: inductor currents, and the voltages of nets that resistors,
-/// capacitors and voltage sources join to ground.
-fn covered(mna: &Mna) -> Vec<usize> {
+/// The signals that cannot jump: inductor currents, and the voltages between nets that resistors,
+/// capacitors and voltage sources join.
+///
+/// In such a group of nets the currents of inductors and current sources and the voltages of capacitors and
+/// voltage sources settle every voltage, and none of these jump. Only what the whole group has against
+/// ground depends on more, when the group is not joined to ground: on how fast those currents change.
+fn covered(mna: &Mna) -> Vec<Covered> {
     let ground = mna.nets.len();
     let mut joined = Groups::new(ground + 1);
     for element in &mna.elements {
@@ -397,7 +438,12 @@ fn covered(mna: &Mna) -> Vec<usize> {
     let grounded = joined.find(ground);
     let inductors = mna.elements.iter().filter(|element| matches!(element.kind, Kind::Inductor(_)));
     let currents = inductors.filter_map(|element| element.branch).map(|branch| branch as usize);
-    (0..ground).filter(|&net| joined.find(net) == grounded).chain(currents).collect()
+    // The root of a group is its first net, unless ground is in it.
+    let nets = (0..ground).filter_map(|net| match joined.find(net) {
+        root if root == grounded => Some(Covered { unknown: net, from: None }),
+        root => (root != net).then_some(Covered { unknown: net, from: Some(root) }),
+    });
+    nets.chain(currents.map(|unknown| Covered { unknown, from: None })).collect()
 }
 
 /// The solution at one time.
@@ -414,7 +460,8 @@ struct Step {
     end: Moment,
     /// The estimated error that this step adds.
     local: Vec<f64>,
-    /// How far the curve lies from the straight line between the two samples, at most.
+    /// How far the curve lies from the straight line between the two samples, at most, with the sign of
+    /// that distance.
     line: Vec<f64>,
 }
 
@@ -464,7 +511,7 @@ impl Stepper {
         let local = self.factors.solve(from.flow.iter().zip(&stage_flow).zip(&flow).map(bend).collect());
         let line = from.x.iter().zip(&middle).zip(&x).map(|((from, middle), end)| {
             let chord = G.times_wide(end.minus(*from));
-            LINE * middle.minus(*from).minus(chord).hi.abs()
+            LINE * middle.minus(*from).minus(chord).hi
         });
         Ok(Step { local, line: line.collect(), end: Moment { flow, x } })
     }

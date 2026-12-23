@@ -47,6 +47,23 @@ fn singular_matrices_are_refused() {
     }
 }
 
+proptest! {
+    /// The errors that entries bring along are covered in full, also when they are larger than the entries.
+    #[test]
+    fn the_error_of_an_entry_covers_the_errors_it_is_made_of(
+        values in prop::array::uniform3(-100i32..=100), errors in prop::array::uniform3(-200i32..=200),
+    ) {
+        let [entry, a, b] = std::array::from_fn(|index| Rounded { value: f64::from(values[index]), error: f64::from(errors[index].abs()) });
+        let [true_entry, true_a, true_b] = std::array::from_fn(|index| f64::from(values[index] + errors[index]));
+        let found = entry.minus_product(a, b);
+        prop_assert!((found.value - (true_entry - true_a * true_b)).abs() <= found.error);
+        if a.is_known() {
+            let found = entry.over(a);
+            prop_assert!((found.value - true_entry / true_a).abs() <= found.error * (1.0 + 1e-12));
+        }
+    }
+}
+
 #[test]
 fn input_is_checked() {
     let entries = |entries: &[(usize, usize, f64)]| SparseMatrix::from_entries(2, entries);
