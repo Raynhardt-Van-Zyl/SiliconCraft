@@ -269,7 +269,7 @@ fn a_layout_nested_30_000_deep_is_queried_checked_and_exported() -> Outcome {
     let hits = session.layout_hierarchy_spatial_index(view)?.query(&square)?;
     assert_eq!(hits.iter().map(|hit| hit.path.len()).collect::<Vec<_>>(), [DEPTH - 1]);
 
-    let metal = LayerDef { id: METAL, name: "metal".into(), gds: GDS_METAL, purpose: LayerPurpose::Drawing, conducting: true };
+    let metal = LayerDef { id: METAL, name: "metal".into(), gds: GDS_METAL, purpose: LayerPurpose::Drawing, conducting: true, conductor: None };
     let technology = Technology {
         name: "synthetic".into(),
         process: "synthetic".into(),

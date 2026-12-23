@@ -33,6 +33,9 @@
 //!
 //! - Nets are those of [`extract_separated`](siliconcraft_connectivity::extract_separated) with every active layer
 //!   cut under every gate. Only labels of the extracted view name them, and never join them.
+//! - A label is on the layer of its conductor, or on a pin or label layer that belongs to it. The technology says
+//!   so with [`LayerDef::conductor`](siliconcraft_pdk::LayerDef), and [`LayoutScope::linked_names`] says which names
+//!   a result has from such layers. Shapes there mark pins. They connect nothing and have to lie on the conductor.
 //! - The ports are those of the layout view, each on the net with a label of its name. If the view has none, every
 //!   labelled net is a port.
 //! - The bulk of a device in a declared well is that connected well, and of any other device the substrate, which
@@ -45,7 +48,7 @@
 //! Whatever the technology or the layout leaves open is a [`Finding`] with its place and reason: bent and ring
 //! gates, layers that fit no device or several, partial covers, connected diffusion that is no source, drain or
 //! tap, bodies with a device and no tap or with taps on different nets, shorted and repeated names, cuts that
-//! join nothing ([`Problem`] has them all). Then [`Extraction::netlist`] refuses, and [`compare_layout`] answers
+//! join nothing, pins without metal ([`Problem`] has them all). Then [`Extraction::netlist`] refuses, and [`compare_layout`] answers
 //! [`Verdict::Incomplete`], even if everything else matches. Nothing is left out or guessed without one.
 //!
 //! What does not prevent a match, but limits what it says, is in the [`LayoutScope`] of the report: layers that no
@@ -146,7 +149,8 @@ use siliconcraft_netlist::Netlist;
 
 pub use compare::compare;
 pub use extract::{
-    Body, BodyKind, ExtractedDevice, Extraction, Finding, LayoutScope, NetPlace, Place, PortSource, Problem, Unrecognised, extract_netlist,
+    Body, BodyKind, ExtractedDevice, Extraction, Finding, LayoutScope, LinkedNames, NetPlace, Place, PortSource, Problem, Unrecognised,
+    extract_netlist,
 };
 pub use layout::compare_layout;
 pub use reduce::{Merge, ParallelTransistors, Reduced, Reduction, reduce};

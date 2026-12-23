@@ -27,7 +27,7 @@ use siliconcraft_commands::{AuditEntry, ChangeSet, History, LayoutDefinition, La
 pub use siliconcraft_commands::{Command, Origin, Transaction};
 pub use siliconcraft_connectivity::{
     Connectivity, DanglingCut, ExtractedNet, NameCoverage, Open, PlacedLabel, PlacedShape, Short, Status as NetStatus, UnattachedLabel,
-    UnattachedReason,
+    UnattachedReason, UncoveredPin,
 };
 pub use siliconcraft_database::{
     CellId, Database, Geometry, Instance, InstanceId, PathStep, Port, PortDirection, PortId, Shape, ShapeId, ViewId, ViewKind,

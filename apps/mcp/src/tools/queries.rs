@@ -108,7 +108,8 @@ pub(super) static TOOLS: [Tool; 14] = [
     },
     Tool {
         name: "technology.list_layers",
-        description: "The layers of the process with their GDSII numbers. Needs a project that was opened with its PDK.",
+        description: "The layers of the process with their GDSII numbers. A pin or label layer can have a conductor_layer_id: labels there name the \
+                      nets of that layer, and shapes there mark pins on it. Needs a project that was opened with its PDK.",
         effect: Effect::ReadOnly,
         arguments: || paged_by_position(json!({})),
         required: &[],
@@ -451,6 +452,9 @@ fn list_layers(project: &mut Project, args: Args) -> Result<Reply> {
         entry.insert("conducting".into(), json!(layer.conducting));
         entry.insert("gds_layer".into(), json!(layer.gds.layer));
         entry.insert("gds_datatype".into(), json!(layer.gds.datatype));
+        if let Some(conductor) = layer.conductor {
+            entry.insert("conductor_layer_id".into(), json!(conductor.0));
+        }
         Value::Object(entry)
     })?;
     Ok(reply)

@@ -10,6 +10,8 @@ use siliconcraft_database::{ArraySpec, Database, Geometry, ViewKind};
 use siliconcraft_engine::{LayerId, ShapeId};
 use siliconcraft_geometry::{Path as WirePath, PathEnd, Point, Polygon, Rect, Rotation, Transform};
 
+#[path = "project/labels.rs"]
+mod labels;
 #[path = "project/lef.rs"]
 mod lef;
 #[path = "project/lvs.rs"]

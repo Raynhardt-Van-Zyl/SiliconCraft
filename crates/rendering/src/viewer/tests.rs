@@ -17,6 +17,7 @@ fn technology(layers: &[(u32, &str)]) -> Technology {
         gds: GdsLayer { layer: id as u16, datatype: 0 },
         purpose: LayerPurpose::Drawing,
         conducting: true,
+        conductor: None,
     };
     Technology {
         name: "example".into(),

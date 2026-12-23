@@ -45,7 +45,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `units` | §7.1 | M0 | done | | Integer-nanometre lengths and SI quantities (ported from PCBCraft) |
 | `geometry` | §7 | M0-M1 | done | | Exact polygons, paths and what they cover, transforms, Manhattan region booleans and sizing, trapezoid decomposition, triangulation, and splitting of contours that touch themselves |
 | `spatial` | §7.3 | M1 | done | geometry | Balanced incremental bounds index with exact range and nearest queries |
-| `pdk` | §8 | M2 | 1 | geometry, units | Installed package locks, layer maps, and native rule, via, device and corner declarations, with the parameters a device needs. Installation is planned. |
+| `pdk` | §8 | M2 | 1 | geometry, units | Installed package locks, layer maps with the conductor that a pin or label layer belongs to, and native rule, via, device and corner declarations, with the parameters a device needs. Installation is planned. |
 | `database` | §6 | M0 | done | geometry, pdk | Libraries, cells, views, instances, shapes, nets, ports, abstracts of cells, revisions, with indexes that keep edits fast in large designs |
 | `commands` | §14.2 | M0 | done | database, geometry, pdk | Commands that create, change and remove design objects, transactions, undo, redo, audit, and drafts of transactions that refer to their own new objects |
 | `storage` | §12.3 | M0 | 4 | database, pdk | Project folders, deterministic saves, recovery, archives |
@@ -55,7 +55,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `rendering` | §13 | M1 | done | database, geometry, layout, pdk | Pictures of placed layouts with an exact level of detail, picking through the hierarchy, facts about a shape, and the state of a viewer, all without an interface library. Also a display camera, default layer styles and exact Manhattan triangles. Schematics are planned. |
 | `netlist` | §12.2 | M2 | done | | SPICE and CDL netlist parsing, writing and flattening, with sources, models, global nets and analyses, exact parameter expressions, SPICE numbers |
 | `schematic` | §4.1 | M2 | 1 | database, geometry, netlist, pdk | Stored form of schematics and symbols, exact nets, junctions, the rules for edits, symbols of cells and PDK devices, ERC and hierarchical netlisting. Cross-probing to layout is planned. |
-| `connectivity` | §6.2 | M2 | 1 | database, geometry, pdk | Nets extracted through the placed hierarchy, with their geometry, shorts and opens, and with a layer cut under another if the caller asks. Incremental updates are planned. |
+| `connectivity` | §6.2 | M2 | 1 | database, geometry, pdk | Nets extracted through the placed hierarchy, with their geometry, shorts and opens, named by labels on the conductor or on a label layer of it, and with a layer cut under another if the caller asks. Incremental updates are planned. |
 | `pcell` | §9 | M2 | 3 | database, drc, geometry, pdk | MOS transistors, via arrays and guard rings drawn from the declared rules and checked against them by native DRC. Resistors, capacitors and scripted generators are planned. |
 | `waveform` | §4.3 | M3 | 2 | | ngspice raw files, four-state VCD, measurements, comma-separated values, run comparison and display decimation. FST and derived signals are planned. |
 | `adapters` | §15 | M3 | 6 | netlist, waveform | Finds ngspice and KLayout and runs simulations and DRC decks as separate processes, with a record of each run. KLayout LVS, Netgen, Magic, Yosys, OpenROAD and OpenSTA are planned. |

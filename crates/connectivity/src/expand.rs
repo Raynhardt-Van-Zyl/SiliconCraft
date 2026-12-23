@@ -13,7 +13,8 @@ use crate::{PlacedLabel, PlacedShape, Refusal, Result};
 
 /// The most rectangles and labels one extraction places. Adding up its allocations gives about
 /// 1.2 GB at this limit, which has not been measured. A cut's rectangle counts once for each layer
-/// it can land on, and once more if its own layer conducts.
+/// it can land on, and once more if its own layer conducts. A pin's rectangle takes less memory than
+/// a conductor's, and the index that checks the pins is dropped before the nets are traced.
 pub(crate) const MAX_PLACED: u128 = 1 << 21;
 /// The most path steps they may have together. A deep hierarchy has long paths.
 pub(crate) const MAX_PATH_STEPS: u128 = 1 << 24;
@@ -29,10 +30,22 @@ pub(crate) struct Placed {
     /// Where each shape's rectangles start in `pieces`, and the end of the last.
     pub(crate) starts: Vec<usize>,
     pub(crate) labels: Vec<PlacedLabel>,
+    /// Shapes with area on the pin and label layers of a conductor. They are not among `shapes`, so
+    /// they can neither connect anything nor move a net number.
+    pub(crate) pins: Vec<PlacedPin>,
     pub(crate) without_area: Vec<PlacedShape>,
     /// How much of [`MAX_PLACED`] and [`MAX_PATH_STEPS`] this uses.
     pub(crate) rectangles: u128,
     pub(crate) steps: u128,
+}
+
+/// One occurrence of a shape that marks a pin on a conductor.
+pub(crate) struct PlacedPin {
+    pub(crate) placed: PlacedShape,
+    /// The layer it has to lie on.
+    pub(crate) conductor: LayerId,
+    /// The rectangles that it divides into.
+    pub(crate) pieces: Vec<Rect>,
 }
 
 /// One cell's shapes, read and cut into rectangles once however often it is placed.
@@ -48,9 +61,16 @@ struct Authored {
 }
 
 enum Content {
+    /// A conductor or a cut.
     Area(Vec<Rect>),
+    /// A mark on this conductor.
+    Pin(Vec<Rect>, LayerId),
     WithoutArea,
-    Label { at: Point, text: Arc<str> },
+    Label {
+        at: Point,
+        text: Arc<str>,
+        target: LayerId,
+    },
 }
 
 struct Placement {
@@ -104,20 +124,25 @@ pub(crate) fn about(what: &'static str, object: fmt::Arguments<'_>, refusal: Ref
     }
 }
 
-/// Read a shape if it matters: a conductor, a cut or a label.
+/// Read a shape if it matters: a conductor, a cut, a pin on a conductor or a label.
 fn read_shape(what: &'static str, shape: &Shape, layers: &BTreeMap<LayerId, Layer>) -> Result<Option<Authored>> {
     let Some(layer) = layers.get(&shape.layer) else {
         return Err(Refusal::invalid(what, format!("the technology does not declare layer {}", shape.layer.0)));
     };
+    // A layer with a conductor neither conducts nor holds cuts.
+    let area = |pieces| match layer.conductor {
+        Some(conductor) => Content::Pin(pieces, conductor),
+        None => Content::Area(pieces),
+    };
     let content = match &shape.geometry {
-        Geometry::Label { at, text } => Content::Label { at: *at, text: text.as_str().into() },
-        _ if !layer.conducting && !layer.is_cut() => return Ok(None),
+        Geometry::Label { at, text } => Content::Label { at: *at, text: text.as_str().into(), target: layer.conductor.unwrap_or(shape.layer) },
+        _ if !layer.conducting && !layer.is_cut() && layer.conductor.is_none() => return Ok(None),
         Geometry::Rect(_) => {
             let rect = shape.geometry.bounding_box()?;
-            if rect.min.x == rect.max.x || rect.min.y == rect.max.y { Content::WithoutArea } else { Content::Area(vec![rect]) }
+            if rect.min.x == rect.max.x || rect.min.y == rect.max.y { Content::WithoutArea } else { area(vec![rect]) }
         }
-        Geometry::Polygon(polygon) => Content::Area(decompose_rectangles(polygon)?),
-        Geometry::Path(path) => Content::Area(decompose_rectangles(&path.to_polygon()?)?),
+        Geometry::Polygon(polygon) => area(decompose_rectangles(polygon)?),
+        Geometry::Path(path) => area(decompose_rectangles(&path.to_polygon()?)?),
     };
     Ok(Some(Authored { id: shape.id, layer: shape.layer, content }))
 }
@@ -129,11 +154,12 @@ fn weight(shape: &Authored, layers: &BTreeMap<LayerId, Layer>) -> u128 {
             let roles = layers.get(&shape.layer).map_or(0, |layer| usize::from(layer.conducting) + layer.lands_on.len());
             pieces.len() as u128 * roles as u128
         }
+        Content::Pin(pieces, _) => pieces.len() as u128,
         Content::WithoutArea | Content::Label { .. } => 1,
     }
 }
 
-/// Place every conductor, cut and label under `top` in its coordinates.
+/// Place every conductor, cut, pin and label under `top` in its coordinates.
 ///
 /// The hierarchy is counted from the top down before any of it is expanded. Each cell is read
 /// once, and a cell that is only placed by empty arrays is not read at all.
@@ -267,20 +293,23 @@ impl Placed {
             let instance = path.last().map_or(0, |step| step.instance.0);
             let outside = |refusal| about(what, format_args!("shape {} placed by instance {instance}", shape.id.0), refusal);
             let placed = PlacedShape { path: path.to_vec(), shape: shape.id, layer: shape.layer };
+            let moved = |piece: &Rect| Ok(Rect::from_corners(to_top.apply(piece.min)?, to_top.apply(piece.max)?));
             match &shape.content {
                 Content::Area(pieces) => {
                     for piece in pieces {
-                        let corners = to_top.apply(piece.min).and_then(|min| Ok((min, to_top.apply(piece.max)?)));
-                        let (a, b) = corners.map_err(outside)?;
-                        self.pieces.push(Rect::from_corners(a, b));
+                        self.pieces.push(moved(piece).map_err(outside)?);
                     }
                     self.shapes.push(placed);
                     self.starts.push(self.pieces.len());
                 }
+                Content::Pin(pieces, conductor) => {
+                    let pieces = pieces.iter().map(moved).collect::<Result<_>>().map_err(outside)?;
+                    self.pins.push(PlacedPin { placed, conductor: *conductor, pieces });
+                }
                 Content::WithoutArea => self.without_area.push(placed),
-                Content::Label { at, text } => {
+                Content::Label { at, text, target } => {
                     let at = to_top.apply(*at).map_err(outside)?;
-                    self.labels.push(PlacedLabel { placed, at, text: Arc::clone(text) });
+                    self.labels.push(PlacedLabel { placed, at, text: Arc::clone(text), target: *target });
                 }
             }
         }

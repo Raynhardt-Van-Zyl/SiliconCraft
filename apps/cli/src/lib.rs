@@ -77,9 +77,10 @@ lie apart. DRC then doesn't judge that, and says so.
 DRC exits with 0 when all checked rules pass, 2 when a rule is broken or no rule could be checked,
 and 1 when the check could not run.
 nets finds which drawn conductors connect, in the cell and the cells placed in it, and lists shorts,
-opens and loose ends: labels on no net, cuts that join nothing or leave a conductor apart, and shapes
-without area. Only the cell's own labels name nets. This is not LVS: diffusion stays connected under
-a gate, so a chain of shapes through a transistor counts as a short.
+opens and loose ends: labels on no net, cuts that join nothing or leave a conductor apart, shapes
+without area, and pins that are not wholly on their conductor. Only the cell's own labels name nets,
+on the conductor's layer or on a pin or label layer that the PDK gives that conductor. This is not LVS:
+diffusion stays connected under a gate, so a chain of shapes through a transistor counts as a short.
 nets prints up to 20 entries of each kind. --json lists every net and finding, up to 64 MiB, and
 counts what it left out.
 nets exits with 0 when it found none of these, 2 when it found one, or when labels name a net in fewer

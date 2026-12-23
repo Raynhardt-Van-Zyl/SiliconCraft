@@ -252,6 +252,7 @@ fn the_technology_lists_its_layers_and_rules() {
     let layers = client.call("technology.list_layers", json!({}));
     let metal1 = json!({"layer_id": 11, "name": "metal1", "purpose": "drawing", "conducting": true, "gds_layer": 5, "gds_datatype": 0});
     assert_eq!((&layers["layer_count"], &layers["layers"][0]), (&json!(2), &metal1));
+    assert!(layers["layers"].as_array().unwrap().iter().all(|layer| layer.get("conductor_layer_id").is_none()));
     let rules = pages(&client, "technology.list_rules", &json!({"limit": 3}), "rules");
     assert_eq!(rules.iter().map(Vec::len).collect::<Vec<_>>(), [3, 3, 2]);
     assert_eq!(
@@ -273,6 +274,24 @@ fn the_technology_lists_its_layers_and_rules() {
     let clean = client.call("layout.list_off_grid_shapes", json!({"view_id": sample.leaf_view.0}));
     let revision = client.revision();
     assert_eq!(clean, json!({"revision": revision, "grid_nm": 5, "off_grid_count": 0, "placed_instance_count": 0, "shape_ids": []}));
+}
+
+#[test]
+fn a_label_layer_names_the_conductor_that_it_belongs_to() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join("package/layers.toml");
+    let label =
+        "[[layers]]\nid = 13\nname = 'metal1_label'\ngds_layer = 5\ngds_datatype = 2\npurpose = 'label'\nconducting = false\nconductor = 11\n";
+    fs::write(&path, fs::read_to_string(&path).unwrap() + label).unwrap();
+    scratch.save(&Database::new().unwrap());
+    let client = scratch.serve(Permission::ReadOnly);
+    let layers = client.call("technology.list_layers", json!({}))["layers"].clone();
+    let expected = json!({
+        "layer_id": 13, "name": "metal1_label", "purpose": "label", "conducting": false, "gds_layer": 5, "gds_datatype": 2, "conductor_layer_id": 11
+    });
+    assert_eq!(layers[2], expected);
+    let linked: Vec<_> = layers.as_array().unwrap().iter().map(|layer| layer.get("conductor_layer_id").is_some()).collect();
+    assert_eq!(linked, [false, false, true]);
 }
 
 /// Without the package, what needs it is refused with the reason, and the lock is still shown.
