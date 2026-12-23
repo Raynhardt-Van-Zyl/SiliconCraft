@@ -216,6 +216,29 @@ fn lookups_of_all_pins_together_are_limited() -> Result<()> {
     Ok(())
 }
 
+/// Columns of plates whose seams are all at different heights, under one pin. A plate is looked up once, however many
+/// seams there are beside it, so a pin over a large area takes time in proportion to the metal under it.
+#[test]
+fn a_wide_pin_takes_one_lookup_for_each_plate_under_it() -> Result<()> {
+    const COLUMNS: Coord = 8;
+    const PLATES: Coord = 4;
+    let (mut design, view, []) = flat([])?;
+    for (x, row) in (0..COLUMNS).flat_map(|x| (0..PLATES).map(move |row| (x, row))) {
+        let seam = |row: Coord| if row == 0 || row == PLATES { row * COLUMNS } else { row * COLUMNS + x };
+        design.add(view, METAL1, rect(x, seam(row), x + 1, seam(row + 1)))?;
+    }
+    let pin = design.add(view, METAL1_PIN, rect(0, 0, COLUMNS, PLATES * COLUMNS))?;
+    let plates = (COLUMNS * PLATES) as u64;
+    assert_eq!(limited(&design, view, Limits { lookups: plates, ..LIMITS })?.uncovered_pins(), []);
+    assert!(limited(&design, view, Limits { lookups: plates - 1, ..LIMITS }).is_err());
+
+    // One nanometre more at the top is the only gap, and is found after all of them.
+    design.database.set_shape_geometry(view, pin, Geometry::Rect(rect(0, 0, COLUMNS, PLATES * COLUMNS + 1)))?;
+    let taller = limited(&design, view, Limits { lookups: plates + 1, ..LIMITS })?;
+    assert_eq!(taller.uncovered_pins().iter().map(|pin| pin.gap).collect::<Vec<_>>(), [p(0, PLATES * COLUMNS)]);
+    Ok(())
+}
+
 /// A pin counts like a conductor, before anything is placed and again when conductors are cut.
 #[test]
 fn pins_and_their_paths_count_towards_the_limits() -> Result<()> {

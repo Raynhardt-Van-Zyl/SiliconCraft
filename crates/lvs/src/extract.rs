@@ -196,8 +196,9 @@ impl Extraction {
         self.connectivity.provenance()
     }
 
-    /// Everything that was not understood. Channels and diffusion come first, then sizes, bodies, names, labels,
-    /// cuts, rectangles without area and pins, each by place.
+    /// Everything that was not understood. Channels and diffusion come first, by place, then sizes, bodies, names,
+    /// labels, cuts, rectangles without area and pins. The last four are in path and shape order, as in
+    /// [`Self::connectivity`].
     pub fn findings(&self) -> &[Finding] {
         &self.findings
     }

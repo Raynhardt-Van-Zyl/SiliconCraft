@@ -447,8 +447,9 @@ impl ExtractedNet {
 ///   more than 2^24 steps in all. A polygon counts as the rectangles it divides into, and a cut's
 ///   rectangle once for each layer its vias could join, and once more if its own layer conducts.
 ///   Pins count like conductors. The count runs before anything is placed;
-/// - more than 2^24 lookups of what covers the pins, for all of them together. A pin takes one for
-///   each conductor under it, and more where those have different heights.
+/// - more than 2^24 lookups of what covers the pins, for all of them together. Each rectangle of a pin
+///   takes at most one for each rectangle of the conductor under it, and one for a gap. Passing over 16
+///   parts of it that are covered up to different heights counts as one more.
 ///
 /// Checking the outline of a path takes time quadratic in its number of points.
 pub fn extract(database: &Database, view: ViewId, technology: &Technology) -> Result<Connectivity> {
