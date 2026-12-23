@@ -9,6 +9,8 @@
 //! The check is a list of what may stand in the text, not of what may not: a card that this file
 //! does not name is refused, so what ngspice adds in a later version is refused as well.
 
+use std::collections::BTreeSet;
+
 use crate::log::quoted;
 use crate::ngspice::WHAT;
 use crate::{Refusal, Result};
@@ -94,6 +96,27 @@ const SEPARATORS: [char; 4] = [',', '=', '(', ')'];
 /// names the text in refusals.
 pub(crate) fn check(text: &[u8], role: Role, place: &str) -> Result<Vec<String>> {
     let mut names = Vec::new();
+    each_card(text, place, |card| {
+        names.extend(check_card(card, role)?);
+        Ok(())
+    })?;
+    Ok(names)
+}
+
+/// As [`check`] for a circuit that this program wrote itself. Nobody can look up a line of it, so the refusal
+/// quotes the card.
+pub(crate) fn check_written(text: &str, place: &str) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    each_card(text.as_bytes(), place, |card| {
+        names.extend(check_card(card, Role::Circuit).map_err(|reason| format!("{}: {reason}", quoted(card)))?);
+        Ok(())
+    })?;
+    Ok(names)
+}
+
+/// Call a function with every card, its continuation lines joined to it. Comments and blank lines are left
+/// out, and a line that readers could take for something else is refused.
+fn each_card(text: &[u8], place: &str, mut each: impl FnMut(&str) -> std::result::Result<(), String>) -> Result<()> {
     // The card being read and the line it starts on.
     let mut card: Option<(usize, String)> = None;
     // Whether a line that starts with + could belong to a blank line or a *# line before it.
@@ -144,13 +167,159 @@ pub(crate) fn check(text: &[u8], role: Role, place: &str) -> Result<Vec<String>>
             continue;
         }
         if let Some((start, card)) = card.replace((number, line.into_owned())) {
-            names.extend(check_card(&card, role).map_err(|reason| locate(start, reason))?);
+            each(&card).map_err(|reason| locate(start, reason))?;
         }
     }
     if let Some((start, card)) = card {
-        names.extend(check_card(&card, role).map_err(|reason| locate(start, reason))?);
+        each(&card).map_err(|reason| locate(start, reason))?;
     }
-    Ok(names)
+    Ok(())
+}
+
+/// What a name stands for. Each kind has names of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Kind {
+    Model,
+    Subcircuit,
+    /// Of a `.param` or `.func` card. A function can be defined with either.
+    Parameter,
+    /// An option of the simulator that is given a value. `.temp` sets one too.
+    Option,
+}
+
+impl Kind {
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Model => "the model",
+            Self::Subcircuit => "the subcircuit",
+            Self::Parameter => "the parameter or function",
+            Self::Option => "the option",
+        }
+    }
+}
+
+/// What a text defines outside its subcircuits, in lower case.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Definitions {
+    /// A binned model has the name without the number of its bin: `nch` for `nch.1`.
+    pub(crate) names: BTreeSet<(Kind, String)>,
+    /// The nets that are one net in every subcircuit.
+    pub(crate) globals: BTreeSet<String>,
+    /// The parameters of its subcircuits that place others. ngspice 42 shows them to what is placed there, before
+    /// those outside every subcircuit, and so on at every level.
+    pub(crate) passed_on: BTreeSet<String>,
+    /// Those of the nets that were asked for which its subcircuits have as a port or a net.
+    pub(crate) nets: BTreeSet<String>,
+}
+
+/// The words on the card of an element or subcircuit that can be nets, and some more: the name of a model, and each
+/// word of an expression that can name a voltage. The name that the card starts with is not one of them.
+fn possible_nets<'a>(head: &str, rest: &'a str) -> impl Iterator<Item = &'a str> {
+    let is_expression = head.starts_with(['b', 'e', 'f', 'g', 'h']);
+    // The last word before the first equal sign is the name of a parameter.
+    let nets = match rest.split_once('=') {
+        Some((nets, _)) if !is_expression => nets.trim_end().rsplit_once([' ', '\t']).map_or("", |(nets, _)| nets),
+        _ => rest,
+    };
+    nets.split(move |c: char| c.is_ascii_whitespace() || c == ',' || is_expression && "=(){}'\"*/+-?:<>&|!^".contains(c))
+}
+
+/// Collect the definitions of a text that [`check`] has accepted: those of one of its `.lib` sections, or
+/// all if it has none. Both branches of an `.if` count. `nets` are the nets to look for in its subcircuits.
+pub(crate) fn definitions(text: &[u8], section: Option<&str>, nets: &BTreeSet<String>) -> Result<Definitions> {
+    let mut found = Definitions::default();
+    let mut inside = section.is_none();
+    let mut depth = 0_usize;
+    // The parameters of the subcircuit that is being read, and whether it places another one.
+    let mut parameters = Vec::new();
+    let mut places = false;
+    each_card(text, "the text", |card| {
+        let card = card.to_ascii_lowercase();
+        let (head, rest) = card.split_once([' ', '\t']).unwrap_or((&card, ""));
+        let first = || rest.split_ascii_whitespace().next().unwrap_or_default();
+        match head {
+            ".lib" => inside = section.is_some_and(|section| first().eq_ignore_ascii_case(section)),
+            ".endl" => inside = section.is_none(),
+            _ if !inside => {}
+            ".subckt" => {
+                let (name, rest) = rest.trim_start().split_once([' ', '\t']).unwrap_or((rest.trim_start(), ""));
+                if depth == 0 {
+                    found.names.insert((Kind::Subcircuit, name.to_owned()));
+                    parameters.clear();
+                    places = false;
+                }
+                parameters.extend(assigned(rest));
+                found.nets.extend(possible_nets(head, rest).filter(|word| nets.contains(*word)).map(str::to_owned));
+                depth += 1;
+            }
+            ".ends" => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && places {
+                    found.passed_on.extend(parameters.drain(..));
+                }
+            }
+            ".param" if depth > 0 => parameters.extend(assigned(rest)),
+            _ if depth > 0 => {
+                places |= head.starts_with('x');
+                if !head.starts_with('.') {
+                    found.nets.extend(possible_nets(head, rest).filter(|word| nets.contains(*word)).map(str::to_owned));
+                }
+            }
+            ".model" => {
+                let name = first();
+                let bin =
+                    name.rsplit_once('.').filter(|(base, bin)| !base.is_empty() && !bin.is_empty() && bin.bytes().all(|byte| byte.is_ascii_digit()));
+                found.names.insert((Kind::Model, bin.map_or(name, |(base, _)| base).to_owned()));
+            }
+            ".param" => found.names.extend(assigned(rest).into_iter().map(|name| (Kind::Parameter, name))),
+            ".func" => {
+                let name = rest.trim_start().split(|c: char| c == '(' || c.is_ascii_whitespace()).next().unwrap_or_default();
+                found.names.insert((Kind::Parameter, name.to_owned()));
+            }
+            ".option" | ".options" => found.names.extend(check_options(rest)?.into_iter().map(|name| (Kind::Option, name))),
+            ".temp" => {
+                found.names.insert((Kind::Option, "temp".to_owned()));
+            }
+            ".global" => found.globals.extend(rest.split_ascii_whitespace().map(str::to_owned)),
+            _ => {}
+        }
+        Ok(())
+    })?;
+    Ok(found)
+}
+
+/// The names in front of the equal signs of a `.param` card. `==` and the like are inside an expression, and
+/// so is what quotes, braces or parentheses enclose. `f(x)=...` defines `f`.
+fn assigned(text: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    // The text outside expressions since the last equal sign.
+    let mut plain = String::new();
+    let mut closing = Vec::new();
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
+        if closing.last() == Some(&character) {
+            closing.pop();
+            continue;
+        }
+        let close = match character {
+            '\'' | '"' => Some(character),
+            '{' => Some('}'),
+            '(' => Some(')'),
+            _ => None,
+        };
+        // A quote does not nest in a quote.
+        if let Some(close) = close.filter(|_| !matches!(closing.last(), Some('\'' | '"'))) {
+            closing.push(close);
+        } else if closing.is_empty() && character == '=' {
+            if characters.next_if_eq(&'=').is_none() && !plain.ends_with(['<', '>', '!']) {
+                names.extend(plain.split(|c: char| c.is_ascii_whitespace() || c == ',').rfind(|word| !word.is_empty()).map(str::to_owned));
+            }
+            plain.clear();
+        } else if closing.is_empty() {
+            plain.push(character);
+        }
+    }
+    names
 }
 
 /// Check one card with its continuation lines joined. Returns its names, as [`check`] does.
@@ -176,7 +345,7 @@ fn check_card(card: &str, role: Role) -> std::result::Result<Vec<String>, String
                 return Err(format!("the model type {} is not one that this adapter passes on", quoted(kind)));
             }
         }
-        (".option" | ".options", _) => check_options(&card[head.len()..])?,
+        (".option" | ".options", _) => drop(check_options(&card[head.len()..])?),
         (".save", Role::Circuit) => {
             if card.contains(['<', '>', '|', '&', ';', '$']) {
                 return Err("a .save card takes only names of signals".to_owned());
@@ -229,8 +398,9 @@ fn is_plain(word: &str) -> bool {
     !word.is_empty() && word.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_.-+:#".contains(&byte))
 }
 
-/// Check the names in an `.options` card: words, or `name=value`.
-fn check_options(text: &str) -> std::result::Result<(), String> {
+/// Check an `.options` card, which has words and `name=value`, and return the names in it.
+fn check_options(text: &str) -> std::result::Result<Vec<String>, String> {
+    let mut names = Vec::new();
     // The equal sign stays, as a field of its own.
     let text = text.replace([',', '(', ')'], " ").replace('=', " = ");
     let mut words = text.split_ascii_whitespace().peekable();
@@ -238,6 +408,7 @@ fn check_options(text: &str) -> std::result::Result<(), String> {
         if !OPTIONS.contains(&name) {
             return Err(format!("the option {} is not one that this adapter passes on", quoted(name)));
         }
+        names.push(name.to_owned());
         if words.next_if_eq(&"=").is_some() {
             let value = words.next().unwrap_or_default();
             let number = value.starts_with(|c: char| c.is_ascii_digit() || "+-.".contains(c))
@@ -252,7 +423,7 @@ fn check_options(text: &str) -> std::result::Result<(), String> {
             }
         }
     }
-    Ok(())
+    Ok(names)
 }
 
 #[cfg(test)]

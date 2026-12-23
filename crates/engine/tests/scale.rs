@@ -1,5 +1,5 @@
-//! Large and deeply nested layouts in a session, and how long it takes to import, edit, undo, export and
-//! save them.
+//! Large and deeply nested layouts and large LEF files in a session, and how long it takes to import, edit,
+//! undo, export and save them.
 //!
 //! The ignored tests print times. Run them in one thread and by hand:
 //!
@@ -12,8 +12,8 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use siliconcraft_database::{CellId, Database, Revision, ViewId, ViewKind};
-use siliconcraft_engine::{Command, GdsLayer, GdsLimits, Geometry, LayerId, Origin, Refusal, Result, Session, Transaction};
-use siliconcraft_formats::read_gds;
+use siliconcraft_engine::{Command, GdsLayer, GdsLimits, Geometry, LayerId, LefLayer, Origin, Refusal, Result, Session, Transaction};
+use siliconcraft_formats::{read_gds, read_lef};
 use siliconcraft_geometry::{Point, Rect};
 use siliconcraft_layout::{merged_layer, shapes_on_layer};
 use siliconcraft_pdk::{DesignRule, LayerDef, LayerPurpose, PdkLock, Qualification, Rule, Technology};
@@ -292,5 +292,75 @@ fn a_layout_nested_30_000_deep_is_queried_checked_and_exported() -> Outcome {
     let library = again.create_library("lib")?;
     let cells = read_gds(exported.as_slice(), &mut again, library, &BTreeMap::from([(GDS_METAL, METAL)]))?.cells;
     assert_eq!(cells.len(), DEPTH);
+    Ok(())
+}
+
+/// A LEF file of cells with 10 pins of 15 rectangles each and 100 blocked rectangles.
+fn abstracts(cells: usize) -> String {
+    let mut text = "VERSION 5.8 ;\n".to_owned();
+    let rects = |text: &mut String, first: usize, count: usize| {
+        for index in first..first + count {
+            let (x, y) = (index % 50, index / 50);
+            text.push_str(&format!("        RECT {x}.125 {y}.005 {x}.875 {y}.995 ;\n"));
+        }
+    };
+    for cell in 0..cells {
+        text.push_str(&format!("MACRO cell_{cell}\n  CLASS CORE ;\n  FOREIGN cell_{cell} 0 0 ;\n  ORIGIN 0 0 ;\n  SIZE 50 BY 5 ;\n  SITE unit ;\n"));
+        for pin in 0..10 {
+            text.push_str(&format!("  PIN p{pin}\n    DIRECTION INPUT ;\n    ANTENNAGATEAREA 0.126 ;\n    PORT\n      LAYER met1 ;\n"));
+            rects(&mut text, 15 * pin, 15);
+            text.push_str(&format!("    END\n  END p{pin}\n"));
+        }
+        text.push_str("  OBS\n    LAYER met1 ;\n");
+        rects(&mut text, 150, 100);
+        text.push_str(&format!("  END\nEND cell_{cell}\n"));
+    }
+    text.push_str("END LIBRARY\n");
+    text
+}
+
+/// The default is a tenth of a large library: `SCALE=1000000` gives 10,000 cells and a file of about 100 MB.
+#[test]
+#[ignore = "prints times"]
+fn abstracts_of_a_large_library() -> Outcome {
+    let cells = scale() / 100;
+    let text = abstracts(cells);
+    println!("{cells} abstracts, {} MB", text.len() / 1_000_000);
+    let layers = BTreeMap::from([("met1".to_owned(), LefLayer::Native(METAL))]);
+    let library = timed("read_lef", || read_lef(text.as_bytes(), &layers))?;
+    assert_eq!((library.macros.len(), library.unsupported[0].count), (cells, 10 * cells as u64));
+    drop(library);
+
+    let (scratch, output) = (Scratch::new("abstracts")?, Scratch::new("abstracts-out")?);
+    let mut session = Session::create(&scratch.0, "scale", None)?;
+    let base = edit(&mut session, vec![Command::CreateLibrary { name: "lib".into() }])?;
+    let import = timed("import into a session", || session.import_lef("lib", text.as_bytes(), &layers, base, Origin::Person))?;
+    assert_eq!((import.new_cells.len(), import.warnings.len()), (cells, 0));
+    assert_eq!(import.changes.created.len(), cells * (2 + 20 + 250));
+    drop((import, text));
+    timed("undo", || session.undo())?;
+    timed("redo", || session.redo())?;
+    let file = output.0.join("out.lef");
+    let layer_names = BTreeMap::from([(METAL, "met1".to_owned())]);
+    let export = timed("export", || session.export_lef_file("lib", &[], layer_names, &file))?;
+    assert_eq!((export.cells.len(), export.without_abstract.len()), (cells, 0));
+    println!("{} MB written", export.bytes / 1_000_000);
+    Ok(())
+}
+
+/// A tenth of the cells of the test above, because each view is a file of its own with its shapes as text.
+#[test]
+#[ignore = "prints times"]
+fn saving_and_opening_abstracts() -> Outcome {
+    let cells = scale() / 1000;
+    println!("{cells} abstracts");
+    let scratch = Scratch::new("save-abstracts")?;
+    let mut session = Session::create(&scratch.0, "scale", None)?;
+    let base = edit(&mut session, vec![Command::CreateLibrary { name: "lib".into() }])?;
+    let layers = BTreeMap::from([("met1".to_owned(), LefLayer::Native(METAL))]);
+    session.import_lef("lib", abstracts(cells).as_bytes(), &layers, base, Origin::Person)?;
+    timed("save", || session.save())?;
+    let opened = timed("open", || Session::open(&scratch.0))?;
+    assert_eq!(opened.database()?, session.database()?);
     Ok(())
 }

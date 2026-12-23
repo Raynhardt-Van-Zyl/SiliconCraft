@@ -3,9 +3,10 @@
 **An open-source semiconductor design suite, from transistor to tapeout. Built in Rust.**
 
 > **Status: engineering foundations.** The headless engine supports project creation, editing,
-> undo, redo and saves. The CLI can create and inspect project folders, and draw, check and netlist a
-> schematic. An AI agent can work on a layout over MCP. See [CAPABILITIES.md](CAPABILITIES.md) for
-> implemented features and [ARCHITECTURE.md](ARCHITECTURE.md) for planned work.
+> undo, redo and saves. The CLI can create and inspect project folders, draw, check and netlist a
+> schematic, and simulate it with ngspice. An AI agent can work on a layout over MCP. The desktop app
+> shows layouts and cannot change them yet. See [CAPABILITIES.md](CAPABILITIES.md) for implemented
+> features and [ARCHITECTURE.md](ARCHITECTURE.md) for planned work.
 
 SiliconCraft aims to be a free, cross-platform EDA platform for designing, simulating, verifying and
 laying out integrated circuits: schematic capture, physical layout, circuit simulation, DRC/LVS/PEX
@@ -60,6 +61,49 @@ cargo run -p siliconcraft-cli -- info ./amplifier --pdk ./pdks/example/1.0.0 --j
 ```
 
 [Installed package format](docs/pdk-package-format.md)
+
+## Looking at a layout
+
+```sh
+cargo run --release -p siliconcraft-desktop -- ./amplifier --cell Amp --library analog --pdk ./pdks/example/1.0.0
+```
+
+This opens a window with the cell and everything placed in it. Without `--cell`, the first layout with shapes
+that is not placed in another one opens, and the list on the left has the others. Without `--pdk` the layers
+have numbers instead of names. Build with `--release`: a debug build draws many times slower.
+
+- **Moving.** Drag to move, turn the wheel to zoom at the pointer, and press `F` to see everything. The arrow
+  keys move and `+` and `-` zoom.
+- **Selecting.** Click a shape to see its layer, exact coordinates, cell, the path of instances to it, its
+  stored net and the labels of its layer on it. Click again for the shape below it. Nothing is extracted for this, so
+  shapes that touch are not reported as connected. `siliconcraft-cli nets` does that.
+- **Layers.** Each has a checkbox, and "All" and "None" switch them together.
+
+The window shows the project as it was when it was opened, and changes nothing in it.
+
+A pixel is lit where a shape covers any part of it. So a gap narrower than a pixel can disappear, and two
+wires that are close can look joined: zoom in before you conclude that they touch. Shapes smaller than a pixel
+are drawn merged and never left out. The lines at the bottom say how many are merged, and how many are drawn
+approximately, such as sloped wires and wires with round ends. Those have dashed edges. When a view holds more
+than one picture can show, the unfinished part has an edge and stripes.
+
+The work for a picture has a limit, so a large design does not stop the window. On an Intel Core Ultra 7 255H
+laptop the limit is about half a second, or 0.8 s with 900 layers. There, at 1920 x 1200 pixels, a million
+rectangles took 0.05 s and a million placed cells of 12 shapes 0.4 s. A window of more than 2^24 pixels, as on
+an 8K screen, is drawn only in part and says so.
+
+`--picture` writes the same drawing to a PNG file and opens no window. It needs no display:
+
+```sh
+cargo run --release -p siliconcraft-desktop -- ./amplifier --cell Amp --picture amp.png --size 1600x1000 --area "0,0,5000,3000"
+```
+
+`--area` is in nanometres. Labels are dots in a picture. An existing file is never replaced. The exit code is 0
+when the picture shows everything, 2 when something is missing in it, which the output names, and 1 when
+nothing was written. `siliconcraft --help` lists all options.
+
+The window needs OpenGL 2.0 and a font of the system (`--font` names another one). It has been tried on
+Windows only.
 
 ## Exporting a layout hierarchy
 
@@ -120,6 +164,34 @@ with sloped edges that cross.
 
 The file may end with null bytes, which some tools use to fill the last block. The import accepts up to
 64 MiB of them and refuses anything else after the end of the library.
+
+## Importing and exporting cell abstracts
+
+A LEF file has the abstracts of cells: the area of each, its pins and the areas it blocks. Import one into a
+library with a native layer for every LEF layer that the cells use:
+
+```sh
+cargo run -p siliconcraft-cli -- import-lef ./amplifier ./cells.lef \
+  --library analog --layer-map 11=met1 --layer-map 12=met2 --skip-layer OVERLAP
+```
+
+A cell that the library has by the same name keeps its layout and gets an abstract beside it. Other names become
+new cells. If there are layouts, import them first. The file then has to say with `FOREIGN` that both use the same
+coordinates, or its cell has to start at 0 0. The command warns about pins with no layout shape under them.
+`--skip-layer` leaves out the geometry on a layer.
+
+The whole file is imported or nothing is. Coordinates are kept exactly, and one that is not a whole number of
+nanometres is refused with its line. Statements without a place in the design, such as antenna values and the
+technology part, are counted and listed in the report. Unknown ones are refused.
+
+```sh
+cargo run -p siliconcraft-cli -- export-lef ./amplifier ./out.lef \
+  --library analog --layer-map 11=met1 --layer-map 12=met2
+```
+
+This writes every abstract of the library to a new file, or only the cells given with `--cell`. The file has no
+technology part and no `UNITS`, so read it with a technology file that has at least 1000 units per micrometre.
+Both commands accept `--json`. [What is kept, counted and refused](docs/lef-abstracts.md)
 
 ## Checking design rules
 
@@ -328,17 +400,81 @@ voltages or which supply a bulk is on, and a transistor's drain counts as someth
 `netlist` never replaces a file. It also runs `erc`, and exits with 2 when the file is written but the check
 did not pass. No file is written when a net or a parameter is in doubt, and the exit code is then 1. The file
 only defines subcircuits and has no `.end`. Add the models of the PDK, sources and an analysis in a file of
-your own that includes it.
+your own that includes it, or let [`simulate`](#simulating-a-drawn-circuit) put them together.
 
 The devices are cells in a library that has the name of the PDK. A cell of yours can't have the name of a
 device. A CLI command can't be undone, so keep the project folder in Git. The shared Rust session makes the
 same edits with undo and redo.
 
+## Simulating a drawn circuit
+
+The CLI runs a drawn cell in [ngspice](https://ngspice.sourceforge.io), which you install yourself. What is
+around the cell comes from a testbench, a SPICE file of your own. This one sweeps the input of the inverter from
+above. Save it as `./inverter_dc.cir`:
+
+```spice
+Transfer curve of the inverter
+VDD vdd 0 1.8
+VIN in 0 0
+X1 in out vdd 0 INV
+.dc VIN 0 1.8 0.1m
+.save v(in) v(out) i(VDD)
+.end
+```
+
+These commands simulate it with the typical and the slow transistors of the example package:
+
+```sh
+cargo run -p siliconcraft-cli -- simulate ./inverter INV --library work --pdk ./pdks/example/1.0.0 --testbench ./inverter_dc.cir --corner typical --measure "max v(out)" --measure "min v(out)" --measure "cross v(out) falling 0.9" --measure "min i(vdd)" --waveforms ./inverter_typical.csv
+cargo run -p siliconcraft-cli -- simulate ./inverter INV --library work --pdk ./pdks/example/1.0.0 --testbench ./inverter_dc.cir --corner slow --measure "max v(out)" --measure "min v(out)" --measure "cross v(out) falling 0.9" --measure "min i(vdd)" --waveforms ./inverter_slow.csv
+```
+
+With ngspice 42 the reports have these values:
+
+```text
+typical
+  max v(out) = 1.8000011885412608 V
+  min v(out) = 1.809999996940503e-9 V
+  cross v(out) falling 0.9 = 0.8777475053397087 V
+  min i(vdd) = -5.4868189854449724e-5 A
+slow
+  max v(out) = 1.7999999967334077 V
+  min v(out) = 2.451041661248719e-9 V
+  cross v(out) falling 0.9 = 0.8784483409009036 V
+  min i(vdd) = -2.38528284611537e-5 A
+```
+
+`cross` is the input voltage where the output passes half the supply, and `i(vdd)` is negative because the
+supply delivers current. Calculated by hand from the parameters of these models, the inverter switches at
+0.87771 V with 54.87 uA in the typical corner, and at 0.87846 V with 23.86 uA in the slow one. The sweep has
+steps of 0.1 mV, and ngspice stops at an error of some microvolts unless `.options` asks for less.
+
+- **Testbench.** An `X` line places the cell by name, with a net for each port in the order that
+  `schematic netlist` prints. The file has one analysis: `.op`, `.dc`, `.ac dec` or `.tran`. The netlist of the
+  cell and the models of the corner are added to it, so it needs no `.include`. Cards that could start a program
+  or read another file are refused, and so are names that the testbench and the design or its PDK both define.
+  Random values, such as `agauss` in a `.param`, differ from run to run unless `.options` has a `seed`.
+- **Corner.** `--corner` names a process corner of the PDK package. It can be left out if there is only one. A
+  model library that includes further files is refused, which rules out some PDKs as they are shipped.
+- **Measurements.** `simulate --help` lists what `--measure` takes: values, extremes, averages, crossings, delays,
+  rise times and bandwidths. Each is printed with its unit and every digit. `--waveforms` writes all signals to a
+  new CSV file, with the numbers as ngspice wrote them.
+- **ngspice.** It is the program in `--ngspice`, in the environment variable `SILICONCRAFT_NGSPICE`, or in `PATH`.
+  SiliconCraft has been tried with ngspice 42 on Linux only. On Windows, give the console program,
+  `ngspice_con.exe`, which has not been tried yet. If you have ngspice inside WSL, build SiliconCraft there and
+  run it there.
+- **Files.** The files of a run are in a temporary folder. It is removed after a good run and kept with the log
+  after a failed one. `--run-folder` names a new folder that is always kept.
+
+The report names the revision, the corner, the version of ngspice and the SHA-256 of the PDK, the testbench and
+the circuit that ran. `erc` runs too. The exit code is 0 when it passed and every measurement was taken, 2 when
+the result is there but one of the two is not so, and 1 when there is no result.
+
 ## Reading a SPICE testbench
 
-No command reads netlists yet. The Rust crate `siliconcraft-netlist` reads a whole testbench in SPICE3 or
-ngspice syntax, with its sources, models, analyses and options, works out the parameters exactly, and
-writes it again:
+`simulate` reads a testbench with the Rust crate `siliconcraft-netlist`, which other programs can use too. The
+crate reads a whole testbench in SPICE3 or ngspice syntax, with its sources, models, analyses and options,
+works out the parameters exactly, and writes it again:
 
 ```rust
 use siliconcraft_netlist::{Dialect, Refusal, TimeFunction, parse, parse_spice_number, resolve_parameters, write};

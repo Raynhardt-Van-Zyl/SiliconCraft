@@ -7,10 +7,20 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+default-run = "siliconcraft-cli"
 
 [[bin]]
 name = "siliconcraft-cli"
 path = "src/main.rs"
+
+# Stands in for ngspice in this crate's tests. Cargo builds a program only for the tests of its own package, so the
+# source is shared with siliconcraft-adapters and the program is not.
+[[bin]]
+name = "siliconcraft-fake-ngspice"
+path = "../../crates/adapters/tests/support/fake_tool.rs"
+test = false
+bench = false
+doc = false
 
 [lints]
 workspace = true

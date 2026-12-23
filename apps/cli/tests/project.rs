@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -12,19 +12,26 @@ use siliconcraft_geometry::{Path as WirePath, PathEnd, Point, Polygon, Rect, Rot
 
 #[path = "project/labels.rs"]
 mod labels;
+#[path = "project/lef.rs"]
+mod lef;
 #[path = "project/lvs.rs"]
 mod lvs;
 #[path = "project/nets.rs"]
 mod nets;
 #[path = "project/schematic.rs"]
 mod schematic;
+#[path = "project/simulate.rs"]
+mod simulate;
 
 struct Sandbox(PathBuf);
 
 impl Sandbox {
     fn new() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let path = std::env::temp_dir().join(format!("siliconcraft-cli-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        // On the volume of the programs under test, because some tests link to one of them. The temporary folder of the
+        // system can be on another one.
+        let name = format!("siliconcraft-cli-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
         fs::create_dir(&path).unwrap();
         Self(path)
     }

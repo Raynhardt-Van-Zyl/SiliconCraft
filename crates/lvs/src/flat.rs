@@ -191,7 +191,7 @@ impl<'a> Hierarchy<'a> {
 
 /// Text that `flatten` may have kept as a word, and where it stands.
 struct Word<'a> {
-    /// The device or instance, or nothing for the default of a parameter.
+    /// The device, or nothing for the default of a parameter.
     card: Option<&'a str>,
     field: &'a str,
     text: &'a str,
@@ -218,9 +218,10 @@ impl Word<'_> {
     }
 }
 
-/// Every text in a circuit that can be a word, which a `.param` definition cannot. In `R1 a b rval` the model is
-/// one, because some simulators take it as the value. They would also calculate `rval*2`, so there each name counts,
-/// as it does in `flatten`. The model of an `M`, `Q` or `D` could be a parameter that names one.
+/// Every text in a circuit that can be a word, which a `.param` definition cannot. `flatten` looks at those on instances
+/// itself. In `R1 a b rval` the model is one, because some simulators take it as the value. They would also calculate
+/// `rval*2`, so there each name counts, as it does in `flatten`. The model of an `M`, `Q` or `D` could be a parameter
+/// that names one.
 fn words(circuit: &Subcircuit) -> impl Iterator<Item = Word<'_>> {
     fn given<'a>(card: Option<&'a str>, parameters: &'a [(String, String)]) -> impl Iterator<Item = Word<'a>> {
         parameters.iter().map(move |(name, text)| Word { card, field: name, text, name: text, is_only_a_name: false })
@@ -235,8 +236,7 @@ fn words(circuit: &Subcircuit) -> impl Iterator<Item = Word<'_>> {
         });
         names.chain(given(card, &device.parameters))
     });
-    let instances = circuit.instances.iter().flat_map(|instance| given(Some(&instance.name), &instance.parameters));
-    given(None, &circuit.parameters).chain(devices).chain(instances)
+    given(None, &circuit.parameters).chain(devices)
 }
 
 #[cfg(test)]

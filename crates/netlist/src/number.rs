@@ -4,9 +4,12 @@ use crate::{Refusal, Result, brief};
 
 const WHAT: &str = "netlist::parse_spice_number";
 
+/// The multiplier of the scale factor `mil`, which no other one has.
+const MIL: u128 = 254;
+
 /// Scale factors as a multiplier and a power of ten. `meg` and `mil` come before `m`.
 const SCALES: [(&str, u128, i32); 10] =
-    [("meg", 1, 6), ("mil", 254, -7), ("t", 1, 12), ("g", 1, 9), ("k", 1, 3), ("m", 1, -3), ("u", 1, -6), ("n", 1, -9), ("p", 1, -12), ("f", 1, -15)];
+    [("meg", 1, 6), ("mil", MIL, -7), ("t", 1, 12), ("g", 1, 9), ("k", 1, 3), ("m", 1, -3), ("u", 1, -6), ("n", 1, -9), ("p", 1, -12), ("f", 1, -15)];
 
 const UNITS: [&str; 21] = [
     "a", "amp", "amps", "f", "farad", "farads", "h", "henry", "henries", "hz", "m", "ohm", "ohms", "s", "sec", "v", "volt", "volts", "w", "watt",
@@ -29,6 +32,9 @@ pub(crate) const MAX_PLACES: u32 = 36;
 /// - The unit is ignored: `1.5uF` is `0.0000015` and `10kohm` is `10000`. SPICE ignores any
 ///   trailing letters; this accepts only names of units, so `1Farad`, which SPICE reads as a femto,
 ///   is refused.
+/// - `MIL` is 25.4e-6 here and wherever ngspice 42 reads a plain number on a device, a model or a directive. In a
+///   parameter and in an expression it is a thousandth there, so [`flatten`](crate::flatten()) and
+///   [`resolve_parameters`](crate::resolve_parameters) refuse it in those.
 /// - An exponent and a scale factor both apply, as layout extractors use them: `1.3e+11p` is
 ///   `0.13`. `F` or `M` alone after an exponent is refused, because `1e-12F` could mean a femto or
 ///   a farad and `1e-6M` a milli or a metre.
@@ -130,6 +136,13 @@ pub(crate) struct Number<'a> {
     exponent: &'a str,
     multiplier: u128,
     power: i32,
+}
+
+impl Number<'_> {
+    /// Whether the value depends on what `MIL` means: 25.4e-6, or a thousandth as in the expressions of ngspice 42.
+    pub(crate) fn is_mil(&self) -> bool {
+        self.multiplier == MIL && self.mantissa.contains(|c: char| matches!(c, '1'..='9'))
+    }
 }
 
 /// Check the syntax of a number without checking its range.

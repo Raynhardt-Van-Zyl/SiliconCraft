@@ -95,9 +95,13 @@
 //!   parameters something else, and come to a value by other defaults, `.param` definitions and expressions.
 //! - The top circuits have their default parameters, and a match holds for those. The [`LvsReport`] lists them. For
 //!   other values, compare a subcircuit that has one instance of the top with these values on it.
-//! - An instance with `m=2` is its devices with twice their `m`. Two instances side by side are other devices.
+//! - An instance with `m=2` is its devices with `m=2`. Two instances side by side are other devices.
 //!   [`CompareOptions::reduction`] can merge those that are transistors or capacitors, if the subcircuit has no nets
 //!   of its own.
+//! - A value that ngspice 42 reads differently is refused, because a match would hold for one simulator only: an `m`
+//!   inside an instance with another `m`, a name on an instance that its subcircuit has too, and `MIL` in a parameter
+//!   or an expression. The documentation of `siliconcraft_netlist` has the rules. An `m` that is ignored on the devices
+//!   still has to have one meaning on the instances.
 //! - An instance of a subcircuit with nothing in it is refused, because flattening would drop it.
 //! - A transistor that a model library defines as a subcircuit is compared as an `M` if
 //!   [`CompareOptions::device_subcircuits`] names it. An instance of anything else that the netlist does not define
@@ -108,11 +112,11 @@
 //! - Numbers are read by [`parse_spice_number`](siliconcraft_netlist::parse_spice_number) and are equal
 //!   when their exact decimals are, or within the tolerance of a [`ParameterRule`]. The same goes for the results
 //!   of expressions. One without an exact decimal, such as `{1/3}`, is refused.
-//! - **A tolerance does not apply to a number with more than 18 decimal places**, such as `1.2345f`. It equals only
-//!   exactly the same number, in any spelling.
+//! - A tolerance is a part of the schematic value. The difference is compared with it exactly, for any two numbers:
+//!   neither is rounded, so no rounding can turn a mismatch into a match or a match into a mismatch.
 //! - A word, such as `region=sat`, is compared as text. So is a number with more than 36 digits or decimal places,
-//!   such as `1e40`, which equals only the same spelling. [`LvsReport::text_parameters`] lists these and the ones
-//!   above.
+//!   such as `1e40`, which equals only the same spelling and has no tolerance. [`LvsReport::text_parameters`] lists
+//!   both.
 //! - A word is refused where only a number will do, such as `w=wide` if nothing defines `wide`, and so is text
 //!   that starts as a number does and is none or has two readings, such as `3x` or `10A`.
 //! - Below the top, a word is also refused if a circuit further out has a parameter of that name, or if it is
@@ -133,6 +137,7 @@ mod explain;
 mod extract;
 mod flat;
 mod layout;
+mod number;
 mod partition;
 mod problem;
 mod reduce;

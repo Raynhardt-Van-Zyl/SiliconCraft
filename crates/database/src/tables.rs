@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use siliconcraft_geometry::Transform;
 
-use crate::{Cell, CellId, CellView, Instance, InstanceId, Library, LibraryId, Net, NetId, Port, PortId, Shape, ShapeId, ViewId, ViewKind};
+use crate::{Cell, CellId, CellView, Instance, InstanceId, Library, LibraryId, Net, NetId, Port, PortId, Shape, ShapeId, ViewId};
 
 mod names;
 mod nesting;
@@ -84,6 +84,13 @@ impl ViewRecord {
         &mut self.object.shapes
     }
 
+    /// Drop what the record of an abstract says about a shape that is gone or on another net.
+    pub(crate) fn forget_shape(&mut self, shape: ShapeId) {
+        if let Some(info) = &mut self.object.abstract_info {
+            info.forget_shape(shape);
+        }
+    }
+
     pub(crate) fn transform_mut(&mut self, instance: InstanceId) -> Option<&mut Transform> {
         self.object.instances.get_mut(&instance).map(|instance| &mut instance.transform)
     }
@@ -105,6 +112,9 @@ impl ViewRecord {
     pub(crate) fn remove_port(&mut self, id: PortId) -> Option<Port> {
         let port = self.object.ports.remove(&id)?;
         self.derived.remove(&port.name, id.0);
+        if let Some(info) = &mut self.object.abstract_info {
+            info.forget_port(id);
+        }
         Some(port)
     }
 
@@ -183,9 +193,9 @@ impl Tables {
         self.cells.insert(id, Arc::new(Record { object: cell, derived: Nesting::default() }));
     }
 
-    /// Add a view with nothing in it to its cell.
-    pub(crate) fn add_view(&mut self, id: ViewId, cell: CellId, kind: ViewKind) {
-        let view = CellView { id, cell, kind, shapes: BTreeMap::new(), instances: BTreeMap::new(), nets: BTreeMap::new(), ports: BTreeMap::new() };
+    /// Add a view without instances to its cell.
+    pub(crate) fn add_view(&mut self, view: CellView) {
+        let (id, cell) = (view.id, view.cell);
         self.views.insert(id, Arc::new(ViewRecord::new(view)));
         if let Some(entry) = self.cells.get_mut(&cell) {
             Arc::make_mut(entry).object.views.push(id);

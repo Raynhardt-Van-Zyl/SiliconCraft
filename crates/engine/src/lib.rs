@@ -9,10 +9,14 @@
 //! layers, align shapes and snap them to the manufacturing grid, each as one undoable transaction.
 //! It runs the native design rule checks, extracts the nets and the transistors of a layout, and compares them
 //! with a netlist, all with the verified PDK.
+//! It imports and exports layouts as GDSII and the abstracts of cells as LEF.
 //!
 //! It draws schematics too: devices of the PDK, wires, labels, ports and symbols, each edit as one undoable
 //! transaction that connects only what was asked for. It checks the electrical rules of a schematic
 //! hierarchy and writes its netlist for ngspice.
+//!
+//! `Session::simulate` runs a drawn cell in a testbench with an installed ngspice and a corner of the verified PDK.
+//! It is not part of a build for the browser, which cannot start another program.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -28,15 +32,16 @@ pub use siliconcraft_connectivity::{
 pub use siliconcraft_database::{
     CellId, Database, Geometry, Instance, InstanceId, PathStep, Port, PortDirection, PortId, Shape, ShapeId, ViewId, ViewKind,
 };
-use siliconcraft_database::{Library, Revision, SCHEMA_VERSION};
+use siliconcraft_database::{Library, LibraryId, Revision, SCHEMA_VERSION};
 use siliconcraft_drc as drc;
 pub use siliconcraft_drc::{DrcReport, Exemption, RuleCoverage, Status as DrcStatus, UnsupportedRule, Violation};
-pub use siliconcraft_formats::{GdsLimits, UnsupportedRecord};
+pub use siliconcraft_formats::{GdsLimits, LefLayer, UnsupportedRecord};
 use siliconcraft_formats::{GdsOptions, ImportReport, encode_gds, read_gds};
 pub use siliconcraft_geometry::{Point, Rotation, Transform};
 use siliconcraft_layout::boolean_layers;
 pub use siliconcraft_layout::{AlignEdge, BooleanOp, HierarchySpatialIndex, PlacedShapeBounds, ViewSpatialIndex};
 pub use siliconcraft_lvs::{CompareOptions, Extraction, LvsReport, Source as LvsSource};
+pub use siliconcraft_netlist::parse_spice_number;
 use siliconcraft_pdk::{self as pdk, PdkLock, Technology};
 pub use siliconcraft_pdk::{GdsLayer, LayerId};
 pub use siliconcraft_refusal::{Refusal, Result};
@@ -44,19 +49,26 @@ pub use siliconcraft_schematic::{
     Anchor, Device, ErcHierarchy, ErcObject, ErcReport, ErcStatus, ErcViolation, Item, Loose, NetName, Nets, PinRef, PlacedPin, SchematicNet, Symbol,
 };
 use siliconcraft_storage::{self as storage, ProjectIdentity, ProjectManifest};
+pub use siliconcraft_waveform::{Crossing, Edge, Measurement, Quantity, Signal, Sweep, Values, WaveformSet, measure};
 
 /// The most shapes one layer boolean adds. Each takes some hundreds of bytes in the design and again in
 /// every undo step, so this is far below the limit on the rectangles of a region.
 const MAX_BOOLEAN_SHAPES: usize = 1 << 20;
 
+mod lef;
 mod lvs;
 mod nets;
 mod schematics;
 mod shapes;
+#[cfg(not(target_family = "wasm"))]
+mod simulation;
 #[cfg(test)]
 mod tests;
 
+pub use lef::{LefExport, LefImport};
 pub use schematics::{PinTouch, Placement, SchematicErc, SchematicNetlist, SchematicObject};
+#[cfg(not(target_family = "wasm"))]
+pub use simulation::{PreparedSimulation, Simulation, SimulationJob};
 
 /// Something that happened in a session, for the UI, the MCP server and result invalidation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +120,9 @@ pub struct Session {
     project: ProjectIdentity,
     technology_lock: Option<PdkLock>,
     technology: Option<Technology>,
+    /// The folder of the package that `technology` was loaded from.
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    package: Option<PathBuf>,
     database: Database,
     saved_database: Database,
     history: History,
@@ -124,12 +139,12 @@ impl Session {
             schema_version: SCHEMA_VERSION,
             created_with: format!("SiliconCraft {}", env!("CARGO_PKG_VERSION")),
         };
-        match technology {
-            Some(technology) => {
+        match (technology, package) {
+            (Some(technology), Some(package)) => {
                 storage::create_with_technology(&dir, &manifest, &technology.lock)?;
-                Self::open_project(dir)?.with_technology(technology)
+                Self::open_project(dir)?.with_technology(technology, package)
             }
-            None => {
+            _ => {
                 storage::create(&dir, &manifest)?;
                 Self::open_project(dir)
             }
@@ -143,10 +158,10 @@ impl Session {
 
     /// Open the project and load the supplied package if it matches the recorded lock.
     pub fn open_with_pdk(dir: &Path, package: &Path) -> Result<Session> {
-        Self::open(dir)?.with_technology(pdk::load(package)?)
+        Self::open(dir)?.with_technology(pdk::load(package)?, package)
     }
 
-    fn with_technology(mut self, technology: Technology) -> Result<Self> {
+    fn with_technology(mut self, technology: Technology, package: &Path) -> Result<Self> {
         const WHAT: &str = "engine::Session::with_technology";
         let expected = self.technology_lock.as_ref().ok_or_else(|| Refusal::unsupported(WHAT, "the project has no technology lock"))?;
         let actual = &technology.lock;
@@ -159,6 +174,7 @@ impl Session {
                 ),
             ));
         }
+        self.package = Some(absolute_dir(WHAT, package)?);
         self.technology = Some(technology);
         Ok(self)
     }
@@ -170,6 +186,7 @@ impl Session {
             project,
             technology_lock,
             technology: None,
+            package: None,
             saved_database: database.clone(),
             database,
             history: History::default(),
@@ -341,18 +358,7 @@ impl Session {
         origin: Origin,
     ) -> Result<GdsImport> {
         const WHAT: &str = "engine::Session::import_gds";
-        let current = self.database.revision()?;
-        if base != current {
-            return Err(Refusal::conflict(
-                WHAT,
-                format!("the import was written against revision {}, and the design is at revision {}", base.0, current.0),
-            ));
-        }
-        let target = self.library_named(WHAT, library)?;
-        if target.read_only {
-            return Err(Refusal::invalid(WHAT, format!("library {library:?} is read-only")));
-        }
-        let library_id = target.id;
+        let library_id = self.import_target(WHAT, library, base)?;
         let (layouts, report) = decode_layouts(input, layer_map)?;
         let changes = self.execute(Transaction {
             label: format!("Import GDSII into {library:?}"),
@@ -416,6 +422,20 @@ impl Session {
         let (sender, receiver) = mpsc::channel();
         self.subscribers.push(sender);
         Ok(receiver)
+    }
+
+    /// The library that an import adds to, before any input is read.
+    fn import_target(&self, what: &'static str, library: &str, base: Revision) -> Result<LibraryId> {
+        let current = self.database.revision()?;
+        if base != current {
+            let reason = format!("the import was written against revision {}, and the design is at revision {}", base.0, current.0);
+            return Err(Refusal::conflict(what, reason));
+        }
+        let target = self.library_named(what, library)?;
+        if target.read_only {
+            return Err(Refusal::invalid(what, format!("library {library:?} is read-only")));
+        }
+        Ok(target.id)
     }
 
     fn library_named(&self, what: &'static str, name: &str) -> Result<&Library> {

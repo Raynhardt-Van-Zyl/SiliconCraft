@@ -1,6 +1,6 @@
 [package]
 name = "siliconcraft-desktop"
-description = "The desktop app: schematic, layout, simulation and verification workspaces"
+description = "The desktop app: a window that shows layouts. Schematic, simulation and verification workspaces are planned"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,6 +16,17 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+# Plain egui with an OpenGL painter, and why: docs/adr/0004-desktop-interface.md.
+# Without default features: one of the fonts of egui is under a licence that deny.toml does not list.
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "glow", "wayland", "x11"] }
 siliconcraft-refusal = { workspace = true }
 siliconcraft-engine = { workspace = true }
+siliconcraft-geometry = { workspace = true }
 siliconcraft-rendering = { workspace = true }
+
+[dev-dependencies]
+egui_kittest = { version = "0.38.1", default-features = false }
+proptest = { version = "1.12", default-features = false, features = ["std"] }
+siliconcraft-database = { workspace = true }
+siliconcraft-pdk = { workspace = true }
+siliconcraft-storage = { workspace = true }

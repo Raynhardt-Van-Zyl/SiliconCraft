@@ -96,18 +96,18 @@ fn what_is_not_exact_or_needs_a_pdk_rule_stays() {
         unchanged("a b", &format!("R1 a {net} 1\nR2 {net} b 1"));
     }
     unchanged("a b c", "R1 a x 1\nR2 x b 1\nC1 x c 1");
-    // Multipliers that are not whole, and numbers with too many decimal places to add.
+    // Multipliers that are not whole, and numbers outside the limits.
     unchanged("a b", "C1 a b 1 m=1.5\nC2 b b 1 m=0.5");
     unchanged("d g s b", "M1 d g s b nch w=3u l=1u m=1.5\nM2 d g s b nch w=3u l=1u m=0");
-    unchanged("a b", "R1 a x 1e-19\nR2 x b 1e-19\nC1 a b 1.2345f\nC2 a b 1.2345f");
-    // Sums beyond what can be read back.
-    unchanged("a b", "C1 a b 100000000000000000000\nC2 a b 100000000000000000000\nR1 a x 999999999999999999.000000000000000001\nR2 x b 1");
+    unchanged("a b", "R1 a x 1e-40\nR2 x b 1e-40\nC1 a b 1e40\nC2 a b 1e40");
+    // Sums that need more than 36 digits.
+    unchanged("a b", "C1 a b 1e35\nC2 a b 0.5\nR1 a x 999999999999999999.000000000000000001\nR2 x b 1");
+    unchanged("a b", "C1 a b 5e35\nC2 a b 5e35");
     unchanged("d g s b", "M1 d g s b nch w=1u nf=1\nM2 d g s b nch w=1u nf=1 m=999999999999999999.000000000000000001");
-    // A sum that can be read back does not wait for one that cannot.
-    let chain = "R1 a x 999999999999999998\nR2 x y 1\nR3 y b 1.000000000000000001";
-    assert_eq!(reduced("a b", chain, &ALL_WIDTHS).0, ["R1 a y 999999999999999999", "R3 y b 1.000000000000000001"]);
-    // Lengths that cannot be read, widths that are not positive, and areas that one of two transistors does not give.
+    // Lengths that differ or cannot be read, widths that are not positive, and areas that one of two transistors does not
+    // give.
     unchanged("d g s b", "M1 d g s b nch w=1u l=1e-19\nM2 d g s b nch w=1u l=2e-19");
+    assert_eq!(reduced("d g s b", "M1 d g s b nch w=1u l=1e-40\nM2 d g s b nch w=1u l=1e-40", &ALL_WIDTHS).1, Vec::<String>::new());
     unchanged("d g s b", "M1 d g s b nch w=0 l=1u\nM2 d g s b nch w=1u l=1u\nM3 d g s b nch w=-1u l=1u");
     unchanged("d g s b", "M1 d g s b nch w=1u l=1u ad=1p\nM2 d g s b nch w=1u l=1u\nM3 d g s b nch w=1u l=1u pd=1u");
     // Parameters whose meaning after a merge depends on the model keep widths apart.
@@ -116,6 +116,36 @@ fn what_is_not_exact_or_needs_a_pdk_rule_stays() {
     assert_eq!(reduced("d g s b", fingers, &ALL_MULTIPLIERS).0, ["M1 d g s b nch w=1u l=1u nf=1 m=2"]);
     // The default merges nothing.
     assert_eq!(reduced("a b", "C1 a b 1\nC2 a b 1", &Reduction::default()).1, Vec::<String>::new());
+}
+
+/// Very small and very large values add up like any others.
+#[test]
+fn values_of_any_size_add_up() {
+    let cards = "C1 a b 1.2345f\nC2 b a 1.2345f m=2\nR1 a x 1e35\nR2 x b 1\nC3 a a 1e-36\nC4 a a 1e-36 m=100000000000000000000000000000000000";
+    let whole = "R1 a b 100000000000000000000000000000000001";
+    assert_eq!(reduced("a b", cards, &ALL_WIDTHS).0, ["C1 a b 0.0000000000000037035", whole, "C3 a a 0.100000000000000000000000000000000001"]);
+    let fingers = "M1 d g s b nch w=1.23456789f l=1u ad=1.2345e-30\nM2 s g d b nch w=1e-24 l=1000n as=1e-34 m=3";
+    let sum = "M1 d g s b nch w=0.000000000000001234567893 l=1u ad=0.0000000000000000000000000000012348";
+    assert_eq!(reduced("d g s b", fingers, &ALL_WIDTHS).0, [sum]);
+    let copies = "M1 d g s b nch w=1.2345f m=1e34\nM2 d g s b nch w=0.0012345p m=0.5";
+    assert_eq!(reduced("d g s b", copies, &ALL_MULTIPLIERS).0, ["M1 d g s b nch w=1.2345f m=10000000000000000000000000000000000.5"]);
+}
+
+/// Circuits with the same parts match in whatever order those come, also where some of the sums do not fit a decimal.
+#[test]
+fn the_order_of_a_chain_does_not_matter() {
+    let chain = |values: [&str; 3]| format!("R1 a x {}\nR2 x y {}\nR3 y b {}", values[0], values[1], values[2]);
+    // One half does not fit beside 1e35, and both halves do.
+    for values in [["1e35", "0.5", "0.5"], ["0.5", "1e35", "0.5"], ["0.5", "0.5", "1e35"]] {
+        assert_eq!(reduced("a b", &chain(values), &ALL_WIDTHS).0, ["R1 a b 100000000000000000000000000000000001"]);
+    }
+    // The first two fit, and the whole does not.
+    let values = ["999999999999999998", "1", "1.000000000000000001"];
+    unchanged("a b", &chain(values));
+    let turned = chain([values[2], values[1], values[0]]);
+    let (one, other) = (top("a b", &chain(values)), top("b a", &turned.replace("a x", "b x").replace("y b", "y a")));
+    let options = crate::CompareOptions { reduction: ALL_WIDTHS, ..crate::CompareOptions::default() };
+    assert!(crate::compare(Source { netlist: &one, top: "top" }, Source { netlist: &other, top: "top" }, &options).unwrap().matched());
 }
 
 /// Every value is worked out for its instance before devices are compared or added.

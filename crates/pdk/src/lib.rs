@@ -21,7 +21,7 @@ mod fingerprint;
 mod package;
 
 pub use conductors::check_conductors;
-pub use package::{list_installed, load, read_layer_map, verify};
+pub use package::{LockedFile, list_installed, load, locked_file, read_layer_map, verify};
 
 /// A layer of the active technology.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
