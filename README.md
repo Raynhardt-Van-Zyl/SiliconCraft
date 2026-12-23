@@ -72,10 +72,21 @@ cargo run -p siliconcraft-cli -- export-gds ./amplifier Amp ./amplifier.gds \
 ```
 
 The example maps native layer 11 to GDSII layer 5 and datatype 0. Repeat `--layer-map` for every
-native layer used in the hierarchy. `--gds-library` sets the name written to the stream when the native
-library name is unsuitable as a GDSII identifier. Use `--library=<name>` for native names that
-start with `--`. The destination directory must support hard links so the CLI can publish the
-completed file atomically.
+native layer used in the hierarchy. A label's text type is the mapped datatype. `--gds-library` sets
+the name written to the stream when the native library name has spaces or other characters that GDSII
+names cannot have. Use `--library=<name>` for native names that start with `--`. The destination
+directory must support hard links so the CLI can publish the completed file atomically.
+
+`--gds-limits` selects what the receiving tool can read:
+
+| Value | Layers and datatypes | Names | Points per shape |
+| --- | --- | --- | --- |
+| `release-6` | 0 to 63 | 32 letters, digits and `_`, also `$` and `?` for cells | 200 |
+| `current` (default) | 0 to 65535 | printable ASCII without spaces | 200 |
+| `long-records` | 0 to 65535 | printable ASCII without spaces | 8191 |
+
+The points of a polygon include the closing one. A design that does not fit is refused, and nothing is
+written.
 
 ## Importing a layout hierarchy
 
@@ -87,10 +98,17 @@ cargo run -p siliconcraft-cli -- import-gds ./amplifier ./reference.gds \
   --library analog --layer-map 11=5/0 --json
 ```
 
-The import keeps the named structures and their placements as editable cells. The command saves
-the entire import together and reports the resulting revision and cell IDs. Choose a destination
-library with no conflicting cell names. The shared Rust session applies the import as one undoable
-transaction.
+The import keeps the named structures and their placements as editable cells, with polygons at any
+angle, wires and labels. The command saves the entire import together and reports the resulting
+revision and cell IDs. Choose a destination library with no conflicting cell names. The shared Rust
+session applies the import as one undoable transaction.
+
+Some records have no place in a native design, such as the font and size of a label or the properties
+of a shape. The command lists each kind that it did not keep, how often it occurs and where the first
+one is. With `--json` they are in `not_kept`, and changes such as a converted database unit are in
+`warnings`. Each member is only present when there is something to report. The library name and the
+dates that every file has are not kept, and are not in the list. A file with geometry that cannot be
+kept exactly is refused, with the byte offset of the reason.
 
 ## Checking design rules
 
