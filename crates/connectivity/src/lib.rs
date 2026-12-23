@@ -332,7 +332,7 @@ impl ExtractedNet {
 ///   rectangle once for each layer its vias could join, and once more if its own layer conducts.
 ///   The count runs before anything is placed.
 ///
-/// Checking the outline of a polygon or path takes time quadratic in its number of points.
+/// Checking the outline of a path takes time quadratic in its number of points.
 pub fn extract(database: &Database, view: ViewId, technology: &Technology) -> Result<Connectivity> {
     const WHAT: &str = "connectivity::extract";
     let top = database.view(view)?;

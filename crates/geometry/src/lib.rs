@@ -22,12 +22,17 @@ pub use siliconcraft_refusal::{Refusal, Result};
 
 mod arith;
 mod decompose;
+mod effort;
 mod grid;
+mod line;
 mod path;
 mod polygon;
 mod rect;
+#[cfg(test)]
+mod reference;
 mod region;
 mod segment;
+mod spans;
 #[cfg(test)]
 mod test_polygons;
 mod transform;
