@@ -184,7 +184,13 @@ impl Tables {
         if let Some(entry) = self.libraries.get_mut(&library) {
             let entry = Arc::make_mut(entry);
             entry.derived.insert(&name, id.0);
-            entry.object.cells.push(id);
+            let cells = &mut entry.object.cells;
+            if cells.len() == cells.capacity() {
+                // A list that was just copied is full. The usual growth would double it for one cell, and undo
+                // keeps the list with the room it does not use.
+                cells.reserve_exact(cells.len() / 8 + 4);
+            }
+            cells.push(id);
         }
         let cell = Cell { id, library, name, views: Vec::new() };
         self.cells.insert(id, Arc::new(Record { object: cell, derived: Nesting::default() }));

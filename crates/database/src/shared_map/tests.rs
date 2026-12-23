@@ -389,6 +389,10 @@ fn collecting_a_key_again_keeps_the_last_value() {
     let map: SharedMap<u32, char> = [(2, 'a'), (1, 'b'), (2, 'c'), (1, 'd'), (2, 'e')].into_iter().collect();
     assert_eq!(format!("{map:?}"), "{1: 'd', 2: 'e'}");
     assert_eq!((map.len(), SharedMap::<u32, char>::new().len()), (2, 0));
+    // Enough entries for a sort that is not stable to mix up those of one key.
+    let many: SharedMap<u32, u32> = (0..700).map(|index| (index * 5 % 7, index)).collect();
+    let model: BTreeMap<u32, u32> = (0..700).map(|index| (index * 5 % 7, index)).collect();
+    assert!(many.iter().eq(&model), "{many:?}");
 }
 
 /// A node with two `u64` lists has 48 bytes. Each block is rounded up to 16 and takes 16 more.

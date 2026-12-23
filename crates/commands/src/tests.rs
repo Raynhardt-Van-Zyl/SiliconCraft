@@ -250,7 +250,9 @@ fn undo_refuses_to_discard_changes_made_elsewhere() -> Result<()> {
     let next = transaction(&database, "net", vec![Command::CreateNet { view, name: "n".into() }])?;
     history.commit(&mut database, next)?;
     let reach = history.reach();
-    assert_eq!((reach.undo_steps, reach.explanation()), (1, None), "those steps did not go because of a limit");
+    assert_eq!((reach.undo_steps, reach.dropped_by_count, reach.dropped_by_size, reach.dropped_by_outside_change), (1, 0, 0, 3));
+    let told = "3 earlier edits can no longer be undone: the design was changed outside the undo history";
+    assert_eq!(reach.explanation().as_deref(), Some(told));
     history.undo(&mut database, Origin::Person)?;
     assert!(!history.can_undo());
     assert_eq!(database.view(view)?.nets.len(), 1, "the outside change survives");

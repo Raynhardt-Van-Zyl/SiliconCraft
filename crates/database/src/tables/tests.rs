@@ -673,6 +673,26 @@ fn an_edit_of_a_large_design_copies_little() -> Result<()> {
     Ok(())
 }
 
+/// Undo keeps the list of cells as it was before each new cell, with the room that the list does not use.
+#[test]
+fn a_new_cell_does_not_double_the_list_of_cells() -> Result<()> {
+    const COUNT: usize = 2000;
+    let mut db = Database::new()?;
+    let library = db.create_library("lib")?;
+    for index in 0..COUNT {
+        db.create_cell(library, &format!("c{index}"))?;
+    }
+    for index in 0..3 {
+        let before = db.clone();
+        db.create_cell(library, &format!("another{index}"))?;
+        assert_bytes_beside(&before, &db);
+        let cells = &db.library(library)?.cells;
+        assert_eq!(cells.len(), COUNT + index + 1);
+        assert!(cells.capacity() < COUNT + COUNT / 4, "room for {} cells", cells.capacity());
+    }
+    Ok(())
+}
+
 /// A copy can be read in one thread while the original is edited in another.
 #[test]
 fn copies_can_be_used_in_different_threads() -> Result<()> {

@@ -82,8 +82,8 @@ pub(super) static TOOLS: [Tool; 8] = [
     Tool {
         name: "history.undo",
         description: "Take back the last edit. Up to 200 edits since this server opened the project can be undone, and fewer when they changed \
-                      very much. `undo_steps` is how many are left, and `changed` is false when there was none. `note` says when older ones \
-                      were dropped. The revision goes up.",
+                      very much. `undo_steps` is how many are left, and `changed` is false when there was none. When none is left, `note` \
+                      says how many older ones were dropped, if any were. The revision goes up.",
         effect: Effect::Changes,
         arguments: || json!({}),
         required: &[],

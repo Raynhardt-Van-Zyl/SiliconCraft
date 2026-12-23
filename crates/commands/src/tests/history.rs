@@ -82,6 +82,18 @@ fn the_oldest_steps_go_when_all_of_them_hold_too_much() -> Result<()> {
     assert_eq!(undo_all(&mut history, &mut database)?, 1);
     assert_eq!(database.view(view)?.shapes.get(&shape).map(|shape| &shape.geometry), Some(&label(5_000)));
 
+    // Steps that hold exactly as much as the limit all stay, and one byte less is too little for them.
+    let edit = || vec![Command::SetShapeGeometry { view, shape, geometry: label(6) }];
+    let with_limit = |most_bytes: usize| -> Result<UndoReach> {
+        let (mut trial, mut design) = (History { most_bytes, ..history.clone() }, database.clone());
+        commit(&mut trial, &mut design, edit())?;
+        commit(&mut trial, &mut design, vec![Command::SetShapeLayer { view, shape, layer: LayerId(9) }])?;
+        Ok(trial.reach())
+    };
+    let all = with_limit(usize::MAX)?;
+    assert_eq!((all.undo_steps, with_limit(all.undo_bytes)?), (2, all));
+    assert_eq!(with_limit(all.undo_bytes - 1)?.undo_steps, 1);
+
     history.most_bytes = 0;
     for size in [7, 8] {
         commit(&mut history, &mut database, vec![Command::SetShapeGeometry { view, shape, geometry: label(size) }])?;
@@ -118,6 +130,31 @@ fn a_person_is_told_why_undo_ends() {
     assert_eq!(told(5, 0).as_deref(), Some("5 earlier edits can no longer be undone: undo keeps at most 200 edits"));
     let with_size = "3 earlier edits can no longer be undone: undo keeps at most 200 edits and about 1 GiB of earlier states";
     assert_eq!(told(1, 2).as_deref(), Some(with_size));
+}
+
+/// The limits took five steps here, and a change from outside the history the other 200.
+#[test]
+fn a_person_is_told_of_every_step_that_is_gone() -> Result<()> {
+    let (mut database, view, shapes) = squares(3)?;
+    let mut history = History::new()?;
+    let edit = |step: usize| vec![Command::SetShapeGeometry { view, shape: shapes[0], geometry: square(0, 1 + step as i64) }];
+    for step in 0..UNDO_LIMIT + 5 {
+        commit(&mut history, &mut database, edit(step))?;
+    }
+    database.create_net(view, "from elsewhere")?;
+    commit(&mut history, &mut database, edit(UNDO_LIMIT + 5))?;
+    assert_eq!(undo_all(&mut history, &mut database)?, 1);
+    let reach = history.reach();
+    assert_eq!((reach.dropped_by_count, reach.dropped_by_size, reach.dropped_by_outside_change), (5, 0, UNDO_LIMIT));
+    let told = "205 earlier edits can no longer be undone: undo keeps at most 200 edits, and the design was changed outside the undo history";
+    assert_eq!(reach.explanation().as_deref(), Some(told));
+
+    // Another change from outside takes the step that is made again here.
+    history.redo(&mut database, Origin::Person)?;
+    database.create_net(view, "from elsewhere again")?;
+    commit(&mut history, &mut database, edit(UNDO_LIMIT + 6))?;
+    assert_eq!((history.reach().dropped_by_count, history.reach().dropped_by_outside_change), (5, UNDO_LIMIT + 1));
+    Ok(())
 }
 
 /// A step takes what the older state holds, not what the newer one got.
@@ -204,7 +241,7 @@ fn many_small_edits_of_a_large_view_can_be_undone() -> Result<()> {
         commit(&mut history, &mut database, vec![edit])?;
         moves.push((index, positions[index], 1 + step as i64));
         positions[index] = 1 + step as i64;
-        assert!(history.undo[step].bytes < 64 << 10, "{} bytes", history.undo[step].bytes);
+        assert!(history.undo[step].bytes < 8 << 10, "{} bytes", history.undo[step].bytes);
         assert_at(&database, &positions)?;
     }
     for &(index, from, _) in moves.iter().rev() {
@@ -376,7 +413,8 @@ impl Model {
         let undo_bytes = self.steps[..self.position].iter().sum();
         let UndoReach { undo_steps, redo_steps: redo, .. } = history.reach();
         assert_eq!((undo_steps, redo), (self.position, redo_steps));
-        assert_eq!(history.reach(), UndoReach { undo_steps, redo_steps, undo_bytes, dropped_by_count: 0, dropped_by_size: self.dropped_by_size });
+        let dropped_by_size = self.dropped_by_size;
+        assert_eq!(history.reach(), UndoReach { undo_steps, redo_steps, undo_bytes, dropped_by_size, ..UndoReach::default() });
         assert_eq!(history.audit_log().unwrap().len(), self.actions);
         history.assert_bytes(database);
     }

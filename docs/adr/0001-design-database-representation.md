@@ -94,12 +94,15 @@ instances, nets and ports, also as `BTreeMap`s keyed by id.
   keeps less than 6 KB for undo, so 200 such steps take about 1 MB beside a design of 100 MB. Before the
   amendment of 2026-12-23 each step copied the whole view, 180 MB in about 0.15 s, and undo kept 6 of them.
 - A step grows with the points of the shapes beside the changed one, because a copied leaf copies up to 32
-  shapes with all their points. In a view of polygons with 2,000 points each, a step takes about 1 MB.
+  shapes with all their points. In a view of polygons with 2,000 points each, a step takes about 1 MB, and with
+  8,191 points, the most in a GDSII record, 4 MB.
 - The new maps read faster than the `BTreeMap`s did: over a million shapes, a full iteration and look-ups in
   no order took about half the time, and `flatten` less than before. A map that is built in order has full leaves
   and takes about half the memory. DRC, saves and imports take about as many processor cycles as before, or
   fewer. Adding keys in no order, such as the names of 100,000 ports, can take a third more time.
-- The list of cells in a library is still one list, which is copied whole when the library gets a cell: 8 bytes for
-  each cell.
+- The list of cells in a library is still one list, which is copied whole when the library gets a cell: about
+  9 bytes for each cell, with some room for more.
+- A placement that puts cells on another level, which few do, copies the record of each of those cells: 4.6 MB
+  for 20,000 cells.
 - `siliconcraft-commands` needs methods that restore an object under its old id, for undo. They are
   added with the commands, not before.

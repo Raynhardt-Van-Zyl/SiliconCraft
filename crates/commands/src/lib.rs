@@ -207,20 +207,27 @@ pub struct UndoReach {
     pub dropped_by_count: usize,
     /// Steps dropped since then because all of them together held more than [`UNDO_BYTES`].
     pub dropped_by_size: usize,
+    /// Steps dropped since then because the design was changed outside this history, so that a return to one of
+    /// them would have undone that change too.
+    pub dropped_by_outside_change: usize,
 }
 
 impl UndoReach {
     /// What to tell a person who cannot undo any further. `None` if no step was ever dropped, so that undo
-    /// reaches back to where the history began.
+    /// reaches back to the first edit of the history.
     pub fn explanation(&self) -> Option<String> {
-        let dropped = self.dropped_by_count.saturating_add(self.dropped_by_size);
+        let by_limits = self.dropped_by_count.saturating_add(self.dropped_by_size);
+        let dropped = by_limits.saturating_add(self.dropped_by_outside_change);
         let edits = match dropped {
             0 => return None,
             1 => "1 earlier edit".to_string(),
             _ => format!("{dropped} earlier edits"),
         };
         let size = if self.dropped_by_size > 0 { format!(" and about {} GiB of earlier states", UNDO_BYTES >> 30) } else { String::new() };
-        Some(format!("{edits} can no longer be undone: undo keeps at most {UNDO_LIMIT} edits{size}"))
+        let limits = (by_limits > 0).then(|| format!("undo keeps at most {UNDO_LIMIT} edits{size}"));
+        let outside = (self.dropped_by_outside_change > 0).then(|| "the design was changed outside the undo history".to_string());
+        let reasons: Vec<_> = limits.into_iter().chain(outside).collect();
+        Some(format!("{edits} can no longer be undone: {}", reasons.join(", and ")))
     }
 }
 
@@ -235,13 +242,23 @@ pub struct History {
     current: Option<Revision>,
     dropped_by_count: usize,
     dropped_by_size: usize,
+    dropped_by_outside_change: usize,
     /// About how many bytes `undo` may hold after a commit: [`UNDO_BYTES`], except in tests.
     most_bytes: usize,
 }
 
 impl Default for History {
     fn default() -> Self {
-        Self { undo: Vec::new(), redo: Vec::new(), audit: Vec::new(), current: None, dropped_by_count: 0, dropped_by_size: 0, most_bytes: UNDO_BYTES }
+        Self {
+            undo: Vec::new(),
+            redo: Vec::new(),
+            audit: Vec::new(),
+            current: None,
+            dropped_by_count: 0,
+            dropped_by_size: 0,
+            dropped_by_outside_change: 0,
+            most_bytes: UNDO_BYTES,
+        }
     }
 }
 
@@ -447,7 +464,8 @@ impl History {
 
     /// How many steps undo and redo can take, what they hold, and how many were dropped.
     ///
-    /// Steps that ended because the design was changed outside this history are not counted as dropped.
+    /// It cannot see a change that was made outside this history. After one, undo and redo refuse, and the next commit
+    /// drops the steps before it.
     pub fn reach(&self) -> UndoReach {
         UndoReach {
             undo_steps: self.undo.len(),
@@ -455,6 +473,7 @@ impl History {
             undo_bytes: self.undo_bytes(),
             dropped_by_count: self.dropped_by_count,
             dropped_by_size: self.dropped_by_size,
+            dropped_by_outside_change: self.dropped_by_outside_change,
         }
     }
 
@@ -531,6 +550,7 @@ impl History {
         }
         // Changes made outside this history make its older steps unsafe to return to.
         if self.current.is_some_and(|expected| Some(expected) != database.revision().ok()) {
+            self.dropped_by_outside_change += self.undo.len();
             self.undo.clear();
             self.redo.clear();
         }
