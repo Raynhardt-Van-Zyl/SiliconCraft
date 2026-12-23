@@ -28,8 +28,8 @@ fn subtract(a: WidePoint, b: WidePoint) -> Result<WidePoint> {
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct WideRect {
-    min: WidePoint,
-    max: WidePoint,
+    pub(super) min: WidePoint,
+    pub(super) max: WidePoint,
 }
 
 impl From<Rect> for WideRect {
@@ -102,8 +102,24 @@ impl From<Transform> for WideTransform {
 }
 
 impl WideTransform {
-    fn place(self, point: WidePoint) -> Result<WidePoint> {
+    pub(super) fn place(self, point: WidePoint) -> Result<WidePoint> {
         add(orient(self.orientation, point)?, self.offset)
+    }
+
+    /// Where a placed point is in the placed cell's own coordinates.
+    pub(super) fn local(self, point: WidePoint) -> Result<WidePoint> {
+        orient(self.orientation.inverse()?, subtract(point, self.offset)?)
+    }
+
+    /// The placement as numbers that are equal only for equal placements: the orientation from 0 to 7, and
+    /// the translation.
+    pub(super) fn key(self) -> (u8, WidePoint) {
+        (self.orientation.rotation.quarter_turns() + 4 * u8::from(self.orientation.mirror_x), self.offset)
+    }
+
+    /// Whether the placed cell's x axis runs along the y axis.
+    pub(super) fn swaps_axes(self) -> bool {
+        self.orientation.rotation.quarter_turns() % 2 == 1
     }
 
     pub(super) fn translated(self, shift: WidePoint) -> Result<Self> {
@@ -243,6 +259,22 @@ impl IndexBlock {
             columns: IndexRange { first: 0, last: array.columns.checked_sub(1)? },
             rows: IndexRange { first: 0, last: array.rows.checked_sub(1)? },
         })
+    }
+
+    /// How many columns and rows, which is at least one of each.
+    pub(super) fn counts(self) -> [u32; 2] {
+        // The last index is below the u32 count of the array.
+        [self.columns, self.rows].map(|range| range.last - range.first + 1)
+    }
+
+    /// The distance between neighbours along x and y, if the columns and the rows run along different axes.
+    /// A direction with one element has no distance and runs along any axis.
+    pub(super) fn axis_pitches(self, array: ArraySpec) -> Option<[u128; 2]> {
+        let pitch = |pitch: Point, count: u32| if count > 1 { [pitch.x, pitch.y].map(|step| u128::from(step.unsigned_abs())) } else { [0; 2] };
+        let [columns, rows] = self.counts();
+        let (columns, rows) = (pitch(array.column_pitch, columns), pitch(array.row_pitch, rows));
+        // One of the two in each sum is zero.
+        ((columns[1] == 0 && rows[0] == 0) || (columns[0] == 0 && rows[1] == 0)).then(|| [columns[0] + rows[0], columns[1] + rows[1]])
     }
 
     pub(super) fn first(self) -> (u32, u32) {

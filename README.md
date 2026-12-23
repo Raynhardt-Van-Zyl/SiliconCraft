@@ -4,9 +4,9 @@
 
 > **Status: engineering foundations.** The headless engine supports project creation, editing,
 > undo, redo and saves. The CLI can create and inspect project folders, draw, check and netlist a
-> schematic, and simulate it with ngspice. An AI agent can work on a layout over MCP. See
-> [CAPABILITIES.md](CAPABILITIES.md) for implemented features and [ARCHITECTURE.md](ARCHITECTURE.md) for
-> planned work.
+> schematic, and simulate it with ngspice. An AI agent can work on a layout over MCP. The desktop app
+> shows layouts and cannot change them yet. See [CAPABILITIES.md](CAPABILITIES.md) for implemented
+> features and [ARCHITECTURE.md](ARCHITECTURE.md) for planned work.
 
 SiliconCraft aims to be a free, cross-platform EDA platform for designing, simulating, verifying and
 laying out integrated circuits: schematic capture, physical layout, circuit simulation, DRC/LVS/PEX
@@ -61,6 +61,49 @@ cargo run -p siliconcraft-cli -- info ./amplifier --pdk ./pdks/example/1.0.0 --j
 ```
 
 [Installed package format](docs/pdk-package-format.md)
+
+## Looking at a layout
+
+```sh
+cargo run --release -p siliconcraft-desktop -- ./amplifier --cell Amp --library analog --pdk ./pdks/example/1.0.0
+```
+
+This opens a window with the cell and everything placed in it. Without `--cell`, the first layout with shapes
+that is not placed in another one opens, and the list on the left has the others. Without `--pdk` the layers
+have numbers instead of names. Build with `--release`: a debug build draws many times slower.
+
+- **Moving.** Drag to move, turn the wheel to zoom at the pointer, and press `F` to see everything. The arrow
+  keys move and `+` and `-` zoom.
+- **Selecting.** Click a shape to see its layer, exact coordinates, cell, the path of instances to it, its
+  stored net and the labels of its layer on it. Click again for the shape below it. Nothing is extracted for this, so
+  shapes that touch are not reported as connected. `siliconcraft-cli nets` does that.
+- **Layers.** Each has a checkbox, and "All" and "None" switch them together.
+
+The window shows the project as it was when it was opened, and changes nothing in it.
+
+A pixel is lit where a shape covers any part of it. So a gap narrower than a pixel can disappear, and two
+wires that are close can look joined: zoom in before you conclude that they touch. Shapes smaller than a pixel
+are drawn merged and never left out. The lines at the bottom say how many are merged, and how many are drawn
+approximately, such as sloped wires and wires with round ends. Those have dashed edges. When a view holds more
+than one picture can show, the unfinished part has an edge and stripes.
+
+The work for a picture has a limit, so a large design does not stop the window. On an Intel Core Ultra 7 255H
+laptop the limit is about half a second, or 0.8 s with 900 layers. There, at 1920 x 1200 pixels, a million
+rectangles took 0.05 s and a million placed cells of 12 shapes 0.4 s. A window of more than 2^24 pixels, as on
+an 8K screen, is drawn only in part and says so.
+
+`--picture` writes the same drawing to a PNG file and opens no window. It needs no display:
+
+```sh
+cargo run --release -p siliconcraft-desktop -- ./amplifier --cell Amp --picture amp.png --size 1600x1000 --area "0,0,5000,3000"
+```
+
+`--area` is in nanometres. Labels are dots in a picture. An existing file is never replaced. The exit code is 0
+when the picture shows everything, 2 when something is missing in it, which the output names, and 1 when
+nothing was written. `siliconcraft --help` lists all options.
+
+The window needs OpenGL 2.0 and a font of the system (`--font` names another one). It has been tried on
+Windows only.
 
 ## Exporting a layout hierarchy
 

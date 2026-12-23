@@ -5,13 +5,14 @@ use crate::polygon::rotate_to_lowest_vertex;
 use crate::{Path, PathEnd, Point, Polygon, Rect, Refusal, Result};
 
 const OUTLINE: &str = "geometry::Path::to_polygon";
+const STRIPS: &str = "geometry::Path::to_strips";
 
 /// An axis-aligned unit vector, widened for multiplying offsets in nanometres.
 type Direction = (i128, i128);
 
 /// Remove repeated points and straight subdivisions before calculating corners.
-fn centreline(input: &[Point]) -> Result<(Vec<Point>, Vec<Direction>)> {
-    let too_short = || Refusal::invalid(OUTLINE, "a path outline needs at least two distinct points");
+fn centreline(what: &'static str, input: &[Point]) -> Result<(Vec<Point>, Vec<Direction>)> {
+    let too_short = || Refusal::invalid(what, "a path outline needs at least two distinct points");
     let Some((&first, rest)) = input.split_first() else {
         return Err(too_short());
     };
@@ -24,7 +25,7 @@ fn centreline(input: &[Point]) -> Result<(Vec<Point>, Vec<Direction>)> {
         }
         let (dx, dy) = delta(last, point);
         if dx != 0 && dy != 0 {
-            return Err(Refusal::unsupported(OUTLINE, format!("non-Manhattan segment from {last:?} to {point:?}")));
+            return Err(Refusal::unsupported(what, format!("non-Manhattan segment from {last:?} to {point:?}")));
         }
         let direction = (dx.signum(), dy.signum());
         match directions.last().copied() {
@@ -32,7 +33,7 @@ fn centreline(input: &[Point]) -> Result<(Vec<Point>, Vec<Direction>)> {
                 points.pop();
             }
             Some(previous) if previous == (-direction.0, -direction.1) => {
-                return Err(Refusal::unsupported(OUTLINE, format!("the centreline reverses direction at {last:?}")));
+                return Err(Refusal::unsupported(what, format!("the centreline reverses direction at {last:?}")));
             }
             _ => directions.push(direction),
         }
@@ -42,25 +43,27 @@ fn centreline(input: &[Point]) -> Result<(Vec<Point>, Vec<Direction>)> {
     if directions.is_empty() {
         return Err(too_short());
     }
-    if first == last {
-        return Err(Refusal::unsupported(OUTLINE, "closed centrelines"));
-    }
     Ok((points, directions))
 }
 
 /// The `[left, right]` vertices of a cap or corner. Products and sums here combine at most two
 /// widened coordinate-sized offsets with one coordinate, so they fit in `i128`.
-fn offset_pair(at: Point, (shift_x, shift_y): (i128, i128), (normal_x, normal_y): (i128, i128), half_width: i128) -> Result<[Point; 2]> {
+fn offset_pair(
+    what: &'static str,
+    at: Point,
+    (shift_x, shift_y): (i128, i128),
+    (normal_x, normal_y): (i128, i128),
+    half_width: i128,
+) -> Result<[Point; 2]> {
     let x = i128::from(at.x) + shift_x;
     let y = i128::from(at.y) + shift_y;
     let left = (normal_x * half_width, normal_y * half_width);
-    Ok([
-        Point { x: coord(OUTLINE, x + left.0)?, y: coord(OUTLINE, y + left.1)? },
-        Point { x: coord(OUTLINE, x - left.0)?, y: coord(OUTLINE, y - left.1)? },
-    ])
+    Ok([Point { x: coord(what, x + left.0)?, y: coord(what, y + left.1)? }, Point { x: coord(what, x - left.0)?, y: coord(what, y - left.1)? }])
 }
 
-fn validate_strips(sides: &[[Point; 2]], directions: &[Direction]) -> Result<()> {
+/// One rectangle for each straight piece, with the square at each of its bends. A piece shorter than the
+/// inside of its bends needs is refused.
+fn swept_strips(what: &'static str, sides: &[[Point; 2]], directions: &[Direction]) -> Result<Vec<Rect>> {
     let mut strips = Vec::with_capacity(directions.len());
     for (index, (segment, &(dx, dy))) in sides.windows(2).zip(directions).enumerate() {
         let [left_start, right_start] = segment[0];
@@ -68,13 +71,17 @@ fn validate_strips(sides: &[[Point; 2]], directions: &[Direction]) -> Result<()>
         for (from, to) in [(left_start, left_end), (right_start, right_end)] {
             let (x, y) = delta(from, to);
             if x * dx + y * dy <= 0 {
-                return Err(Refusal::unsupported(OUTLINE, format!("the offset edge at segment {index} collapses or reverses")));
+                return Err(Refusal::unsupported(what, format!("the offset edge at segment {index} collapses or reverses")));
             }
         }
         strips.push(Rect::from_corners(left_start, left_end).union(&Rect::from_corners(right_start, right_end))?);
     }
-    // Neighbouring strips share the square at their bend. All other strips must be disjoint,
-    // including their boundaries: a contact can pinch the outline or create a hole.
+    Ok(strips)
+}
+
+/// Neighbouring strips share the square at their bend. All other strips must be disjoint,
+/// including their boundaries: a contact can pinch the outline or create a hole.
+fn refuse_contacts(strips: &[Rect]) -> Result<()> {
     for (i, strip) in strips.iter().enumerate() {
         for (j, other) in strips.iter().enumerate().skip(i + 2) {
             if strip.intersects(other)? {
@@ -104,47 +111,68 @@ impl Path {
     /// A canonical outline for an open Manhattan centreline with a positive even width, square
     /// corners, and flush, half-width or nonnegative explicit end extensions. Contacts between
     /// nonadjacent swept segments and collapsed or reversed offset edges are refused. Contact
-    /// checking takes quadratic time in the number of segments.
+    /// checking takes quadratic time in the number of segments. [`Self::to_strips`] allows contacts.
     pub fn to_polygon(&self) -> Result<Polygon> {
-        if self.width < 0 {
-            return Err(Refusal::invalid(OUTLINE, "the path width cannot be negative"));
-        }
-        if self.width == 0 {
-            return Err(Refusal::unsupported(OUTLINE, "a zero-width path has no polygonal area"));
-        }
-        if self.width % 2 != 0 {
-            return Err(Refusal::unsupported(OUTLINE, "an odd width places the outline between integer nanometres"));
-        }
-        let half_width = i128::from(self.width / 2);
-        let (begin, end) = match self.end {
-            PathEnd::Flush => (0, 0),
-            PathEnd::HalfWidth => (half_width, half_width),
-            PathEnd::Extended { begin, end } if begin >= 0 && end >= 0 => (i128::from(begin), i128::from(end)),
-            PathEnd::Extended { .. } => return Err(Refusal::unsupported(OUTLINE, "negative end extensions")),
-            PathEnd::Round => return Err(Refusal::unsupported(OUTLINE, "round ends")),
-        };
-        let (points, directions) = centreline(&self.points)?;
-        // There is at least one direction, and one point at each end of the open centreline.
-        let first = directions[0];
-        let last = directions[directions.len() - 1];
-        let left_normal = |(dx, dy): Direction| (-dy, dx);
-        let mut sides = Vec::with_capacity(points.len());
-        sides.push(offset_pair(points[0], (-begin * first.0, -begin * first.1), left_normal(first), half_width)?);
-        for (&point, turn) in points[1..].iter().zip(directions.windows(2)) {
-            // The two perpendicular normals sum to the offset of their line intersection.
-            let incoming = left_normal(turn[0]);
-            let outgoing = left_normal(turn[1]);
-            let corner = (incoming.0 + outgoing.0, incoming.1 + outgoing.1);
-            sides.push(offset_pair(point, (0, 0), corner, half_width)?);
-        }
-        sides.push(offset_pair(points[points.len() - 1], (end * last.0, end * last.1), left_normal(last), half_width)?);
-        validate_strips(&sides, &directions)?;
+        let (sides, directions) = self.sweep(OUTLINE, false)?;
+        refuse_contacts(&swept_strips(OUTLINE, &sides, &directions)?)?;
         // Adjacent strips overlap at their bend, and every other pair is disjoint. The two sides
         // and caps therefore bound one simple contour. All its joins are right angles, and this
         // traversal keeps the wire interior on the left.
         let mut points: Vec<Point> = sides.iter().map(|side| side[1]).chain(sides.iter().rev().map(|side| side[0])).collect();
         rotate_to_lowest_vertex(&mut points);
         Ok(Polygon { points })
+    }
+
+    /// The rectangles whose union is the wire: one for each straight piece, lengthened by half the width
+    /// at each bend, in the order of the centreline.
+    ///
+    /// Refuses what [`Self::to_polygon`] refuses, with two exceptions. A wire may touch or cross itself, and
+    /// its centreline may end where it starts. The two ends are then drawn as they are elsewhere, so flush
+    /// ends that meet at a right angle leave a notch. Takes linear time.
+    pub fn to_strips(&self) -> Result<Vec<Rect>> {
+        let (sides, directions) = self.sweep(STRIPS, true)?;
+        swept_strips(STRIPS, &sides, &directions)
+    }
+
+    /// The `[left, right]` vertices of the start cap, each bend and the end cap, with the direction of each
+    /// straight piece between them.
+    fn sweep(&self, what: &'static str, closed_allowed: bool) -> Result<(Vec<[Point; 2]>, Vec<Direction>)> {
+        if self.width < 0 {
+            return Err(Refusal::invalid(what, "the path width cannot be negative"));
+        }
+        if self.width == 0 {
+            return Err(Refusal::unsupported(what, "a zero-width path has no polygonal area"));
+        }
+        if self.width % 2 != 0 {
+            return Err(Refusal::unsupported(what, "an odd width places the outline between integer nanometres"));
+        }
+        let half_width = i128::from(self.width / 2);
+        let (begin, end) = match self.end {
+            PathEnd::Flush => (0, 0),
+            PathEnd::HalfWidth => (half_width, half_width),
+            PathEnd::Extended { begin, end } if begin >= 0 && end >= 0 => (i128::from(begin), i128::from(end)),
+            PathEnd::Extended { .. } => return Err(Refusal::unsupported(what, "negative end extensions")),
+            PathEnd::Round => return Err(Refusal::unsupported(what, "round ends")),
+        };
+        let (points, directions) = centreline(what, &self.points)?;
+        if !closed_allowed && points.first() == points.last() {
+            return Err(Refusal::unsupported(what, "closed centrelines"));
+        }
+        // There is at least one direction, and one point at each end of the centreline.
+        let first = directions[0];
+        let last = directions[directions.len() - 1];
+        let left_normal = |(dx, dy): Direction| (-dy, dx);
+        let mut sides = Vec::with_capacity(points.len());
+        sides.push(offset_pair(what, points[0], (-begin * first.0, -begin * first.1), left_normal(first), half_width)?);
+        for (&point, turn) in points[1..].iter().zip(directions.windows(2)) {
+            // The two perpendicular normals sum to the offset of their line intersection.
+            let incoming = left_normal(turn[0]);
+            let outgoing = left_normal(turn[1]);
+            let corner = (incoming.0 + outgoing.0, incoming.1 + outgoing.1);
+            sides.push(offset_pair(what, point, (0, 0), corner, half_width)?);
+        }
+        sides.push(offset_pair(what, points[points.len() - 1], (end * last.0, end * last.1), left_normal(last), half_width)?);
+        Ok((sides, directions))
     }
 }
 
@@ -153,7 +181,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
-    use crate::{AngleClass, Rotation, Transform};
+    use crate::{AngleClass, Region, Rotation, Transform, decompose_rectangles};
 
     fn p(x: i64, y: i64) -> Point {
         Point { x, y }
@@ -263,6 +291,60 @@ mod tests {
         Ok(())
     }
 
+    fn covered(rects: &[Rect]) -> Result<Region> {
+        Region::from_rectangles(rects.to_vec())
+    }
+
+    #[test]
+    fn strips_have_the_square_of_each_bend() -> Result<()> {
+        let bent = wire(&[(0, 0), (10, 0), (10, 8)], 4, PathEnd::Flush).to_strips()?;
+        assert_eq!(bent, [Rect::from_corners(p(0, -2), p(12, 2)), Rect::from_corners(p(8, -2), p(12, 8))]);
+        assert_eq!(covered(&bent)?.area()?, 72);
+        let straight = wire(&[(0, 0), (4, 0), (4, 0), (10, 0)], 4, PathEnd::HalfWidth).to_strips()?;
+        assert_eq!(straight, [Rect::from_corners(p(-2, -2), p(12, 2))]);
+        Ok(())
+    }
+
+    #[test]
+    fn strips_allow_contacts_and_closed_centrelines_and_refuse_the_rest() -> Result<()> {
+        // A ring with flush ends has no square at the point where it starts and ends.
+        let ring = [(0, 0), (20, 0), (20, 20), (0, 20), (0, 0)];
+        assert_eq!(covered(&wire(&ring, 4, PathEnd::Flush).to_strips()?)?.area()?, 24 * 24 - 16 * 16 - 4);
+        assert_eq!(covered(&wire(&ring, 4, PathEnd::HalfWidth).to_strips()?)?.area()?, 24 * 24 - 16 * 16);
+        let crossing = wire(&[(0, 0), (20, 0), (20, 20), (10, 20), (10, -10)], 4, PathEnd::Flush);
+        assert_eq!(crossing.to_strips()?.len(), 4);
+        // A step smaller than the width: the pieces on both sides of it overlap.
+        assert_eq!(
+            covered(&wire(&[(0, 0), (10, 0), (10, 1), (20, 1)], 4, PathEnd::Flush).to_strips()?)?.bounding_box()?,
+            Rect::from_corners(p(0, -2), p(20, 3))
+        );
+
+        for (points, width, end) in [
+            (&[(0, 0), (1, 0), (1, 10)][..], 4, PathEnd::Flush),
+            (&[(0, 0), (2, 0), (2, 10)], 4, PathEnd::Flush),
+            (&[(0, 0), (10, 0), (6, 0)], 4, PathEnd::Flush),
+            (&[(0, 0), (10, 10)], 4, PathEnd::Flush),
+            (&[(0, 0), (10, 0)], 3, PathEnd::Flush),
+            (&[(0, 0), (10, 0)], 0, PathEnd::Flush),
+            (&[(0, 0), (10, 0)], 4, PathEnd::Round),
+            (&[(0, 0), (10, 0)], 4, PathEnd::Extended { begin: 0, end: -1 }),
+        ] {
+            assert!(matches!(wire(points, width, end).to_strips(), Err(Refusal::Unsupported { what: STRIPS, .. })), "{points:?} {width} {end:?}");
+        }
+        assert!(matches!(wire(&[(0, 0)], 4, PathEnd::Flush).to_strips(), Err(Refusal::Invalid { .. })));
+        assert_eq!(wire(&[(i64::MAX, 0), (i64::MAX, 10)], 2, PathEnd::Flush).to_strips(), Err(Refusal::overflow(STRIPS)));
+        Ok(())
+    }
+
+    #[test]
+    fn strips_of_a_long_wire_take_linear_time() -> Result<()> {
+        // A staircase that crosses itself nowhere, with 100,000 points. Checking each pair of pieces would take minutes.
+        let points = (0..100_000).map(|i| p((i + 1) / 2 * 10, i / 2 * 10)).collect();
+        let wire = Path { points, width: 4, end: PathEnd::Flush };
+        assert_eq!(wire.to_strips()?.len(), 99_999);
+        Ok(())
+    }
+
     #[test]
     fn a_bend_can_span_both_coordinate_axes() -> Result<()> {
         let (min, max) = (i64::MIN, i64::MAX);
@@ -335,6 +417,7 @@ mod tests {
                 Ok(outline) => {
                     prop_assert!(outline.is_simple()?);
                     prop_assert_eq!(outline.signed_area2()?, 2 * i128::from(wire.width) * i128::from(wire.length()?));
+                    prop_assert_eq!(covered(&wire.to_strips()?)?, covered(&decompose_rectangles(&outline)?)?);
                 }
                 Err(Refusal::Unsupported { .. }) => {}
                 Err(error) => prop_assert!(false, "unexpected refusal: {error}"),
