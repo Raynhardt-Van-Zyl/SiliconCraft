@@ -171,7 +171,11 @@ fn refuses_malformed_and_unsupported_files_with_the_position() {
         assert!(reason.contains(&expected), "{text:?}: {reason}");
     }
     assert!(reason(b"Title: caf\xe9\n").contains("at byte 10, bytes that are not UTF-8 text"));
-    for imaginary in [1e-30, -1e-30, f64::NAN] {
+    // What ngspice 42 leaves in memory there and writes to the file.
+    let ngspice = binary(&header("complex", "1", "2", "0 frequency frequency grid=3\n"), &[1.0, 5.19e-310, 2.0, 4.87e-310]);
+    let sets = read_ngspice_raw(&ngspice).expect("an AC analysis");
+    assert_eq!(sets[0].sweep.as_ref().map(|sweep| &sweep.values[..]), Some(&[1.0, 2.0][..]));
+    for imaginary in [1e-30, -1e-30, f64::MIN_POSITIVE, f64::NAN] {
         let bent = binary(&header("complex", "1", "2", "0 frequency frequency\n"), &[1.0, 0.0, 2.0, imaginary]);
         assert!(reason(&bent).contains("the sweep \"frequency\" has an imaginary part at point 1"), "{imaginary}");
     }

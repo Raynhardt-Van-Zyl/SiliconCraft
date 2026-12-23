@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 
+use crate::expression::is_identifier;
 use crate::{DeviceInstance, Dialect, Refusal, Result, Subcircuit, SubcircuitInstance, folded, number};
 
 const WHAT: &str = "netlist::parse";
@@ -14,6 +15,8 @@ pub(crate) const BLANKS: [char; 2] = [' ', '\t'];
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Card {
     Include(String),
+    /// Definitions of parameters, at least one.
+    Param(Vec<(String, String)>),
     /// The start of a definition, with no devices or instances.
     Subckt(Subcircuit),
     Ends(Option<String>),
@@ -37,6 +40,7 @@ impl Card {
         if head.starts_with('.') {
             return match head.to_ascii_lowercase().as_str() {
                 ".include" => read_include(rest),
+                ".param" => read_param(rest),
                 ".subckt" => read_subckt(rest),
                 ".ends" => read_ends(rest),
                 ".end" if rest.is_empty() => Ok(Self::End),
@@ -63,6 +67,10 @@ impl Card {
                     _ => "",
                 };
                 return format!(".include {quote}{path}{quote}");
+            }
+            Self::Param(definitions) => {
+                words.push(".param");
+                parameters = definitions;
             }
             Self::Subckt(circuit) => {
                 words.extend([".subckt", &circuit.name]);
@@ -108,7 +116,7 @@ pub(crate) fn comment_markers(line: &str) -> impl Iterator<Item = usize> {
 }
 
 /// Elements whose value comes before their model.
-fn is_passive(element: char) -> bool {
+pub(crate) fn is_passive(element: char) -> bool {
     matches!(element, 'R' | 'C' | 'L')
 }
 
@@ -121,6 +129,17 @@ fn read_include(rest: &str) -> Result<Card> {
     match path {
         Some(path) if !path.is_empty() => Ok(Card::Include(path.to_owned())),
         _ => Err(Refusal::invalid(WHAT, ".include takes one path, in quotes if it has blanks")),
+    }
+}
+
+fn read_param(rest: &str) -> Result<Card> {
+    let Fields { positional, parameters } = Fields::read(rest)?;
+    if !positional.is_empty() || parameters.is_empty() {
+        return Err(Refusal::invalid(WHAT, ".param takes name=value definitions"));
+    }
+    match parameters.iter().find(|(name, _)| !is_identifier(name)) {
+        Some((name, _)) => Err(Refusal::unsupported(WHAT, format!("the parameter name {name:?} is not made of letters, digits and _"))),
+        None => Ok(Card::Param(parameters)),
     }
 }
 
@@ -303,11 +322,6 @@ impl Token {
         }
         Ok(model)
     }
-}
-
-/// Whether a value is a plain number, whose meaning does not depend on where it stands.
-pub(crate) fn is_number(value: &str) -> bool {
-    number::split(value).is_ok()
 }
 
 fn tokens(text: &str) -> Result<Vec<Token>> {

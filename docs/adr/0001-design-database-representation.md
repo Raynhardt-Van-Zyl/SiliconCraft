@@ -34,7 +34,10 @@ instances, nets and ports, also as `BTreeMap`s keyed by id.
   Libraries, cells, views and nets are referred to, and have no removal yet.
 - **Hierarchy:** an instance in a view of one kind places the master's view of the same kind. Array
   pitches are in the parent's coordinates, as in GDSII. Bounding boxes are computed per master and
-  reused, not by flattening (DB-001); `flatten` exists but is explicit.
+  reused, not by flattening (DB-001); `flatten` exists but is explicit. Amended on 2026-12-22 by
+  [ADR 0003](0003-schematic-representation.md): a schematic draws the symbols of its instances, so
+  there `flatten` and bounding boxes use the master's symbol view. `hierarchy` still follows its
+  schematic.
 
 ## Alternatives considered
 
