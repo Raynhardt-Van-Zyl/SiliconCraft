@@ -63,8 +63,8 @@ pub struct NgspiceJob<'a> {
     /// The circuit. It may not have includes. Decide which of those files the design may read, and
     /// pass them as `models`.
     pub netlist: &'a Netlist,
-    /// Cards that a [`Netlist`] has no place for: sources, `.ic`, `.options`, `.save` and so on. An AC
-    /// analysis has no currents for `savecurrents`, so it is refused with that option.
+    /// More cards for the circuit, such as sources, `.ic`, `.options` and `.save`. A [`Netlist`] can hold most of
+    /// them itself. An AC analysis has no currents for `savecurrents`, so it is refused with that option.
     pub testbench: &'a str,
     pub models: &'a [ModelFile],
     pub analysis: &'a Analysis,
@@ -184,8 +184,8 @@ fn circuit(job: &NgspiceJob, models: &str, analysis: &str) -> Result<(String, Ve
     // The first line is the title, and the last is `.end`.
     let netlist = netlist.split_once('\n').map_or("", |(_, cards)| cards);
     let netlist = netlist.strip_suffix(".end\n").unwrap_or(netlist);
-    cards::check(netlist.as_bytes(), Role::Circuit, "the netlist")?;
-    let saved = cards::check(job.testbench.as_bytes(), Role::Circuit, "the testbench")?;
+    let mut saved = cards::check(netlist.as_bytes(), Role::Circuit, "the netlist")?;
+    saved.extend(cards::check(job.testbench.as_bytes(), Role::Circuit, "the testbench")?);
     Ok((format!("{TITLE}\n{models}{netlist}{}\n{analysis}\n.end\n", job.testbench), saved))
 }
 

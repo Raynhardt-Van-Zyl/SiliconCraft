@@ -5,9 +5,8 @@
 //! - Reuse: PDK content comes from the open PDK repositories (IHP SG13G2 first) under their own licences; never commit it here (AGENTS.md).
 //!
 //! Local packages supply process metadata, a manufacturing grid, layers, rules, vias, devices and
-//! process corners. A content hash identifies the installed revision. `siliconcraft-drc` runs the
-//! minimum-area rules. Other rule kinds and remote installation are planned.
-#![allow(unused_variables)] // Parameters of remaining stubs.
+//! process corners. A content hash identifies the installed revision. `siliconcraft-drc` checks the rules
+//! and says which of them it covers. Remote installation is planned.
 
 use serde::{Deserialize, Serialize};
 use siliconcraft_geometry::Coord;
@@ -67,17 +66,64 @@ pub struct ViaDef {
     pub cut_spacing: Coord,
 }
 
-/// The rules native DRC understands. A PDK rule outside this set is kept as `Unsupported` so
+/// Whether a rule permits a position of its two layers. A rule that doesn't say forbids it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Permission {
+    #[default]
+    Forbidden,
+    Allowed,
+}
+
+/// The kinds of rule a package can declare. A PDK rule outside this set is kept as `Unsupported` so
 /// coverage reports name it (DESIGN_SPEC.md §4.4).
+///
+/// `docs/pdk-package-format.md` defines what each kind means, with examples. All distances are
+/// Euclidean, on layers merged through the hierarchy, and a value equal to the limit passes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DesignRule {
-    MinWidth { layer: LayerId, width: Coord },
-    MinSpacing { layer: LayerId, other: Option<LayerId>, spacing: Coord },
-    MinEnclosure { inner: LayerId, outer: LayerId, enclosure: Coord },
-    MinExtension { layer: LayerId, over: LayerId, extension: Coord },
-    MinArea { layer: LayerId, area_nm2: i128 },
-    Density { layer: LayerId, min_percent: u8, max_percent: u8, window: Coord },
-    Unsupported { description: String },
+    /// Between parallel edges and across necks.
+    MinWidth {
+        layer: LayerId,
+        width: Coord,
+    },
+    /// Between and within the shapes of one layer, or from one layer to another.
+    MinSpacing {
+        layer: LayerId,
+        other: Option<LayerId>,
+        /// Whether the two layers may share area. It has no effect without another layer.
+        overlap: Permission,
+        spacing: Coord,
+    },
+    /// From every point of `inner` to the nearest area without `outer`.
+    MinEnclosure {
+        inner: LayerId,
+        outer: LayerId,
+        /// Whether a shape of `inner` may share no area with `outer`.
+        inner_beside_outer: Permission,
+        enclosure: Coord,
+    },
+    /// How far `layer` goes on past `over`. It must cross `over` completely.
+    MinExtension {
+        layer: LayerId,
+        over: LayerId,
+        extension: Coord,
+    },
+    /// Of each separate shape, without its holes.
+    MinArea {
+        layer: LayerId,
+        area_nm2: i128,
+    },
+    /// Covered area in a square window. Declares neither the step between windows nor their extent.
+    Density {
+        layer: LayerId,
+        min_percent: u8,
+        max_percent: u8,
+        window: Coord,
+    },
+    Unsupported {
+        description: String,
+    },
 }
 
 /// A rule with the PDK's own identifier, such as `M1.b`.
@@ -124,12 +170,22 @@ pub struct DeviceDef {
     /// anode and cathode for a diode.
     pub terminals: Vec<String>,
     pub parameters: Vec<String>,
+    /// Parameters an instance may leave out, so that the default of the model applies. Each is spelled as in
+    /// `parameters`. Use [`DeviceDef::requires`], which also knows `m`.
+    pub optional_parameters: Vec<String>,
     /// How the device is drawn. Without it the device can be netlisted, but not generated or
     /// recognised in a layout. Use [`DeviceDef::mos_layout`] to get a refusal that says so.
     pub layout: Option<MosLayout>,
 }
 
 impl DeviceDef {
+    /// Whether an instance must set this one of [`DeviceDef::parameters`]. All are required unless the package
+    /// lists them as optional, so a package that says nothing cannot give a transistor of the size its model
+    /// happens to default to. `m`, in any case, is never required: SPICE takes a device without it as one.
+    pub fn requires(&self, parameter: &str) -> bool {
+        !parameter.eq_ignore_ascii_case("m") && !self.optional_parameters.iter().any(|optional| optional == parameter)
+    }
+
     /// The layer roles and size limits a generator needs. Refuses a device declared without them.
     pub fn mos_layout(&self) -> Result<&MosLayout> {
         self.layout.as_ref().ok_or_else(|| {
@@ -213,14 +269,6 @@ pub struct PdkLock {
     pub sha256: String,
 }
 
-/// How much of a PDK's rule deck each engine covers.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct RuleCoverage {
-    pub native: Vec<String>,
-    pub external_only: Vec<String>,
-    pub unsupported: Vec<String>,
-}
-
 /// A loaded technology.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Technology {
@@ -286,17 +334,13 @@ impl Technology {
         Ok(self.vias.iter().filter(|via| via.bottom == bottom && via.top == top).collect())
     }
 
-    /// TODO(M2): What native and external DRC cover of this PDK's rules.
-    pub fn coverage(&self) -> Result<RuleCoverage> {
-        Err(Refusal::not_implemented("pdk::Technology::coverage", "§8"))
-    }
-
     fn require_layer(&self, what: &'static str, id: LayerId) -> Result<()> {
         if self.layers.iter().any(|layer| layer.id == id) { Ok(()) } else { Err(Refusal::invalid(what, format!("unknown native layer id {}", id.0))) }
     }
 }
 
 /// TODO(M2): Install a PDK version from its upstream release into `dest`, returning its lock.
+#[allow(unused_variables)] // Parameters of a stub.
 pub fn install(name: &str, version: &str, dest: &FsPath) -> Result<PdkLock> {
     Err(Refusal::not_implemented("pdk::install", "§8"))
 }

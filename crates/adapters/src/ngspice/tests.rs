@@ -165,6 +165,9 @@ fn the_circuit_file_starts_with_a_fixed_title_and_ends_with_the_analysis() -> Re
     assert_eq!(circuit(&job, ".lib models-1.spice tt\n", ".op")?, (expected.to_owned(), Vec::new()));
     let saving = NgspiceJob { testbench: "V1 in 0 1\n.save v(in)", ..job };
     assert_eq!(circuit(&saving, "", ".op")?.1, ["v(in)"]);
+    // The netlist can ask for signals too.
+    let bench = parse("title\nV1 in 0 1\nR1 in 0 1k\n.save i(V1)\n", Dialect::Ngspice)?;
+    assert_eq!(circuit(&NgspiceJob { netlist: &bench, testbench: ".save v(in)", ..job }, "", ".op")?.1, ["i(v1)", "v(in)"]);
 
     let refused = circuit(&NgspiceJob { testbench: "V1 in 0 1\n.control", ..job }, "", ".op").expect_err("a control block");
     assert!(refused.to_string().contains("line 2 of the testbench"), "{refused}");

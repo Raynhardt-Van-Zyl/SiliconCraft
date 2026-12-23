@@ -1,9 +1,9 @@
 //! Exact trapezoid decomposition of sloped polygons (DESIGN_SPEC.md §7.2).
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
 
 use crate::arith::turn;
+use crate::line::Line;
 use crate::polygon::{polygon_edges, simple_corners};
 use crate::{Coord, Point, Polygon, Refusal, Result};
 
@@ -16,6 +16,8 @@ const WHAT: &str = "geometry::decompose_trapezoids";
 struct Rising {
     bottom: Point,
     top: Point,
+    /// Whether the polygon is on its right.
+    enters: bool,
 }
 
 impl Rising {
@@ -26,6 +28,11 @@ impl Rising {
             Ordering::Equal => turn(self.bottom, self.top, other.top) == Ordering::Less,
             side => side == Ordering::Less,
         }
+    }
+
+    /// Whether this edge runs left of a point at a height within its extent.
+    fn passes_left_of(&self, point: Point) -> bool {
+        turn(self.bottom, self.top, point) == Ordering::Less
     }
 
     /// The point where this edge crosses `y`, a height within its extent.
@@ -70,55 +77,67 @@ struct Piece {
 /// polygons are always accepted, over the full coordinate range. A boundary that is not simple is
 /// invalid.
 ///
-/// Boundary validation compares edge pairs, O(n²) for n vertices. The sweep looks up every pair of
-/// active edges again in each slab, so many edges side by side with corners at many heights take
-/// O(n² log n). The number of parts grows linearly with n.
+/// For n vertices this takes O(n log n) comparisons and gives O(n) parts. Like the boundary check
+/// ([`Polygon::is_simple`]), it also moves up to O(√n) numbers in memory for each vertex.
 pub fn decompose_trapezoids(polygon: &Polygon) -> Result<Vec<Polygon>> {
     let corners = simple_corners(WHAT, polygon)?;
     let mut edges = Vec::new();
-    let mut levels: BTreeMap<Coord, Vec<usize>> = BTreeMap::new();
+    // The ends of the edges by height, then from left to right, and whether the edge starts there.
+    let mut ends: Vec<(Point, bool, usize)> = Vec::new();
     for (a, b) in polygon_edges(&corners) {
-        let (bottom, top) = match a.y.cmp(&b.y) {
-            Ordering::Less => (a, b),
-            Ordering::Greater => (b, a),
+        // Going around counter-clockwise, the inside is on the left.
+        let (bottom, top, enters) = match a.y.cmp(&b.y) {
+            Ordering::Less => (a, b, false),
+            Ordering::Greater => (b, a, true),
             Ordering::Equal => continue,
         };
-        levels.entry(bottom.y).or_default().push(edges.len());
-        levels.entry(top.y).or_default();
-        edges.push(Rising { bottom, top });
+        ends.extend([(bottom, true, edges.len()), (top, false, edges.len())]);
+        edges.push(Rising { bottom, top, enters });
     }
+    ends.sort_unstable_by_key(|&(point, starts, edge)| (point.y, point.x, starts, edge));
 
-    let mut levels = levels.into_iter().peekable();
-    // The edges crossing the current slab from left to right, and the pieces it holds by edge pair.
-    let mut active: Vec<usize> = Vec::new();
-    let mut previous: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    // The edges crossing the current slab, which alternate between entering and leaving the polygon.
+    let mut line = Line::new(edges.len());
     let mut pieces: Vec<Piece> = Vec::new();
-    while let Some((bottom, starting)) = levels.next() {
-        active.retain(|&edge| edges[edge].top.y != bottom);
-        for edge in starting {
-            let position = active.partition_point(|&other| edges[other].is_left_of(&edges[edge]));
-            active.insert(position, edge);
-        }
-        let Some(&(top, _)) = levels.peek() else {
-            break;
-        };
-
-        // The active edges alternate between entering and leaving the polygon. A corner on the line
-        // between two edges puts other edges between them, so a pair that stays has no cut.
-        let (pairs, unpaired) = active.as_chunks::<2>();
-        if !unpaired.is_empty() {
-            return Err(Refusal::invalid(WHAT, format!("an unpaired boundary crossing above y={bottom}")));
-        }
-        let mut current = BTreeMap::new();
-        for &[left, right] in pairs {
-            let index = previous.get(&(left, right)).copied().unwrap_or(pieces.len());
-            match pieces.get_mut(index) {
-                Some(piece) => piece.top = top,
-                None => pieces.push(Piece { left, right, bottom, top }),
+    // The piece on the right of each entering edge.
+    let mut open: Vec<Option<usize>> = vec![None; edges.len()];
+    for level in ends.chunk_by(|a, b| a.0.y == b.0.y) {
+        let y = level[0].0.y;
+        for &(point, _, edge) in level.iter().filter(|end| !end.1) {
+            // Of two edges that end at one corner, the left one goes first.
+            line.remove(line.find(|other| edges[other].passes_left_of(point)));
+            if let Some(piece) = open[edge].take() {
+                pieces[piece].top = y;
             }
-            current.insert((left, right), index);
         }
-        previous = current;
+        for &(.., edge) in level.iter().filter(|end| end.1) {
+            line.insert(line.find(|other| edges[other].is_left_of(&edges[edge])), [edge]);
+        }
+
+        // A corner on the line between two edges puts other edges between them, so a pair that stays
+        // has no cut, and only the neighbours of a corner can have another partner than before.
+        for &(point, ..) in level {
+            let mut place = line.find(|other| edges[other].passes_left_of(point));
+            let mut left = line.before(place);
+            loop {
+                let right = line.at(place);
+                if let Some(left) = left.filter(|&left| edges[left].enters) {
+                    let right = right.ok_or_else(|| Refusal::invalid(WHAT, format!("an unpaired boundary crossing above y={y}")))?;
+                    if open[left].is_none_or(|piece| pieces[piece].right != right) {
+                        if let Some(piece) = open[left].replace(pieces.len()) {
+                            pieces[piece].top = y;
+                        }
+                        pieces.push(Piece { left, right, bottom: y, top: y });
+                    }
+                }
+                // The edges that start at the corner come first.
+                left = right.filter(|&right| edges[right].bottom == point);
+                if left.is_none() {
+                    break;
+                }
+                place = line.next(place);
+            }
+        }
     }
 
     pieces

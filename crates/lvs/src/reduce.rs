@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use siliconcraft_netlist::{DeviceInstance, Subcircuit};
 
-use crate::circuit::{ONE, POLAR, Rules, Value, check_device, decimal, end_parameter, folded, is_global, positional};
+use crate::circuit::{Globals, ONE, POLAR, Rules, Value, check_device, decimal, end_parameter, folded, positional};
 use crate::flat::flat;
 use crate::{Result, Source};
 
@@ -59,8 +59,8 @@ pub struct Merge {
 ///   also adds `ad`, `as`, `pd` and `ps` at each net. Any other parameter than those, `w`, `l` and `m` rules it
 ///   out, because its meaning after a merge depends on the model. `nf` is one of them.
 /// - Parallel capacitors add up, `m` times each.
-/// - Series resistors add up, if the net between them is no port, has no global name such as `0`, `gnd` or
-///   `vdd!`, and connects nothing else.
+/// - Series resistors add up, if the net between them is no port, is not global by a `.global` card or a name such
+///   as `0`, `gnd` or `vdd!`, and connects nothing else.
 ///
 /// These stay as they are:
 ///
@@ -69,10 +69,10 @@ pub struct Merge {
 /// - parallel resistors and series capacitors, whose value need not be a finite decimal;
 /// - transistors in series, even with a common gate, because the net between them matters;
 /// - diodes, bipolar transistors and inductors;
-/// - widths and capacitances that are words or numbers outside the limits of
-///   [`parse_spice_number`](siliconcraft_netlist::parse_spice_number), widths that are not positive, widths and
-///   capacitances with an `m` that is not a positive whole number, and sums that `parse_spice_number` could not
-///   read back;
+/// - widths, capacitances and resistances that are words or numbers with more than 18 decimal places or outside
+///   the limits of [`parse_spice_number`](siliconcraft_netlist::parse_spice_number), widths that are not positive,
+///   widths and capacitances with an `m` that is not a positive whole number, and sums that `parse_spice_number`
+///   could not read back;
 /// - devices with any number beyond 1.7e20 either way.
 ///
 /// # Refusals
@@ -83,16 +83,24 @@ pub struct Merge {
 ///   connection, and an instance of a subcircuit with nothing in it, for the same reason.
 /// - A word that has a value only in a circuit further out, and the model of an `M`, `Q` or `D` with the name of a
 ///   parameter, as in the documentation of this crate: two devices with that word could differ.
+/// - An independent source in the circuit, and a model that is defined inside a subcircuit.
 pub fn reduce(source: Source<'_>, rules: &Reduction) -> Result<Reduced> {
     const WHAT: &str = "lvs::reduce";
-    reduce_side(source, rules, &Rules::default(), WHAT, "")
+    reduce_side(source, rules, &Rules::default(), &Globals::new([source.netlist]), WHAT, "")
 }
 
 /// Flatten and reduce a circuit, without the parameters that `checks` ignores. `place` starts the reason of a refusal.
-pub(crate) fn reduce_side(source: Source<'_>, rules: &Reduction, checks: &Rules, what: &'static str, place: &str) -> Result<Reduced> {
+pub(crate) fn reduce_side(
+    source: Source<'_>,
+    rules: &Reduction,
+    checks: &Rules,
+    globals: &Globals,
+    what: &'static str,
+    place: &str,
+) -> Result<Reduced> {
     let circuit = flat(source, checks, what, place)?;
     circuit.devices.iter().try_for_each(|device| check_device(device, what, place))?;
-    let mut merger = Merger { from: (0..circuit.devices.len()).map(|device| vec![device]).collect(), changed: Vec::new(), circuit, checks };
+    let mut merger = Merger { from: (0..circuit.devices.len()).map(|device| vec![device]).collect(), changed: Vec::new(), circuit, checks, globals };
     match rules.parallel_transistors {
         ParallelTransistors::Keep => {}
         ParallelTransistors::AddMultipliers => merger.add_multipliers(),
@@ -111,6 +119,7 @@ struct Merger<'r> {
     circuit: Subcircuit,
     /// Which parameters to ignore.
     checks: &'r Rules,
+    globals: &'r Globals,
     /// For each device, those it stands for. Empty if another device stands for it.
     from: Vec<Vec<usize>>,
     /// The devices that stand for others or were rewritten.
@@ -337,7 +346,7 @@ impl Merger<'_> {
         let ports: HashSet<&str> = self.circuit.ports.iter().map(String::as_str).collect();
         let mut stands_for: Vec<usize> = (0..self.circuit.devices.len()).collect();
         for (net, &(name, count, devices)) in nets.iter().enumerate() {
-            if count != 2 || is_global(name) || ports.contains(name) {
+            if count != 2 || self.globals.has(name) || ports.contains(name) {
                 continue;
             }
             let [a, b] = devices.map(|device| leader(&mut stands_for, device));

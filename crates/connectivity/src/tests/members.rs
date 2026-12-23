@@ -112,7 +112,7 @@ fn a_net_as_large_as_the_plane_has_exact_geometry() -> Result<()> {
 }
 
 #[test]
-fn a_net_that_is_too_costly_to_merge_is_refused_and_keeps_its_rectangles() -> Result<()> {
+fn a_net_that_could_merge_into_too_many_rectangles_is_refused_and_keeps_its_own() -> Result<()> {
     // Tall wires on a strap, and a comb of small teeth on the last wire that gives them many heights.
     // Merged it stays small, so that a missing limit only costs time.
     const WIRES: u32 = 2_048;
@@ -135,13 +135,13 @@ fn a_net_that_is_too_costly_to_merge_is_refused_and_keeps_its_rectangles() -> Re
     // The strap crosses one slab, each tooth one and each wire all but the lowest.
     let costly = comb(4_096, &[METAL1])?;
     let refusal = costly.net_regions(0);
-    let expected = "takes 16781313 visits to its rectangles, more than the limit of 16777216";
+    let expected = "merging net 0 could give up to 16781313 rectangles, more than the limit of 16777216";
     assert!(matches!(&refusal, Err(Refusal::Unsupported { reason, .. }) if reason.contains(expected)), "{refusal:?}");
     assert_eq!(costly.net_rectangles(0)?[&METAL1].len(), 1 + 2_048 + 4_096);
 
     // Half the teeth on each of two layers and the cuts that join them. The limit is for the whole call.
     let refusal = comb(2_048, &[METAL1, METAL2])?.net_regions(0);
-    assert!(matches!(&refusal, Err(Refusal::Unsupported { reason, .. }) if reason.contains("takes 16781315 visits")), "{refusal:?}");
+    assert!(matches!(&refusal, Err(Refusal::Unsupported { reason, .. }) if reason.contains("up to 16781315 rectangles")), "{refusal:?}");
 
     let merged = comb(8, &[METAL1])?.net_regions(0)?;
     assert_eq!(merged[&METAL1].area()?, i128::from(2 * WIRES - 1) + i128::from(WIRES) * 16 + 8);

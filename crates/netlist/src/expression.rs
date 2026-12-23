@@ -236,7 +236,7 @@ impl<'t> Reader<'t> {
     }
 
     fn peek(&mut self) -> Option<char> {
-        self.at = self.text.len() - self.rest().trim_start_matches(crate::card::BLANKS).len();
+        self.at = self.text.len() - self.rest().trim_start_matches(crate::token::BLANKS).len();
         self.rest().chars().next()
     }
 

@@ -376,7 +376,15 @@ fn extract_within(database: &Database, view: ViewId, technology: &Technology, li
         let (name, model) = (device.name.clone(), found.device.spice_model.clone());
         match found.device.spice_definition {
             SpiceDefinition::Model => {
-                circuit.devices.push(DeviceInstance { name, element: 'M', terminals: nets, value: None, model: Some(model), parameters });
+                circuit.devices.push(DeviceInstance {
+                    name,
+                    element: 'M',
+                    terminals: nets,
+                    value: None,
+                    model: Some(model),
+                    stimulus: None,
+                    parameters,
+                });
             }
             SpiceDefinition::Subcircuit => circuit.instances.push(SubcircuitInstance { name, subcircuit: model, connections: nets, parameters }),
         }

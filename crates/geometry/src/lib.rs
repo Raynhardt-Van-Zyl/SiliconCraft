@@ -9,10 +9,11 @@
 //! [`segments_intersect`], [`min_distance_squared`] (Manhattan) and Manhattan path lengths and
 //! outlines ([`Path::length`], [`Path::to_polygon`]), Manhattan rectangle decomposition
 //! ([`decompose_rectangles`]), exact Manhattan region booleans and sizing with square corners
-//! ([`size`]), trapezoid decomposition with integer vertices ([`decompose_trapezoids`]) and
-//! triangulation of any simple polygon ([`triangulate`]). Regions, paths and distances are
-//! Manhattan only. Other input to them is refused, as are round path ends and sloped or round corners
-//! when sizing.
+//! ([`size`]), trapezoid decomposition with integer vertices ([`decompose_trapezoids`]),
+//! triangulation of any simple polygon ([`triangulate`]) and splitting of contours at any angle that
+//! touch themselves, such as a ring with a cut line to its hole, into simple polygons
+//! ([`decompose_contour`]). Regions, paths and distances are Manhattan only. Other input to them is
+//! refused, as are round path ends and sloped or round corners when sizing.
 //!
 //! All arithmetic is exact: coordinates widen to `i128`, and a result that does not fit is a
 //! [`Refusal::Overflow`], never a wrap.
@@ -21,19 +22,26 @@ use serde::{Deserialize, Serialize};
 pub use siliconcraft_refusal::{Refusal, Result};
 
 mod arith;
+mod contour;
 mod decompose;
+mod effort;
 mod grid;
+mod line;
 mod path;
 mod polygon;
 mod rect;
+#[cfg(test)]
+mod reference;
 mod region;
 mod segment;
+mod spans;
 #[cfg(test)]
 mod test_polygons;
 mod transform;
 mod trapezoids;
 mod triangulate;
 
+pub use contour::decompose_contour;
 pub use decompose::decompose_rectangles;
 pub use grid::{checked_add, is_on_grid, snap_to_grid};
 pub use region::{Region, difference, intersection, size, union, xor};

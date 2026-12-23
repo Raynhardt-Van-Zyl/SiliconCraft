@@ -321,16 +321,18 @@ fn the_layers_over_a_channel_have_to_be_those_of_one_device() -> Result<()> {
     for (nplus, more, covers) in [
         (all, vec![(LOW_VT, all)], vec![NPLUS, LOW_VT]),
         (all, vec![(NWELL, all)], vec![NPLUS, NWELL]),
-        (none, vec![(PPLUS, all), (NWELL, all)], vec![PPLUS, NWELL]),
+        (none, vec![(PPLUS, all), (LOW_VT, all)], vec![PPLUS, LOW_VT]),
         (none, vec![(PPLUS, all)], vec![PPLUS]),
         (none, vec![], vec![]),
     ] {
         let extraction = extract_with(documented(), &nmos_with(&[(NPLUS_AT, nplus)], &more))?;
         is_reported(&extraction, &[(unknown(&covers), &channel)]);
     }
-    // The three layers of the other device, whose own limits this one breaks.
-    let pmos = extract_with(documented(), &nmos_with(&[(NPLUS_AT, none)], &[(PPLUS, all), (NWELL, all), (LOW_VT, all)]))?;
-    assert_eq!(pmos.devices()[0].device, "pmos_low_vt");
+    // The layers of the two other devices, which differ by a marker.
+    for (marker, device) in [(none, "pmos_core"), (all, "pmos_low_vt")] {
+        let pmos = extract_with(documented(), &nmos_with(&[(NPLUS_AT, none)], &[(PPLUS, all), (NWELL, all), (LOW_VT, marker)]))?;
+        assert_eq!(pmos.devices()[0].device, device);
+    }
     Ok(())
 }
 

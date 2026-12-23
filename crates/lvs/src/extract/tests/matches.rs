@@ -272,9 +272,9 @@ fn one_change_of_the_layout_never_matches() -> Result<()> {
         changed.labels.remove(at);
         assert!(!run(&changed)?.0);
     }
-    // The marker of the PMOS, a marker on the NMOS, and the implants exchanged.
+    // The marker of the PMOS, without which it is another device, a marker on the NMOS, and the implants exchanged.
     let marker = rect(-30, 570, 380, 930);
-    assert_eq!(run(&inverter.without(LOW_VT, marker))?.1, [Problem::NoSuchDevice { covers: vec![PPLUS, NWELL] }]);
+    assert_eq!(run(&inverter.without(LOW_VT, marker))?, (false, vec![]));
     assert_eq!(run(&inverter.with(LOW_VT, rect(-30, -30, 330, 270)))?.1, [Problem::NoSuchDevice { covers: vec![NPLUS, LOW_VT] }]);
     let swapped = inverter.without(NPLUS, rect(-30, -30, 330, 270)).with(PPLUS, rect(-30, -30, 330, 270));
     assert_eq!(run(&swapped)?.1, [Problem::NoSuchDevice { covers: vec![PPLUS] }]);

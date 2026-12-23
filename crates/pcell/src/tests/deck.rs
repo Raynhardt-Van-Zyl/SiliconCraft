@@ -2,8 +2,8 @@
 
 use siliconcraft_geometry::Coord;
 use siliconcraft_pdk::{
-    BulkTap, DesignRule, DeviceDef, DeviceKind, GdsLayer, LayerDef, LayerId, LayerPurpose, MosLayout, PdkLock, Qualification, Rule, SizeLimits,
-    SpiceDefinition, Technology, ViaDef,
+    BulkTap, DesignRule, DeviceDef, DeviceKind, GdsLayer, LayerDef, LayerId, LayerPurpose, MosLayout, PdkLock, Permission, Qualification, Rule,
+    SizeLimits, SpiceDefinition, Technology, ViaDef,
 };
 
 use crate::MosParams;
@@ -27,11 +27,29 @@ pub fn width(layer: LayerId, width: Coord) -> DesignRule {
 }
 
 pub fn spacing(layer: LayerId, other: LayerId, spacing: Coord) -> DesignRule {
-    DesignRule::MinSpacing { layer, other: (other != layer).then_some(other), spacing }
+    DesignRule::MinSpacing { layer, other: (other != layer).then_some(other), overlap: Permission::Forbidden, spacing }
 }
 
 pub fn enclosure(inner: LayerId, outer: LayerId, enclosure: Coord) -> DesignRule {
-    DesignRule::MinEnclosure { inner, outer, enclosure }
+    DesignRule::MinEnclosure { inner, outer, inner_beside_outer: Permission::Forbidden, enclosure }
+}
+
+/// The same rule with the field that allows two layers to overlap, or one to lie beside the other. No other rule
+/// has such a field.
+pub fn allowed(mut rule: DesignRule) -> DesignRule {
+    if let Some(permission) = permission(&mut rule) {
+        *permission = Permission::Allowed;
+    }
+    rule
+}
+
+/// What a rule on two layers says about them.
+pub fn permission(rule: &mut DesignRule) -> Option<&mut Permission> {
+    match rule {
+        DesignRule::MinSpacing { layer, other: Some(other), overlap, spacing: _ } => (layer != other).then_some(overlap),
+        DesignRule::MinEnclosure { inner_beside_outer, .. } => Some(inner_beside_outer),
+        _ => None,
+    }
 }
 
 pub fn extension(layer: LayerId, over: LayerId, extension: Coord) -> DesignRule {
@@ -102,6 +120,7 @@ fn device(name: &str, kind: DeviceKind, layout: Option<MosLayout>) -> DeviceDef 
         spice_definition: SpiceDefinition::Model,
         terminals: terminals.iter().map(|&name| name.to_owned()).collect(),
         parameters: Vec::new(),
+        optional_parameters: Vec::new(),
         layout,
     }
 }
@@ -117,28 +136,32 @@ fn page_rules() -> Vec<Rule> {
         rule("active.over_gate", extension(ACTIVE, GATE, 90)),
         rule("gate.width", width(GATE, 100)),
         rule("gate.space", spacing(GATE, GATE, 110)),
-        rule("gate.active_space", spacing(GATE, ACTIVE, 40)),
+        rule("gate.active_space", allowed(spacing(GATE, ACTIVE, 40))),
         rule("gate.end_cap", extension(GATE, ACTIVE, 65)),
-        rule("contact.gate_space", spacing(CONTACT, GATE, 45)),
-        rule("contact.active_space", spacing(CONTACT, ACTIVE, 55)),
-        rule("contact.in_active", enclosure(CONTACT, ACTIVE, 20)),
-        rule("contact.in_gate", enclosure(CONTACT, GATE, 25)),
+        rule("contact.gate_space", allowed(spacing(CONTACT, GATE, 45))),
+        rule("contact.active_space", allowed(spacing(CONTACT, ACTIVE, 55))),
+        rule("contact.in_active", allowed(enclosure(CONTACT, ACTIVE, 20))),
+        rule("contact.in_gate", allowed(enclosure(CONTACT, GATE, 25))),
+        rule("contact.landing", DesignRule::Unsupported { description: LANDING.to_owned() }),
         rule("contact.in_metal1", enclosure(CONTACT, METAL1, 10)),
         rule("nplus.width", width(NPLUS, 150)),
         rule("nplus.space", spacing(NPLUS, NPLUS, 80)),
-        rule("nplus.active_space", spacing(NPLUS, ACTIVE, 60)),
-        rule("nplus.of_active", enclosure(ACTIVE, NPLUS, 30)),
+        rule("nplus.active_space", allowed(spacing(NPLUS, ACTIVE, 60))),
+        rule("nplus.of_active", allowed(enclosure(ACTIVE, NPLUS, 30))),
         rule("pplus.width", width(PPLUS, 150)),
         rule("pplus.space", spacing(PPLUS, PPLUS, 80)),
-        rule("pplus.active_space", spacing(PPLUS, ACTIVE, 60)),
-        rule("pplus.of_active", enclosure(ACTIVE, PPLUS, 30)),
+        rule("pplus.active_space", allowed(spacing(PPLUS, ACTIVE, 60))),
+        rule("pplus.of_active", allowed(enclosure(ACTIVE, PPLUS, 30))),
         rule("nplus.pplus_space", spacing(NPLUS, PPLUS, 0)),
         rule("nwell.width", width(NWELL, 300)),
-        rule("nwell.of_active", enclosure(ACTIVE, NWELL, 100)),
+        rule("nwell.of_active", allowed(enclosure(ACTIVE, NWELL, 100))),
         rule("low_vt.width", width(LOW_VT, 100)),
-        rule("low_vt.of_active", enclosure(ACTIVE, LOW_VT, 40)),
+        rule("low_vt.of_active", allowed(enclosure(ACTIVE, LOW_VT, 40))),
     ]
 }
+
+/// The rule of the page that no DRC of this project can check.
+const LANDING: &str = "Every contact lies on exactly one of active and gate";
 
 /// The package of docs/pdk-package-format.md.
 pub fn page_deck() -> Technology {
@@ -231,9 +254,84 @@ impl Dice {
     }
 }
 
-/// A random process with one MOS device named "x", whose rules allow every ordinary transistor and
+/// A kind of cell that a random deck has to permit.
+#[derive(Debug, Clone, Copy)]
+pub enum Drawn<'a> {
+    Transistor,
+    Ring,
+    /// An array of the via with this name.
+    Array(&'a str),
+}
+
+/// The shapes of a cell of the device "x", as an engineer would list them from the drawing: the layer of each kind
+/// of shape and the other layers that lie on or under it somewhere. This doesn't ask the generators.
+fn stacks(technology: &Technology, drawn: Drawn) -> Vec<(LayerId, Vec<LayerId>)> {
+    let layout = technology.devices[0].layout.as_ref().unwrap();
+    let tap = layout.bulk_tap.as_ref().unwrap();
+    let cut = |name: &str| technology.via(name).unwrap().cut;
+    let covers = || layout.well.into_iter().chain(layout.markers.iter().copied());
+    match drawn {
+        Drawn::Transistor => {
+            let device: Vec<_> = layout.implant.into_iter().chain(covers()).collect();
+            let bulk: Vec<_> = tap.implant.into_iter().chain(covers()).collect();
+            vec![
+                (ACTIVE, [&[GATE, cut("sd"), METAL1], &device[..]].concat()),
+                (GATE, [&[ACTIVE, cut("g"), METAL1], &device[..]].concat()),
+                (cut("sd"), [&[ACTIVE, METAL1], &device[..]].concat()),
+                (cut("g"), vec![GATE, METAL1]),
+                (tap.active, [&[cut("t"), METAL1], &bulk[..]].concat()),
+                (cut("t"), [&[tap.active, METAL1], &bulk[..]].concat()),
+            ]
+        }
+        // Neither the device's own implant nor its markers.
+        Drawn::Ring => {
+            let bulk: Vec<_> = tap.implant.into_iter().chain(layout.well).collect();
+            vec![(tap.active, [&[cut("t"), METAL1], &bulk[..]].concat()), (cut("t"), [&[tap.active, METAL1], &bulk[..]].concat())]
+        }
+        // Two conductors and the cuts.
+        Drawn::Array(name) => {
+            let via = technology.via(name).unwrap();
+            vec![(via.bottom, vec![via.cut, via.top]), (via.cut, vec![via.bottom, via.top])]
+        }
+    }
+}
+
+/// The deck with a permission wherever this kind of cell needs one, and a random meaning in every other rule on two
+/// layers.
+pub fn with_meanings(mut technology: Technology, drawn: Drawn, dice: &mut Dice) -> Technology {
+    let stacks = stacks(&technology, drawn);
+    let shapes_on = |layer: LayerId| stacks.iter().filter(move |(id, _)| *id == layer);
+    for declared in &mut technology.rules {
+        let needed = match declared.rule {
+            DesignRule::MinSpacing { layer, other: Some(other), .. } => {
+                shapes_on(layer).any(|(_, near)| near.contains(&other)) || shapes_on(other).any(|(_, near)| near.contains(&layer))
+            }
+            DesignRule::MinEnclosure { inner, outer, .. } => shapes_on(inner).any(|(_, near)| !near.contains(&outer)),
+            _ => false,
+        };
+        if needed || dice.chance(50) {
+            declared.rule = allowed(declared.rule.clone());
+        }
+    }
+    technology
+}
+
+/// How many rules on two layers a cell meets with each meaning: a spacing without and with the permission, then an
+/// enclosure without and with it. Only rules whose layers the cell draws count.
+pub fn meanings(technology: &Technology, measured: &[String]) -> [usize; 4] {
+    let mut counts = [0; 4];
+    for declared in technology.rules.iter().filter(|rule| measured.contains(&rule.id)) {
+        let kind = usize::from(matches!(declared.rule, DesignRule::MinEnclosure { .. }));
+        if let Some(permission) = permission(&mut declared.rule.clone()) {
+            counts[2 * kind + usize::from(*permission == Permission::Allowed)] += 1;
+        }
+    }
+    counts
+}
+
+/// A random process with one MOS device named "x", whose rule values allow every ordinary transistor and
 /// ring. Values are off the grid, rules appear twice or with their layers swapped, enclosures are given
-/// either way, and layers are shared or separate.
+/// either way, and layers are shared or separate. No rule gives a permission yet: see [`with_meanings`].
 pub fn random_deck(dice: &mut Dice) -> Technology {
     let grid = dice.pick(&[1, 2, 5]);
     let separate_gate_cut = dice.chance(40);
@@ -293,7 +391,10 @@ pub fn random_deck(dice: &mut Dice) -> Technology {
             declared.push(area(layer, i128::from(dice.roll(1, 600) * grid * grid)));
         }
     }
-    let rules = declared.into_iter().enumerate().map(|(index, declared)| rule(&format!("R{index}"), declared)).collect();
+    let mut rules: Vec<_> = declared.into_iter().enumerate().map(|(index, declared)| rule(&format!("R{index}"), declared)).collect();
+    // The two kinds that nobody checks.
+    rules.insert(rules.len() / 2, rule("antenna", DesignRule::Unsupported { description: "gate area to metal area".to_owned() }));
+    rules.push(rule("fill", DesignRule::Density { layer: METAL1, min_percent: 20, max_percent: 80, window: 100 * grid }));
 
     let layout = MosLayout {
         active: ACTIVE,
@@ -310,15 +411,16 @@ pub fn random_deck(dice: &mut Dice) -> Technology {
     technology(grid, rules, vias.into(), vec![device("x", kind, Some(layout))])
 }
 
-/// A rule on two layers that has nothing to do with how a transistor is drawn.
+/// A rule on two layers that has nothing to do with how a transistor is drawn, with either meaning.
 pub fn odd_rule(dice: &mut Dice, grid: Coord) -> DesignRule {
     const LAYERS: [LayerId; 11] = [ACTIVE, GATE, NPLUS, PPLUS, NWELL, LOW_VT, TAP, CONTACT, METAL1, GATE_CUT, TAP_CUT];
     let first = dice.roll(0, 10) as usize;
     let second = (first + dice.roll(1, 10) as usize) % 11;
     let value = dice.roll(0, 10 * grid);
-    match dice.roll(0, 2) {
+    let odd = match dice.roll(0, 2) {
         0 => spacing(LAYERS[first], LAYERS[second], value),
         1 => enclosure(LAYERS[first], LAYERS[second], value),
         _ => extension(LAYERS[first], LAYERS[second], value),
-    }
+    };
+    if dice.chance(50) { allowed(odd) } else { odd }
 }

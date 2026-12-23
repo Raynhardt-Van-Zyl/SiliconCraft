@@ -78,7 +78,8 @@ pub struct LvsReport {
     pub schematic_defaults: Vec<(String, String)>,
     /// The options the verdict depends on, with every tolerance and ignored parameter.
     pub options: CompareOptions,
-    /// The parameters that could not be read as numbers on some device, and were compared as text there.
+    /// The parameters that were compared as text on some device, without a tolerance: those that are no numbers, and
+    /// numbers with more than 18 decimal places or 36 digits.
     pub text_parameters: Vec<TextParameter>,
     /// What [`CompareOptions::reduction`] merged in the layout netlist. The verdict names merged devices.
     pub layout_merges: Vec<Merge>,

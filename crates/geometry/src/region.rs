@@ -3,23 +3,26 @@
 use std::collections::BTreeMap;
 
 use crate::arith::add;
-use crate::decompose::{MAX_RECTANGLES, RectangleSlabs};
+use crate::spans::{MAX_RECTANGLES, Spans, settle};
 use crate::{Coord, Polygon, Rect, Refusal, Result, decompose_rectangles};
 
+mod combine;
+mod coverage;
 mod size;
 #[cfg(test)]
 mod tests;
 
+use combine::combine;
+use coverage::Coverage;
 pub use size::size;
 
 /// A Manhattan region represented by canonical positive-area rectangles with disjoint interiors.
 /// The space between rectangles is uncovered and may form holes or gaps between components.
 /// Region booleans use positive-area coverage, so an edge or point alone creates no rectangle.
 ///
-/// Merging and the booleans refuse a result of more than 2^23 rectangles. A few crossing arrays of
-/// wires can ask for more than any memory holds. They also refuse input that would keep them busy for
-/// a very long time: more than 2^35 steps, counting every rectangle at each height where one starts or
-/// ends. Two arrays of wires side by side can ask for weeks of work.
+/// Merging and the booleans take O((n + k) log(n + k)) for n rectangles in the input and k in the
+/// result, however many are side by side or on top of each other. They refuse a result of more than
+/// 2^23 rectangles: a few crossing arrays of wires can ask for more than any memory holds.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Region {
     rectangles: Vec<Rect>,
@@ -34,7 +37,7 @@ impl Region {
         for polygon in polygons {
             rectangles.extend(decompose_rectangles(&polygon)?);
         }
-        sweep(WHAT, LIMITS, &rectangles, &[], |covered, _| covered)
+        merge(WHAT, MAX_RECTANGLES, rectangles)
     }
 
     /// Merge rectangles into a region. Zero-area rectangles contribute no coverage. Inverted
@@ -45,7 +48,7 @@ impl Region {
             return Err(Refusal::invalid(WHAT, format!("inverted rectangle {rectangle:?}")));
         }
         rectangles.retain(|r| r.min.x < r.max.x && r.min.y < r.max.y);
-        sweep(WHAT, LIMITS, &rectangles, &[], |covered, _| covered)
+        merge(WHAT, MAX_RECTANGLES, rectangles)
     }
 
     /// The region's positive-area pieces, ordered by increasing bottom coordinate, then left.
@@ -133,100 +136,79 @@ fn root(parents: &mut [usize], mut index: usize) -> usize {
 
 /// All positive-area coverage in either region.
 pub fn union(a: &Region, b: &Region) -> Result<Region> {
-    sweep("geometry::union", LIMITS, a.rectangles(), b.rectangles(), |left, right| left || right)
+    boolean("geometry::union", a, b, |left, right| left || right)
 }
 
 /// The positive-area coverage shared by both regions. Edge or point contact gives no overlap.
 pub fn intersection(a: &Region, b: &Region) -> Result<Region> {
-    sweep("geometry::intersection", LIMITS, a.rectangles(), b.rectangles(), |left, right| left && right)
+    boolean("geometry::intersection", a, b, |left, right| left && right)
 }
 
 /// The positive-area coverage in `a` left after removing the coverage in `b`.
 pub fn difference(a: &Region, b: &Region) -> Result<Region> {
-    sweep("geometry::difference", LIMITS, a.rectangles(), b.rectangles(), |left, right| left && !right)
+    boolean("geometry::difference", a, b, |left, right| left && !right)
 }
 
 /// The positive-area coverage in exactly one of the regions.
 pub fn xor(a: &Region, b: &Region) -> Result<Region> {
-    sweep("geometry::xor", LIMITS, a.rectangles(), b.rectangles(), |left, right| left ^ right)
+    boolean("geometry::xor", a, b, |left, right| left ^ right)
 }
 
-/// How large a sweep may get.
-#[derive(Clone, Copy)]
-struct Limits {
-    rectangles: usize,
-    /// Rectangles visited, summed over the slabs. The limit is about 20 minutes of work.
-    steps: u64,
+fn boolean(what: &'static str, a: &Region, b: &Region, select: impl Fn(bool, bool) -> bool) -> Result<Region> {
+    Ok(Region { rectangles: combine(what, MAX_RECTANGLES, &a.rectangles, &b.rectangles, select)? })
 }
 
-const LIMITS: Limits = Limits { rectangles: MAX_RECTANGLES, steps: 1 << 35 };
+/// Merge rectangles with a positive width and height that may overlap.
+///
+/// The line goes up from one height at which a rectangle starts or ends to the next. Rectangles that
+/// start there are laid down before those that end are lifted, so a part of the line changes at most
+/// once at each height, and every change starts or ends a rectangle of the result.
+fn merge(what: &'static str, limit: usize, mut rectangles: Vec<Rect>) -> Result<Region> {
+    let count = rectangles.len();
+    rectangles.sort_unstable_by_key(|rect| rect.min.y);
+    let mut ending: Vec<(Coord, usize)> = rectangles.iter().enumerate().map(|(index, rect)| (rect.max.y, index)).collect();
+    ending.sort_unstable();
 
-/// A horizontal interval that starts or ends at one sweep height.
-struct IntervalChange {
-    left: Coord,
-    right: Coord,
-    operand: usize,
-    delta: isize,
-}
-
-/// Sweep positive-area rectangles using counts of each operand's coverage. Only coordinate
-/// ordering is needed. Every y event and x crossing is grouped before making coverage decisions.
-/// The sweep visits every active x crossing in each slab. It counts them first and refuses to start
-/// beyond the limit, and it stops with a refusal when the result has too many rectangles.
-fn sweep(what: &'static str, limits: Limits, a: &[Rect], b: &[Rect], select: impl Fn(bool, bool) -> bool) -> Result<Region> {
-    let mut levels: BTreeMap<Coord, Vec<IntervalChange>> = BTreeMap::new();
-    for (operand, rectangles) in [a, b].into_iter().enumerate() {
-        for rect in rectangles {
-            for (y, delta) in [(rect.min.y, 1), (rect.max.y, -1)] {
-                levels.entry(y).or_default().push(IntervalChange { left: rect.min.x, right: rect.max.x, operand, delta });
-            }
+    // The columns between neighbouring x positions, and the ones that each rectangle spans.
+    let mut positions: Vec<Coord> = Vec::new();
+    let mut columns = vec![(0, 0); count];
+    let mut sides: Vec<(Coord, usize)> =
+        rectangles.iter().enumerate().flat_map(|(index, rect)| [(rect.min.x, index), (rect.max.x, count + index)]).collect();
+    sides.sort_unstable();
+    for (x, side) in sides {
+        if positions.last() != Some(&x) {
+            positions.push(x);
+        }
+        let position = positions.len() - 1;
+        if side < count {
+            columns[side].0 = position;
+        } else {
+            columns[side - count].1 = position;
         }
     }
 
-    let (mut live, mut steps) = (0_u64, 0_u64);
-    for changes in levels.values() {
-        // No rectangle ends before it starts, so `live` stays above zero until the last level.
-        let starting = changes.iter().filter(|change| change.delta > 0).count() as u64;
-        live = live.saturating_add(starting).saturating_sub(changes.len() as u64 - starting);
-        steps = steps.saturating_add(live);
-    }
-    if steps > limits.steps {
-        let reason =
-            format!("combining the shapes takes {steps} steps, more than the limit of {}: work on a smaller part of the layout", limits.steps);
-        return Err(Refusal::unsupported(what, reason));
-    }
-
-    // Each operand has at most isize::MAX rectangles. Its deltas and live counts fit in isize.
-    let mut active: BTreeMap<Coord, [isize; 2]> = BTreeMap::new();
-    let mut levels = levels.into_iter().peekable();
-    let mut slabs = RectangleSlabs::new(what, limits.rectangles);
-    while let Some((bottom, changes)) = levels.next() {
-        for change in changes {
-            for (x, delta) in [(change.left, change.delta), (change.right, -change.delta)] {
-                let deltas = active.entry(x).or_default();
-                deltas[change.operand] += delta;
-                if *deltas == [0, 0] {
-                    active.remove(&x);
-                }
+    let mut coverage = Coverage::new(positions.len().saturating_sub(1));
+    let mut spans = Spans::new(what, limit);
+    let mut steps = Vec::new();
+    let mut starting = rectangles.iter().zip(&columns).peekable();
+    let mut ending = ending.into_iter().peekable();
+    // A rectangle ends above its start, so the last height is one where a rectangle ends.
+    while let Some(&(top, _)) = ending.peek() {
+        let y = starting.peek().map_or(top, |(rect, _)| rect.min.y.min(top));
+        steps.clear();
+        while let Some((_, &(left, right))) = starting.next_if(|(rect, _)| rect.min.y == y) {
+            for &(from, to) in coverage.lay(left, right) {
+                steps.extend([(positions[from], 1), (positions[to], -1)]);
             }
         }
-        let Some(&(top, _)) = levels.peek() else {
-            break;
-        };
-
-        let mut counts = [0, 0];
-        let mut start = None;
-        let spans = active.iter().filter_map(|(&x, &[left, right])| {
-            counts[0] += left;
-            counts[1] += right;
-            if select(counts[0] > 0, counts[1] > 0) {
-                start.get_or_insert(x);
-                None
-            } else {
-                start.take().map(|left| (left, x))
+        while let Some((_, index)) = ending.next_if(|&(top, _)| top == y) {
+            let (left, right) = columns[index];
+            for &(from, to) in coverage.lift(left, right) {
+                steps.extend([(positions[from], -1), (positions[to], 1)]);
             }
-        });
-        slabs.push(bottom, top, spans)?;
+        }
+        settle(&mut steps);
+        spans.change(y, &steps)?;
     }
-    Ok(Region { rectangles: slabs.into_rectangles() })
+    Ok(Region { rectangles: spans.into_rectangles() })
 }

@@ -3,7 +3,8 @@
 //! - Design: DESIGN_SPEC.md §19
 //! - Milestone: M0
 //!
-//! Create, inspect, edit or check a native project folder using the shared engine.
+//! Create, inspect, edit or check a native project folder using the shared engine. Draw a schematic, check it
+//! and write its netlist, one edit for each command.
 
 use siliconcraft_engine::{Command, DrcReport, DrcStatus, GdsImport, GdsLayer, GdsLimits, LayerId, Origin, ProjectSummary, Session, Transaction};
 pub use siliconcraft_refusal::{Refusal, Result};
@@ -16,9 +17,11 @@ use std::process::ExitCode;
 
 mod lvs;
 mod nets;
+mod schematic;
 mod shapes;
 
 pub use lvs::LvsArgs;
+pub use schematic::{NamedAnchor, SchematicAction, SchematicCommand, SchematicRequest};
 
 const HELP: &str = "\
 Usage
@@ -37,6 +40,7 @@ Usage
   siliconcraft-cli shapes <dir> <cell> --library <name> [--layer <native-id>] [--json]
   siliconcraft-cli off-grid <dir> <cell> --library <name> --pdk <dir> [--json]
   siliconcraft-cli snap <dir> <cell> --library <name> --pdk <dir> [--shape <id>]... [--json]
+  siliconcraft-cli schematic --help
   siliconcraft-cli --help
 
 The directory name is used as the project name unless --name is supplied.
@@ -50,7 +54,9 @@ The GDSII library name defaults to the selected native library name.
 --gds-limits release-6 keeps to the manual's names, layers up to 63 and 200 points. The default
 allows current names and layers up to 65535. long-records also allows 8191 points per shape.
 Use --library=<name> for a native library name that starts with --.
-DRC checks minimum-area rules and names every declared rule it could not check.
+DRC checks width, spacing, enclosure, extension and area rules, and names every declared rule it
+could not check, with the reason. A rule of the package can allow its two layers to overlap or to
+lie apart. DRC then doesn't judge that, and says so.
 DRC exits with 0 when all checked rules pass, 2 when a rule is broken or no rule could be checked,
 and 1 when the check could not run.
 nets finds which drawn conductors connect, in the cell and the cells placed in it, and lists shorts,
@@ -74,6 +80,7 @@ off-grid exits with 0 when no shape is off the manufacturing grid, 2 when one is
 check could not run. It does not check labels.
 snap moves the given shapes, or every shape off the grid, to the grid and saves the project.
 It changes nothing when one of the shapes cannot be snapped.
+schematic draws, checks and netlists the schematic of a cell. Its own help lists the actions.
 ";
 
 /// A CLI command.
@@ -154,6 +161,7 @@ pub enum CliCommand {
         selected: Vec<siliconcraft_engine::ShapeId>,
         json: bool,
     },
+    Schematic(SchematicCommand),
     Lvs(LvsArgs),
     Simulate {
         dir: PathBuf,
@@ -200,6 +208,7 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
         Some("shapes") => Subcommand::Shapes,
         Some("off-grid") => Subcommand::OffGrid,
         Some("snap") => Subcommand::Snap,
+        Some("schematic") => return schematic::parse(args).map(CliCommand::Schematic),
         Some("help" | "--help" | "-h") => return Ok(CliCommand::Help),
         Some("simulate" | "tools") => {
             return Err(Refusal::unsupported(WHAT, format!("{command:?} is planned")));
@@ -431,12 +440,18 @@ fn drc_json(library: &str, cell: &str, report: &DrcReport) -> String {
             serde_json::json!({ "rule": violation.rule_id, "message": violation.message, "markers_nm": markers })
         })
         .collect();
+    let unsupported = &report.coverage.unsupported;
+    let reasons: BTreeMap<_, _> = unsupported.iter().map(|rule| (&rule.rule_id, &rule.reason)).collect();
+    let exemptions: BTreeMap<_, _> = report.coverage.exempt.iter().map(|exemption| (&exemption.rule_id, &exemption.what)).collect();
     serde_json::json!({
         "library": library,
         "cell": cell,
         "status": drc_status(report.status()),
-        "checked_rules": report.coverage.native,
-        "unsupported_rules": report.coverage.unsupported,
+        "checked_rules": report.coverage.checked,
+        "exemptions": exemptions,
+        "unsupported_rules": unsupported.iter().map(|rule| &rule.rule_id).collect::<Vec<_>>(),
+        "unsupported_reasons": reasons,
+        "truncated_rules": report.truncated,
         "violations": violations,
         "revision": report.provenance.revision.0,
         "technology": report.provenance.pdk,
@@ -446,21 +461,36 @@ fn drc_json(library: &str, cell: &str, report: &DrcReport) -> String {
 }
 
 fn drc_text(library: &str, cell: &str, report: &DrcReport) -> String {
-    let rules = |ids: &[String]| if ids.is_empty() { "none".to_owned() } else { ids.join(", ") };
+    let rules = |ids: Vec<&str>| if ids.is_empty() { "none".to_owned() } else { ids.join(", ") };
     let (provenance, coverage) = (&report.provenance, &report.coverage);
     let verdict = match report.status() {
         DrcStatus::NotVerified => "Not verified: no declared rule could be checked".to_owned(),
-        DrcStatus::Failed => format!("Failed: {} violation(s) of the checked rules", report.violations.len()),
+        DrcStatus::Failed => {
+            // Not "at least": markers that are missing from the list may join listed violations into one.
+            let more = if report.truncated.is_empty() { "" } else { " listed, and the list is not complete" };
+            format!("Failed: {} violation(s) of the checked rules{more}", report.violations.len())
+        }
         DrcStatus::PassedCoveredRules => "Passed the checked rules only".to_owned(),
     };
     let mut lines = vec![
         format!("DRC of cell {cell:?} in library {library:?} at revision {}", provenance.revision.0),
         verdict,
-        format!("Checked rules {}", rules(&coverage.native)),
-        format!("Unsupported rules {}", rules(&coverage.unsupported)),
+        format!("Checked rules {}", rules(coverage.checked.iter().map(String::as_str).collect())),
+    ];
+    // What the package allows, so a pass says nothing about it.
+    lines.extend(coverage.exempt.iter().map(|exemption| format!("  {}: {}", exemption.rule_id, exemption.what)));
+    lines.push(format!("Unsupported rules {}", rules(coverage.unsupported.iter().map(|rule| rule.rule_id.as_str()).collect())));
+    // A reason can be a description from the package, with line breaks or terminal commands of its own.
+    let plain = |text: &str| text.replace(char::is_control, " ");
+    let line = |text: &str| plain(text).split_whitespace().collect::<Vec<_>>().join(" ");
+    lines.extend(coverage.unsupported.iter().map(|rule| format!("  {}: {}", rule.rule_id, line(&rule.reason))));
+    if !report.truncated.is_empty() {
+        lines.push(format!("Not all violations are listed for {}", report.truncated.join(", ")));
+    }
+    lines.extend([
         format!("Technology {} {} (SHA-256 {})", provenance.pdk.name, provenance.pdk.version, provenance.pdk.sha256),
         format!("Tool {} {}", provenance.tool, provenance.tool_version),
-    ];
+    ]);
     for violation in &report.violations {
         lines.push(format!("{}: {}", violation.rule_id, violation.message));
         for marker in &violation.markers {
@@ -592,6 +622,13 @@ pub fn execute(command: &CliCommand) -> Result<ExitCode> {
             report
         }
         CliCommand::Snap { dir, cell, library, pdk, selected, json } => shapes::snap(dir, library, cell, pdk, selected, *json)?,
+        CliCommand::Schematic(command) => {
+            let (report, passed) = schematic::run(command)?;
+            if !passed {
+                exit = ExitCode::from(2);
+            }
+            report
+        }
         CliCommand::Help => HELP.trim_end().to_owned(),
         _ => return Err(Refusal::unsupported("cli::execute", "this workflow is planned")),
     };

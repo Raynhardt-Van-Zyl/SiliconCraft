@@ -3,8 +3,9 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::scope::{Circuit, Found, Meaning, Source, Symbol, Target, Value, dependencies_first, find, refuse_captured};
-use crate::{DeviceInstance, Netlist, Refusal, Result, Subcircuit, SubcircuitInstance, folded};
+use crate::directive::refuse_options;
+use crate::scope::{Circuit, Found, Meaning, Source, Symbol, Target, Value, dependencies_first, find, refuse_captured, texts_mut};
+use crate::{DeviceInstance, Directive, Model, Netlist, Refusal, Result, Subcircuit, SubcircuitInstance, folded};
 
 const WHAT: &str = "netlist::resolve_parameters";
 
@@ -16,7 +17,7 @@ const WHAT: &str = "netlist::resolve_parameters";
 /// # What is replaced
 ///
 /// - An expression, or the name of a parameter, that comes to the same number in every instance and
-///   with the default parameters.
+///   with the default parameters. It may stand on a device, a source, an instance, a model or a directive.
 ///
 /// These stay as they are written:
 ///
@@ -39,10 +40,13 @@ const WHAT: &str = "netlist::resolve_parameters";
 /// Unlike `flatten`, this looks at the whole netlist, and refuses a fault in any value in it, used or
 /// not: an undefined name, parameters that depend on each other in a circle, a division by zero, a
 /// result without an exact decimal. A fault in a value that differs between instances, such as
-/// `1/(n-2)`, is left for `flatten` to refuse. A subcircuit that contains itself is refused.
+/// `1/(n-2)`, is left for `flatten` to refuse. A subcircuit that contains itself is refused, and so is the option
+/// `parhier` with another value than `local`, because then an outer parameter hides an inner one.
 pub fn resolve_parameters(netlist: &Netlist) -> Result<Netlist> {
-    let Netlist { parameters, devices, instances, subcircuits, .. } = netlist;
-    let main = Circuit::read(Source { name: None, defaults: &[], definitions: parameters, devices, instances }, None)?;
+    refuse_options(netlist, false, WHAT)?;
+    // Written out in full, so that a field added to a netlist breaks this line instead of being ignored.
+    let Netlist { title: _, includes: _, parameters, globals: _, models, subcircuits, devices, instances, directives } = netlist;
+    let main = Circuit::read(Source { name: None, defaults: &[], definitions: parameters, models, devices, instances, directives }, None)?;
     let circuits = subcircuits.iter().map(|circuit| Circuit::read(circuit.into(), Some(&main))).collect::<Result<Vec<_>>>()?;
 
     let mut by_name = HashMap::new();
@@ -85,8 +89,8 @@ pub fn resolve_parameters(netlist: &Netlist) -> Result<Netlist> {
     };
 
     let globals = main.evaluate(&[], |_, defined| defined);
-    let Netlist { parameters, devices, instances: outer, .. } = &mut resolved;
-    let meanings = rewrite(&main, &find(&globals, &[]), parameters, devices, outer)?;
+    let Netlist { parameters, models, devices, instances: outer, directives, .. } = &mut resolved;
+    let meanings = rewrite(&main, &find(&globals, &[]), parameters, Cards { models, devices, instances: outer, directives })?;
     give(&mut given, &main, instances, meanings)?;
     // Every circuit comes after those that contain it, so all its instances have been seen.
     for at in order {
@@ -94,12 +98,21 @@ pub fn resolve_parameters(netlist: &Netlist) -> Result<Netlist> {
             (Some(&Some(given)), Ok(defined)) if given != defined => Ok(Meaning::Varies),
             (_, defined) => defined,
         });
-        let Subcircuit { parameters, local_parameters, devices, instances, .. } = &mut resolved.subcircuits[at];
+        let Subcircuit { parameters, local_parameters, models, devices, instances, .. } = &mut resolved.subcircuits[at];
         let definitions = parameters.iter_mut().chain(local_parameters);
-        let meanings = rewrite(&circuits[at], &find(&own, &globals), definitions, devices, instances)?;
+        let cards = Cards { models, devices, instances, directives: &mut [] };
+        let meanings = rewrite(&circuits[at], &find(&own, &globals), definitions, cards)?;
         give(&mut given, &circuits[at], &subcircuits[at].instances, meanings)?;
     }
     Ok(resolved)
+}
+
+/// The cards of a circuit whose values are written over.
+struct Cards<'n> {
+    models: &'n mut [Model],
+    devices: &'n mut [DeviceInstance],
+    instances: &'n mut [SubcircuitInstance],
+    directives: &'n mut [Directive],
 }
 
 /// Write the values of a circuit over the text of its cards. Returns what the parameters of each
@@ -108,8 +121,7 @@ fn rewrite<'a, 'n>(
     circuit: &Circuit<'a>,
     find: &impl Fn(Symbol) -> Found<'a>,
     definitions: impl IntoIterator<Item = &'n mut (String, String)>,
-    devices: &mut [DeviceInstance],
-    instances: &mut [SubcircuitInstance],
+    cards: Cards<'_>,
 ) -> Result<Vec<Vec<Meaning<'a>>>> {
     let settle = |value: &Value<'a>, text: &mut String| {
         let meaning = value.meaning(find).map_err(Rc::unwrap_or_clone)?;
@@ -121,11 +133,16 @@ fn rewrite<'a, 'n>(
     for (value, (_, text)) in circuit.definitions().zip(definitions) {
         settle(value.map_err(Rc::unwrap_or_clone)?, text)?;
     }
-    for (values, device) in circuit.devices.iter().zip(devices) {
-        let texts = device.value.iter_mut().chain(device.parameters.iter_mut().map(|(_, text)| text));
-        values.iter().zip(texts).try_for_each(|(value, text)| settle(value, text).map(drop))?;
+    for (values, model) in circuit.models.iter().zip(cards.models) {
+        values.iter().zip(&mut model.parameters).try_for_each(|(value, (_, text))| settle(value, text).map(drop))?;
     }
-    let instances = circuit.instances.iter().zip(instances);
+    for (values, device) in circuit.devices.iter().zip(cards.devices) {
+        values.iter().zip(texts_mut(device)).try_for_each(|(value, (_, text))| settle(value, text).map(drop))?;
+    }
+    for (values, directive) in circuit.directives.iter().zip(cards.directives) {
+        values.iter().zip(directive.texts_mut()).try_for_each(|(value, text)| settle(value, text).map(drop))?;
+    }
+    let instances = circuit.instances.iter().zip(cards.instances);
     instances.map(|(values, instance)| values.iter().zip(&mut instance.parameters).map(|(value, (_, text))| settle(value, text)).collect()).collect()
 }
 

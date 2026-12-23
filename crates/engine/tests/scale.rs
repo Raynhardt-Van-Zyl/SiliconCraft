@@ -66,24 +66,34 @@ fn xy(points: &[(i32, i32)]) -> Vec<u8> {
     points.iter().flat_map(|&(x, y)| [x.to_be_bytes(), y.to_be_bytes()]).flatten().collect()
 }
 
-/// A GDSII stream of `structures`, each with a number of squares and the structures it places.
-fn stream(structures: impl Iterator<Item = (usize, usize, Vec<usize>)>) -> Vec<u8> {
-    let dates = [0, 100, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 100, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0];
+const DATES: [u8; 24] = [0, 100, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 100, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0];
+
+fn library_header() -> Vec<u8> {
     let mut bytes = Vec::new();
     record(&mut bytes, 0x0002, &600i16.to_be_bytes());
-    record(&mut bytes, 0x0102, &dates);
+    record(&mut bytes, 0x0102, &DATES);
     record(&mut bytes, 0x0206, b"LIB\0");
     record(&mut bytes, 0x0305, &[0x3e, 0x41, 0x89, 0x37, 0x4b, 0xc6, 0xa7, 0xf0, 0x39, 0x44, 0xb8, 0x2f, 0xa0, 0x9b, 0x5a, 0x53]);
+    bytes
+}
+
+fn boundary(bytes: &mut Vec<u8>, points: &[(i32, i32)]) {
+    record(bytes, 0x0800, &[]);
+    record(bytes, 0x0d02, &[0, 1]);
+    record(bytes, 0x0e02, &[0, 0]);
+    record(bytes, 0x1003, &xy(points));
+    record(bytes, 0x1100, &[]);
+}
+
+/// A GDSII stream of `structures`, each with a number of squares and the structures it places.
+fn stream(structures: impl Iterator<Item = (usize, usize, Vec<usize>)>) -> Vec<u8> {
+    let mut bytes = library_header();
     for (name, squares, places) in structures {
-        record(&mut bytes, 0x0502, &dates);
+        record(&mut bytes, 0x0502, &DATES);
         record(&mut bytes, 0x0606, &text(&format!("cell_{name}")));
         for index in 0..squares {
             let (x, y) = ((index % 1000) as i32 * 20, (index / 1000) as i32 * 20);
-            record(&mut bytes, 0x0800, &[]);
-            record(&mut bytes, 0x0d02, &[0, 1]);
-            record(&mut bytes, 0x0e02, &[0, 0]);
-            record(&mut bytes, 0x1003, &xy(&[(x, y), (x + 10, y), (x + 10, y + 10), (x, y + 10), (x, y)]));
-            record(&mut bytes, 0x1100, &[]);
+            boundary(&mut bytes, &[(x, y), (x + 10, y), (x + 10, y + 10), (x, y + 10), (x, y)]);
         }
         for (index, master) in places.into_iter().enumerate() {
             record(&mut bytes, 0x0a00, &[]);
@@ -134,7 +144,7 @@ fn work_on(name: &str, bytes: &[u8], top: &str) -> Outcome {
     timed("three undos", || (0..3).try_for_each(|_| session.undo().map(|_| ())))?;
     let view = session.find_layout("lib", top)?;
     timed("bounding box", || session.database()?.bounding_box(view))?;
-    timed("export", || session.export_gds("lib", top, "LIB", BTreeMap::from([(METAL, GDS_METAL)]), GdsLimits::default()))?;
+    timed("export", || session.export_gds("lib", top, "LIB", BTreeMap::from([(METAL, GDS_METAL)]), GdsLimits::LongRecords))?;
     Ok(())
 }
 
@@ -186,6 +196,38 @@ fn a_chain_of_cells_with_the_top_first() -> Outcome {
 fn a_chain_of_cells_with_the_masters_first() -> Outcome {
     let count = scale();
     work_on("a_chain_of_cells_with_the_masters_first", &stream((0..count).rev().map(|index| chain(count, index))), "cell_0")
+}
+
+/// A stream with one structure of rings: each a boundary with sloped edges and a cut line to every hole in
+/// a row.
+fn rings(count: usize, holes: i32) -> Vec<u8> {
+    let mut bytes = library_header();
+    record(&mut bytes, 0x0502, &DATES);
+    record(&mut bytes, 0x0606, b"cell_0");
+    for index in 0..count {
+        let (x, y) = ((index % 1000) as i32 * 20, (index / 1000) as i32 * 20);
+        let mut points = vec![(0, 0)];
+        for hole in 0..holes {
+            let left = 10 * hole;
+            points.extend([(left + 3, 5), (left + 5, 9), (left + 7, 6), (left + 3, 5), (0, 0)]);
+        }
+        points.extend([(10 * holes, 0), (10 * holes, 13), (2, 13), (0, 0)]);
+        boundary(&mut bytes, &points.into_iter().map(|(along, up)| (x + along, y + up)).collect::<Vec<_>>());
+    }
+    record(&mut bytes, 0x0700, &[]);
+    record(&mut bytes, 0x0400, &[]);
+    bytes
+}
+
+/// Boundaries that touch themselves, small ones and as large as a record can be with the same number of
+/// points in total.
+#[test]
+#[ignore = "prints times"]
+fn many_rings_and_few_large_ones() -> Outcome {
+    for (count, holes) in [(scale(), 1), (scale() / 100, 100), (scale() / 1600, 1600)] {
+        work_on(&format!("{count}_rings_with_{holes}_holes"), &rings(count, holes), "cell_0")?;
+    }
+    Ok(())
 }
 
 /// Each cell of a small tree in its own file, so a hundredth of the other scale.

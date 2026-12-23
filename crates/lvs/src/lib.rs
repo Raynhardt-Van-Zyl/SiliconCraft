@@ -63,9 +63,10 @@
 //!
 //! - Names of devices and of nets inside the circuit are free. Names, models and words used as values
 //!   are compared without regard to ASCII case.
-//! - Ports correspond by name, in any order. So do nets named `0`, `gnd` or ending in `!`, which some
-//!   tools make global. A name that only one side has is a mismatch, and so is a side without ports when
-//!   the other has some. If neither side has ports, connections alone decide.
+//! - Ports correspond by name, in any order. So do nets that a `.global` card of either side names, and those
+//!   named `0`, `gnd` or ending in `!`, which some tools make global. A name that only one side has is a
+//!   mismatch, and so is a side without ports when the other has some. If neither side has ports or such nets,
+//!   connections alone decide.
 //! - The source and drain of an `M` are interchangeable, and so are the two ends of an `R` or `C`. Every other
 //!   terminal has its own role, including both ends of an `L` or `D`.
 //! - When a transistor is turned around, the parameters of its drain are compared with those of the source:
@@ -78,6 +79,9 @@
 //!   to describe the whole device.
 //! - The bulk of an `M` is a terminal like any other: it has to be on the corresponding net. So does the
 //!   substrate of a `Q`, and one with a substrate terminal does not match one without.
+//! - Models correspond by name alone. What their `.model` cards say is not compared. A model inside a subcircuit is
+//!   refused, because its name means nothing outside it.
+//! - An independent source is refused, because no layout has one.
 //!
 //! # Subcircuits
 //!
@@ -101,9 +105,11 @@
 //! - Numbers are read by [`parse_spice_number`](siliconcraft_netlist::parse_spice_number) and are equal
 //!   when their exact decimals are, or within the tolerance of a [`ParameterRule`]. The same goes for the results
 //!   of expressions. One without an exact decimal, such as `{1/3}`, is refused.
-//! - A word, such as `region=sat`, is compared as text, and [`LvsReport::text_parameters`] lists it. So is a
-//!   number with more than 18 decimal places, such as `1.2345f`, or more than 36 digits, such as `1e40`: it
-//!   equals only the same spelling, and a tolerance does not apply to it.
+//! - **A tolerance does not apply to a number with more than 18 decimal places**, such as `1.2345f`. It equals only
+//!   exactly the same number, in any spelling.
+//! - A word, such as `region=sat`, is compared as text. So is a number with more than 36 digits or decimal places,
+//!   such as `1e40`, which equals only the same spelling. [`LvsReport::text_parameters`] lists these and the ones
+//!   above.
 //! - A word is refused where only a number will do, such as `w=wide` if nothing defines `wide`, and so is text
 //!   that starts as a number does and is none or has two readings, such as `3x` or `10A`.
 //! - Below the top, a word is also refused if a circuit further out has a parameter of that name, or if it is

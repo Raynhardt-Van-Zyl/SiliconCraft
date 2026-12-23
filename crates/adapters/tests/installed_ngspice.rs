@@ -116,7 +116,6 @@ fn saved_signals_are_there_or_the_run_is_refused() -> Result<()> {
     let circuit = "R1 in a[3] 1k\nX1 a[3] cell\n";
     let with = |saved: &str, analysis: &Analysis| {
         let text = format!("V1 in 0 1 AC 1\n{saved}\n.subckt cell p\nR1 p mid 1k\nV2 mid 0 0\n.ends");
-        // The cell has a source, which a netlist has no place for.
         let testbench = format!("{circuit}{text}");
         simulate("R9 in 0 1k", &testbench, analysis)
     };

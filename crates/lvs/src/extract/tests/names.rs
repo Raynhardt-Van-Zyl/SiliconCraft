@@ -155,9 +155,10 @@ fn labels_that_name_nothing_are_told_apart() -> Result<()> {
 #[test]
 fn the_circuit_is_named_after_its_cell_if_that_can_be() -> Result<()> {
     let mut technology = documented();
-    technology.devices[2].kind = DeviceKind::Nmos;
-    technology.devices[2].spice_definition = SpiceDefinition::Subcircuit;
-    technology.devices[2].spice_model = "Layout_Cell".into();
+    let resistor = technology.devices.iter_mut().find(|device| device.kind == DeviceKind::Resistor).unwrap();
+    resistor.kind = DeviceKind::Nmos;
+    resistor.spice_definition = SpiceDefinition::Subcircuit;
+    resistor.spice_model = "Layout_Cell".into();
     let mut bench = Bench::on(technology)?;
     for (cell, top) in [("inv", "inv"), ("inv x4", "layout_cell_"), ("PMOS_low_vt", "layout_cell_"), ("nmos_core_model", "nmos_core_model")] {
         let (_, view) = bench.cell(cell)?;

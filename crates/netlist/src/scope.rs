@@ -7,7 +7,8 @@ use std::rc::Rc;
 use crate::card::is_passive;
 use crate::expression::{Expression, is_identifier, is_like_an_expression};
 use crate::rational::Rational;
-use crate::{DeviceInstance, Refusal, Result, Subcircuit, SubcircuitInstance, brief, folded, locate, number};
+use crate::source::is_well_formed;
+use crate::{DeviceInstance, Directive, Model, Refusal, Result, Stimulus, Subcircuit, SubcircuitInstance, brief, folded, locate, number};
 
 const WHAT: &str = "netlist::resolve_parameters";
 
@@ -62,7 +63,7 @@ pub(crate) fn found_number(meaning: Meaning<'_>) -> Result<Rational> {
         Meaning::Number(number) => Ok(number),
         // The text is not read again: it may be long, and any number of values may use it.
         Meaning::OutOfRange(text) => {
-            let reason = "is out of range: a number to calculate with has at most 36 digits and 18 fractional places";
+            let reason = "is out of range: a number to calculate with has at most 36 digits and 36 fractional places";
             Err(Refusal::unsupported(WHAT, format!("{} {reason}", brief(text))))
         }
         Meaning::Word(text) => Err(Refusal::invalid(WHAT, format!("a parameter in it is the word {}, not a number", brief(text)))),
@@ -77,7 +78,7 @@ pub(crate) type Found<'a> = std::result::Result<Meaning<'a>, Rc<Refusal>>;
 /// Where a value stands. It displays as `w of "M1" in subcircuit "inv"`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Place<'a> {
-    /// The device or instance, or nothing for the definition of a parameter.
+    /// The device, instance, model or directive, or nothing for the definition of a parameter.
     card: Option<&'a str>,
     /// The name of the parameter, or nothing for a value given by position.
     pub(crate) field: Option<&'a str>,
@@ -122,12 +123,25 @@ impl<'a> Value<'a> {
     fn read(text: &'a str, numeric: bool, names: Names<'_>, place: Place<'a>) -> Result<Self> {
         let form = if number::split(text).is_ok() {
             Form::Plain(Rational::read(text).map_or(Meaning::OutOfRange(text), Meaning::Number))
+        } else if !numeric && is_version(text) {
+            Form::Plain(Meaning::Word(text))
         } else if numeric || is_like_an_expression(text) || names.find(text).is_some() {
             Form::Expression(Expression::read(text, names).map_err(|refusal| blame(place, text, refusal))?)
         } else {
             Form::Plain(Meaning::Word(text))
         };
         Ok(Self { text, place, form, numeric })
+    }
+
+    /// Refuse a calculation without delimiters that starts with a number, such as `2*w`. On a model, ngspice 42 takes
+    /// that number for the value and goes on, at most with a warning. On a device it stops with an error.
+    fn refuse_cut_short(self) -> Result<Self> {
+        let starts_with_number = self.text.trim_start_matches(['+', '-']).starts_with(|c: char| c.is_ascii_digit() || c == '.');
+        if starts_with_number && matches!(self.form, Form::Expression(_)) {
+            let reason = "some simulators read only the number at its start; put it in braces";
+            return Err(blame(self.place, self.text, Refusal::unsupported(WHAT, reason)));
+        }
+        Ok(self)
     }
 
     pub(crate) fn meaning(&self, find: impl Fn(Symbol) -> Found<'a>) -> Found<'a> {
@@ -189,6 +203,15 @@ impl<'a> Value<'a> {
     }
 }
 
+/// Whether text is digits with two or more points between them, which no number and no expression has.
+fn is_version(text: &str) -> bool {
+    let mut parts = 0;
+    text.split('.').all(|part| {
+        parts += 1;
+        !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+    }) && parts > 2
+}
+
 fn blame(place: Place<'_>, text: &str, refusal: Refusal) -> Refusal {
     locate(refusal, WHAT, &format!("{place}: {}", brief(text)))
 }
@@ -202,7 +225,7 @@ pub(crate) enum Target {
 }
 
 /// The cards of a circuit that have values.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct Source<'a> {
     /// The subcircuit, or nothing for the main circuit.
     pub(crate) name: Option<&'a str>,
@@ -210,14 +233,18 @@ pub(crate) struct Source<'a> {
     pub(crate) defaults: &'a [(String, String)],
     /// The parameters on `.param` cards.
     pub(crate) definitions: &'a [(String, String)],
+    pub(crate) models: &'a [Model],
     pub(crate) devices: &'a [DeviceInstance],
     pub(crate) instances: &'a [SubcircuitInstance],
+    /// Only the main circuit has some.
+    pub(crate) directives: &'a [Directive],
 }
 
 impl<'a> From<&'a Subcircuit> for Source<'a> {
     fn from(circuit: &'a Subcircuit) -> Self {
-        let Subcircuit { name, parameters, local_parameters, devices, instances, .. } = circuit;
-        Self { name: Some(name), defaults: parameters, definitions: local_parameters, devices, instances }
+        // Written out in full, so that a field added to a subcircuit breaks this line instead of being ignored.
+        let Subcircuit { name, ports: _, parameters, local_parameters, models, devices, instances } = circuit;
+        Self { name: Some(name), defaults: parameters, definitions: local_parameters, models, devices, instances, directives: &[] }
     }
 }
 
@@ -235,19 +262,23 @@ pub(crate) struct Circuit<'a> {
     settable: usize,
     /// The parameters, each after those it depends on.
     order: Vec<usize>,
-    /// For each device, its value if it has one, then its parameters.
+    /// For each model, its parameters.
+    pub(crate) models: Vec<Vec<Value<'a>>>,
+    /// For each device, the values that [`texts_mut`] gives, in the same order.
     pub(crate) devices: Vec<Vec<Value<'a>>>,
     /// For each instance, its parameters.
     pub(crate) instances: Vec<Vec<Value<'a>>>,
+    /// For each directive, the values that [`Directive::texts`] gives.
+    pub(crate) directives: Vec<Vec<Value<'a>>>,
     /// The work of evaluating all the values once.
     pub(crate) work: usize,
 }
 
 impl<'a> Circuit<'a> {
     /// Read the values of a circuit. A fault in the definition of a parameter is kept until the
-    /// parameter is used. A fault on a device or an instance is refused here.
+    /// parameter is used. A fault on any other card is refused here.
     pub(crate) fn read(source: Source<'a>, main: Option<&Circuit<'a>>) -> Result<Self> {
-        let Source { name: circuit, defaults, definitions, devices, instances } = source;
+        let Source { name: circuit, defaults, definitions, models, devices, instances, directives } = source;
         let mut positions = HashMap::new();
         for (at, (name, _)) in defaults.iter().chain(definitions).enumerate() {
             let place = Place { card: None, field: Some(name), circuit };
@@ -288,15 +319,26 @@ impl<'a> Circuit<'a> {
             }
         }
 
+        let read_model = |model: &'a Model| {
+            let values = read_parameters(&model.parameters, |_| false, names, Place { card: Some(&model.name), field: None, circuit });
+            values.map(|value| value.and_then(Value::refuse_cut_short)).collect()
+        };
+        let models = models.iter().map(read_model).collect::<Result<Vec<Vec<_>>>>()?;
         let devices = devices.iter().map(|device| read_device(device, names, circuit)).collect::<Result<Vec<_>>>()?;
         let read_instance = |instance: &'a SubcircuitInstance| {
             let is_numeric = |name: &str| name.eq_ignore_ascii_case("m");
             read_parameters(&instance.parameters, is_numeric, names, Place { card: Some(&instance.name), field: None, circuit }).collect()
         };
         let instances = instances.iter().map(read_instance).collect::<Result<Vec<Vec<_>>>>()?;
+        let read_directive = |directive: &'a Directive| {
+            let place = |field| Place { card: Some(directive.head()), field: Some(field), circuit };
+            directive.texts().into_iter().map(|(field, text)| Value::read(text, true, names, place(field))).collect()
+        };
+        let directives = directives.iter().map(read_directive).collect::<Result<Vec<Vec<_>>>>()?;
         let defined = parameters.iter().map(|(_, value)| value.as_ref().map_or(STEP_WORK, Value::work));
-        let work = defined.chain(devices.iter().chain(&instances).flatten().map(Value::work)).sum();
-        Ok(Self { name: circuit, parameters, positions, numeric, circle, settable: defaults.len(), order, devices, instances, work })
+        let work = defined.chain(models.iter().chain(&devices).chain(&instances).chain(&directives).flatten().map(Value::work)).sum();
+        let settable = defaults.len();
+        Ok(Self { name: circuit, parameters, positions, numeric, circle, settable, order, models, devices, instances, directives, work })
     }
 
     /// Refuse parameters that depend on themselves, even if the instances break the circle: which of
@@ -354,7 +396,7 @@ impl<'a> Circuit<'a> {
     }
 
     fn symbols(&self) -> impl Iterator<Item = Symbol> {
-        let cards = self.devices.iter().chain(&self.instances).flatten();
+        let cards = self.models.iter().chain(&self.devices).chain(&self.instances).flatten();
         self.parameters.iter().filter_map(|(_, value)| value.as_ref().ok()).chain(cards).flat_map(Value::symbols)
     }
 }
@@ -369,6 +411,10 @@ pub(crate) fn find<'a>(own: &[Found<'a>], globals: &[Found<'a>]) -> impl Fn(Symb
 
 fn read_device<'a>(device: &'a DeviceInstance, names: Names<'_>, circuit: Option<&'a str>) -> Result<Vec<Value<'a>>> {
     let place = Place { card: Some(&device.name), field: None, circuit };
+    if !is_well_formed(device) {
+        let reason = "a V or I has a stimulus, no value, no model and at most the parameter m of an I, and other devices have no stimulus";
+        return Err(Refusal::invalid(WHAT, format!("{place}: {reason}")));
+    }
     if let (true, None, Some(model)) = (is_passive(device.element), &device.value, &device.model) {
         // `R1 a b rval` could mean a value, in the simulators where a parameter needs no braces.
         let is_parameter = |word: &&str| names.find(word).is_some();
@@ -379,7 +425,17 @@ fn read_device<'a>(device: &'a DeviceInstance, names: Names<'_>, circuit: Option
     }
     let is_numeric = |name: &str| NUMERIC.iter().any(|numeric| name.eq_ignore_ascii_case(numeric));
     let value = device.value.iter().map(|text| Value::read(text, true, names, place));
-    value.chain(read_parameters(&device.parameters, is_numeric, names, place)).collect()
+    let stimulus = device.stimulus.iter().flat_map(Stimulus::texts);
+    let stimulus = stimulus.map(|(field, text)| Value::read(text, true, names, Place { field: Some(field), ..place }));
+    value.chain(read_parameters(&device.parameters, is_numeric, names, place)).chain(stimulus).collect()
+}
+
+/// The texts that [`Circuit::devices`] has the values of, in the same order, with the name of each parameter.
+pub(crate) fn texts_mut(device: &mut DeviceInstance) -> impl Iterator<Item = (Option<&str>, &mut String)> {
+    let DeviceInstance { value, parameters, stimulus, .. } = device;
+    let parameters = parameters.iter_mut().map(|(name, text)| (Some(name.as_str()), text));
+    let stimulus = stimulus.iter_mut().flat_map(Stimulus::texts_mut).map(|text| (None, text));
+    value.iter_mut().map(|text| (None, text)).chain(parameters).chain(stimulus)
 }
 
 fn read_parameters<'a>(
@@ -416,27 +472,67 @@ pub(crate) fn refuse_captured(main: &Circuit<'_>, circuits: &[&Circuit<'_>], use
         return Err(Refusal::unsupported(WHAT, format!("subcircuit {circuit} uses \"m\" {reason}")));
     }
     let hides: Vec<Vec<usize>> = circuits.iter().map(|circuit| circuit.positions.keys().filter_map(position).collect()).collect();
-    let hidden: HashSet<usize> = hides.iter().flatten().copied().collect();
-    let mut contested: Vec<usize> = reads.iter().flatten().copied().filter(|at| hidden.contains(at)).collect();
+    let Some((at, name)) = first_captured(reads, hides, uses, users_first) else { return Ok(()) };
+    let (circuit, name) = (brief(circuits[at].name.unwrap_or_default()), brief(main.parameters[name].0));
+    let reason = format!("subcircuit {circuit} uses {name} from outside the subcircuits, but one that contains it has its own {name}");
+    let advice = format!("simulators differ on which one {circuit} sees; give it a parameter");
+    Err(Refusal::unsupported(WHAT, format!("{reason}, and {advice}")))
+}
+
+/// Refuse a word on a model that names a parameter of a subcircuit above, or `m`. ngspice 42 takes the value there,
+/// and others keep the word. A flat circuit has neither the parameter nor the instance. `uses` and `users_first` are
+/// those of [`refuse_captured`].
+pub(crate) fn refuse_outer_words(circuits: &[&Circuit<'_>], uses: &[Vec<usize>], users_first: &[usize]) -> Result<()> {
+    let word = |value: &Value<'_>| match value.form {
+        Form::Plain(Meaning::Word(word)) if is_identifier(word) => Some(folded(word)),
+        _ => None,
+    };
+    let mut numbers: HashMap<String, usize> = HashMap::new();
+    let mut number = |word| {
+        let next = numbers.len();
+        *numbers.entry(word).or_insert(next)
+    };
+    let reads: Vec<Vec<usize>> = circuits.iter().map(|circuit| circuit.models.iter().flatten().filter_map(word).map(&mut number).collect()).collect();
+    let defines = circuits.iter().map(|circuit| circuit.positions.keys().filter_map(|name| numbers.get(name).copied()).collect()).collect();
+
+    let multiplier = numbers.get("m").and_then(|&m| Some((reads.iter().position(|reads| reads.contains(&m))?, m)));
+    let reason = match multiplier {
+        Some(_) => "some simulators give it the multiplier of the instance; write the value",
+        None => "a circuit that contains this one has a parameter of that name, and simulators differ on whether it is meant; pass it as a parameter",
+    };
+    let Some((at, name)) = multiplier.or_else(|| first_captured(reads, defines, uses, users_first)) else { return Ok(()) };
+    let is_it = |value: &&Value<'_>| word(value).and_then(|word| numbers.get(&word).copied()) == Some(name);
+    let refuse = |value: &Value<'_>| Err(blame(value.place, value.text, Refusal::unsupported(WHAT, reason)));
+    circuits[at].models.iter().flatten().find(is_it).map_or(Ok(()), refuse)
+}
+
+/// A circuit and a name it reads that a circuit above it defines, if there is one. Names are numbers here, and each
+/// circuit has a list of those it reads and one of those it defines.
+fn first_captured(mut reads: Vec<Vec<usize>>, mut defines: Vec<Vec<usize>>, uses: &[Vec<usize>], users_first: &[usize]) -> Option<(usize, usize)> {
+    reads.iter_mut().chain(&mut defines).for_each(|names| names.sort_unstable());
+    let defined: HashSet<usize> = defines.iter().flatten().copied().collect();
+    let mut contested: Vec<usize> = reads.iter().flatten().copied().filter(|name| defined.contains(name)).collect();
     contested.sort_unstable();
     contested.dedup();
     // One bit for each name keeps the memory in proportion to the netlist.
     for names in contested.chunks(64) {
-        let bits = |globals: &[usize]| globals.iter().filter_map(|at| names.binary_search(at).ok()).fold(0_u64, |bits, bit| bits | 1 << bit);
-        let mut above = vec![0_u64; circuits.len()];
+        // The rest of a list is for other chunks. Looking at all of it for each would take minutes for a long one.
+        let bits = |list: &[usize]| {
+            let start = list.partition_point(|name| Some(name) < names.first());
+            let part = list[start..].iter().take_while(|name| Some(*name) <= names.last());
+            part.filter_map(|name| names.binary_search(name).ok()).fold(0_u64, |bits, bit| bits | 1 << bit)
+        };
+        let mut above = vec![0_u64; reads.len()];
         for &at in users_first {
             let captured = above[at] & bits(&reads[at]);
             if let Some(&name) = names.get(captured.trailing_zeros() as usize) {
-                let (circuit, name) = (brief(circuits[at].name.unwrap_or_default()), brief(main.parameters[name].0));
-                let reason = format!("subcircuit {circuit} uses {name} from outside the subcircuits, but one that contains it has its own {name}");
-                let advice = format!("simulators differ on which one {circuit} sees; give it a parameter");
-                return Err(Refusal::unsupported(WHAT, format!("{reason}, and {advice}")));
+                return Some((at, name));
             }
-            let below = above[at] | bits(&hides[at]);
+            let below = above[at] | bits(&defines[at]);
             uses[at].iter().for_each(|&child| above[child] |= below);
         }
     }
-    Ok(())
+    None
 }
 
 /// Every node after the nodes it uses, without recursing. `cycle` gets each path of nodes in which

@@ -2,7 +2,7 @@
 
 use crate::card::Card;
 use crate::parse::Builder;
-use crate::{DeviceInstance, Dialect, Netlist, Refusal, Result, Subcircuit, SubcircuitInstance, locate};
+use crate::{DeviceInstance, Dialect, Model, Netlist, Refusal, Result, Subcircuit, SubcircuitInstance, locate};
 
 const WHAT: &str = "netlist::write";
 
@@ -13,9 +13,10 @@ const WHAT: &str = "netlist::write";
 /// an element letter that does not match its name, a title in CDL. Each card is read back as it is
 /// written, under the rules `parse` applies.
 ///
-/// The text holds the title, the includes, the parameters, the subcircuits and then the main circuit,
-/// with one card on each line however long it is. Each `.param` card defines one parameter, and those
-/// of a subcircuit follow its `.subckt` card. SPICE text ends with `.end`.
+/// The text holds the title, the includes, the parameters, the global nets, the models, the subcircuits, the
+/// main circuit and then the directives, with one card on each line however long it is. Each `.param` card
+/// defines one parameter and each `.global` card names one net. The parameters and models of a subcircuit
+/// follow its `.subckt` card. SPICE text ends with `.end`.
 pub fn write(netlist: &Netlist, dialect: Dialect) -> Result<String> {
     let mut writer = Writer { text: String::new(), builder: Builder::new(dialect), dialect };
     if dialect != Dialect::Cdl {
@@ -24,19 +25,30 @@ pub fn write(netlist: &Netlist, dialect: Dialect) -> Result<String> {
     } else if !netlist.title.is_empty() {
         return Err(Refusal::unsupported(WHAT, format!("CDL has no title line for {:?}", netlist.title)));
     }
-    for path in &netlist.includes {
+    // Written out in full, so that a field added to a netlist breaks this line instead of being left out.
+    let Netlist { title: _, includes, parameters, globals, models, subcircuits, devices, instances, directives } = netlist;
+    let main = "the main circuit";
+    for path in includes {
         writer.card(&Card::Include(path.clone()), || format!("include {path:?}"))?;
     }
-    writer.definitions(&netlist.parameters, "the main circuit")?;
-    for Subcircuit { name, ports, parameters, local_parameters, devices, instances } in &netlist.subcircuits {
+    writer.definitions(parameters, main)?;
+    for net in globals {
+        writer.card(&Card::Global(vec![net.clone()]), || format!("global net {net:?}"))?;
+    }
+    writer.models(models, main)?;
+    for Subcircuit { name, ports, parameters, local_parameters, models, devices, instances } in subcircuits {
         let place = format!("subcircuit {name:?}");
         let header = Subcircuit { name: name.clone(), ports: ports.clone(), parameters: parameters.clone(), ..Subcircuit::default() };
         writer.card(&Card::Subckt(header), || place.clone())?;
         writer.definitions(local_parameters, &place)?;
+        writer.models(models, &place)?;
         writer.elements(devices, instances, &place)?;
         writer.card(&Card::Ends(Some(name.clone())), || place.clone())?;
     }
-    writer.elements(&netlist.devices, &netlist.instances, "the main circuit")?;
+    writer.elements(devices, instances, main)?;
+    for directive in directives {
+        writer.card(&Card::Directive(directive.clone()), || directive.head().to_owned())?;
+    }
     if dialect != Dialect::Cdl {
         writer.line(".end");
     }
@@ -59,6 +71,10 @@ impl Writer {
         parameters
             .iter()
             .try_for_each(|parameter| self.card(&Card::Param(vec![parameter.clone()]), || format!("parameter {:?} in {place}", parameter.0)))
+    }
+
+    fn models(&mut self, models: &[Model], place: &str) -> Result<()> {
+        models.iter().try_for_each(|model| self.card(&Card::Model(model.clone()), || format!("model {:?} in {place}", model.name)))
     }
 
     fn elements(&mut self, devices: &[DeviceInstance], instances: &[SubcircuitInstance], place: &str) -> Result<()> {

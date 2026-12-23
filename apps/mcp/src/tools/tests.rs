@@ -44,7 +44,7 @@ impl Scratch {
                      [[rules]]\nid = 'M1.W'\nkind = 'min_width'\nlayer = 11\nwidth_nm = 20\n\
                      [[rules]]\nid = 'M1.S'\nkind = 'min_spacing'\nlayer = 11\nspacing_nm = 25\n\
                      [[rules]]\nid = 'M2.S'\nkind = 'min_spacing'\nlayer = 11\nother = 12\nspacing_nm = 30\n\
-                     [[rules]]\nid = 'M2.E'\nkind = 'min_enclosure'\ninner = 11\nouter = 12\nenclosure_nm = 5\n\
+                     [[rules]]\nid = 'M2.E'\nkind = 'min_enclosure'\ninner = 11\nouter = 12\ninner_beside_outer = 'allowed'\nenclosure_nm = 5\n\
                      [[rules]]\nid = 'M2.X'\nkind = 'min_extension'\nlayer = 11\nover = 12\nextension_nm = 7\n\
                      [[rules]]\nid = 'M2.D'\nkind = 'density'\nlayer = 12\nmin_percent = 20\nmax_percent = 80\nwindow_nm = 50000\n\
                      [[rules]]\nid = 'ANT'\nkind = 'unsupported'\ndescription = 'antenna ratio'\n";

@@ -1,8 +1,12 @@
+use proptest::collection::vec as list;
+use proptest::prelude::*;
+use proptest::sample::{select, subsequence};
 use siliconcraft_database::{CellId, Refusal};
 use siliconcraft_geometry::{Rotation, Transform};
 
 use super::*;
-use crate::testing::{Bench, Ground, InOut, Input, Output, Supply, at, p, refusal};
+use crate::testing::{Bench, Ground, InOut, Input, Output, Supply, at, mos, p, refusal, words};
+use crate::{DeviceLine, Wire, nets, to_netlist};
 
 /// A schematic `top`, with one-pin cells to place in it.
 struct Drawing {
@@ -490,4 +494,95 @@ fn violations_are_sorted_and_a_view_is_never_checked_in_part() -> Result<()> {
     assert!(refusal(erc(&top.db, view), "schematic::erc").contains("has no symbol"));
     assert!(matches!(crate::layout_counterparts(&top.db, view, InstanceId(1)), Err(Refusal::NotImplemented { .. })));
     Ok(())
+}
+
+#[test]
+fn a_hierarchy_passes_only_if_every_schematic_in_it_does() -> Result<()> {
+    let table = [mos("nch"), mos("pch")];
+    let mut bench = Bench::new()?;
+    let inverter = bench.inverter()?;
+    let (buf, buffer, _) = bench.buffer(inverter.cell)?;
+    let clean = erc_hierarchy(&bench.db, buffer, &table)?;
+    assert_eq!(clean.reports.iter().map(|report| report.view).collect::<Vec<_>>(), [buffer, inverter.view], "the top first, and each once");
+    assert_eq!((clean.status(), clean.empty.len(), clean.undrawn.len()), (ErcStatus::PassedCheckedRules, 0, 0));
+
+    // The fault is only in the child, and its own check says the same.
+    let mut faulty = bench.clone();
+    faulty.wire(inverter.view, (900, 900), (950, 900))?;
+    let found = erc_hierarchy(&faulty.db, buffer, &table)?;
+    assert_eq!(found.status(), ErcStatus::Failed);
+    assert_eq!(found.reports[0].violations, []);
+    assert_eq!(found.reports[1], erc(&faulty.db, inverter.view)?);
+
+    // Without the device table nothing says that the transistors are complete.
+    let unknown = erc_hierarchy(&bench.db, buffer, &table[..1])?;
+    let pch = bench.db.find_cell(bench.library, "pch")?;
+    assert_eq!((unknown.status(), &unknown.undrawn[..], &unknown.empty[..]), (ErcStatus::NotVerified, &[pch][..], &[][..]));
+
+    // A schematic with nothing in it has no violation either.
+    bench.db.add_view(pch, ViewKind::Schematic)?;
+    let hollow = erc_hierarchy(&bench.db, buffer, &table)?;
+    assert!(hollow.empty == [pch] && hollow.undrawn.is_empty());
+    let stale = hollow.reports.iter().flat_map(|report| &report.violations).all(|found| found.rule == ErcRule::StaleSymbol);
+    assert!(stale && hollow.status() == ErcStatus::Failed, "the symbol has pins that the schematic has not");
+    let (_, alone) = bench.schematic("alone")?;
+    assert_eq!(erc_hierarchy(&bench.db, alone, &table)?.status(), ErcStatus::NotVerified);
+
+    // A violation outweighs what is missing.
+    faulty.db.remove_instance(buffer, faulty.db.view(buffer)?.instances.keys().next().copied().unwrap())?;
+    assert_eq!(erc_hierarchy(&faulty.db, buffer, &[])?.status(), ErcStatus::Failed);
+
+    const WHAT: &str = "schematic::erc_hierarchy";
+    let symbol = bench.db.find_view(inverter.cell, ViewKind::Symbol)?.unwrap();
+    assert!(refusal(erc_hierarchy(&bench.db, symbol, &table), WHAT).contains("expected a schematic"));
+    let bare = bench.db.create_cell(bench.library, "bare")?;
+    bench.place(inverter.view, bare, "I9", 5000, 0)?;
+    let reason = refusal(erc_hierarchy(&bench.db, buffer, &table), WHAT);
+    assert!(reason.starts_with("cell \"inv\": ") && reason.contains("has no symbol"), "{reason}");
+    assert_ne!(buf, bare);
+    Ok(())
+}
+
+/// The buffer has 8 pins and the inverter 8 more, however often it is placed.
+#[test]
+fn a_hierarchy_with_too_many_pins_is_refused() -> Result<()> {
+    let table = [mos("nch"), mos("pch")];
+    let mut bench = Bench::new()?;
+    let inverter = bench.inverter()?;
+    let (_, buffer, _) = bench.buffer(inverter.cell)?;
+    let reason = refusal(erc_hierarchy_within(&bench.db, buffer, &table, 15), "schematic::erc_hierarchy");
+    assert_eq!(reason, "the hierarchy has 16 instance pins, more than the limit of 15");
+    assert!(erc_hierarchy_within(&bench.db, buffer, &table, 16).is_ok());
+    assert!(erc_hierarchy_within(&bench.db, inverter.view, &table, 10).is_ok());
+    Ok(())
+}
+
+fn point() -> impl Strategy<Value = Point> {
+    (0_i64..6, 0_i64..6).prop_map(|(x, y)| p(x, y))
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(1000))]
+
+    /// Of the reasons to refuse a netlist, a name in doubt and a label or dot that does nothing are also
+    /// violations. An editor looks for those rules, so it must not miss one or see one too many.
+    #[test]
+    fn a_netlist_is_refused_exactly_when_a_rule_that_stops_it_is_broken(
+        wires in list((point(), any::<bool>(), 1_i64..4), 0..6),
+        dots in list(point(), 0..3),
+        pins in list(point(), 1..5),
+        labels in list((point(), select(vec!["a", "A", "b", "gnd"])), 0..4),
+        ports in subsequence(vec!["a", "b", "B", "0"], 0..3),
+    ) {
+        let wires = wires.into_iter().map(|(from, level, length)| {
+            Wire { from, to: if level { p(from.x + length, from.y) } else { p(from.x, from.y + length) } }
+        });
+        let drawing = nets::tests::Drawing { wires: wires.collect(), dots, pins, labels, ports };
+        let stored = drawing.store()?;
+        let one = Device { cell: "one".into(), line: DeviceLine::Subcircuit { name: "one_model".into() }, terminals: words("p"), parameters: Vec::new() };
+        let database = &stored.bench.db;
+        let stops = erc(database, stored.view)?.violations.iter().any(|found| found.rule.stops_netlist());
+        let netlist = to_netlist(database, database.view(stored.view)?.cell, &[one]);
+        prop_assert_eq!(netlist.is_err(), stops, "{:?}", netlist);
+    }
 }

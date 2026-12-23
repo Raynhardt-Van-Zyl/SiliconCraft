@@ -3,9 +3,8 @@
 use siliconcraft_geometry::Rect;
 use siliconcraft_pdk::{LayerId, Technology};
 
-use super::checker::faults;
 use super::deck::*;
-use super::{TestResult, on_layer, rect, rectangles};
+use super::{TestResult, faults, on_layer, rect, rectangles};
 use crate::{GeneratedCell, MosParams, Nmos, ParamValue, PinIsland, Refusal, generators, nmos, pmos};
 
 fn pin(cell: &GeneratedCell, name: &str) -> Vec<Rect> {
@@ -163,8 +162,8 @@ fn large_minimum_widths_stretch_the_cell_instead_of_refusing_it() -> TestResult 
         technology.rules.retain(|rule| rule.id != id);
     }
     technology.rules.extend([rule("gate.space", spacing(GATE, GATE, 5)), rule("M1.space", spacing(METAL1, METAL1, 5))]);
-    technology = with_rule(technology, "contact.gate_space", spacing(CONTACT, GATE, 5));
-    technology = with_rule(technology, "contact.in_active", enclosure(CONTACT, ACTIVE, 5));
+    technology = with_rule(technology, "contact.gate_space", allowed(spacing(CONTACT, GATE, 5)));
+    technology = with_rule(technology, "contact.in_active", allowed(enclosure(CONTACT, ACTIVE, 5)));
     let cell = nmos(&technology, &nmos_params(300, 100, 1, 1, false))?;
     assert_eq!(on_layer(&cell, ACTIVE), [rect(-100, 0, 200, 300)]);
     check(&technology, &cell);
@@ -230,7 +229,7 @@ fn a_tap_stays_off_the_gate_without_a_rule_between_them() -> TestResult {
         rule("tap.active_space", spacing(TAP, ACTIVE, 20)),
         rule("tap.gate_space", spacing(TAP, GATE, 5)),
         rule("tap.nplus_space", spacing(TAP, NPLUS, 10)),
-        rule("tap.contact", enclosure(CONTACT, TAP, 20)),
+        rule("tap.contact", allowed(enclosure(CONTACT, TAP, 20))),
         rule("tap.in_pplus", enclosure(TAP, PPLUS, 40)),
     ]);
     let cell = nmos(&technology, &nmos_params(300, 100, 1, 1, true))?;
@@ -249,7 +248,7 @@ fn every_rule_is_reported_once_and_in_order() -> TestResult {
     technology.rules.push(rule("fill", DesignRule::Density { layer: METAL1, min_percent: 20, max_percent: 80, window: 1000 }));
     let report = nmos(&technology, &nmos_params(300, 100, 1, 1, true))?.rules;
     assert_eq!(report.not_drawn, ["nwell.width", "nwell.of_active", "low_vt.width", "low_vt.of_active"]);
-    assert_eq!(report.unchecked.iter().map(|rule| rule.id.as_str()).collect::<Vec<_>>(), ["antenna", "fill"]);
+    assert_eq!(report.unchecked.iter().map(|rule| rule.id.as_str()).collect::<Vec<_>>(), ["antenna", "contact.landing", "fill"]);
     assert!(report.unchecked[0].reason.contains("gate area to metal area"));
     let named: Vec<_> = report.unchecked.iter().map(|rule| &rule.id).chain(&report.not_drawn).collect();
     let rest: Vec<_> = technology.rules.iter().map(|rule| &rule.id).filter(|id| !named.contains(id)).collect();

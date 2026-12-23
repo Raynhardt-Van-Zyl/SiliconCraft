@@ -232,18 +232,17 @@ fn a_limit_of_the_merged_separating_shapes_names_the_layer() -> Result<()> {
 fn every_limit_is_checked_at_its_exact_count_and_named() -> Result<()> {
     let (design, view) = crossed()?;
     let run = |limits| trace("connectivity::extract_separated", &design.database, view, &design.technology, &[GATES], limits);
-    // 4 plates under 4 gates are 16 overlaps in 1 slab of 5 rectangles each, and leave 20 parts.
-    let exact = Limits { pairs: 16, visits: 20, placed: 24, steps: 20 };
+    // 4 plates under 4 gates are 16 overlaps, and leave 20 parts.
+    let exact = Limits { pairs: 16, placed: 24, steps: 20 };
     assert_eq!(run(exact)?.nets().len(), 9);
     for (limits, expected) in [
         (Limits { pairs: 15, ..exact }, "at least 16 overlaps with the merged shapes that separate them, more than the limit of 15"),
-        (Limits { visits: 19, ..exact }, "takes 20 visits to rectangles, more than the limit of 19"),
         (Limits { placed: 23, ..exact }, "gives at least 24 rectangles and labels, more than the limit of 23"),
         (Limits { steps: 19, ..exact }, "have at least 20 steps, more than the limit of 19"),
     ] {
         let text = refusal(run(limits));
         assert!(text.starts_with("connectivity::extract_separated") && text.contains(expected), "{text}");
     }
-    assert_eq!((LIMITS.pairs, LIMITS.visits, LIMITS.placed, LIMITS.steps), (1 << 22, 1 << 31, 1 << 21, 1 << 24));
+    assert_eq!((LIMITS.pairs, LIMITS.placed, LIMITS.steps), (1 << 22, 1 << 21, 1 << 24));
     Ok(())
 }

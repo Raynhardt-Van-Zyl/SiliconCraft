@@ -377,7 +377,7 @@ pub(crate) fn quoted(name: &str) -> String {
 }
 
 /// A name without quotes if it cannot be mistaken for anything else in the name of a placed shape.
-fn plain(name: &str) -> String {
+pub(crate) fn plain(name: &str) -> String {
     let simple = |c: char| c.is_ascii_alphanumeric() || "_-.$".contains(c);
     if name.len() <= NAME_LENGTH && name.chars().all(simple) { name.to_owned() } else { quoted(name) }
 }

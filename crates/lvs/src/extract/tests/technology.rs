@@ -16,7 +16,7 @@ fn the_documented_package_can_be_edited_and_loaded_with_another_device() -> Resu
         }
         _ => text.to_owned(),
     })?;
-    assert_eq!(technology.devices.len(), 4);
+    assert_eq!(technology.devices.len(), 5);
     let (bench, view) = drawn(technology, &nmos_with(&[], &[(LOW_VT, rect(-30, -30, 330, 270))]), &NMOS_LABELS)?;
     let extraction = bench.extract(view)?;
     assert_eq!((extraction.findings(), extraction.devices()[0].device.as_str()), (&[][..], "nmos_low_vt"));

@@ -8,7 +8,7 @@ use siliconcraft_database::{CellId, CellView, Database, Instance, InstanceId, Li
 use siliconcraft_engine::{Geometry, Origin, Refusal, Result, Shape, ShapeId};
 use siliconcraft_geometry::Rect;
 use siliconcraft_layout::measure_squared;
-use siliconcraft_pdk::{DesignRule, LayerPurpose, Rule};
+use siliconcraft_pdk::{self as pdk, DesignRule, LayerPurpose, Rule};
 
 use super::args::{Args, MAX_POINTS, id, layer, name, paged_by_id, paged_by_position, point, rect as rect_schema};
 use super::reply::{MAX_LISTED_POINTS, MAX_REPLY_BYTES, Reply, bounds_within, outline, point as point_value, put_text, rect, shape, whole};
@@ -467,18 +467,26 @@ fn list_rules(project: &mut Project, args: Args) -> Result<Reply> {
 fn show_rule(rule: &Rule) -> Value {
     let mut entry = Map::new();
     put_text(&mut entry, "rule_id", &rule.id);
+    let word = |permission: &pdk::Permission| match permission {
+        pdk::Permission::Forbidden => "forbidden",
+        pdk::Permission::Allowed => "allowed",
+    };
     let (kind, limits) = match &rule.rule {
         DesignRule::MinWidth { layer, width } => ("min_width", json!({"layer_id": layer.0, "width_nm": whole((*width).into())})),
         // Without another layer, the rule is about shapes on the same one.
-        DesignRule::MinSpacing { layer, other: None, spacing } => {
+        DesignRule::MinSpacing { layer, other: None, spacing, .. } => {
             ("min_spacing", json!({"layer_id": layer.0, "spacing_nm": whole((*spacing).into())}))
         }
-        DesignRule::MinSpacing { layer, other: Some(other), spacing } => {
-            ("min_spacing", json!({"layer_id": layer.0, "other_layer_id": other.0, "spacing_nm": whole((*spacing).into())}))
+        DesignRule::MinSpacing { layer, other: Some(other), overlap, spacing } => {
+            ("min_spacing", json!({"layer_id": layer.0, "other_layer_id": other.0, "overlap": word(overlap), "spacing_nm": whole((*spacing).into())}))
         }
-        DesignRule::MinEnclosure { inner, outer, enclosure } => {
-            ("min_enclosure", json!({"inner_layer_id": inner.0, "outer_layer_id": outer.0, "enclosure_nm": whole((*enclosure).into())}))
-        }
+        DesignRule::MinEnclosure { inner, outer, inner_beside_outer, enclosure } => (
+            "min_enclosure",
+            json!({
+                "inner_layer_id": inner.0, "outer_layer_id": outer.0, "inner_beside_outer": word(inner_beside_outer),
+                "enclosure_nm": whole((*enclosure).into()),
+            }),
+        ),
         DesignRule::MinExtension { layer, over, extension } => {
             ("min_extension", json!({"layer_id": layer.0, "over_layer_id": over.0, "extension_nm": whole((*extension).into())}))
         }

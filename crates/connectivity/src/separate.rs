@@ -7,7 +7,6 @@ use siliconcraft_pdk::LayerId;
 
 use crate::expand::{MAX_PATH_STEPS, MAX_PLACED, Placed, about};
 use crate::layers::Layer;
-use crate::members::merge_visits;
 use crate::tree::{Tree, around, overlap};
 use crate::{PlacedShape, Refusal, Result, Separation};
 
@@ -16,16 +15,13 @@ use crate::{PlacedShape, Refusal, Result, Separation};
 pub(crate) struct Limits {
     /// Pairs of a conductor's rectangle and a rectangle of the merged separating layers over it.
     pub(crate) pairs: usize,
-    /// Rectangles visited while cutting, summed over the heights at which one starts or ends. The
-    /// limit is a few minutes of work.
-    pub(crate) visits: u128,
     /// Rectangles and labels, counted again after cutting.
     pub(crate) placed: u128,
     /// Path steps of the parts, which each name the whole path to their shape.
     pub(crate) steps: u128,
 }
 
-pub(crate) const LIMITS: Limits = Limits { pairs: 1 << 22, visits: 1 << 31, placed: MAX_PLACED, steps: MAX_PATH_STEPS };
+pub(crate) const LIMITS: Limits = Limits { pairs: 1 << 22, placed: MAX_PLACED, steps: MAX_PATH_STEPS };
 
 /// The separating layers of each conductor. A layer that extraction does not place cannot separate.
 fn by_conductor(what: &'static str, layers: &BTreeMap<LayerId, Layer>, separations: &[Separation]) -> Result<BTreeMap<LayerId, BTreeSet<LayerId>>> {
@@ -101,10 +97,8 @@ pub(crate) fn cut(
     // The separating rectangles over each shape, one shape after the other, clipped to its bounds.
     let mut over = Vec::new();
     let mut ends = Vec::with_capacity(placed.shapes.len());
-    let mut visits = 0u128;
     for (node, shape) in placed.shapes.iter().enumerate() {
         if let Some(cutter) = cutters.get(&shape.layer) {
-            let start = over.len();
             for piece in pieces_of(node) {
                 cutter.index.list(|rect| overlap(piece, rect), limits.pairs, &mut over);
             }
@@ -116,17 +110,8 @@ pub(crate) fn cut(
                 );
                 return Err(Refusal::unsupported(what, reason));
             }
-            if over.len() > start {
-                let mut both = cutter.over(&over[start..], pieces_of(node));
-                both.extend_from_slice(pieces_of(node));
-                visits = visits.saturating_add(merge_visits(&both));
-            }
         }
         ends.push(over.len());
-    }
-    if visits > limits.visits {
-        let reason = format!("cutting the separated conductors takes {visits} visits to rectangles, more than the limit of {}", limits.visits);
-        return Err(Refusal::unsupported(what, reason));
     }
 
     let mut out = Placed { starts: vec![0], ..Placed::default() };

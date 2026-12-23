@@ -364,6 +364,7 @@ dependencies = [
 name = "siliconcraft-drc"
 version = "0.0.1"
 dependencies = [
+ "proptest",
  "siliconcraft-database",
  "siliconcraft-geometry",
  "siliconcraft-layout",
@@ -486,6 +487,7 @@ dependencies = [
  "proptest",
  "siliconcraft-refusal",
  "siliconcraft-units",
+ "siliconcraft-waveform",
 ]
 
 [[package]]
@@ -502,6 +504,7 @@ version = "0.0.1"
 dependencies = [
  "proptest",
  "siliconcraft-database",
+ "siliconcraft-drc",
  "siliconcraft-geometry",
  "siliconcraft-pdk",
  "siliconcraft-refusal",
@@ -605,6 +608,7 @@ dependencies = [
 name = "siliconcraft-spice"
 version = "0.0.1"
 dependencies = [
+ "proptest",
  "siliconcraft-netlist",
  "siliconcraft-refusal",
  "siliconcraft-waveform",

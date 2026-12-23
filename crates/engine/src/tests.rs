@@ -11,6 +11,7 @@ use super::*;
 
 mod lvs;
 mod nets;
+mod schematics;
 mod shapes;
 
 struct Scratch(PathBuf);
@@ -585,6 +586,52 @@ fn gds_import_reports_what_it_did_not_keep_and_exports_the_rest() -> std::result
     Ok(())
 }
 
+#[test]
+fn gds_import_splits_a_sloped_ring_in_a_padded_file() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let scratch = Scratch::new()?;
+    let mut session = Session::create(&scratch.0, "Import", None)?;
+    let changes = session.execute(transaction(Revision(0), vec![create_library("analog"), create_library("again")]))?;
+    let (mut stream, layer_map) = gds_import_fixture()?;
+    // Put a triangle with a triangular hole before the ENDSTR and ENDLIB of the last cell, in one boundary
+    // with a cut line from the top. Then fill the last block.
+    stream.truncate(stream.len() - 8);
+    let ring_at = stream.len();
+    let points = [(0i32, 0i32), (30, 0), (15, 30), (15, 20), (20, 10), (10, 10), (15, 20), (15, 30), (0, 0)];
+    let xy: Vec<u8> = points.iter().flat_map(|&(x, y)| [x.to_be_bytes(), y.to_be_bytes()].concat()).collect();
+    let records: [(u16, &[u8]); 7] =
+        [(0x0800, &[]), (0x0d02, &[0, 5]), (0x0e02, &[0, 2]), (0x1003, &xy), (0x1100, &[]), (0x0700, &[]), (0x0400, &[])];
+    for (code, payload) in records {
+        stream.extend_from_slice(&(payload.len() as u16 + 4).to_be_bytes());
+        stream.extend_from_slice(&code.to_be_bytes());
+        stream.extend_from_slice(payload);
+    }
+    stream.resize(stream.len().next_multiple_of(2048), 0);
+
+    let import = session.import_gds("analog", stream.as_slice(), &layer_map, changes.revision, Origin::Person)?;
+    assert!(import.not_kept.is_empty());
+    let warning = "BOUNDARY elements with sloped edges that touch themselves and became simple polygons, with the same area: 1";
+    assert_eq!(import.warnings, [format!("{warning}, first at byte {ring_at} in structure \"AMP\"")]);
+    let shapes = |session: &Session, library: &str| -> Result<Vec<Geometry>> {
+        let view = session.find_layout(library, "AMP")?;
+        Ok(session.database()?.view(view)?.shapes.values().map(|shape| shape.geometry.clone()).collect())
+    };
+    let polygon = |points: &[(i64, i64)]| Geometry::Polygon(Polygon { points: points.iter().map(|&(x, y)| Point { x, y }).collect() });
+    let expected = [polygon(&[(0, 0), (30, 0), (20, 10), (10, 10), (15, 20), (15, 30)]), polygon(&[(30, 0), (15, 30), (15, 20), (20, 10)])];
+    assert_eq!(shapes(&session, "analog")?, expected);
+
+    // Exported and imported again, the shapes are the same, and there is nothing left to report.
+    let outgoing = layer_map.iter().map(|(&gds, &native)| (native, gds)).collect();
+    let exported = session.export_gds("analog", "AMP", "SOURCE", outgoing, GdsLimits::default())?;
+    let again = session.import_gds("again", exported.as_slice(), &layer_map, import.changes.revision, Origin::Person)?;
+    assert_eq!((again.warnings, again.not_kept), (vec![], vec![]));
+    assert_eq!(shapes(&session, "again")?, expected);
+
+    session.undo()?.ok_or("import should be undoable")?;
+    session.undo()?.ok_or("import should be undoable")?;
+    assert!(session.find_layout("analog", "AMP").is_err());
+    Ok(())
+}
+
 struct FailedGdsRead;
 
 impl Read for FailedGdsRead {
@@ -650,6 +697,29 @@ fn write_documented_pdk(dir: &Path) -> std::result::Result<(), Box<dyn std::erro
     Ok(())
 }
 
+#[test]
+fn a_session_says_what_drc_would_check_before_there_is_a_layout() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let scratch = Scratch::new()?;
+    let (package, project) = (scratch.0.join("package"), scratch.0.join("empty"));
+    write_documented_pdk(&package)?;
+    let session = Session::create(&project, "Empty", Some(&package))?;
+    let coverage = session.drc_coverage()?;
+    let [landing] = &coverage.unsupported[..] else { return Err(format!("{:?}", coverage.unsupported).into()) };
+    assert_eq!((landing.rule_id.as_str(), landing.reason.as_str()), ("contact.landing", "Every contact lies on exactly one of active and gate"));
+    assert_eq!(coverage.checked.len() + 1, session.technology()?.rules.len());
+    let gate = Exemption { rule_id: "gate.active_space".into(), what: "area that layers 2 and 1 share is not judged".into() };
+    let contact =
+        Exemption { rule_id: "contact.in_active".into(), what: "a shape of layer 10 that shares no area with layer 1 is not judged".into() };
+    assert_eq!((coverage.exempt.len(), &coverage.exempt[0], &coverage.exempt[3]), (11, &gate, &contact));
+
+    // Without the package, both refuse for the same reason.
+    let closed = Session::open(&project)?;
+    let refused = closed.drc_coverage().unwrap_err();
+    assert_eq!(closed.run_drc(ViewId(0)).unwrap_err(), refused);
+    assert!(matches!(&refused, Refusal::Unsupported { reason, .. } if reason.contains("open the project with its installed PDK")), "{refused}");
+    Ok(())
+}
+
 /// The devices of a CMOS inverter, from an empty project to a saved layout and a GDSII file.
 #[test]
 fn generated_transistors_become_cells_that_can_be_placed_saved_and_exported() -> std::result::Result<(), Box<dyn std::error::Error>> {
@@ -698,7 +768,10 @@ fn generated_transistors_become_cells_that_can_be_placed_saved_and_exported() ->
     let view = reopened.find_layout("analog", "INV")?;
     assert_eq!(reopened.database()?.flatten(view)?.len(), first.shapes.len() + second.shapes.len());
     let report = reopened.run_drc(view)?;
-    assert_eq!((report.status(), report.coverage.native.as_slice()), (DrcStatus::PassedCoveredRules, &["M1.area".to_owned()][..]));
+    assert_eq!((report.status(), &report.violations[..]), (DrcStatus::PassedCoveredRules, &[][..]));
+    assert_eq!(report.coverage, reopened.drc_coverage()?);
+    let declared = reopened.technology()?.rules.iter().map(|rule| rule.id.as_str());
+    assert!(report.coverage.checked.iter().map(String::as_str).eq(declared.filter(|&id| id != "contact.landing")));
     let layer_map: BTreeMap<_, _> = reopened.technology()?.layers.iter().map(|layer| (layer.id, layer.gds)).collect();
     assert!(!reopened.export_gds("analog", "INV", "INVERTER", layer_map, GdsLimits::default())?.is_empty());
     Ok(())

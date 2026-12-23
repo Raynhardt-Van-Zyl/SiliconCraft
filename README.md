@@ -3,9 +3,9 @@
 **An open-source semiconductor design suite, from transistor to tapeout. Built in Rust.**
 
 > **Status: engineering foundations.** The headless engine supports project creation, editing,
-> undo, redo and saves. The CLI can create and inspect project folders and add libraries, and an AI
-> agent can work on a layout over MCP. See [CAPABILITIES.md](CAPABILITIES.md) for implemented features
-> and [ARCHITECTURE.md](ARCHITECTURE.md) for planned work.
+> undo, redo and saves. The CLI can create and inspect project folders, and draw, check and netlist a
+> schematic. An AI agent can work on a layout over MCP. See [CAPABILITIES.md](CAPABILITIES.md) for
+> implemented features and [ARCHITECTURE.md](ARCHITECTURE.md) for planned work.
 
 SiliconCraft aims to be a free, cross-platform EDA platform for designing, simulating, verifying and
 laying out integrated circuits: schematic capture, physical layout, circuit simulation, DRC/LVS/PEX
@@ -110,6 +110,17 @@ one is. With `--json` they are in `not_kept`, and changes such as a converted da
 dates that every file has are not kept, and are not in the list. A file with geometry that cannot be
 kept exactly is refused, with the byte offset of the reason.
 
+A native shape does not touch itself, but a ring in a GDSII file is often one boundary with a cut line
+to its hole. The import divides such a boundary into rectangles, or into polygons if it has sloped edges,
+for example a seal ring with chamfered corners. The area stays exactly the same, and `warnings` says how
+many boundaries were divided. The polygons only have corners where the boundary has points. The
+rectangles can have new corners, but only on whole nanometres. A boundary that winds around some area
+twice, or around two areas in opposite ways, is refused, because programs fill it differently. So is one
+with sloped edges that cross.
+
+The file may end with null bytes, which some tools use to fill the last block. The import accepts up to
+64 MiB of them and refuses anything else after the end of the library.
+
 ## Checking design rules
 
 Check a layout cell and its placed hierarchy against the project's installed package:
@@ -118,10 +129,19 @@ Check a layout cell and its placed hierarchy against the project's installed pac
 cargo run -p siliconcraft-cli -- drc ./amplifier Amp --library analog --pdk ./pdks/example/1.0.0 --json
 ```
 
-Only `min_area` rules are checked today. The report lists the checked rule IDs, the declared rules it
-could not check, and marker polygons in nanometres for every undersized island. A pass covers the
-checked rules only and is not a manufacturing signoff. Unsupported geometry on a checked layer, or
-more than 2^24 placed outline corners (about four million rectangles), stops the check with an error.
+Width, spacing, enclosure, extension and area rules are checked. Density, antenna and other rules are not. [What
+each kind of rule means](docs/pdk-package-format.md#what-each-rule-kind-means) is part of the package format. A rule on
+two layers forbids them to overlap, or a shape of the inner layer to lie beside the outer one, unless the package says
+that it is allowed. The report lists the checked rule IDs, what a rule leaves out because of such a permission, and the
+declared rules it could not check, with the reason. Every violation has marker polygons in nanometres and, for a
+distance, the measured value. A rule lists at most 10,000 markers, and the report names every rule that has more.
+
+A pass covers the checked rules only and is not a manufacturing signoff. The results have not been compared
+with a reference tool yet. The whole check stops with an error if a layer of a checked rule has a sloped edge
+or an unsupported path, or has more than 2^24 placed outline corners (about four million rectangles). A width,
+spacing, enclosure or extension rule also stops it above 2^20 rectangles after merging, counting both layers
+of the rule, or if too many shapes lie within its limit of each other. An extension rule also stops it if its
+layers cross more than about half a million times.
 
 The exit code is 0 when every checked rule passes, 2 when a rule is broken or no rule could be
 checked, and 1 when the check could not run.
@@ -199,9 +219,11 @@ the channels of the layout transistors they are about, or of the first one after
 entries of each kind and `--json` up to 64 MiB of them. The first line of the netlist is its title and is shown,
 because a device on that line is not read.
 
+The netlist may be a testbench: models, sources and analyses beside the compared subcircuit play no part, and
+models are compared by name alone. A source inside it is refused, because no layout has one.
+
 The exit code is 0 only for a match. It is 2 when the two differ, when the comparison is undecided or when the
-layout is not understood, and 1 when the command could not run, as for a netlist with a `.model` card or one of
-more than 16 MiB.
+layout is not understood, and 1 when the command could not run, as for a netlist of more than 16 MiB.
 
 Resistors, capacitors, diodes and bipolar devices are not recognised, and a drawn resistor counts as a wire. A
 gate that does not reach beyond the active still counts as a transistor, so run `drc` as well. The results have
@@ -235,6 +257,103 @@ folder in Git to go back.
 The shared Rust session makes the same edits with undo and redo. It can also align shapes on an edge or
 centre line, change a shape's geometry or layer, place arrays, remove instances, and create or remove
 ports. GDSII export refuses a layout with nets or ports.
+
+## Drawing a schematic and writing its netlist
+
+There is no schematic window yet, but the CLI can draw a transistor-level schematic, check it and write its
+netlist. These commands make a CMOS inverter from nothing. They use the example package of the
+[package format](docs/pdk-package-format.md), saved as `./pdks/example/1.0.0`:
+
+```sh
+cargo run -p siliconcraft-cli -- new ./inverter --pdk ./pdks/example/1.0.0
+cargo run -p siliconcraft-cli -- add-library ./inverter work
+cargo run -p siliconcraft-cli -- schematic create ./inverter INV --library work --pdk ./pdks/example/1.0.0
+cargo run -p siliconcraft-cli -- schematic device ./inverter INV MN nmos_core --at "0,0" --set w=1u --set l=130n --library work --pdk ./pdks/example/1.0.0
+cargo run -p siliconcraft-cli -- schematic device ./inverter INV MP pmos_core --at "0,600" --set w=2u --set l=130n --library work --pdk ./pdks/example/1.0.0
+cargo run -p siliconcraft-cli -- schematic wire ./inverter INV MN.d MP.d --library work
+cargo run -p siliconcraft-cli -- schematic wire ./inverter INV MN.g MP.g --library work
+cargo run -p siliconcraft-cli -- schematic wire ./inverter INV MP.s MP.b --library work
+cargo run -p siliconcraft-cli -- schematic wire ./inverter INV MN.s MN.b --library work
+cargo run -p siliconcraft-cli -- schematic wire ./inverter INV "0,300" "400,300" --library work
+cargo run -p siliconcraft-cli -- schematic wire ./inverter INV "-200,300" "-400,300" --library work
+cargo run -p siliconcraft-cli -- schematic port ./inverter INV A input "-400,300" --library work
+cargo run -p siliconcraft-cli -- schematic port ./inverter INV Y output "400,300" --library work
+cargo run -p siliconcraft-cli -- schematic port ./inverter INV VDD supply MP.s --library work
+cargo run -p siliconcraft-cli -- schematic port ./inverter INV VSS ground MN.s --library work
+cargo run -p siliconcraft-cli -- schematic symbol ./inverter INV --library work
+cargo run -p siliconcraft-cli -- schematic erc ./inverter INV --library work --pdk ./pdks/example/1.0.0
+cargo run -p siliconcraft-cli -- schematic netlist ./inverter INV ./inverter.cir --library work --pdk ./pdks/example/1.0.0
+```
+
+`inverter.cir` then holds this subcircuit, after a comment with the revision and the PDK:
+
+```spice
+.subckt INV A Y VDD VSS
+MN Y A VSS VSS nmos_core_model w=1u l=130n
+MP Y A VDD VDD pmos_core_model w=2u l=130n
+.ends INV
+```
+
+Each command opens the project, makes one edit and saves. A refused edit changes nothing and says why.
+`schematic --help` lists every action, `schematic list` prints what is in a schematic with its nets and IDs,
+and `--json` works for all of them.
+
+- **Places.** A place is a pin as `INSTANCE.PIN`, or a point as `X,Y` in whole schematic units, which have no
+  physical length. The first use of a device draws its symbol, with the pins 200 from the middle. The quotes
+  around points are for PowerShell, which splits words at commas.
+- **Wires.** A wire connects what is at its two ends and nothing else. It has one bend at most and takes the
+  side that is free. If neither is, the command says what is in the way of each, and two wires through a
+  free point go around it. Dots are added where wires meet.
+- **Parts.** A device is placed with `device` and a cell of your own with `place`. If a pin would touch
+  something, the command refuses unless you add `--connect`. `move` leaves the wires where they are.
+- **Names.** `label` names a net, and two nets with one name are one. `port` labels the net too, and the ports
+  are in the netlist in the order you added them. Names are letters, digits and `_`. SPICE ignores case and
+  starts the name of a part with the letter of its kind, so a transistor `1` can't be beside one named `M1`.
+- **Parameters.** Values are written to the netlist as you give them, and most models read `w=1` as one metre.
+  `set` changes them. The netlist refuses a device that lacks a parameter its package requires.
+
+`erc` checks the cell and the schematics of the cells in it for open pins, floating inputs, outputs that are
+connected together, two names on one net and other faults. The exit code is 0 when all of them passed, 2 when
+one failed or has nothing drawn, and 1 when the check could not run. It doesn't check parameter values,
+voltages or which supply a bulk is on, and a transistor's drain counts as something that drives a net.
+
+`netlist` never replaces a file. It also runs `erc`, and exits with 2 when the file is written but the check
+did not pass. No file is written when a net or a parameter is in doubt, and the exit code is then 1. The file
+only defines subcircuits and has no `.end`. Add the models of the PDK, sources and an analysis in a file of
+your own that includes it.
+
+The devices are cells in a library that has the name of the PDK. A cell of yours can't have the name of a
+device. A CLI command can't be undone, so keep the project folder in Git. The shared Rust session makes the
+same edits with undo and redo.
+
+## Reading a SPICE testbench
+
+No command reads netlists yet. The Rust crate `siliconcraft-netlist` reads a whole testbench in SPICE3 or
+ngspice syntax, with its sources, models, analyses and options, works out the parameters exactly, and
+writes it again:
+
+```rust
+use siliconcraft_netlist::{Dialect, Refusal, TimeFunction, parse, parse_spice_number, resolve_parameters, write};
+
+let text = "\
+RC low-pass
+.param vdd=1.8
+V1 in 0 PULSE(0 {vdd} 1n)
+R1 in out 1meg
+C1 out 0 0.0123434f
+.tran 1p 10n
+.end
+";
+let netlist = resolve_parameters(&parse(text, Dialect::Ngspice)?)?;
+let function = netlist.devices[0].stimulus.as_ref().and_then(|stimulus| stimulus.function.as_ref());
+assert!(matches!(function, Some(TimeFunction::Pulse { pulsed, rise: None, .. }) if pulsed == "1.8"));
+let farads = netlist.devices[2].value.as_deref().unwrap_or_default();
+assert_eq!(parse_spice_number(farads)?, "0.0000000000000000123434");
+assert_eq!(parse(&write(&netlist, Dialect::Ngspice)?, Dialect::Ngspice)?, netlist);
+```
+
+A card that has no place in the result is refused with its line number, and none is dropped. Control
+blocks and code models stay refused, because they can run programs.
 
 ## Connecting an AI agent
 

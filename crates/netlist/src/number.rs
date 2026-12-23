@@ -1,7 +1,5 @@
 //! SPICE numbers: decimals with case-insensitive scale factors.
 
-use siliconcraft_units::quantity::Quantity;
-
 use crate::{Refusal, Result, brief};
 
 const WHAT: &str = "netlist::parse_spice_number";
@@ -15,8 +13,13 @@ const UNITS: [&str; 21] = [
     "watts",
 ];
 
-/// Read a SPICE number as an exact canonical decimal, the form `siliconcraft-units` quantities use:
-/// plain digits with no exponent, plus sign, leading zeros or trailing fractional zeros.
+/// The most digits that a decimal has, zeros in front not counted.
+pub(crate) const MAX_DIGITS: u32 = 36;
+/// The most digits that a decimal has after the point.
+pub(crate) const MAX_PLACES: u32 = 36;
+
+/// Read a SPICE number as an exact canonical decimal: plain digits with no exponent, plus sign, leading zeros or
+/// trailing fractional zeros.
 ///
 /// The text is a decimal, an exponent, a scale factor and a unit, in that order and in any case.
 /// Only the decimal is required.
@@ -31,25 +34,93 @@ const UNITS: [&str; 21] = [
 ///   a farad and `1e-6M` a milli or a metre.
 /// - `A` straight after the number is refused: some SPICE versions read it as atto, others as ampere.
 ///
-/// Nothing is rounded. A value that needs more than 36 digits or 18 fractional places, the limits
-/// of `siliconcraft-units`, is refused. So are texts of more than about 120 characters and powers of
-/// ten beyond 48 either way, even if the value would fit.
+/// Nothing is rounded. A value that needs more than 36 digits, zeros in front not counted, or more than 36
+/// fractional places is refused. So the smallest value above 0 is 1e-36, and `0.0123434f` is
+/// `0.0000000000000000123434`.
+///
+/// This is the form of the quantities in `siliconcraft-units`, but those have at most 18 fractional places.
+/// `siliconcraft_units::quantity::decimal` tells whether a result is one of them.
 pub fn parse_spice_number(text: &str) -> Result<String> {
-    let Number { mantissa, exponent, multiplier, power } = split(text)?;
-    let out_of_range = |reason: String| Refusal::unsupported(WHAT, format!("{} is out of range: {reason}", brief(text)));
-    let exponent = exponent.parse::<i32>().map_err(|error| out_of_range(error.to_string()))?;
-    let power = i64::from(exponent) + i64::from(power);
-    let decimal = if multiplier == 1 {
-        format!("{mantissa}e{power}")
-    } else {
-        let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-        let (sign, whole) = whole.strip_prefix('-').map_or(("", whole), |whole| ("-", whole));
-        let digits = format!("{}{fraction}", whole.trim_start_matches('+'));
-        let product = digits.parse::<u128>().ok().and_then(|digits| digits.checked_mul(multiplier));
-        let product = product.ok_or_else(|| out_of_range("it has too many digits".into()))?;
-        format!("{sign}{product}e{}", i128::from(power) - fraction.len() as i128)
-    };
-    Ok(Quantity::Ratio.parse(&decimal).map_err(out_of_range)?.into_parts().0)
+    Decimal::read(text).map(Decimal::text)
+}
+
+/// An exact decimal: `digits` divided by ten to the `places`. No number has two forms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Decimal {
+    negative: bool,
+    /// Below 10^[`MAX_DIGITS`]. A multiple of ten only if `places` is 0.
+    digits: u128,
+    /// At most [`MAX_PLACES`].
+    places: u32,
+}
+
+impl Decimal {
+    /// Read a SPICE number, as [`parse_spice_number`] does.
+    pub(crate) fn read(text: &str) -> Result<Self> {
+        let Number { mantissa, exponent, multiplier, power } = split(text)?;
+        let out_of_range = |reason: &str| Refusal::unsupported(WHAT, format!("{} is out of range: {reason}", brief(text)));
+        let exponent = exponent.parse::<i32>().map_err(|error| out_of_range(&error.to_string()))?;
+        let (negative, mantissa) = match mantissa.strip_prefix('-') {
+            Some(mantissa) => (true, mantissa),
+            None => (false, mantissa.strip_prefix('+').unwrap_or(mantissa)),
+        };
+        let fraction = mantissa.split_once('.').map_or(0, |(_, fraction)| fraction.len());
+
+        // Zeros count only once a digit follows them, so that a long tail of them does no harm.
+        let mut digits = Some(0_u128);
+        let mut zeros = 0_u32;
+        for digit in mantissa.bytes().filter(|byte| *byte != b'.').map(|byte| u128::from(byte - b'0')) {
+            if digit == 0 {
+                zeros = zeros.saturating_add(1);
+            } else {
+                let shifted = |digits: u128| if digits == 0 { Some(0) } else { digits.checked_mul(10_u128.checked_pow(zeros.checked_add(1)?)?) };
+                digits = digits.and_then(shifted).and_then(|digits| digits.checked_add(digit));
+                zeros = 0;
+            }
+        }
+        let digits = digits.and_then(|digits| digits.checked_mul(multiplier));
+        // The length of a text fits an i64, and so do these sums.
+        let power = i64::from(exponent) + i64::from(power) + i64::from(zeros) - fraction as i64;
+        digits.and_then(|digits| Self::new(negative, digits, power)).ok_or_else(|| {
+            out_of_range(&format!("it needs more than {MAX_DIGITS} digits, or more than {MAX_PLACES} after the point, and is not rounded"))
+        })
+    }
+
+    /// `digits` times ten to the `power`, if it is within the limits.
+    pub(crate) fn new(negative: bool, mut digits: u128, mut power: i64) -> Option<Self> {
+        if digits == 0 {
+            return Some(Self { negative: false, digits, places: 0 });
+        }
+        while digits.is_multiple_of(10) {
+            digits /= 10;
+            power += 1;
+        }
+        if power > 0 {
+            digits = digits.checked_mul(10_u128.checked_pow(u32::try_from(power).ok()?)?)?;
+            power = 0;
+        }
+        let places = u32::try_from(-power).ok().filter(|places| *places <= MAX_PLACES)?;
+        (digits < 10_u128.pow(MAX_DIGITS)).then_some(Self { negative, digits, places })
+    }
+
+    pub(crate) fn is_positive(self) -> bool {
+        !self.negative && self.digits > 0
+    }
+
+    /// The numerator and the denominator of a fraction, which may have a common divisor.
+    pub(crate) fn fraction(self) -> (i128, i128) {
+        // Both are at most 10^36, which is below 2^127.
+        let digits = self.digits as i128;
+        (if self.negative { -digits } else { digits }, 10_i128.pow(self.places))
+    }
+
+    pub(crate) fn text(self) -> String {
+        let places = self.places as usize;
+        let digits = format!("{:0>width$}", self.digits, width = places + 1);
+        let (whole, fraction) = digits.split_at(digits.len() - places);
+        let (sign, point) = (if self.negative { "-" } else { "" }, if places > 0 { "." } else { "" });
+        format!("{sign}{whole}{point}{fraction}")
+    }
 }
 
 /// The parts of a well-formed number.

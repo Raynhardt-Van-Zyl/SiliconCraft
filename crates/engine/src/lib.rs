@@ -9,6 +9,10 @@
 //! layers, align shapes and snap them to the manufacturing grid, each as one undoable transaction.
 //! It runs the native design rule checks, extracts the nets and the transistors of a layout, and compares them
 //! with a netlist, all with the verified PDK.
+//!
+//! It draws schematics too: devices of the PDK, wires, labels, ports and symbols, each edit as one undoable
+//! transaction that connects only what was asked for. It checks the electrical rules of a schematic
+//! hierarchy and writes its netlist for ngspice.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -21,18 +25,24 @@ pub use siliconcraft_connectivity::{
     Connectivity, DanglingCut, ExtractedNet, NameCoverage, Open, PlacedLabel, PlacedShape, Short, Status as NetStatus, UnattachedLabel,
     UnattachedReason,
 };
-use siliconcraft_database::{CellId, Database, Library, Revision, SCHEMA_VERSION, ViewId, ViewKind};
-pub use siliconcraft_database::{Geometry, Instance, PathStep, Shape, ShapeId};
+pub use siliconcraft_database::{
+    CellId, Database, Geometry, Instance, InstanceId, PathStep, Port, PortDirection, PortId, Shape, ShapeId, ViewId, ViewKind,
+};
+use siliconcraft_database::{Library, Revision, SCHEMA_VERSION};
 use siliconcraft_drc as drc;
-pub use siliconcraft_drc::{DrcReport, Status as DrcStatus, Violation};
+pub use siliconcraft_drc::{DrcReport, Exemption, RuleCoverage, Status as DrcStatus, UnsupportedRule, Violation};
 pub use siliconcraft_formats::{GdsLimits, UnsupportedRecord};
 use siliconcraft_formats::{GdsOptions, ImportReport, encode_gds, read_gds};
+pub use siliconcraft_geometry::{Point, Rotation, Transform};
 use siliconcraft_layout::boolean_layers;
 pub use siliconcraft_layout::{AlignEdge, BooleanOp, HierarchySpatialIndex, PlacedShapeBounds, ViewSpatialIndex};
 pub use siliconcraft_lvs::{CompareOptions, Extraction, LvsReport, Source as LvsSource};
 use siliconcraft_pdk::{self as pdk, PdkLock, Technology};
 pub use siliconcraft_pdk::{GdsLayer, LayerId};
 pub use siliconcraft_refusal::{Refusal, Result};
+pub use siliconcraft_schematic::{
+    Anchor, Device, ErcHierarchy, ErcObject, ErcReport, ErcStatus, ErcViolation, Item, Loose, NetName, Nets, PinRef, PlacedPin, SchematicNet, Symbol,
+};
 use siliconcraft_storage::{self as storage, ProjectIdentity, ProjectManifest};
 
 /// The most shapes one layer boolean adds. Each takes some hundreds of bytes in the design and again in
@@ -41,9 +51,12 @@ const MAX_BOOLEAN_SHAPES: usize = 1 << 20;
 
 mod lvs;
 mod nets;
+mod schematics;
 mod shapes;
 #[cfg(test)]
 mod tests;
+
+pub use schematics::{PinTouch, Placement, SchematicErc, SchematicNetlist, SchematicObject};
 
 /// Something that happened in a session, for the UI, the MCP server and result invalidation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -296,6 +309,12 @@ impl Session {
     /// The report names the rules it could not check and the revision it describes.
     pub fn run_drc(&self, view: ViewId) -> Result<DrcReport> {
         drc::run(&self.database, view, self.technology()?, drc::Engine::Native)
+    }
+
+    /// Which rules of the verified technology [`Self::run_drc`] checks, what those leave out because the package allows
+    /// it, and why it doesn't check the others. Every report has the same coverage. This needs no layout.
+    pub fn drc_coverage(&self) -> Result<RuleCoverage> {
+        Ok(drc::coverage(self.technology()?))
     }
 
     /// Summarise the current design and its recorded technology lock.

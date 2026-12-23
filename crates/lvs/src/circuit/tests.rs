@@ -21,8 +21,12 @@ fn values_are_exact_numbers_or_words() {
     number("1e-18", 1);
     number("-0", 0);
     number("100000000000000000000", ONE * 100_000_000_000_000_000_000);
-    for text in ["sat", "SAT", "nch.1", "1e-19", "1.2345F", "1e40", "vdd!", "a[1]"] {
+    for text in ["sat", "SAT", "nch.1", "1e40", "1e-40", "vdd!", "a[1]"] {
         assert_eq!(Value::read(text), Ok(Value::Text(text.to_ascii_lowercase())), "{text}");
+    }
+    // With more places than a `Number` has, the spelling does not matter either.
+    for text in ["1.2345F", "0.0012345p", "12345e-19"] {
+        assert_eq!(Value::read(text), Ok(Value::Text("0.0000000000000012345".into())), "{text}");
     }
     for text in ["1e21", "-200000000000000000000"] {
         assert!(Value::read(text).is_err_and(|reason| reason.contains("beyond 1.7e20")), "{text}");

@@ -371,7 +371,7 @@ impl ExtractedNet {
 ///   rectangle once for each layer its vias could join, and once more if its own layer conducts.
 ///   The count runs before anything is placed.
 ///
-/// Checking the outline of a polygon or path takes time quadratic in its number of points.
+/// Checking the outline of a path takes time quadratic in its number of points.
 pub fn extract(database: &Database, view: ViewId, technology: &Technology) -> Result<Connectivity> {
     trace("connectivity::extract", database, view, technology, &[], separate::LIMITS)
 }
@@ -390,8 +390,7 @@ pub fn extract(database: &Database, view: ViewId, technology: &Technology) -> Re
 /// - a separation of a layer that does not conduct, or that also holds the cuts of a via, one by
 ///   itself, and one by a layer that neither conducts nor holds cuts;
 /// - more than 2^22 overlaps between a rectangle of a separated conductor and one of the merged
-///   shapes that separate it, and overlaps at so many heights that cutting takes more than 2^31
-///   visits to rectangles. Both are counted before anything is cut;
+///   shapes that separate it. They are counted before anything is cut;
 /// - parts that exceed the limits of [`extract`] on rectangles and path steps.
 pub fn extract_separated(database: &Database, view: ViewId, technology: &Technology, separations: &[Separation]) -> Result<Connectivity> {
     trace("connectivity::extract_separated", database, view, technology, separations, separate::LIMITS)

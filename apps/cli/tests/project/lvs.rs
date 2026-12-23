@@ -14,11 +14,11 @@ const CONTACT: u32 = 10;
 const METAL1: u32 = 11;
 const VIA1: u32 = 12;
 
-type Shapes = Vec<(u32, [i64; 4])>;
-type Labels = Vec<(u32, [i64; 2], &'static str)>;
+pub(super) type Shapes = Vec<(u32, [i64; 4])>;
+pub(super) type Labels = Vec<(u32, [i64; 2], &'static str)>;
 
 /// An NMOS of 240 by 100 under a PMOS of 300 by 150, each with a tap, wired as an inverter.
-fn inverter() -> (Shapes, Labels) {
+pub(super) fn inverter() -> (Shapes, Labels) {
     let shapes = vec![
         (ACTIVE, [0, 0, 300, 240]),
         (NPLUS, [-30, -30, 330, 270]),
@@ -84,7 +84,7 @@ fn project(shapes: &Shapes, labels: &Labels) -> (Sandbox, Database, ViewId) {
     (sandbox, database, view)
 }
 
-fn draw(database: &mut Database, view: ViewId, shapes: &[(u32, [i64; 4])]) {
+pub(super) fn draw(database: &mut Database, view: ViewId, shapes: &[(u32, [i64; 4])]) {
     for &(layer, [x0, y0, x1, y1]) in shapes {
         database.insert_shape(view, LayerId(layer), rect(x0, y0, x1, y1)).unwrap();
     }
@@ -171,6 +171,11 @@ fn a_matching_inverter_exits_with_0_and_says_what_the_match_rests_on() {
     );
     assert_eq!((&report["revision"], &report["technology"]["name"], &report["left_out"]), (&json!(revision), &json!("example"), &json!({})));
     assert!(report["scope"].as_str().unwrap().contains("not a sign-off"));
+
+    // What a testbench has beside the subcircuit does not change the result.
+    let bench = "VDD vdd 0 1.8\nX1 in out vdd 0 inverter\n.model nmos_core_model nmos\n.op\n.end\n";
+    fs::write(sandbox.0.join("inv.cir"), format!("{SCHEMATIC}{bench}")).unwrap();
+    assert_eq!(lvs(&sandbox, &[], 0), text);
 
     // A well beside the inverter that nothing ties to a net does not change the netlist, and the match mentions it.
     // So it does with labels in a cell below, one of which even names another net.
@@ -322,8 +327,11 @@ fn a_comparison_that_cannot_run_exits_with_1() {
     assert!(with("process", "inv.cir", "absent").contains("absent"));
     assert!(with("absent", "inv.cir", "inverter").contains("absent"));
     assert!(run("ABSENT", &[&PDK[..], &NETLIST].concat()).contains("ABSENT"));
-    fs::write(sandbox.0.join("model.cir"), format!("{SCHEMATIC}.model nmos_core_model nmos\n")).unwrap();
-    assert!(with("process", "model.cir", "inverter").contains(".model"));
+    fs::write(sandbox.0.join("scaled.cir"), format!("{SCHEMATIC}.option scale=1u\n")).unwrap();
+    assert!(with("process", "scaled.cir", "inverter").contains("scale"));
+    let with_source = SCHEMATIC.replace(".ends", "VIN in 0 dc 1\n.ends");
+    fs::write(sandbox.0.join("source.cir"), with_source).unwrap();
+    assert!(with("process", "source.cir", "inverter").contains("is an independent source"));
     fs::write(sandbox.0.join("other.cir"), format!("{SCHEMATIC}.include 'cells.cir'\n")).unwrap();
     assert!(with("process", "other.cir", "inverter").contains("cells.cir"));
 
