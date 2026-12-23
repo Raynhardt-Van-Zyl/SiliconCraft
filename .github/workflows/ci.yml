@@ -4,10 +4,11 @@ name: CI
 # - `pull_request`, never `pull_request_target`: fork PRs run with a read-only token and no secrets.
 # - Every action is pinned to a full commit SHA (the tag is in the comment); Dependabot updates them.
 # - The token can only read the repository, and checkout does not keep it on disk.
-# - The jobs run on the project's own computers, which keep their build output between runs. The
-#   Windows one has no isolation: a job there can read the files of the account it runs under. So
-#   read the whole diff of a pull request from outside, workflows and build scripts included, before
-#   approving its run, and keep the setting that every outside contributor needs that approval.
+# - The jobs run on the project's own computers, which keep their build output between runs. Those
+#   start only the maintainer's own work: pushes to main, and the maintainer's pull requests from
+#   branches of this repository. Any other job is ended there before its first step, whoever
+#   approves it. That includes forks, Dependabot and other workflow files. CONTRIBUTING.md says how
+#   such a change gets its checks.
 #
 # macOS is not tested: the project has no Mac.
 
