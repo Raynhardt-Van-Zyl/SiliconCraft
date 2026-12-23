@@ -2,6 +2,7 @@
 //! they are and text from the design only inside JSON strings.
 
 use serde_json::{Map, Value, json};
+use siliconcraft_database::Provenance;
 use siliconcraft_engine::{Geometry, Refusal, Result, Shape};
 use siliconcraft_geometry::{PathEnd, Point, Rect};
 
@@ -51,6 +52,15 @@ impl Reply {
         }
     }
 
+    /// Say what a result was made with.
+    pub fn provenance(&mut self, provenance: &Provenance) {
+        self.set_text("tool", &provenance.tool);
+        self.set_text("tool_version", &provenance.tool_version);
+        self.set_text("pdk_name", &provenance.pdk.name);
+        self.set_text("pdk_version", &provenance.pdk.version);
+        self.set_text("pdk_sha256", &provenance.pdk.sha256);
+    }
+
     /// Add a list of up to `limit` entries that takes up to `budget` bytes, or what is left.
     pub fn list<T>(&mut self, key: &str, limit: usize, budget: usize, entries: impl IntoIterator<Item = T>, show: impl Fn(&T) -> Value) -> Listed<T> {
         let mut left = budget.min(MAX_REPLY_BYTES.saturating_sub(self.bytes + RESERVE + key.len()));
@@ -71,6 +81,33 @@ impl Reply {
         listed
     }
 
+    /// Add a list that is cut after `budget` bytes. `<key>_cut_from` then says how many entries there are.
+    pub fn list_cut<T>(&mut self, key: &str, budget: usize, entries: impl ExactSizeIterator<Item = T>, show: impl Fn(&T) -> Value) {
+        let total = entries.len();
+        if self.list(key, usize::MAX, budget, entries, show).more {
+            self.set(&format!("{key}_cut_from"), json!(total));
+        }
+    }
+
+    /// Add as much of a text as fits, from the character at `first`, and return the position to go on from if there
+    /// is more. The piece ends with a line where it can.
+    pub fn text_page(&mut self, key: &str, text: &str, first: usize) -> Option<usize> {
+        let mut left = MAX_REPLY_BYTES.saturating_sub(self.bytes + RESERVE + key.len());
+        let rest = text.char_indices().nth(first).map_or("", |(at, _)| &text[at..]);
+        let (mut end, mut line_end) = (0, None);
+        for c in rest.chars() {
+            let Some(room) = left.checked_sub(escaped_bytes(c)) else { break };
+            left = room;
+            end += c.len_utf8();
+            if c == '\n' {
+                line_end = Some(end);
+            }
+        }
+        let shown = &rest[..if end < rest.len() { line_end.unwrap_or(end) } else { end }];
+        self.set(key, json!(shown));
+        (shown.len() < rest.len()).then(|| first + shown.chars().count())
+    }
+
     pub fn into_members(self) -> Map<String, Value> {
         self.members
     }
@@ -83,6 +120,35 @@ impl Reply {
 /// The bytes a member adds to an object: `"key":value,`.
 fn member_bytes(key: &str, value: &Value) -> usize {
     key.len() + value.to_string().len() + 4
+}
+
+/// The most bytes that a character takes in a JSON string.
+fn escaped_bytes(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\n' | '\r' | '\t' => 2,
+        c if c.is_control() => 6,
+        c => c.len_utf8(),
+    }
+}
+
+/// A list inside an entry. One that takes more than `budget` bytes is cut, as by [`Reply::list_cut`].
+pub(crate) fn put_list<T>(
+    members: &mut Map<String, Value>,
+    key: &str,
+    budget: usize,
+    entries: impl ExactSizeIterator<Item = T>,
+    show: impl Fn(&T) -> Value,
+) {
+    let mut list = Reply::new();
+    list.list_cut(key, budget, entries, show);
+    members.extend(list.into_members());
+}
+
+/// Text from the design as an entry of a list.
+pub(crate) fn text(text: &str) -> Value {
+    let mut members = Map::new();
+    put_text(&mut members, "text", text);
+    if members.len() == 1 { members.remove("text").unwrap_or_default() } else { Value::Object(members) }
 }
 
 /// Text from the design as one member, or cut, with a second member that says how long it is.

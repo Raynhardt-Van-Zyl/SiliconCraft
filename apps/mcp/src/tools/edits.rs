@@ -8,7 +8,7 @@ use siliconcraft_database::{Revision, ViewId};
 use siliconcraft_engine::{AlignEdge, BooleanOp, LayerBooleanEdit, Refusal, Result, Session, ShapeId, Transaction};
 
 use super::args::{Args, READER, choice, id, layer, shape_ids, text};
-use super::commands::{command_schema, read_command};
+use super::commands::{TOOLS as COMMANDS, read_command, steps_schema};
 use super::reply::{MAX_REPLY_BYTES, Reply};
 use super::{Project, Run, Tool, describe_changes};
 use crate::protocol::Effect;
@@ -117,7 +117,7 @@ pub(super) static TOOLS: [Tool; 8] = [
 fn transaction_arguments() -> Value {
     json!({
         "label": text(1, 200, "What the transaction does, for the audit log"),
-        "commands": {"type": "array", "items": command_schema(), "minItems": 1, "maxItems": MAX_COMMANDS},
+        "commands": {"type": "array", "items": steps_schema(&COMMANDS), "minItems": 1, "maxItems": MAX_COMMANDS},
     })
 }
 

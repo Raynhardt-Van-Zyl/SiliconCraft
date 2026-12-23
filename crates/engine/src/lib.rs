@@ -11,8 +11,8 @@
 //! with a netlist, all with the verified PDK.
 //!
 //! It draws schematics too: devices of the PDK, wires, labels, ports and symbols, each edit as one undoable
-//! transaction that connects only what was asked for. It checks the electrical rules of a schematic
-//! hierarchy and writes its netlist for ngspice.
+//! transaction that connects only what was asked for. A `SchematicDraft` makes several edits one step. It checks
+//! the electrical rules of a schematic hierarchy and writes its netlist for ngspice.
 //!
 //! `Session::simulate` runs a drawn cell in a testbench with an installed ngspice and a corner of the verified PDK.
 //! It is not part of a build for the browser, which cannot start another program.
@@ -45,7 +45,8 @@ use siliconcraft_pdk::{self as pdk, PdkLock, Technology};
 pub use siliconcraft_pdk::{GdsLayer, LayerId};
 pub use siliconcraft_refusal::{Refusal, Result};
 pub use siliconcraft_schematic::{
-    Anchor, Device, ErcHierarchy, ErcObject, ErcReport, ErcStatus, ErcViolation, Item, Loose, NetName, Nets, PinRef, PlacedPin, SchematicNet, Symbol,
+    Anchor, Device, ErcHierarchy, ErcObject, ErcReport, ErcRule, ErcStatus, ErcViolation, Item, Loose, NetName, Nets, PinRef, PlacedPin,
+    SchematicNet, Symbol, SymbolPin,
 };
 use siliconcraft_storage::{self as storage, ProjectIdentity, ProjectManifest};
 pub use siliconcraft_waveform::{Crossing, Edge, Measurement, Quantity, Signal, Sweep, Values, WaveformSet, measure};
@@ -63,7 +64,7 @@ mod simulation;
 #[cfg(test)]
 mod tests;
 
-pub use schematics::{PinTouch, Placement, SchematicErc, SchematicNetlist, SchematicObject};
+pub use schematics::{PinTouch, Placement, SchematicDraft, SchematicErc, SchematicNetlist, SchematicObject};
 #[cfg(not(target_family = "wasm"))]
 pub use simulation::{PreparedSimulation, Simulation, SimulationJob};
 

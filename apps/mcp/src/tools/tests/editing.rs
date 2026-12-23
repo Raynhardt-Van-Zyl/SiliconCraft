@@ -205,7 +205,25 @@ fn an_edit_against_another_revision_is_a_conflict_and_changes_nothing() {
     let client = scratch.serve(Permission::Edit);
     let mut calls: Vec<_> = commands.into_iter().map(|(name, arguments, ..)| (name, arguments)).collect();
     let (view, shapes) = (sample.view.0, sample.shapes[..2].iter().map(|shape| shape.0).collect::<Vec<_>>());
+    // No schematic is needed: the revision is checked before anything else.
+    let edit = |more: Value| {
+        let mut arguments = json!({"view_id": view});
+        arguments.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        arguments
+    };
     calls.extend([
+        ("schematic.create", json!({"library_id": sample.library.0, "cell_name": "NEW"})),
+        ("schematic.commit_edits", edit(json!({"label": "x", "edits": [{"schematic.add_junction": {"at": [0, 0]}}]}))),
+        ("schematic.place_device", edit(json!({"device": "nmos", "name": "M1", "offset": [0, 0]}))),
+        ("schematic.place_cell", edit(json!({"master_cell_id": sample.leaf.0, "name": "X1", "offset": [0, 0]}))),
+        ("schematic.move_instance", edit(json!({"instance": "M1", "offset": [0, 0]}))),
+        ("schematic.set_parameters", edit(json!({"instance": "M1", "parameters": [{"name": "w", "value": "1u"}]}))),
+        ("schematic.draw_wire", edit(json!({"from": [0, 0], "to": [100, 0]}))),
+        ("schematic.add_label", edit(json!({"name": "a", "at": [0, 0]}))),
+        ("schematic.add_junction", edit(json!({"at": [0, 0]}))),
+        ("schematic.add_port", edit(json!({"name": "a", "direction": "input", "at": "M1.d"}))),
+        ("schematic.remove_objects", edit(json!({"shape_ids": [1]}))),
+        ("schematic.generate_symbol", edit(json!({}))),
         ("transaction.commit", json!({"label": "x", "commands": [{"library.create": {"name": "other"}}]})),
         ("transaction.preview", json!({"label": "x", "commands": [{"library.create": {"name": "other"}}]})),
         ("layout.align_shapes", json!({"view_id": view, "shape_ids": shapes, "edge": "left"})),
@@ -215,7 +233,7 @@ fn an_edit_against_another_revision_is_a_conflict_and_changes_nothing() {
         ("history.redo", json!({})),
         ("project.save", json!({})),
     ]);
-    let editing: Vec<_> = all().filter(|tool| matches!(tool.run, Run::Command(_) | Run::Edit(_))).map(|tool| tool.name).collect();
+    let editing: Vec<_> = all().filter(|tool| tool.run.is_edit()).map(|tool| tool.name).collect();
     assert_eq!(calls.iter().map(|(name, _)| *name).collect::<Vec<_>>(), editing);
 
     let stale = client.revision();
@@ -246,7 +264,7 @@ fn a_read_only_server_refuses_every_edit() {
     let (scratch, sample, commands) = command_bench();
     let client = scratch.serve(Permission::ReadOnly);
     let before = client.content();
-    for tool in all().filter(|tool| matches!(tool.run, Run::Command(_) | Run::Edit(_))) {
+    for tool in all().filter(|tool| tool.run.is_edit()) {
         let arguments = commands.iter().find(|(name, ..)| *name == tool.name).map_or(json!({}), |(_, arguments, ..)| arguments.clone());
         let (kind, message) = client.refused_edit(tool.name, arguments);
         assert_eq!(kind, "not_permitted", "{}", tool.name);

@@ -107,7 +107,7 @@ impl ErcRule {
 
     /// Whether [`to_netlist`](crate::to_netlist) refuses a schematic with such a violation, because a net or
     /// an instance would have no name that is certain.
-    pub(crate) const fn stops_netlist(self) -> bool {
+    pub const fn stops_netlist(self) -> bool {
         matches!(self, Self::NameConflict | Self::NameCase | Self::GlobalName | Self::LooseLabel | Self::LooseJunction)
     }
 }

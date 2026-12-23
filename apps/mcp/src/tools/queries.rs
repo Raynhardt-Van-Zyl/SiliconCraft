@@ -175,7 +175,8 @@ fn entry_too_long() -> Refusal {
     Refusal::unsupported("mcp::list", format!("one entry of the list is longer than an answer of {MAX_REPLY_BYTES} bytes"))
 }
 
-fn after<T>(args: Args, id: impl Fn(u64) -> T) -> Result<(Bound<T>, Bound<T>)> {
+/// The IDs on a page, which starts after the one that `args` continues from.
+pub(super) fn after<T>(args: Args, id: impl Fn(u64) -> T) -> Result<(Bound<T>, Bound<T>)> {
     Ok((args.after()?.map_or(Bound::Unbounded, |last| Bound::Excluded(id(last))), Bound::Unbounded))
 }
 

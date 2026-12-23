@@ -6,13 +6,18 @@
 //!   not a git dependency as first planned: SolidCraft's repository is 1.9 GB and needs Rust 1.98, and
 //!   this workspace promises 1.95. SolidCraft's control channel is not used.
 //!
-//! **Status: implemented for the layout work of M2.** The tools inspect the project, edit layouts
-//! through the session's commands, check design rules and export GDSII. Each is defined once, with the
-//! schema that its arguments are checked against. Schematic editing, simulation, LVS, routing and
-//! parametric cells have no tools until the engine has them.
+//! **Status: implemented for layouts, schematics and their comparison.** The tools inspect the project,
+//! edit layouts and schematics through the session's commands, check design and electrical rules, find the
+//! nets of a layout, compare it with a schematic, and export GDSII and netlists. Each is defined once, with
+//! the schema that its arguments are checked against. Simulation, GDSII import, routing and parametric cells have no
+//! tools yet.
 //!
 //! - Without the editing permission no tool that changes the design is listed or runs.
 //! - An edit names the revision it was written against and is refused when the design has moved on.
+//! - Several edits of a schematic can be one undo step, all or none of them.
+//! - Only a proven match of layout and schematic reads as one. An incomplete or undecided comparison says that
+//!   it is no match.
+//! - No tool reads a file that a client names. A netlist to compare with is text in the call.
 //! - Edits stay in memory until `project.save`. Edits that are not saved are lost when the client
 //!   disconnects, and the server says so on standard error.
 //! - An answer has a size limit, and lists continue on the next page.
@@ -39,11 +44,12 @@ Serve one SiliconCraft project to an AI agent over MCP, on standard input and ou
 Usage
   siliconcraft-mcp <project dir> [--pdk <dir>] [--edit] [--export-dir <dir>]
 
---pdk loads the installed package that the project is bound to. Design rule checks, the layer list
-and grid snapping need it.
+--pdk loads the installed package that the project is bound to. Every check, the layer and device
+lists, grid snapping, PDK devices in schematics and netlists need it.
 Without --edit the agent can read the design and not change it. With --edit its changes stay in
 memory until it calls project.save. Changes that are not saved are lost when it disconnects.
---export-dir lets the agent write new GDSII files in that folder. It never replaces a file.
+--export-dir lets the agent write new GDSII and netlist files in that folder. It never replaces a
+file.
 ";
 
 const INFO: Info = Info {

@@ -8,8 +8,8 @@ what, what it depends on, and how much of it is still a stub.
 Every crate in DESIGN_SPEC.md §5.2 exists. Functions awaiting implementation return
 `Refusal::NotImplemented` and name their section in the design spec. The shared engine now connects
 the design database, transaction history and project folders. The CLI uses the engine to create and
-inspect projects and to draw schematics, and the MCP server lets an AI agent work on a layout. The
-implemented features are listed in [CAPABILITIES.md](CAPABILITIES.md).
+inspect projects and to draw schematics, and the MCP server lets an AI agent draw schematics and layouts
+and compare them. The implemented features are listed in [CAPABILITIES.md](CAPABILITIES.md).
 
 The types are a starting point, not a contract. Change them in the PR that implements them, and say
 why in the PR.
@@ -70,7 +70,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `timing` | §11.1 | M6 | 3 | synthesis, pex | Static timing analysis |
 | `plugins` | §14.2 | M7 | 3 | | Plugin manifests and permissions |
 | `apps/cli` | §19 | M0-M1 | done | engine, geometry, storage, formats, drc, lvs, netlist, adapters | Project creation, library creation, inspection, shape listing, grid checks and snapping, hierarchical GDSII import and export, native DRC, nets with shorts and opens, comparison of a layout with a netlist, and drawing, checking, netlisting and simulating schematics. |
-| `apps/mcp` | §14 | M2 | done | engine, commands, database, geometry, layout, pdk | `siliconcraft-mcp`: one project's inspection, layout edits, native DRC and GDSII export as tools for AI agents over stdio |
+| `apps/mcp` | §14 | M2 | done | engine, commands, database, geometry, layout, lvs, netlist, pdk | `siliconcraft-mcp`: one project's inspection, layout and schematic edits, native DRC, ERC, nets and LVS, and GDSII and netlist export as tools for AI agents over stdio |
 | `apps/desktop` | §13 | M1 | 1 | engine, rendering | `siliconcraft` |
 | `apps/web` | §13.3 | M1 | 1 | engine, rendering | Browser build |
 
