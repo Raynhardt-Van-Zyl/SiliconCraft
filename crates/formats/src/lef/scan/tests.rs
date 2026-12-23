@@ -55,6 +55,13 @@ fn a_string_ends_at_a_quote_without_a_backslash() {
         let (line, reason) = fault(open);
         assert!(line == 2 && reason.contains("without a closing quote"), "{reason}");
     }
+    // One, three and five backslashes keep the quote in the string, however they are read. Two and four may not.
+    for (count, ends) in [(1, true), (2, false), (3, true), (4, false), (5, true)] {
+        let text = [&b"\"a"[..], &vec![b'\\'; count], b"\" \\\\ b\""].concat();
+        assert_eq!(tokens(&text).1.is_none(), ends, "{count}");
+        assert_eq!(tokens(&text).0.len(), usize::from(ends));
+    }
+    assert!(fault(b"\n\"a\\\\\"").1.contains("two backslashes before a quote"));
     assert!(fault(b"\"a\"b").1.contains("right after it"));
     assert!(fault(b"\"a\"# comment").1.contains("right after it"));
 }
@@ -105,11 +112,16 @@ fn an_extension_ends_at_its_own_word() {
     };
     let next = Ok((Ok(Token::Word("END")), 3));
     assert_eq!(after(b" \"tag ENDEXT\" MACRO A;b#c \xff\x01 XENDEXT ENDEXT; #ENDEXT\n\n ENDEXT END"), next);
-    assert_eq!(after(b"\"a\"b \"c\nENDEXT \\\" d\"\nENDEXT END"), next);
+    assert_eq!(after(b"\"a\"b \"c\n#ENDEXT \\\" d\"\nENDEXT END"), next);
     for text in [&b" a b"[..], b"", b"ENDEXTRA", b"\"ENDEXT", b"# ENDEXT"] {
         let reason = Scanner::new(text).skip_extension().map_err(|fault| fault.reason);
         assert_eq!(reason, Err("the extension has no ENDEXT, so the file may be cut off".into()), "{}", text.escape_ascii());
     }
+    // This string is what a quote without its partner looks like.
+    let reached = Scanner::new(b"\"tag\" 5\n\" x\nENDEXT END BEGINEXT \"tag\" ENDEXT").skip_extension();
+    let reason = "the word ENDEXT inside a string of the extension, so it is not clear where the extension ends";
+    assert_eq!(reached, Err(Fault { line: 2, reason: reason.into() }));
+    assert!(Scanner::new(b"\"a\\\\\" ENDEXT").skip_extension().is_err_and(|fault| fault.reason.contains("two backslashes")));
     let nested = Scanner::new(b"\n BEGINEXT ENDEXT").skip_extension();
     assert_eq!(nested, Err(Fault { line: 2, reason: "a BEGINEXT inside an extension".into() }));
 }

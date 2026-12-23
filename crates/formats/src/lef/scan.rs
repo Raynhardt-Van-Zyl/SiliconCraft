@@ -36,6 +36,10 @@ pub(super) struct Fault {
     pub(super) reason: String,
 }
 
+fn is_space(byte: &u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
+}
+
 /// Splits the text of a file. Spaces, tabs, CR LF and LF separate words. `#` at the start of a word starts
 /// a comment that runs to the end of the line.
 pub(super) struct Scanner<'a> {
@@ -73,7 +77,8 @@ impl<'a> Scanner<'a> {
     }
 
     /// Go to the end of an extension: past the word `ENDEXT`. What is before it can be anything, except
-    /// for another `BEGINEXT`.
+    /// for another `BEGINEXT`, and for a string with the word `ENDEXT` in it. That is what a quote without
+    /// its partner looks like, and the string would take the cells after the extension with it.
     pub(super) fn skip_extension(&mut self) -> Result<(), Fault> {
         let start = self.line;
         let endless = || Fault { line: start, reason: "the extension has no ENDEXT, so the file may be cut off".into() };
@@ -81,7 +86,14 @@ impl<'a> Scanner<'a> {
             self.skip_space()?;
             self.line = self.current;
             if self.text.get(self.at) == Some(&b'"') {
-                let end = self.closing_quote(self.text.len()).ok_or_else(endless)?;
+                let end = self.closing_quote(self.text.len())?.ok_or_else(endless)?;
+                let mut words = self.text.get(self.at + 1..end).unwrap_or_default().split(is_space);
+                // These two are attached to the quotes, so they are not `ENDEXT` either way.
+                words.next();
+                words.next_back();
+                if words.any(|word| word == b"ENDEXT") {
+                    return Err(self.fault("the word ENDEXT inside a string of the extension, so it is not clear where the extension ends"));
+                }
                 self.pass(end + 1);
                 continue;
             }
@@ -111,7 +123,7 @@ impl<'a> Scanner<'a> {
     /// The bytes from here to the next space or the end of the file.
     fn to_space(&self) -> &'a [u8] {
         let rest = self.text.get(self.at..).unwrap_or_default();
-        let end = rest.iter().position(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n')).unwrap_or(rest.len());
+        let end = rest.iter().position(is_space).unwrap_or(rest.len());
         rest.get(..end).unwrap_or_default()
     }
 
@@ -165,17 +177,32 @@ impl<'a> Scanner<'a> {
         std::str::from_utf8(word).map(Token::Word).map_err(|error| self.fault(error.to_string()))
     }
 
-    /// Where the string that starts here ends: at the next quote without a backslash before it.
-    fn closing_quote(&self, limit: usize) -> Option<usize> {
+    /// Where the string that starts here ends: at the next quote without a backslash before it. An even number
+    /// of them is refused: they could escape each other or the quote.
+    fn closing_quote(&self, limit: usize) -> Result<Option<usize>, Fault> {
         let first = self.at + 1;
-        let text = self.text.get(first..)?;
+        let text = self.text.get(first..).unwrap_or_default();
         let text = text.get(..limit.saturating_add(1)).unwrap_or(text);
-        let is_end = |index: usize| text[index] == b'"' && (index == 0 || text[index - 1] != b'\\');
-        (0..text.len()).find(|&index| is_end(index)).map(|index| first + index)
+        let mut backslashes = 0;
+        for (index, byte) in text.iter().enumerate() {
+            match byte {
+                b'\\' => {
+                    backslashes += 1;
+                    continue;
+                }
+                b'"' if backslashes == 0 => return Ok(Some(first + index)),
+                b'"' if backslashes % 2 == 0 => {
+                    return Err(self.fault("a string with two backslashes before a quote, so it is not clear whether the string ends there"));
+                }
+                _ => {}
+            }
+            backslashes = 0;
+        }
+        Ok(None)
     }
 
     fn string(&mut self) -> Result<Token<'a>, Fault> {
-        let Some(end) = self.closing_quote(MAX_TEXT) else {
+        let Some(end) = self.closing_quote(MAX_TEXT)? else {
             return Err(self.fault(format!("a string without a closing quote in its first {MAX_TEXT} bytes")));
         };
         let text = self.text.get(self.at + 1..end).unwrap_or_default();

@@ -79,9 +79,11 @@ Each of these gives a warning, except where it says so.
 - Points in parentheses, statements in lower case, `&` aliases, and the timing and electrical statements that
   version 5.4 removed.
 - A `MACRO` without `SIZE`, two macros or two pins with one name, and a statement that may stand once and stands twice.
-- Names that differ only in case, if the file is older than 5.6 or says `NAMESCASESENSITIVE OFF`.
+- Names that differ only in case, if the file is older than 5.6, has no `VERSION` or says `NAMESCASESENSITIVE OFF`.
 - Pin names with bus characters, if the file sets others than `[]`. An export always writes `[]`.
 - A file without `END LIBRARY`, which may be cut off, or with anything but comments after it.
+- An extension with the word `ENDEXT` inside a string, because a quote without its partner would hide the cells after
+  the extension. A string with two backslashes before a quote, because it is not clear whether it ends there.
 - Characters outside printable ASCII, except in comments and strings, and names that contain `;`, `#` or a quote.
 - More than 512 MiB of text, 2^21 macros, pins and sites, 2^22 shapes, 2^24 points of polygons and paths, 8191
   points in one of them, or 2^20 shapes and points that are made by `ITERATE`.

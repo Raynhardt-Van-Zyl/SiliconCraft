@@ -572,6 +572,34 @@ fn a_technology_block_ends_at_its_own_name() {
     assert_eq!(read(around("MAXVIASTACK 2 ;")).unsupported.len(), 1);
 }
 
+/// A quote that is not closed inside an extension would reach the first quote after it, and take the cells in
+/// between with it.
+#[test]
+fn an_extension_does_not_hide_the_cells_after_it() {
+    let around = |extension: &str| {
+        let cells = ["A", "B"].map(|name| format!("MACRO {name}\nSIZE 10 BY 10 ;\nEND {name}\n"));
+        file(&format!("BEGINEXT \"first\"\n{extension}\nENDEXT\n{}BEGINEXT \"second\"\nENDEXT\n{}", cells[0], cells[1]))
+    };
+    let library = read(around("LENGTH 5 ; NOTE \"any text\" ;"));
+    assert_eq!((&library.macros, not_kept(&library)), (&vec![bare("A"), bare("B")], vec![("BEGINEXT", 2, "at line 2")]));
+    for extension in ["LENGTH 5 \" ;", "NOTE \"any text ;", "NOTE \"one\\\" ;"] {
+        let reason = refused(around(extension));
+        assert_eq!(reason, "at line 2: BEGINEXT: the word ENDEXT inside a string of the extension, so it is not clear where the extension ends");
+    }
+}
+
+/// Whether a backslash can escape a backslash decides where such a string ends.
+#[test]
+fn a_string_that_ends_in_two_backslashes_is_refused() {
+    let hidden = "PIN P DIRECTION INPUT ; END P";
+    let reason = refused(cell(&format!("PROPERTY a \"C:\\\\\" ;\n{hidden}\nPROPERTY b \" # \\\\\"\n;")));
+    let expected = "PROPERTY: a string with two backslashes before a quote, so it is not clear whether the string ends there";
+    assert_eq!(reason, format!("at line 4 in macro \"A\": {expected}"));
+    // Three are the same either way: the quote belongs to the string.
+    let library = read(cell("PROPERTY a \"x \\\\\\\" y\\\\ \" ;"));
+    assert_eq!(not_kept(&library), [("PROPERTY on MACRO", 1, "at line 4 in macro \"A\"")]);
+}
+
 #[test]
 fn the_header_is_checked_before_the_first_cell() {
     let cells = "MACRO A\nSIZE 1 BY 1 ;\nEND A\n";
