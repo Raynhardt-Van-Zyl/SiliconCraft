@@ -1,7 +1,7 @@
 use proptest::prelude::*;
 
 use super::*;
-use crate::write;
+use crate::{DeviceInstance, Directive, Model, write};
 
 const DIALECTS: [Dialect; 3] = [Dialect::Spice3, Dialect::Ngspice, Dialect::Cdl];
 
@@ -62,17 +62,98 @@ fn the_first_line_is_a_title_except_in_cdl() -> Result<()> {
         refused("title\n+ more", dialect, "line 2", "straight after the card");
     }
     assert_eq!(parse("\u{feff}R1 a b 1", Dialect::Cdl)?.devices.len(), 1);
-    refused("Inverter chain", Dialect::Cdl, "line 1", "\"Inverter\" is not");
+    refused("Buffer chain", Dialect::Cdl, "line 1", "\"Buffer\" is not");
+    refused("Inverter chain", Dialect::Cdl, "line 1", "\"Inverter\" would be a V or I source");
     Ok(())
 }
 
 /// Nothing is skipped: every line that is not read is refused by its number.
 #[test]
 fn unknown_text_is_refused_with_its_line() {
-    refused("t\n\nR1 a b 1\n.global w\n", Dialect::Ngspice, "line 4", "\".global\"");
-    refused("t\r\nV1 a 0 5\r\n", Dialect::Spice3, "line 2", "\"V1\"");
+    refused("t\n\nR1 a b 1\n.lib w\n", Dialect::Ngspice, "line 4", "\".lib\"");
+    refused("t\r\nE1 a 0 b 0 5\r\n", Dialect::Spice3, "line 2", "\"E1\"");
     refused("t\nM1 d g s\n+ b nch\n+ w=1 off\n", Dialect::Spice3, "lines 2 to 4", "\"off\"");
     refused("t\nR1 a b\n+", Dialect::Spice3, "lines 2 to 3", "no value");
+}
+
+/// A whole testbench, with every card that has a place in a netlist.
+#[test]
+fn a_testbench_reads_into_its_parts() -> Result<()> {
+    let text = "\
+Common source stage
+.param vdd=1.8
+.global vdd!
+.model nch.1 nmos (level=1 vto=0.4)
+.subckt stage in out
+.model rload r (rsh=50)
+M1 out in 0 0 nch w=1u
+R1 out vdd! rload w=1u
+Ib 0 in 1u m=2
+.ends
+Vdd vdd! 0 {vdd}
+Vin in 0 dc 0.6
++ ac 1
++ sin(0.6 1m 1meg)
+X1 in out stage
+.save v(out)
+.op
+.tran 1n 5u
+.ic v(x1.out)=0
+.options reltol=1e-4
+.end";
+    let netlist = parse(text, Dialect::Ngspice)?;
+    let names = |devices: &[DeviceInstance]| devices.iter().map(|device| device.name.clone()).collect::<Vec<_>>();
+    assert_eq!(
+        (names(&netlist.devices), names(&netlist.subcircuits[0].devices)),
+        (vec!["Vdd".into(), "Vin".into()], vec!["M1".into(), "R1".into(), "Ib".into()])
+    );
+    assert_eq!(netlist.globals, ["vdd!"]);
+    let model = |model: &Model| (model.name.clone(), model.kind.clone(), model.parameters.len());
+    assert_eq!(netlist.models.iter().map(model).collect::<Vec<_>>(), [("nch.1".into(), "nmos".into(), 2)]);
+    assert_eq!(netlist.subcircuits[0].models.iter().map(model).collect::<Vec<_>>(), [("rload".into(), "r".into(), 1)]);
+    let stimulus = netlist.devices[1].stimulus.clone().unwrap_or_default();
+    assert_eq!((stimulus.dc.as_deref(), stimulus.ac.is_some(), stimulus.function.is_some()), (Some("0.6"), true, true));
+    assert_eq!(netlist.directives.iter().map(Directive::head).collect::<Vec<_>>(), [".save", ".op", ".tran", ".ic", ".options"]);
+    Ok(())
+}
+
+/// Each of these would change what the netlist means if it were passed over.
+#[test]
+fn cards_without_a_place_are_refused_with_their_line() -> Result<()> {
+    for (card, reason) in [
+        (".control\nshell rm x\n.endc", "a .control block, whose commands can run any program and write any file"),
+        (".endc", "a .control block"),
+        (".model buf d_buffer(rise_delay=1n)", "\"d_buffer\", the kind of the model \"buf\", is not a kind that is read"),
+        ("A1 [in] [out] buf", "\"A1\" is not an M"),
+        ("B1 a 0 V=v(b)*2", "\"B1\" is not an M"),
+        ("E1 a 0 b 0 2", "\"E1\" is not an M"),
+        (".measure tran x max v(a)", "the control card \".measure\""),
+        (".print tran v(a)", "the control card \".print\""),
+        (".plot tran v(a)", "the control card \".plot\""),
+        (".probe v(a)", "the control card \".probe\""),
+        (".four 1k v(a)", "the control card \".four\""),
+        (".noise v(a) V1 dec 10 1 1k", "the control card \".noise\""),
+        (".tf v(a) V1", "the control card \".tf\""),
+        (".width out=80", "the control card \".width\""),
+        (".func f(x) {x}", "the control card \".func\""),
+        (".csparam a=1", "the control card \".csparam\""),
+        (".if (1)", "the control card \".if\""),
+        ("V1 a 0 sffm(0 1 1 1 1)", "\"V1\": the source function or parameter \"sffm\""),
+    ] {
+        refused(&format!("t\nR1 a b 1\n{card}\nR2 a b 1"), Dialect::Ngspice, "line 3", reason);
+    }
+    let ngspice = Dialect::Ngspice;
+    for card in [".global a", ".op", ".tran 1n 1u", ".temp 27", ".options reltol=1", ".ic v(a)=1", ".save a"] {
+        let head = card.split(' ').next().unwrap_or_default();
+        refused(&format!("t\n.subckt s\n{card}\n.ends"), ngspice, "line 3", &format!("{head} inside subcircuit \"s\""));
+        refused(&format!("R1 a b 1\n{card}"), Dialect::Cdl, "line 2", &format!("the card {head:?} is not read in CDL"));
+    }
+    refused("t\n.model a d\n.subckt s\n.model a d\n.model A r\n.ends", ngspice, "line 5", "the model \"A\" is defined twice in one circuit");
+    refused("t\n.global a", Dialect::Spice3, "line 2", "SPICE3 has no .global card");
+    refused("t\n.global", ngspice, "line 2", ".global names no net");
+    refused("t\n.global a {b}", ngspice, "line 2", "a name belongs");
+    assert_eq!(parse("t\n.global a b\n.global A", ngspice)?.globals, ["a", "b", "A"]);
+    Ok(())
 }
 
 #[test]
@@ -201,6 +282,14 @@ fn lines() -> impl Strategy<Value = String> {
         "; c",
         "// c",
         "(",
+        ")",
+        ",",
+        "dc",
+        "AC",
+        "pulse(0 1)",
+        "v(a)=1",
+        "r=0",
+        "4.8.2",
         "\"",
         "*",
         "\\",
@@ -221,6 +310,18 @@ fn lines() -> impl Strategy<Value = String> {
         "X1",
         "x2",
         "V1",
+        "i1 a 0",
+        "V2 a 0 pwl",
+        "V3 a 0 sin(0 1",
+        ".model",
+        ".model nch nmos",
+        ".global",
+        ".ic",
+        ".save",
+        ".tran 1n",
+        ".options",
+        ".dc V1 0",
+        ".temp",
         ".subckt inv",
         ".subckt b a",
         ".ends",
@@ -251,6 +352,23 @@ fn lines() -> impl Strategy<Value = String> {
         "D1 a k dio",
         "L1 a b 1n",
         "X1 a b inv m=2",
+        "V1 a 0 dc = 5 ac=1,90",
+        "V2 a 0 vdd PULSE 0 {v} 1n",
+        "V3 a 0 pwl(0,0 1n,1) td=1n r = 0",
+        "I1 a b sin ( 0 1 1meg ) m=2",
+        "I2 a b exp(0 1 1n)",
+        ".model nch.1 nmos (level=54, version = 4.8.2)",
+        ".model dio d",
+        ".global vdd VSS",
+        ".op",
+        ".DC V1 0 1 .1 temp 0 1 1",
+        ".ac dec 10 1 1meg",
+        ".tran 1n 1u uic",
+        ".save v( a , b ) @M1[gm] all",
+        ".ic V ( x1.a ) = {vdd} v(b)=1",
+        ".nodeset v(a)=1",
+        ".temp 27",
+        ".option reltol = 1e-4 noacct method=gear",
         "X2 a / inv",
         "X3 inv",
         ".include 'a b.sp'",

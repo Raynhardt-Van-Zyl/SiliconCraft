@@ -30,9 +30,9 @@ pub(crate) fn about(count: f64) -> String {
 
 /// The `f64` nearest to a SPICE number, with the syntax and scale factors of [`parse_spice_number`].
 ///
-/// That function gives exact decimals and so refuses more than 18 decimal places, which layout
-/// extractors exceed: `1.23456f` has 20. When it refuses a text for its range, the digits are read
-/// here and only the scale factor there.
+/// That function gives exact decimals and so refuses more than 36 digits or decimal places, which the
+/// range of values here does not need: `1.2345678e-30` has 37. When it refuses a text for its range, the digits
+/// are read here and only the scale factor there.
 pub(crate) fn read_number(text: &str) -> Result<f64> {
     let refusal = match parse_spice_number(text) {
         Ok(decimal) => match decimal.parse() {

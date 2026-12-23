@@ -4,12 +4,11 @@
 use std::collections::HashSet;
 
 use crate::expression::is_identifier;
-use crate::{DeviceInstance, Dialect, Refusal, Result, Subcircuit, SubcircuitInstance, folded, number};
+use crate::source::read_source;
+use crate::token::{BLANKS, Punctuation, Token, Tokens};
+use crate::{DeviceInstance, Dialect, Directive, Model, Refusal, Result, Subcircuit, SubcircuitInstance, directive, folded};
 
 const WHAT: &str = "netlist::parse";
-
-/// The characters that separate words.
-pub(crate) const BLANKS: [char; 2] = [' ', '\t'];
 
 /// A statement this crate reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,6 +16,10 @@ pub(crate) enum Card {
     Include(String),
     /// Definitions of parameters, at least one.
     Param(Vec<(String, String)>),
+    /// Nets, at least one.
+    Global(Vec<String>),
+    Model(Model),
+    Directive(Directive),
     /// The start of a definition, with no devices or instances.
     Subckt(Subcircuit),
     Ends(Option<String>),
@@ -38,20 +41,30 @@ impl Card {
         let line = line.trim_matches(BLANKS);
         let (head, rest) = line.split_once(BLANKS).unwrap_or((line, ""));
         if head.starts_with('.') {
-            return match head.to_ascii_lowercase().as_str() {
+            let head = folded(head);
+            let is_directive = directive::CARDS.contains(&head.as_str());
+            if dialect == Dialect::Cdl && (is_directive || matches!(head.as_str(), ".global" | ".model")) {
+                return Err(Refusal::unsupported(WHAT, format!("the card {head:?} is not read in CDL")));
+            }
+            return match head.as_str() {
+                _ if is_directive => Directive::read(&head, rest, dialect).map(Self::Directive),
+                ".global" => read_global(rest, dialect),
+                ".model" => Model::read(rest, dialect).map(Self::Model),
                 ".include" => read_include(rest),
                 ".param" => read_param(rest),
                 ".subckt" => read_subckt(rest),
                 ".ends" => read_ends(rest),
                 ".end" if rest.is_empty() => Ok(Self::End),
                 ".end" => Err(Refusal::invalid(WHAT, ".end has nothing after it")),
+                ".control" | ".endc" => Err(Refusal::unsupported(WHAT, "a .control block, whose commands can run any program and write any file")),
                 _ => Err(Refusal::unsupported(WHAT, format!("the control card {head:?}"))),
             };
         }
         match head.chars().next().map(|c| c.to_ascii_uppercase()) {
             Some(element @ ('M' | 'Q' | 'R' | 'C' | 'D' | 'L')) => read_device(element, line, dialect).map(Self::Device),
+            Some(element @ ('V' | 'I')) => read_source(element, line, dialect).map(Self::Device),
             Some('X') => read_instance(line, dialect).map(Self::Instance),
-            _ => Err(Refusal::unsupported(WHAT, format!("{head:?} is not an M, Q, R, C, D, L or X element"))),
+            _ => Err(Refusal::unsupported(WHAT, format!("{head:?} is not an M, Q, R, C, D, L, V, I or X element"))),
         }
     }
 
@@ -59,6 +72,7 @@ impl Card {
     pub(crate) fn render(&self, dialect: Dialect) -> String {
         let mut words: Vec<&str> = Vec::new();
         let mut parameters: &[(String, String)] = &[];
+        let mut suffix = String::new();
         match self {
             Self::Include(path) => {
                 let quote = match path {
@@ -72,6 +86,15 @@ impl Card {
                 words.push(".param");
                 parameters = definitions;
             }
+            Self::Global(nets) => {
+                words.push(".global");
+                words.extend(nets.iter().map(String::as_str));
+            }
+            Self::Model(Model { name, kind, parameters: given }) => {
+                words.extend([".model", name, kind]);
+                parameters = given;
+            }
+            Self::Directive(directive) => return directive.render(),
             Self::Subckt(circuit) => {
                 words.extend([".subckt", &circuit.name]);
                 words.extend(circuit.ports.iter().map(String::as_str));
@@ -87,6 +110,9 @@ impl Card {
                 words.extend(device.terminals.iter().map(String::as_str));
                 let (value, model) = (device.value.as_deref(), device.model.as_deref());
                 words.extend(if is_passive(device.element) { [value, model] } else { [model, value] }.into_iter().flatten());
+                if let Some(stimulus) = &device.stimulus {
+                    suffix = stimulus.render();
+                }
                 parameters = &device.parameters;
             }
             Self::Instance(instance) => {
@@ -99,7 +125,7 @@ impl Card {
                 parameters = &instance.parameters;
             }
         }
-        let mut line = words.join(" ");
+        let mut line = words.join(" ") + &suffix;
         for (name, value) in parameters {
             line.extend([" ", name.as_str(), "=", value.as_str()]);
         }
@@ -113,6 +139,18 @@ pub(crate) fn comment_markers(line: &str) -> impl Iterator<Item = usize> {
         let rest = &line[at..];
         rest.starts_with(';') || rest.starts_with("//") || rest.strip_prefix('$').is_some_and(|rest| rest.is_empty() || rest.starts_with(BLANKS))
     })
+}
+
+/// Whether `text` can stand in a netlist as the name of a net, device or subcircuit, by the rules under
+/// "Names" in the [crate documentation](crate). A name that is taken, or that a circuit gives a meaning
+/// to, such as the net `0`, is still a name.
+pub fn is_name(text: &str) -> bool {
+    comment_markers(text).next().is_none() && text != "/" && is_word(text)
+}
+
+fn is_word(text: &str) -> bool {
+    let is_whole = |token: Token| matches!(token, Token::Word(word) if word == text);
+    Tokens::read(text, Punctuation::Refused).is_ok_and(|mut tokens| tokens.next().is_some_and(is_whole) && tokens.next().is_none())
 }
 
 /// Elements whose value comes before their model.
@@ -141,6 +179,14 @@ fn read_param(rest: &str) -> Result<Card> {
         Some((name, _)) => Err(Refusal::unsupported(WHAT, format!("the parameter name {name:?} is not made of letters, digits and _"))),
         None => Ok(Card::Param(parameters)),
     }
+}
+
+fn read_global(rest: &str, dialect: Dialect) -> Result<Card> {
+    if dialect == Dialect::Spice3 {
+        return Err(Refusal::unsupported(WHAT, "SPICE3 has no .global card, and takes the nets of that name in each subcircuit for different ones"));
+    }
+    let nets = Tokens::read(rest, Punctuation::Refused)?.map(Token::into_name).collect::<Result<Vec<_>>>()?;
+    if nets.is_empty() { Err(Refusal::invalid(WHAT, ".global names no net")) } else { Ok(Card::Global(nets)) }
 }
 
 fn read_subckt(rest: &str) -> Result<Card> {
@@ -220,7 +266,7 @@ fn read_device(element: char, line: &str, dialect: Dialect) -> Result<DeviceInst
     }
     let terminals = fields.into_iter().map(Token::into_name).collect::<Result<_>>()?;
     let (value, model) = (value.map(Token::into_value).transpose()?, model.map(Token::into_model).transpose()?);
-    Ok(DeviceInstance { name, element, terminals, value, model, parameters })
+    Ok(DeviceInstance { name, element, terminals, value, model, parameters, stimulus: None })
 }
 
 fn read_instance(line: &str, dialect: Dialect) -> Result<SubcircuitInstance> {
@@ -246,9 +292,9 @@ impl Fields {
     fn read(text: &str) -> Result<Self> {
         let mut fields = Self { positional: Vec::new(), parameters: Vec::new() };
         let mut names = HashSet::new();
-        let mut tokens = tokens(text)?.into_iter().peekable();
+        let mut tokens = Tokens::read(text, Punctuation::Refused)?;
         while let Some(token) = tokens.next() {
-            if tokens.next_if_eq(&Token::Equals).is_some() {
+            if tokens.eat(&Token::Equals) {
                 let name = token.into_name()?;
                 if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
                     return Err(Refusal::invalid(WHAT, format!("the parameter name {name:?} does not start with a letter")));
@@ -270,115 +316,6 @@ impl Fields {
         }
         Ok(fields)
     }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Token {
-    Word(String),
-    /// Text in braces or single quotes, delimiters included.
-    Expression(String),
-    Equals,
-}
-
-impl Token {
-    fn into_text(self) -> Result<String> {
-        match self {
-            Self::Word(text) if text == "/" => Err(Refusal::unsupported(WHAT, "a lone / only separates the subcircuit of a CDL instance")),
-            Self::Word(text) | Self::Expression(text) => Ok(text),
-            Self::Equals => Ok("=".into()),
-        }
-    }
-
-    fn into_name(self) -> Result<String> {
-        match self {
-            Self::Expression(text) => Err(Refusal::invalid(WHAT, format!("the expression {text} stands where a name belongs"))),
-            token => token.into_text(),
-        }
-    }
-
-    /// Whether this can only be a value: an expression, or a word that starts as a number does.
-    fn is_like_a_value(&self) -> bool {
-        match self {
-            Self::Word(text) => text.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '+' | '-' | '.')),
-            Self::Expression(_) => true,
-            Self::Equals => false,
-        }
-    }
-
-    fn into_value(self) -> Result<String> {
-        if let Self::Word(text) = &self {
-            number::split(text)?;
-        }
-        self.into_text()
-    }
-
-    fn into_model(self) -> Result<String> {
-        let model = self.into_name()?;
-        if number::split(&model).is_ok() {
-            return Err(Refusal::invalid(WHAT, format!("the number {model:?} stands where a model name belongs")));
-        }
-        if model.eq_ignore_ascii_case("off") {
-            return Err(Refusal::unsupported(WHAT, "the OFF flag"));
-        }
-        Ok(model)
-    }
-}
-
-fn tokens(text: &str) -> Result<Vec<Token>> {
-    let mut tokens = Vec::new();
-    let mut rest = text.trim_start_matches(BLANKS);
-    while let Some(first) = rest.chars().next() {
-        let length = match first {
-            '=' => 1,
-            '{' | '\'' => expression_length(rest)?,
-            _ => rest.find([' ', '\t', '=', '{', '\'']).unwrap_or(rest.len()),
-        };
-        let (token, tail) = rest.split_at(length);
-        if !token.chars().all(|c| c.is_ascii_graphic() || BLANKS.contains(&c)) {
-            return Err(Refusal::unsupported(WHAT, format!("{token:?} is not printable ASCII")));
-        }
-        tokens.push(match first {
-            '=' => Token::Equals,
-            '{' | '\'' => Token::Expression(token.to_owned()),
-            _ => read_word(token)?,
-        });
-        if first != '=' && !tail.is_empty() && !tail.starts_with([' ', '\t', '=']) {
-            return Err(Refusal::unsupported(WHAT, format!("nothing separates {token:?} from the text after it")));
-        }
-        rest = tail.trim_start_matches(BLANKS);
-    }
-    Ok(tokens)
-}
-
-/// A word, unless some tool would read it as something other than a name or a value.
-fn read_word(word: &str) -> Result<Token> {
-    if word.contains([',', ';', '(', ')', '}', '"']) || word.starts_with(['*', '$']) || word.ends_with(['$', '\\', ':']) {
-        return Err(Refusal::unsupported(WHAT, format!("{word:?} is neither a name nor a value")));
-    }
-    Ok(Token::Word(word.to_owned()))
-}
-
-/// The length of the expression `text` starts with. Quotes and braces do not mix, so there is one
-/// way to read it.
-fn expression_length(text: &str) -> Result<usize> {
-    let quoted = text.starts_with('\'');
-    let mut depth = 0_usize;
-    for (at, c) in text.char_indices() {
-        match c {
-            '\'' if quoted && at > 0 => return Ok(at + 1),
-            '\'' if quoted => {}
-            '{' if !quoted => depth += 1,
-            '}' if !quoted => {
-                depth -= 1;
-                if depth == 0 {
-                    return Ok(at + 1);
-                }
-            }
-            '\'' | '"' | '{' | '}' => return Err(Refusal::unsupported(WHAT, format!("{c} inside an expression"))),
-            _ => {}
-        }
-    }
-    Err(Refusal::invalid(WHAT, "an expression is not closed"))
 }
 
 #[cfg(test)]

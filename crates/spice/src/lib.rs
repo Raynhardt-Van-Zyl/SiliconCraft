@@ -2,16 +2,16 @@
 //!
 //! - Design: DESIGN_SPEC.md §4.3 and §10
 //! - Milestone: M3-M5
-//! - Reuse: Nothing ported. The solver is written from textbooks, never from a simulator's source (AGENTS.md). ngspice is the reference engine, to be run through `siliconcraft-adapters`.
+//! - Reuse: Nothing ported. The solver is written from textbooks, never from a simulator's source (AGENTS.md). ngspice is the reference engine, and is run as a separate program.
 //!
-//! **Status: partly implemented, experimental.** Working, with tests: operating point, AC and
+//! **Status: partly implemented.** Working, with tests: operating point, AC and
 //! transient analysis of circuits of resistors, capacitors, inductors and independent sources
 //! ([`simulate`], or [`build_mna`] with [`operating_point`], [`ac`] and [`transient()`]), sparse linear
 //! systems ([`factor`]) and [`diagnose_convergence`]. DC sweeps and noise return
 //! [`Refusal::NotImplemented`].
 //!
-//! The results are tested against closed forms, an independent dense solver and Kirchhoff's laws.
-//! **They were not compared with ngspice or another reference simulator** (DESIGN_SPEC.md §10.2).
+//! The results are tested against closed forms, an independent dense solver and Kirchhoff's laws, and
+//! were compared with ngspice 42 (DESIGN_SPEC.md §10.2), see below.
 //!
 //! # What is simulated
 //!
@@ -50,6 +50,56 @@
 //!
 //! Equal inputs give equal bytes on one platform and toolchain. The functions `sin`, `cos` and `powf`
 //! come from the platform and can differ in the last digits elsewhere.
+//!
+//! # Compared with ngspice
+//!
+//! `tests/against_ngspice/main.rs` runs 72 circuits in both programs and says how to run it. It needs an
+//! installed ngspice, so CI does not run it. 32 circuits are made by hand and 40 are random, of up to 13 nets,
+//! with every element and every kind of source. All voltages and all currents of voltage sources and
+//! inductors were compared, with these largest differences:
+//!
+//! | Analysis | Difference | Allowed |
+//! | --- | --- | --- |
+//! | Operating point, and AC up to 1 THz | 1.6e-12 of the value | 1e-11, and 1e-12 of the largest value in the circuit |
+//! | Transient, default [`Accuracy`] | 6.3e-4 of the signal's peak | 1e-3 and 1 uV or 1 pA, as documented |
+//! | The same, signals that can jump | 1.3e-3 | 2e-3 |
+//! | Transient, relative accuracy 1e-5 | 7.6e-6 | 2e-5, half of it for ngspice |
+//! | The same, signals that can jump | 1.1e-4 | 2e-4 |
+//!
+//! ngspice took at least 20,000 steps, with a relative tolerance of 1e-7 but for one circuit that it only
+//! solves with its default tolerances. Its own results moved by at most 2.2e-5 with twice the step or with
+//! another integration rule. Signals that can jump moved by 1.5e-4 with twice the step and by 7.7e-5 with the other
+//! rule, so up to 7.7e-5 of their differences comes from ngspice. In one circuit three signals differed by more than
+//! 1e-11 in the AC analysis, at most frequencies from 5 MHz up and by up to 1.6e-9. A solution in 60 digits shows that
+//! ngspice is the one that is off there. In the circuits made by hand, each of 274 planted faults, such as an element, a
+//! source or its times wrong by 1%, was noticed.
+//!
+//! Not compared: larger circuits, runs of hundreds of clock cycles, other versions of ngspice, and anything
+//! that this crate refuses.
+//!
+//! # Where ngspice differs
+//!
+//! The same input can have another meaning in ngspice 42:
+//!
+//! - A pulse edge of 0 takes one output step there, and is refused here. A pulse width of 0 is the stop time
+//!   there, and here a pulse of its two edges. A pulse longer than its period is cut off by the next one
+//!   there, and refused here.
+//! - A piecewise linear source whose first point is after 0 holds that value from 0 there. Here it needs a point
+//!   at 0.
+//! - A DC value beside a waveform sets the operating point there, but not the start of a transient. Here
+//!   both use the waveform at time 0.
+//! - With `uic`, elements without an initial value start at 0 there. Here they start at their DC value.
+//! - A decade grid that does not end on a whole step gets fewer and longer steps there: one point for each decade
+//!   from 1 kHz to 90 kHz gives the two ends only. A decade grid shorter than one step does not end there until the
+//!   memory is full. An octave grid that does not end on a whole step leaves out the stop frequency there. Here the
+//!   last step is shorter.
+//! - A circuit without a single answer, such as a net between two capacitors, gives numbers and warnings
+//!   there. Here it is refused.
+//! - Where a sine source starts late across a capacitor, the default trapezoidal rule of ngspice gives a
+//!   current that is off by a fifth of its peak or more, up and down at every step. Its Gear rule does not, and agrees with this crate.
+//!
+//! The sign of a current, the phase in degrees and the value of a sine before its delay are the same. ngspice
+//! also adds no conductance to ground where a circuit can be solved without.
 //!
 //! # Limits
 //!

@@ -610,6 +610,24 @@ fn capacitors_behind_an_inductor_do_not_stop_the_run() {
     assert!(solved[0] && solved.is_sorted_by(|longer, shorter| longer >= shorter), "{solved:?}");
 }
 
+/// Only L1 leads to ground, and lets next to nothing through in a step of 2^-36 of the stop time, although
+/// every time constant is far below the stop time. The first step after the corner is then longer, and the
+/// jump of `v(b)` is spread over it: the sample at its end has the value after the jump.
+#[test]
+fn the_first_step_is_longer_where_only_an_inductor_leads_to_ground() {
+    let stop = 1.5e-6;
+    let bent = SourceValue::PiecewiseLinear(vec![(0.0, 0.0), (1e-7, 0.0), (1.5e-7, 1e-2)]);
+    let circuit = bench("L1 b 0 1u\nR1 a b 50\nC1 a b 100p", &[source("I1", "0", "a", bent)]);
+    let short = Stepper::new(&circuit.mna(), FIRST * stop, &LIMITS);
+    assert!(matches!(short, Err(Failure::IllConditioned { .. })));
+    let set = solved(&circuit, &TransientSetup::new(stop));
+    let corner = sweep(&set).iter().position(|time| *time == 1e-7).expect("the corner is a sample");
+    let first = sweep(&set)[corner + 1] - 1e-7;
+    assert!(first > 1e3 * FIRST * stop && first < 1e-6 * stop, "{first:e}");
+    close(real(&set, "v(b)")[corner], 0.0, 1e-12);
+    close(real(&set, "v(b)")[corner + 1], 1e-6 * 1e-2 / 5e-8, 1e-9);
+}
+
 /// The voltage across the inductor rises to 0.35 mV within 4e-14 s, on a net that reaches 16 kV. That is
 /// not worth a step, although the voltage is 0 at the start.
 #[test]

@@ -181,14 +181,65 @@ fn numbers_words_and_defaults() {
     // The count is of devices, and the name is that of the end.
     let two = top(ports, "M1 a b c d nch as=1e-19\nM2 a b c d nch as=1e-19");
     assert_eq!(report(&two, &two).text_parameters, [TextParameter { element: 'M', parameter: "as".into(), devices: 4 }]);
-    // Such a number equals only its own spelling, and no other number.
+    // Such a number equals only itself, in any spelling or as the result of an expression. With more than 36 places
+    // only the spelling counts.
     let text = "in the schematic (compared as text): M1 = M1";
-    assert_eq!(differs(&device("w=1e-19"), &device("w=0.1e-18")), [format!("w is 1e-19 in the layout, 0.1e-18 {text}")]);
+    matches(&device("w=1e-19"), &device("w=0.1e-18"));
+    matches(&device("w=1.2345f"), &device("w={0.5*2.469f}"));
+    assert_eq!(differs(&device("w=1e-40"), &device("w=0.1e-39")), [format!("w is 1e-40 in the layout, 0.1e-39 {text}")]);
     assert_eq!(differs(&device("w=0"), &device("w=1e-19")), [format!("w is 0 in the layout, 1e-19 {text}")]);
     // `10A` is ten ampere or ten atto, and `1e-12F` a picofarad or a millionth of a femto.
     let options = CompareOptions::default();
     refused(with(&device("w=10A"), &device("w=10A"), &options), "layout: \"w\" of \"M1\" in subcircuit \"top\": \"10A\": \"10A\" is ambiguous");
     refused(with(&device("w=1"), &device("w=1 cx=1e-12F"), &options), "schematic: \"cx\" of \"M1\" in subcircuit \"top\": \"1e-12F\"");
+}
+
+/// A `.global` card makes a net correspond by name, on whichever side it stands.
+#[test]
+fn declared_global_nets_correspond_by_name() {
+    let globals = |cards: &str, nets: &[&str]| Netlist { globals: nets.iter().map(|&net| net.to_owned()).collect(), ..top("a", cards) };
+    let (straight, crossed) = ("R1 a VDD 1\nR2 a VSS 2", "R1 a vss 1\nR2 a vdd 2");
+    matches(&top("a", straight), &top("a", crossed));
+    let declared = ["vdd", "Vss"];
+    matches(&globals(straight, &declared), &globals("R2 a VSS 2\nR1 a vdd 1", &declared));
+    for (left, right) in [(&declared[..], &declared[..]), (&declared, &[]), (&[], &declared)] {
+        assert!(!report(&globals(straight, left), &globals(crossed, right)).matched());
+    }
+    // One that a side does not use is missing there.
+    assert!(!report(&globals(straight, &declared), &top("a", "R1 a x 1\nR2 a y 2")).matched());
+
+    // Both series resistors of a divider stay, because more can be on the net between them.
+    let options = CompareOptions { reduction: Reduction { series_resistors: true, ..Reduction::default() }, ..CompareOptions::default() };
+    let (divider, one) = (top("a b", "R1 a mid 1\nR2 mid b 1"), top("a b", "R1 a b 2"));
+    assert!(with(&divider, &one, &options).unwrap().matched());
+    let declared = Netlist { globals: vec!["MID".into()], ..divider.clone() };
+    assert!(!with(&declared, &one, &options).unwrap().matched());
+    assert!(with(&declared, &divider, &options).unwrap().matched());
+}
+
+/// Models are names. One inside a subcircuit has none that the other side could use, and no layout has a source.
+#[test]
+fn sources_and_local_models_are_refused() {
+    let options = CompareOptions::default();
+    let plain = top("a", "R1 a 0 1");
+    for source in ["V1 a 0 1", "I1 a 0 dc 1"] {
+        let with_source = top("a", &format!("R1 a 0 1\n{source}"));
+        refused(with(&with_source, &plain, &options), &format!("layout: {:?} is an independent source", &source[..2]));
+        refused(with(&plain, &with_source, &options), &format!("schematic: {:?} is an independent source", &source[..2]));
+        let mut odd = plain.clone();
+        odd.subcircuits[0].devices[0].stimulus = with_source.subcircuits[0].devices[1].stimulus.clone();
+        refused(with(&odd, &plain, &options), "layout: \"R1\" in subcircuit \"top\": a V or I has a stimulus");
+    }
+    let card = ".model nch nmos level=14";
+    let transistor = "M1 a a 0 0 nch w=1u";
+    refused(with(&top("a", &format!("{card}\n{transistor}")), &top("a", transistor), &options), "layout: the model \"nch\" is defined inside");
+    let below = |outside: &str, inside: &str| {
+        let text = format!("title\n{outside}\n.subckt cell a\n{inside}\n{transistor}\n.ends\n.subckt top a\nX1 a cell\n.ends\nV1 a 0 1\n.op");
+        parse(&text, Dialect::Ngspice).unwrap()
+    };
+    refused(with(&top("a", transistor), &below("", card), &options), "schematic: the model \"X1.nch\" is defined inside");
+    // What is outside every subcircuit, as in a testbench, does no harm.
+    matches(&top("a", transistor), &below(card, ""));
 }
 
 #[test]
@@ -705,6 +756,7 @@ proptest! {
             Verdict::Matched(mapping) => prop_assert_eq!(mapping.devices.len(), left.len()),
             Verdict::Mismatched { mismatches, .. } => prop_assert!(!mismatches.is_empty()),
             Verdict::Undecided { .. } => prop_assert!(false, "undecided"),
+            Verdict::Incomplete { .. } => prop_assert!(false, "only a layout can be incomplete"),
         }
         prop_assert_eq!(matches!(verdict, Verdict::Matched(_)), isomorphic(ports, &left, &right));
     }
@@ -730,6 +782,7 @@ proptest! {
             Verdict::Matched(_) => prop_assert!(fits(&left, &right)),
             Verdict::Mismatched { .. } => prop_assert!(!fits(&left, &right)),
             Verdict::Undecided { .. } => prop_assert!(!fits(&left, &right), "a pairing by value exists"),
+            Verdict::Incomplete { .. } => prop_assert!(false, "only a layout can be incomplete"),
         }
     }
 }

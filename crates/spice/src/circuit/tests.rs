@@ -137,6 +137,38 @@ fn parameters_give_the_values_of_the_elements() {
     refused(build(".subckt load a\nR1 a 0 1\n.ends\nX1 a load m=2", &[]), "Unsupported", &["\"R.X1.R1\"", "\"m\""]);
 }
 
+/// SPICE3 has no `.global` and no `.temp`.
+fn ngspice(text: &str) -> Netlist {
+    parse(&format!("a test\n{text}\n"), Dialect::Ngspice).expect("the test netlist must parse")
+}
+
+/// What the solver does not read is refused, or belongs to a main circuit that is not simulated.
+#[test]
+fn sources_and_analyses_in_the_netlist_are_not_ignored() {
+    for source in ["V1 a 0 1", "I1 a 0 1"] {
+        refused(build(&format!("R1 a 0 1\n{source}"), &[]), "Unsupported", &[&format!("{:?}", &source[..2]), "is a source in the netlist"]);
+    }
+    let cell = ".subckt t a\nR1 a 0 1\n.ends\nX1 a t";
+    for card in [".op", ".tran 1n 10n", ".save v(a)", ".ic v(a)=1", ".nodeset v(a)=1", ".temp 85", ".options reltol=1e-4"] {
+        let netlist = ngspice(&format!("{cell}\n{card}"));
+        refused(build_mna(&netlist, None, &[]), "Unsupported", &["are not read", "remove them"]);
+        assert_eq!(build_mna(&netlist, Some("t"), &[]).map(|mna| mna.elements.len()), Ok(1), "{card}");
+    }
+    refused(build_mna(&netlist(&format!("{cell}\n.options scale=1u")), Some("t"), &[]), "Unsupported", &["scale"]);
+    // A model that no device uses changes nothing.
+    let text = "R1 a 0 1\n.model rpoly r rsh=5\n.subckt t a\n.model dio d\nR1 a 0 1\n.ends\nX1 a t";
+    assert_eq!(accepted(text, None, &[]).elements.len(), 2);
+}
+
+/// A net that a `.global` card names is one net in every subcircuit, also below the main circuit.
+#[test]
+fn declared_global_nets_are_one_net() {
+    let text = ".subckt t a\nR1 a vdd 1\n.ends\nX1 0 t\nX2 0 t";
+    let nets = |text: &str| build_mna(&ngspice(text), None, &[]).map(|mna| mna.nets);
+    assert_eq!(nets(text), Ok(vec!["X1.vdd".to_owned(), "X2.vdd".to_owned()]));
+    assert_eq!(nets(&format!(".global vdd\n{text}")), Ok(vec!["vdd".to_owned()]));
+}
+
 /// A netlist built in code can hold what no text gives.
 #[test]
 fn netlists_built_by_hand_are_checked_too() {
@@ -150,6 +182,8 @@ fn netlists_built_by_hand_are_checked_too() {
     refused(with(&|device| device.terminals.push("b".into())), "Invalid", &["two terminals"]);
     refused(with(&|device| device.name = "V1".into()), "Invalid", &["element letter"]);
     refused(with(&|device| device.element = 'E'), "Unsupported", &["kind 'E'"]);
+    let stimulus = netlist("V1 a 0 1").devices.remove(0).stimulus;
+    refused(with(&|device| device.stimulus.clone_from(&stimulus)), "Invalid", &["\"R1\"", "a V or I has a stimulus"]);
     for (text, variant, part) in [("10A", "Unsupported", "ambiguous"), ("1e-12F", "Unsupported", "ambiguous"), ("nan", "Invalid", "not defined")] {
         refused(with(&|device| device.value = Some(text.into())), variant, &["\"R1\"", text, part]);
     }

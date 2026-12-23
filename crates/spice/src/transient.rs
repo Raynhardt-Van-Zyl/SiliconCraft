@@ -80,8 +80,8 @@ const PER_PERIOD: f64 = 64.0;
 /// The first step after a corner is at most 2^-36 of the stop time, and a step is at most twice the one
 /// before it, so that an oscillation that starts at a corner is seen before the steps pass over it. One
 /// faster than about 2^36 radians in the stop time can be missed: then run a shorter time. The first
-/// step is longer in a circuit with time constants so far above the stop time that `f64` cannot solve
-/// such a step.
+/// step is longer in a circuit where `f64` cannot solve such a step: with time constants far above the
+/// stop time, or where only inductors lead from some capacitors to ground.
 ///
 /// So each corner takes about 45 steps, and a run with more than about 20,000 corners, such as a clock of
 /// 5,000 cycles, passes the limit on steps. While a sine source is there, also during its delay, a step is
@@ -97,7 +97,8 @@ const PER_PERIOD: f64 = 64.0;
 /// # Samples
 ///
 /// Time 0, every accepted step, every corner and the stop time. Nothing is interpolated. Where a
-/// value jumps, the sample at the corner is the value just before it.
+/// value jumps, the sample at the corner is the value just before it, and the next sample, a first step
+/// later, has the value after it.
 ///
 /// # Refusals
 ///

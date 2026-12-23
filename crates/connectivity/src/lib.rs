@@ -6,9 +6,10 @@
 //! **Status:** extraction through the placed hierarchy, net lookup by point or shape, the geometry
 //! of a net, shorts and opens are implemented. Incremental updates are planned.
 //!
-//! This is connectivity of declared conductors, not device extraction. The technology does not
-//! declare devices yet, so a diffusion shape that runs under a gate stays one conductor and joins
-//! the source and drain of its transistor.
+//! This is connectivity of declared conductors, not device extraction. In [`extract`], a diffusion
+//! shape that runs under a gate stays one conductor and joins the source and drain of its
+//! transistor. [`extract_separated`] cuts named layers by others first, such as diffusion by gates.
+//! `siliconcraft-lvs` uses it to find transistors.
 //!
 //! # What connects
 //!
@@ -46,6 +47,7 @@ mod expand;
 mod graph;
 mod layers;
 mod members;
+mod separate;
 #[cfg(test)]
 mod tests;
 mod tree;
@@ -58,6 +60,14 @@ pub struct PlacedShape {
     pub path: Vec<PathStep>,
     pub shape: ShapeId,
     pub layer: LayerId,
+}
+
+/// Where a shape on `by` covers the layer `conductor`, there is no conductor on that layer. A gate
+/// separates diffusion this way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Separation {
+    pub conductor: LayerId,
+    pub by: LayerId,
 }
 
 /// One occurrence of a label, with its anchor in the extracted view's coordinates.
@@ -78,7 +88,8 @@ pub struct ExtractedNet {
     /// is listed here and gives no name. It is local to that cell: each placement of an inverter
     /// has its own `OUT`, so taking it as a name would report false opens and shorts.
     pub labels: Vec<PlacedLabel>,
-    /// The net's conductors and the cuts that join them, in path and shape order.
+    /// The net's conductors and the cuts that join them, in path and shape order. A shape that
+    /// [`extract_separated`] cut is here once for each of its parts on the net.
     pub shapes: Vec<PlacedShape>,
 }
 
@@ -177,6 +188,8 @@ pub struct Connectivity {
     unattached_labels: Vec<UnattachedLabel>,
     dangling_cuts: Vec<DanglingCut>,
     without_area: Vec<PlacedShape>,
+    separations: Vec<Separation>,
+    covered: Vec<PlacedShape>,
     graph: Graph,
     members: Members,
 }
@@ -215,6 +228,18 @@ impl Connectivity {
         &self.without_area
     }
 
+    /// The separations this was extracted with, sorted, each once. Empty for [`extract`], so the two
+    /// kinds of result can be told apart.
+    pub fn separations(&self) -> &[Separation] {
+        &self.separations
+    }
+
+    /// Conductors that the shapes separating them cover whole, in path and shape order. Nothing is
+    /// left of them, so they are on no net. Empty for [`extract`].
+    pub fn covered(&self) -> &[PlacedShape] {
+        &self.covered
+    }
+
     /// TODO(M2): Update after shapes changed, without re-extracting the whole view (DB-006).
     #[allow(unused_variables)] // Stub parameters.
     pub fn update(&mut self, database: &Database, changed: &[ShapeId]) -> Result<()> {
@@ -238,6 +263,20 @@ impl Connectivity {
                 Err(Refusal::unsupported(WHAT, format!("nets {first} and {second} meet at {at:?} on layer {} without connecting", layer.0)))
             }
         }
+    }
+
+    /// The net whose conductor on `layer` covers the unit square with its lower left corner at
+    /// `corner`.
+    ///
+    /// Unlike a point, a square is never on two nets. Conductors on the four squares around a point
+    /// can be asked for one by one where [`Self::net_at`] refuses it. A layer that does not conduct
+    /// is refused.
+    pub fn net_on_square(&self, layer: LayerId, corner: Point) -> Result<Option<usize>> {
+        const WHAT: &str = "connectivity::Connectivity::net_on_square";
+        if !self.graph.conducts(layer) {
+            return Err(Refusal::invalid(WHAT, format!("the technology declares no conducting layer {}", layer.0)));
+        }
+        Ok(self.graph.net_on_square(&self.members.net_of, (layer, corner)))
     }
 
     /// Nets with several names, in net order. Names compare exactly.
@@ -332,15 +371,47 @@ impl ExtractedNet {
 ///   rectangle once for each layer its vias could join, and once more if its own layer conducts.
 ///   The count runs before anything is placed.
 ///
-/// Checking the outline of a polygon or path takes time quadratic in its number of points.
+/// Checking the outline of a path takes time quadratic in its number of points.
 pub fn extract(database: &Database, view: ViewId, technology: &Technology) -> Result<Connectivity> {
-    const WHAT: &str = "connectivity::extract";
+    trace("connectivity::extract", database, view, technology, &[], separate::LIMITS)
+}
+
+/// Extract the nets as [`extract`] does, after cutting conductors where another layer covers them.
+///
+/// Each placed shape on the `conductor` of a [`Separation`] is replaced by its edge-connected parts
+/// outside all shapes on `by`, whichever cells they are placed in. Each part is a conductor of its
+/// own, and every rule about contact applies to what remains. So diffusion `[0,0,300,240]` under a
+/// gate `[100,-20,200,260]` leaves `[0,0,100,240]` and `[200,0,300,240]` on two nets unless something
+/// else joins them, a contact on the gate does not reach the diffusion below it, and a contact on
+/// both joins both. Without separations the result is that of [`extract`].
+///
+/// These inputs are refused as well:
+///
+/// - a separation of a layer that does not conduct, or that also holds the cuts of a via, one by
+///   itself, and one by a layer that neither conducts nor holds cuts;
+/// - more than 2^22 overlaps between a rectangle of a separated conductor and one of the merged
+///   shapes that separate it. They are counted before anything is cut;
+/// - parts that exceed the limits of [`extract`] on rectangles and path steps.
+pub fn extract_separated(database: &Database, view: ViewId, technology: &Technology, separations: &[Separation]) -> Result<Connectivity> {
+    trace("connectivity::extract_separated", database, view, technology, separations, separate::LIMITS)
+}
+
+fn trace(
+    what: &'static str,
+    database: &Database,
+    view: ViewId,
+    technology: &Technology,
+    separations: &[Separation],
+    limits: separate::Limits,
+) -> Result<Connectivity> {
     let top = database.view(view)?;
     if top.kind != ViewKind::Layout {
-        return Err(Refusal::invalid(WHAT, format!("{view:?} is a {:?} view, expected a layout", top.kind)));
+        return Err(Refusal::invalid(what, format!("{view:?} is a {:?} view, expected a layout", top.kind)));
     }
-    let layers = layers::read_layers(WHAT, technology)?;
-    let mut placed = expand(WHAT, database, top, &layers)?;
+    let layers = layers::read_layers(what, technology)?;
+    let separations: Vec<_> = BTreeSet::from_iter(separations.iter().copied()).into_iter().collect();
+    let placed = expand(what, database, top, &layers)?;
+    let (mut placed, covered) = separate::cut(what, placed, &layers, &separations, limits)?;
     let (graph, dangling) = Graph::new(&mut placed, &layers);
     let (net_of, count) = graph.trace();
     let members = Members::new(net_of, count, &dangling);
@@ -377,5 +448,5 @@ pub fn extract(database: &Database, view: ViewId, technology: &Technology) -> Re
         tool: "SiliconCraft connectivity".to_owned(),
         tool_version: env!("CARGO_PKG_VERSION").to_owned(),
     };
-    Ok(Connectivity { view, provenance, nets, unattached_labels, dangling_cuts, without_area, graph, members })
+    Ok(Connectivity { view, provenance, nets, unattached_labels, dangling_cuts, without_area, separations, covered, graph, members })
 }

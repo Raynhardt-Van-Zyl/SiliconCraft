@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 use proptest::prelude::*;
 
@@ -215,7 +216,7 @@ X1 p mid m={k*2.5}
     ];
     assert_eq!(cards(flatten(&netlist(text), "top")?), expected);
 
-    for m in ["0", "-1", "1.5", "{1/2}", "1e-30"] {
+    for m in ["0", "-1", "1.5", "{1/2}", "1e-40"] {
         refused(&format!(".subckt s p\nR1 p 0 1\n.ends\n.subckt top\nX1 a s m={m}\n.ends"), "\"m\" of \"X1\" in subcircuit \"top\"");
     }
     refused(".subckt s p\nR1 p 0 1\n.ends\n.subckt top\nX1 a s m=x\n.ends", "\"x\" at character 1 is not defined");
@@ -225,7 +226,7 @@ X1 p mid m={k*2.5}
     refused(&(text + ".subckt top\nX1 a s40\n.ends"), "2^127");
 
     let mut other = netlist(".subckt s p\nR1 p 0 1\n.ends\n.subckt top\nX1 a s m=2\n.ends");
-    other.subcircuits[0].devices[0].element = 'V';
+    other.subcircuits[0].devices[0].element = 'Z';
     assert!(flatten(&other, "top").is_err_and(|refusal| refusal.to_string().contains("an element letter without a multiplier")));
     Ok(())
 }
@@ -235,15 +236,15 @@ X1 p mid m={k*2.5}
 fn words_are_handed_on() -> Result<()> {
     let text = |device: &str| {
         format!(
-            ".subckt low p kind=nch q=1.6e-19\n{device}\n.ends\n.subckt top flavour=slow.1\nX1 a low kind=flavour\nX2 b low kind=lvt\nX3 c low\n.ends"
+            ".subckt low p kind=nch q=1.6e-49\n{device}\n.ends\n.subckt top flavour=slow.1\nX1 a low kind=flavour\nX2 b low kind=lvt\nX3 c low\n.ends"
         )
     };
     let flat = flatten(&netlist(&text("R1 p 0 1 type=kind note={kind} plain=other charge=q")), "top")?;
     let expected = [
         ".subckt top",
-        "R.X1.R1 a 0 1 type=slow.1 note=slow.1 plain=other charge=1.6e-19",
-        "R.X2.R1 b 0 1 type=lvt note=lvt plain=other charge=1.6e-19",
-        "R.X3.R1 c 0 1 type=nch note=nch plain=other charge=1.6e-19",
+        "R.X1.R1 a 0 1 type=slow.1 note=slow.1 plain=other charge=1.6e-49",
+        "R.X2.R1 b 0 1 type=lvt note=lvt plain=other charge=1.6e-49",
+        "R.X3.R1 c 0 1 type=nch note=nch plain=other charge=1.6e-49",
     ];
     assert_eq!(cards(flat), expected);
     refused(
@@ -251,7 +252,7 @@ fn words_are_handed_on() -> Result<()> {
         "instance \"X1\": \"w\" of \"M1\" in subcircuit \"low\": \"kind\": a parameter in it is the word \"slow.1\"",
     );
     refused(&text("R1 p 0 {2*kind}"), "is the word \"slow.1\", not a number");
-    refused(&text("R1 p 0 {2*q}"), "\"1.6e-19\" is out of range");
+    refused(&text("R1 p 0 {2*q}"), "\"1.6e-49\" is out of range");
     refused(&text("R1 p 0 kind"), "could also be a value");
     Ok(())
 }
@@ -261,7 +262,7 @@ fn words_are_handed_on() -> Result<()> {
 #[test]
 fn a_misspelt_name_on_an_instance_is_refused() -> Result<()> {
     let text = |defaults: &str| format!(".param wu=1u\n.subckt s p {defaults}\nR1 p 0 1 note={{wn}}\n.ends\n.subckt top\nX1 a s wn=wnn\n.ends");
-    for defaults in ["wn=1u", "wn={2*wu}", "wn=wu", "wn={wu}", "wn=w w=1u", "wn=w w={l} l=wu", "wn=+w w=nch", "wn=l\n.param l=1u", "wn=1e-30"] {
+    for defaults in ["wn=1u", "wn={2*wu}", "wn=wu", "wn={wu}", "wn=w w=1u", "wn=w w={l} l=wu", "wn=+w w=nch", "wn=l\n.param l=1u", "wn=1e-40"] {
         refused(
             &text(defaults),
             "\"wn\" of \"X1\" in subcircuit \"top\": \"wnn\": \"wnn\" is not a number, and the default in subcircuit \"s\" is one",
@@ -347,7 +348,12 @@ fn the_limit_covers_what_is_evaluated() -> Result<()> {
     let is_limited = |result: Result<Subcircuit>| result.is_err_and(|refusal| refusal.to_string().contains("1 GiB"));
     // 10,001 characters and as many steps, in a definition, on a device and on an instance.
     let long = format!("0{}", "+1".repeat(5000));
-    let changes: [fn(&mut Subcircuit, String); 3] = [
+    let changes: [fn(&mut Subcircuit, String); 5] = [
+        |circuit, long| circuit.models = vec![Model { parameters: vec![("a".into(), format!("{{{long}}}"))], ..Model::default() }],
+        |circuit, long| {
+            circuit.devices = netlist("V1 p 0").devices;
+            circuit.devices[0].stimulus = Some(Stimulus { dc: Some(long), ..Stimulus::default() });
+        },
         |circuit, long| circuit.local_parameters = vec![("a".into(), long)],
         |circuit, long| circuit.devices[0].value = Some(long),
         |circuit, long| {
@@ -371,6 +377,234 @@ fn the_limit_covers_what_is_evaluated() -> Result<()> {
     assert!(is_limited(flatten_within(&source(1_000_000, 100_000), "top", 10_000_000)));
     assert_eq!(flatten_within(&source(1000, 1000), "top", 10_000_000)?.devices.len(), 1);
     Ok(())
+}
+
+/// Values by hand. Every instance has its own copy of the models of its subcircuit, with its own values, and three
+/// voltage sources in parallel are one, but three current sources are not.
+#[test]
+fn sources_and_models_are_flattened_with_the_devices() -> Result<()> {
+    let text = "\
+.param vdd=1.8
+.global vdd! GND
+.model nch nmos vto=0.3
+.subckt cell a y w=1u
+.model nch nmos version=4.8.2 (vto={0.4 + w*1e5} kind=w)
+.model pch.1 pmos lmin=0
+.model pch.2 pmos lmin=1u
+M1 y a gnd gnd NCH w=w
+M2 y a vdd! vdd! pch m=2
+M3 y a 0 0 other
+V1 y a {w*1e6} AC {w} PULSE(0 vdd 0 {1n})
+I1 a y 1m SIN(0 {w} 1.0k)
+I2 a y PWL(0 0 1n {w}) m=4
+.ends
+.subckt top in
+.model nch.1 nmos
+M1 in in 0 0 nch
+X1 in n1 cell
+X2 n1 n2 cell w=2u m=3
+V9 VDD! 0 'vdd'
+.ends
+.tran 1n 1u";
+    let text = text.replace(" version=4.8.2 (", " (version=4.8.2 ");
+    let flat = flatten(&netlist(&text), "top")?;
+    assert_eq!(
+        cards(flat),
+        [
+            ".subckt top in",
+            ".model nch.1 nmos",
+            ".model X1.nch nmos version=4.8.2 vto=0.5 kind=0.000001",
+            ".model X1.pch.1 pmos lmin=0",
+            ".model X1.pch.2 pmos lmin=1u",
+            ".model X2.nch nmos version=4.8.2 vto=0.6 kind=0.000002",
+            ".model X2.pch.1 pmos lmin=0",
+            ".model X2.pch.2 pmos lmin=1u",
+            "M1 in in 0 0 nch",
+            "V9 VDD! 0 DC 1.8",
+            "M.X1.M1 n1 in GND GND X1.NCH w=0.000001",
+            "M.X1.M2 n1 in VDD! VDD! X1.pch m=2",
+            "M.X1.M3 n1 in 0 0 other",
+            "V.X1.V1 n1 in DC 1 AC 0.000001 0 PULSE(0 1.8 0 0.000000001)",
+            "I.X1.I1 in n1 DC 1m SIN(0 0.000001 1.0k)",
+            "I.X1.I2 in n1 PWL(0 0 1n 0.000001) m=4",
+            "M.X2.M1 n2 n1 GND GND X2.NCH w=0.000002 m=3",
+            "M.X2.M2 n2 n1 VDD! VDD! X2.pch m=6",
+            "M.X2.M3 n2 n1 0 0 other m=3",
+            "V.X2.V1 n2 n1 DC 2 AC 0.000002 0 PULSE(0 1.8 0 0.000000001)",
+            "I.X2.I1 n1 n2 DC 1m SIN(0 0.000002 1.0k) m=3",
+            "I.X2.I2 n1 n2 PWL(0 0 1n 0.000002) m=12",
+        ]
+    );
+    let fault = "instance \"X1\": \"DC value\" of \"V1\" in subcircuit \"s\": \"{1/n}\": a division by zero";
+    refused(".subckt s n=1\nV1 a 0 {1/n}\n.ends\n.subckt top\nX1 s n=0\n.ends", fault);
+    let fault = "instance \"X1\": \"rsh\" of \"mod\" in subcircuit \"s\": \"{1/n}\": a division by zero";
+    refused(".subckt s n=1\n.model mod r rsh={1/n}\n.ends\n.subckt top\nX1 s n=0\n.ends", fault);
+    refused(".subckt s k=nch\nV1 a 0 k\n.ends\n.subckt top\nX1 s\n.ends", "\"k\": a parameter in it is the word \"nch\", not a number");
+    Ok(())
+}
+
+/// A model name means what it means where it is written, and never the model of a circuit above.
+#[test]
+fn a_model_from_outside_does_not_turn_into_another_one() -> Result<()> {
+    let text = |top: &str, low: &str| format!(".model nch nmos\n.subckt low\n{low}\n.ends\n.subckt top\n{top}\nX1 low\n.ends");
+    let uses = "M1 a a 0 0 NCH";
+    let captured = "\"M1\" in \"low\" uses the model \"NCH\" from outside the subcircuit, and in the flattened circuit another one has that name";
+    refused(&text(".model nch nmos", uses), captured);
+    refused(&text(".model nch.3 nmos", uses), captured);
+    refused(&text(".model nch.3 nmos", ".model x1.y nmos\nM1 a a 0 0 nch"), "uses the model \"nch\" from outside");
+    // In a circuit between them it has another name, and so it has in `low` itself.
+    let between = ".model nch nmos\n.subckt low\nM1 a a 0 0 NCH\n.ends\n.subckt mid\n.model nch nmos\nX1 low\n.ends\n.subckt top\nX1 mid\n.ends";
+    assert_eq!(cards(flatten(&netlist(between), "top")?), [".subckt top", ".model X1.nch nmos", "M.X1.X1.M1 X1.X1.a X1.X1.a 0 0 NCH"]);
+    let own = text(".model nch nmos\nM1 a a 0 0 nch", &format!(".model nch nmos\n{uses}"));
+    assert_eq!(cards(flatten(&netlist(&own), "top")?)[3..], ["M1 a a 0 0 nch", "M.X1.M1 X1.a X1.a 0 0 X1.NCH"]);
+
+    // Names with a point can meet the ones that flattening makes.
+    let local = ".model nch nmos\nM1 a a 0 0 nch";
+    refused(&text(".model x1.nch nmos", local), "two different models would both be used by the name \"X1.nch\"");
+    refused(&text(".model x1.nch.2 nmos", local), "two different models would both be used by the name \"X1.nch\"");
+    refused(&text("M1 a a 0 0 x1.nch", local), "\"M1\" in \"top\" uses the model \"x1.nch\" from outside");
+    Ok(())
+}
+
+#[test]
+fn a_global_net_is_one_net_everywhere() -> Result<()> {
+    let text = "\
+.global vdd VSS! unused vdd
+.subckt low p vdd
+R1 p VDD 1
+R2 p vss! 1
+R3 p unused 1
+.ends
+.subckt top a Vdd
+R1 a vss! 1
+X1 n vdd low
+X2 n vdd low
+.ends";
+    let expected = [
+        ".subckt top a Vdd",
+        "R1 a vss! 1",
+        "R.X1.R1 n Vdd 1",
+        "R.X1.R2 n vss! 1",
+        "R.X1.R3 n unused 1",
+        "R.X2.R1 n Vdd 1",
+        "R.X2.R2 n vss! 1",
+        "R.X2.R3 n unused 1",
+    ];
+    assert_eq!(cards(flatten(&netlist(text), "top")?), expected);
+    // ngspice 42 would take the global net and leave `a` unconnected.
+    refused(&text.replace("X2 n vdd", "X2 n a"), "the port \"vdd\" of \"low\" is connected to \"a\", but it has the name of a global net");
+    refused(&text.replace("X2 n vdd", "X2 n 0"), "the port \"vdd\" of \"low\" is connected to \"0\"");
+    // A net that is not global cannot take the name of one, used or not.
+    let local = ".global X1.n\n.subckt low p\nR1 p n 1\n.ends\n.subckt top\nX1 a low\n.ends";
+    refused(local, "two different nets would both be named \"X1.n\"");
+    // Ground is ground.
+    let ground = ".global 0\n.subckt low p\nR1 p 0 1\n.ends\n.subckt top\nX1 0 low\n.ends";
+    assert_eq!(cards(flatten(&netlist(ground), "top")?)[1], "R.X1.R1 0 0 1");
+    Ok(())
+}
+
+/// The nets of a circuit are matched with the global ones. With a search through all of them for each, 40,000 took
+/// 0.8 s, and twice as many take four times as long.
+#[test]
+fn many_global_nets_take_time_in_proportion() {
+    const COUNT: usize = 50_000;
+    let take = |globals: usize, nets: usize| {
+        let mut source = netlist(".subckt top\nR1 a b 1\n.ends");
+        source.globals = (0..globals).map(|number| format!("g{number}")).collect();
+        source.subcircuits[0].devices[0].terminals = (0..nets).map(|number| format!("n{number}")).collect();
+        let start = Instant::now();
+        assert_eq!(flatten(&source, "top").map(|flat| flat.devices.len()), Ok(1));
+        start.elapsed()
+    };
+    // Something else on the computer can slow one attempt down.
+    let is_proportional = || take(COUNT, COUNT) < 8 * (take(COUNT, 1) + take(1, COUNT));
+    assert!((0..3).any(|_| is_proportional()));
+}
+
+/// The main circuit has no name to flatten it by, so its caller gives it one. Then every name is that of ngspice.
+#[test]
+fn the_main_circuit_is_flattened_as_a_subcircuit() -> Result<()> {
+    let mut source = netlist(
+        "\
+.param v=2
+.global vdd
+.model rm r rsh={v}
+.subckt cell p r=1k
+.model own r rsh={r}
+R1 p n own
+R2 n vdd rm m=v
+I1 n gnd 1u
+.ends
+Vdd vdd 0 {v}
+V1 a gnd AC 1
+X1 a cell r={v*1k}
+.save @r.x1.r1[i] v(x1.n)",
+    );
+    refused(".subckt cell p\nR1 p gnd 1\n.ends\n.subckt top\nX1 a cell\n.ends", "net \"gnd\" in \"cell\" may be global or local");
+    source.globals.push("gnd".into());
+    let main = Subcircuit { name: "main".into(), devices: source.devices.clone(), instances: source.instances.clone(), ..Subcircuit::default() };
+    source.subcircuits.push(main);
+    let expected = [
+        ".subckt main",
+        ".model X1.own r rsh=2000",
+        "Vdd vdd 0 DC 2",
+        "V1 a gnd AC 1 0",
+        "R.X1.R1 a X1.n X1.own",
+        "R.X1.R2 X1.n vdd rm m=2",
+        "I.X1.I1 X1.n gnd DC 1u",
+    ];
+    assert_eq!(cards(flatten(&source, "main")?), expected);
+    Ok(())
+}
+
+/// ngspice 42 gives `rs` the value it has in `top`, and `m` that of the instance. The flat circuit has neither.
+#[test]
+fn a_model_may_not_use_a_name_from_a_circuit_above() -> Result<()> {
+    let text = |model: &str, between: &str| {
+        format!(
+            ".subckt low p\n.model rl r {model}\nR1 p 0 rl\n.ends\n.subckt mid p {between}\nX1 p low\n.ends\n.subckt top p rs=100\n.param vt=1\nX1 p mid m=2\n.ends"
+        )
+    };
+    let place =
+        |field: &str, word: &str| format!("{field:?} of \"rl\" in subcircuit \"low\": {word:?}: a circuit that contains this one has a parameter");
+    refused(&text("rsh=RS", ""), &place("rsh", "RS"));
+    refused(&text("tnom=27 vto=vt", ""), &place("vto", "vt"));
+    refused(&text("rsh=w", "w=1"), &place("rsh", "w"));
+    refused(&text("rsh=m", ""), "\"rsh\" of \"rl\" in subcircuit \"low\": \"m\": some simulators give it the multiplier of the instance");
+    // Other words stay, and so does one that only a circuit elsewhere defines.
+    let other = text("version=4.8.2 mfg=abc file=w", "") + "\n.subckt other w=1\n.ends\n.subckt beside\nX1 other\n.ends";
+    assert_eq!(cards(flatten(&netlist(&other), "top")?)[1], ".model X1.X1.rl r version=4.8.2 mfg=abc file=w");
+    Ok(())
+}
+
+/// The circuit without its options would mean something else.
+#[test]
+fn an_option_that_could_change_the_values_is_refused() -> Result<()> {
+    let top = ".subckt top\nM1 a a 0 0 nch w=1\n.ends\n";
+    refused(&format!("{top}.options scale=1u"), "the option \"scale\" could change what the values on a device card mean");
+    refused(&format!("{top}.options parhier=global"), "the option parhier makes an outer parameter hide an inner one");
+    assert_eq!(flatten(&netlist(&format!("{top}.options reltol=1e-5 parhier=local")), "top")?.devices.len(), 1);
+    Ok(())
+}
+
+/// A netlist built in code can have a source without a stimulus, or a transistor with one.
+#[test]
+fn a_device_that_is_half_a_source_is_refused() {
+    let base = netlist(".subckt top\nV1 a 0 1\nI1 a 0 1\nR1 a 0 1\n.ends");
+    let changes: [fn(&mut [DeviceInstance]); 6] = [
+        |devices| devices[0].stimulus = None,
+        |devices| devices[1].value = Some("1".into()),
+        |devices| devices[1].model = Some("nch".into()),
+        |devices| devices[0].parameters = vec![("m".into(), "2".into())],
+        |devices| devices[1].parameters = vec![("w".into(), "2".into())],
+        |devices| devices[2].stimulus = Some(Stimulus::default()),
+    ];
+    for change in changes {
+        let mut netlist = base.clone();
+        change(&mut netlist.subcircuits[0].devices);
+        let refusal = flatten(&netlist, "top").expect_err("refused").to_string();
+        assert!(refusal.contains("a V or I has a stimulus"), "{refusal}");
+    }
 }
 
 #[test]
@@ -400,6 +634,7 @@ fn repeated_definitions_ports_and_devices_are_refused() {
         (|n| n.subcircuits[0].ports[1] = "A".into(), "port \"A\" twice"),
         (|n| n.subcircuits[0].ports[1] = "0".into(), "or it is ground"),
         (|n| n.subcircuits[0].devices = vec![n.subcircuits[0].devices[0].clone(); 2], "two different devices"),
+        (|n| n.subcircuits[0].models = vec![Model { name: "m".into(), ..Model::default() }; 2], "two different models"),
     ] {
         let mut netlist = base.clone();
         change(&mut netlist);
@@ -457,6 +692,18 @@ fn the_limit_holds_for_devices_with_many_short_words() -> Result<()> {
     let limited = flatten_within(&source, "s0", entries);
     assert!(limited.is_err(), "{entries} bytes of parameters fitted in a limit of {entries} bytes");
     assert_eq!(flatten_within(&source, "s0", 4 * entries)?.devices.len(), 1024);
+
+    // The same on a model and in a source, 2000 words each.
+    let words = tower(11, 2);
+    let mut model = words.clone();
+    let parameters = std::mem::take(&mut source.subcircuits[10].devices[0].parameters);
+    model.subcircuits[10].models = vec![Model { name: "m".into(), kind: "r".into(), parameters }];
+    let mut points = words;
+    points.subcircuits[10].devices = netlist(&format!("V1 p 0 PWL({})", "0 ".repeat(2000))).devices;
+    for source in [model, points] {
+        assert!(flatten_within(&source, "s0", entries).is_err(), "2000 words in each of 1024 instances fitted in {entries} bytes");
+        assert_eq!(flatten_within(&source, "s0", 4 * entries)?.devices.len(), 1024);
+    }
     Ok(())
 }
 
@@ -472,13 +719,13 @@ fn an_empty_hierarchy_stops_at_the_limit() {
     assert!(flatten_within(&source, "s0", 100_000).is_err_and(|refusal| refusal.to_string().contains("1 GiB")));
 }
 
-/// Subcircuits `s0` to `s3`, each with two ports, whose instances only use later ones.
+/// Subcircuits `s0` to `s3`, each with two ports, whose instances only use later ones. `g` is global.
 fn hierarchies() -> impl Strategy<Value = Netlist> {
-    let net = prop::sample::select(vec!["p", "P", "q", "a", "A", "b", "0"]);
+    let net = prop::sample::select(vec!["p", "P", "q", "a", "A", "b", "0", "g", "G"]);
     let pair = (net.clone(), net);
     let level = (prop::collection::vec(pair.clone(), 0..3), prop::collection::vec((1_usize..4, pair), 0..3));
     prop::collection::vec(level, 4).prop_map(|levels| {
-        let mut text = String::new();
+        let mut text = String::from(".global g\n");
         for (index, (devices, instances)) in levels.iter().enumerate() {
             text += &format!(".subckt s{index} p q\n");
             for (number, (a, b)) in devices.iter().enumerate() {
@@ -506,7 +753,11 @@ impl Nodes {
     }
 
     fn walk(&mut self, netlist: &Netlist, name: &str, path: &str) {
-        let node = |path: &str, net: &str| if net == "0" { "0".to_owned() } else { format!("{path}/{}", net.to_lowercase()) };
+        let node = |path: &str, net: &str| match net {
+            "0" => "0".to_owned(),
+            "g" | "G" => "g".to_owned(),
+            _ => format!("{path}/{}", net.to_lowercase()),
+        };
         let circuit = netlist.subcircuits.iter().find(|circuit| circuit.name.eq_ignore_ascii_case(name)).unwrap();
         for device in &circuit.devices {
             self.devices.insert(format!("{path}/{}", device.name), device.terminals.iter().map(|net| node(path, net)).collect());
@@ -546,5 +797,82 @@ proptest! {
         let once = Netlist { subcircuits: vec![flat.clone()], ..Netlist::default() };
         prop_assert_eq!(parse(&write(&once, Dialect::Cdl)?, Dialect::Cdl)?, once.clone());
         prop_assert_eq!(flatten(&once, "s0")?, flat);
+    }
+}
+
+const MODEL_NAMES: [&str; 5] = ["m", "m.1", "M.2", "k", "k.1"];
+
+/// A subcircuit: which models it defines, which ones its devices use, and how far down its instances are.
+type ModelLevel = (Vec<&'static str>, Vec<&'static str>, Vec<usize>);
+
+fn model_levels() -> impl Strategy<Value = Vec<ModelLevel>> {
+    let defined = prop::sample::subsequence(MODEL_NAMES.to_vec(), 0..=3);
+    let used = prop::collection::vec(prop::sample::select(vec!["m", "M", "m.1", "k", "K.1", "z"]), 0..3);
+    prop::collection::vec((defined, used, prop::collection::vec(1_usize..3, 0..3)), 4)
+}
+
+/// The numbers of the models that `used` stands for among `models`: the one of that name, or else its bins.
+fn models_for<'m>(models: impl Iterator<Item = (&'m str, String)>, used: &str) -> Vec<String> {
+    let models: Vec<_> = models.map(|(name, id)| (name.to_lowercase(), id)).collect();
+    let used = used.to_lowercase();
+    let exact = models.iter().filter(|(name, _)| *name == used);
+    let bins = models.iter().filter(|(name, _)| name.strip_prefix(&used).is_some_and(|bin| bin.starts_with('.')));
+    if exact.clone().next().is_some() { exact.map(|(_, id)| id.clone()).collect() } else { bins.map(|(_, id)| id.clone()).collect() }
+}
+
+proptest! {
+    /// Each device of the flat circuit finds the models that it finds in its own circuit, or else outside all.
+    #[test]
+    fn every_device_keeps_its_model(levels in model_levels(), outside in prop::sample::subsequence(MODEL_NAMES.to_vec(), 0..=5)) {
+        // Subcircuit 9 stands for what is outside. The number of an instance is its path, read as decimal digits.
+        let model = |name: &str, circuit: usize, at: usize| format!(".model {name} nmos id={{{circuit}{at}*1000000+n}}\n");
+        let mut text: String = outside.iter().enumerate().map(|(at, name)| model(name, 9, at).replace("+n", "")).collect();
+        for (level, (defined, used, instances)) in levels.iter().enumerate() {
+            text += &format!(".subckt s{level} n=1\n");
+            text.extend(defined.iter().enumerate().map(|(at, name)| model(name, level, at)));
+            text.extend(used.iter().enumerate().map(|(at, name)| format!("M{at} a a 0 0 {name}\n")));
+            for (at, step) in instances.iter().enumerate().filter(|(_, step)| level + **step < 4) {
+                text += &format!("X{at} s{} n={{10*n+{at}}}\n", level + step);
+            }
+            text += ".ends\n";
+        }
+        let source = netlist(&text);
+
+        let mut expected = BTreeMap::new();
+        let mut is_captured = false;
+        let mut pending = vec![(0_usize, String::new(), 1_u64)];
+        while let Some((level, path, number)) = pending.pop() {
+            let (defined, used, instances) = &levels[level];
+            for (at, name) in used.iter().enumerate() {
+                let ids = |circuit: usize, names: &[&'static str], number: u64| {
+                    let id = |at: usize| format!("{circuit}{at}").parse::<u64>().unwrap() * 1_000_000 + number;
+                    models_for(names.iter().enumerate().map(|(at, name)| (*name, id(at).to_string())), name)
+                };
+                let mut found = ids(level, defined, number);
+                if found.is_empty() {
+                    found = ids(9, &outside, 0);
+                    is_captured |= !ids(0, &levels[0].0, 1).is_empty();
+                }
+                expected.insert(if path.is_empty() { format!("M{at}") } else { format!("M.{path}M{at}") }, found);
+            }
+            for (at, step) in instances.iter().enumerate().filter(|(_, step)| level + **step < 4) {
+                pending.push((level + step, format!("{path}X{at}."), 10 * number + at as u64));
+            }
+        }
+
+        match flatten(&source, "s0") {
+            Err(refusal) => prop_assert!(is_captured && refusal.to_string().contains("from outside the subcircuit"), "{refusal}"),
+            Ok(flat) => {
+                prop_assert!(!is_captured);
+                let found = flat.devices.iter().map(|device| {
+                    let used = device.model.as_deref().unwrap();
+                    let own = models_for(flat.models.iter().map(|model| (model.name.as_str(), model.parameters[0].1.clone())), used);
+                    let id = |at: u64| ((90 + at) * 1_000_000).to_string();
+                    let outer = || models_for(source.models.iter().zip(0..).map(|(model, at)| (model.name.as_str(), id(at))), used);
+                    (device.name.clone(), if own.is_empty() { outer() } else { own })
+                });
+                prop_assert_eq!(found.collect::<BTreeMap<_, _>>(), expected);
+            }
+        }
     }
 }

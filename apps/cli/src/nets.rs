@@ -12,13 +12,13 @@ use siliconcraft_engine::{
 };
 
 /// The most entries of one kind that the text report lists.
-const LISTED: usize = 20;
+pub(crate) const LISTED: usize = 20;
 /// How many entries the text report gives from each end of a longer chain of shapes or instance path.
 const ENDS: usize = 5;
 /// The most characters of a name that the text report shows.
 const NAME_LENGTH: usize = 200;
 /// The JSON report stops listing after this many bytes. The entry that reaches the limit is complete.
-const JSON_LISTS: usize = 64 << 20;
+pub(crate) const JSON_LISTS: usize = 64 << 20;
 
 const SCOPE: &str = "This is the connectivity of the drawn conductors and the cuts between them. It is not LVS. \
                      Diffusion stays connected under a gate, so a chain of shapes through a transistor counts as a short.";
@@ -335,13 +335,13 @@ fn named_nets(found: &Connectivity) -> impl Iterator<Item = (usize, &ExtractedNe
 }
 
 /// The labels under the cell that are not its own. Attached or not, they name no net of this cell.
-fn labels_in_placed_cells(found: &Connectivity) -> usize {
+pub(crate) fn labels_in_placed_cells(found: &Connectivity) -> usize {
     let attached = found.nets().iter().map(|net| net.labels.len() - net.naming_labels().count()).sum::<usize>();
     attached + found.unattached_labels().iter().filter(|label| !label.label.placed.path.is_empty()).count()
 }
 
 /// Add a titled list of at most [`LISTED`] entries, and say how many more there are.
-fn section<T>(lines: &mut Vec<String>, title: &str, items: &[T], entry: impl Fn(&T) -> Result<String>) -> Result<()> {
+pub(crate) fn section<T>(lines: &mut Vec<String>, title: &str, items: &[T], entry: impl Fn(&T) -> Result<String>) -> Result<()> {
     if items.is_empty() {
         return Ok(());
     }
@@ -356,7 +356,7 @@ fn section<T>(lines: &mut Vec<String>, title: &str, items: &[T], entry: impl Fn(
 }
 
 /// At most [`LISTED`] items on one line, and how many more there are.
-fn listing(items: impl ExactSizeIterator<Item = impl Display>) -> String {
+pub(crate) fn listing(items: impl ExactSizeIterator<Item = impl Display>) -> String {
     let more = items.len().saturating_sub(LISTED);
     let shown = items.take(LISTED).map(|item| item.to_string()).collect::<Vec<_>>().join(", ");
     if more > 0 { format!("{shown} and {more} more") } else { shown }
@@ -369,7 +369,7 @@ fn middle(length: usize) -> Range<usize> {
 
 /// A name in quotes, with control characters escaped. A long one is cut, because a label can hold
 /// any amount of text.
-fn quoted(name: &str) -> String {
+pub(crate) fn quoted(name: &str) -> String {
     match name.char_indices().nth(NAME_LENGTH) {
         Some((end, _)) => format!("{:?}...", &name[..end]),
         None => format!("{name:?}"),
@@ -377,23 +377,28 @@ fn quoted(name: &str) -> String {
 }
 
 /// A name without quotes if it cannot be mistaken for anything else in the name of a placed shape.
-fn plain(name: &str) -> String {
+pub(crate) fn plain(name: &str) -> String {
     let simple = |c: char| c.is_ascii_alphanumeric() || "_-.$".contains(c);
     if name.len() <= NAME_LENGTH && name.chars().all(simple) { name.to_owned() } else { quoted(name) }
 }
 
 /// The arrays of a JSON report, as text. Each entry is dropped once it is written, so memory stays
 /// near the limit.
-struct Lists {
+pub(crate) struct Lists {
     /// The bytes that may still be listed.
-    room: usize,
+    pub(crate) room: usize,
     /// How many entries of each kind came after the limit.
-    left_out: BTreeMap<&'static str, usize>,
+    pub(crate) left_out: BTreeMap<&'static str, usize>,
 }
 
 impl Lists {
     /// An array of rendered entries. An entry may hold an array of its own.
-    fn array<T>(&mut self, kind: &'static str, items: impl IntoIterator<Item = T>, entry: impl Fn(&mut Self, T) -> Result<String>) -> Result<String> {
+    pub(crate) fn array<T>(
+        &mut self,
+        kind: &'static str,
+        items: impl IntoIterator<Item = T>,
+        entry: impl Fn(&mut Self, T) -> Result<String>,
+    ) -> Result<String> {
         let mut text = String::from("[");
         for item in items {
             if self.room == 0 {
@@ -414,7 +419,7 @@ impl Lists {
 }
 
 /// A JSON object with these members, followed by arrays that are JSON text already.
-fn object(members: &Value, arrays: &[(&str, String)]) -> String {
+pub(crate) fn object(members: &Value, arrays: &[(&str, String)]) -> String {
     let mut text = members.to_string();
     // The arrays go in front of the closing brace.
     text.pop();

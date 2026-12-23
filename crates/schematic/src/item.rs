@@ -117,6 +117,12 @@ impl Wire {
     }
 }
 
+/// Whether a name can be that of a cell, an instance or a symbol pin: 1 to [`MAX_NAME`] ASCII letters, digits
+/// and underscores. The names of nets, labels and ports have one more rule, which [`Item::to_shape`] checks.
+pub fn check_instance_name(name: &str) -> Result<()> {
+    check_name(name, "schematic::check_instance_name")
+}
+
 /// The rule for every name this crate reads. Allowing more later breaks no project, and allowing less
 /// would.
 pub(crate) fn check_name(name: &str, what: &'static str) -> Result<()> {

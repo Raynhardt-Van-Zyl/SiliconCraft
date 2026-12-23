@@ -69,14 +69,17 @@ pub struct TotalDifference {
 ///
 /// Resistor 7 of net `n1` is the device `R.n1.7` and capacitor 7 is `C.n1.7`, with the value in ohms or in
 /// femtofarads (`0.25f`). They follow the devices of the subcircuit, net by net in the order of
-/// `parasitics`. Capacitors keep all their digits, and
-/// [`parse_spice_number`](siliconcraft_netlist::parse_spice_number) refuses those with more than three places
-/// after the point, because in farads they need more than 18. A resistor of 0 ohms is added as it is, and what
-/// a simulator makes of it is up to the simulator. The load of a port or pin is not added, because the model of
-/// the device has it.
+/// `parasitics`. Each keeps all its digits, and
+/// [`parse_spice_number`](siliconcraft_netlist::parse_spice_number) reads every one exactly. In farads a capacitor
+/// can need 33 places after the point, which is more than the 18 of `siliconcraft-units`. A resistor of 0 ohms is
+/// added as it is, and what a simulator makes of it is up to the simulator. The load of a port or pin is not added,
+/// because the model of the device has it.
 ///
 /// A capacitor between two nets is listed by both. The two are paired and one is added, named after the
 /// net that comes first. If the other net has no `*D_NET` section, the capacitor goes to that ideal net.
+///
+/// Directives stay as they are. A `.save` or `.ic` that names a net inside the subcircuit does not find it any more
+/// if the net is split and is no port.
 ///
 /// # Refusals
 ///
@@ -89,8 +92,9 @@ pub struct TotalDifference {
 ///   `x` without a `*D_NET` section and an element `x` with a pin `1`.
 /// - A net with resistors that do not connect all its nodes, which would leave part of it open.
 /// - Two annotated nets that do not list the same capacitors between them.
-/// - A net with resistors named `gnd`, or ending in `!`, that is not a port. Some tools make it global, and
-///   the nodes would no longer have its name.
+/// - A net with resistors that is in `netlist.globals`, named `gnd` or ending in `!`, and is not a port. Tools connect
+///   it to nets elsewhere by its name, and the nodes would no longer have that.
+/// - An annotated net with an independent source on it, since a layout has none.
 /// - A new name that is already in use, net `0`, and more than 1 GiB of added text, counting 64 bytes on
 ///   top of each word.
 pub fn back_annotate(netlist: &Netlist, subcircuit: &str, parasitics: &Parasitics, ground: &str) -> Result<Annotated> {
@@ -108,7 +112,8 @@ fn annotate_within(netlist: &Netlist, subcircuit: &str, parasitics: &Parasitics,
     };
     let target = &netlist.subcircuits[position];
     let circuit = Circuit::new(netlist, target)?;
-    let nets = AnnotatedNets::new(&circuit, parasitics)?;
+    let globals: HashSet<String> = netlist.globals.iter().map(|net| folded(net)).collect();
+    let nets = AnnotatedNets::new(&circuit, parasitics, &globals)?;
     let mut listed = vec![false; target.ports.len()];
     for name in parasitics.ports.iter().map(|port| &port.name) {
         let Some(port) = circuit.port(name, parasitics.header.divider) else {
@@ -130,6 +135,7 @@ fn annotate_within(netlist: &Netlist, subcircuit: &str, parasitics: &Parasitics,
     let nodes = Nodes::new(parasitics, &index).refuse_open_nets(parasitics)?;
     let mut added =
         Added { budget, nets: circuit.net_by_name.keys().cloned().collect(), elements: circuit.element_by_name.keys().cloned().collect() };
+    added.nets.extend(globals);
     let pins = match_pins(&circuit, parasitics, &nets, &nodes, &mut added)?;
     let names = name_nodes(&circuit, parasitics, &nets, &nodes, &pins, &mut added)?;
     // `Nodes::new` has seen every node, so the default is never used.
@@ -312,7 +318,7 @@ struct AnnotatedNets {
 }
 
 impl AnnotatedNets {
-    fn new(circuit: &Circuit<'_>, parasitics: &Parasitics) -> Result<Self> {
+    fn new(circuit: &Circuit<'_>, parasitics: &Parasitics, globals: &HashSet<String>) -> Result<Self> {
         let mut nets = Self { net: Vec::new(), section: vec![None; circuit.nets.len()] };
         for (section, parasitics_of_net) in parasitics.nets.iter().enumerate() {
             let name = &parasitics_of_net.net;
@@ -324,9 +330,10 @@ impl AnnotatedNets {
                 return Err(invalid("net 0 is ground everywhere, so it cannot be split into nodes".into()));
             }
             let is_port = net < circuit.subcircuit.ports.len();
-            if !is_port && !parasitics_of_net.resistors.is_empty() && (own.eq_ignore_ascii_case("gnd") || own.ends_with('!')) {
-                let reason =
-                    format!("net {own:?} may be global, depending on the tool, and its nodes would not have that name; connect it through a port");
+            let is_declared = globals.contains(&folded(own));
+            if !is_port && !parasitics_of_net.resistors.is_empty() && (is_declared || own.eq_ignore_ascii_case("gnd") || own.ends_with('!')) {
+                let global = if is_declared { "is global" } else { "may be global, depending on the tool" };
+                let reason = format!("net {own:?} {global}, and its nodes would not have that name; connect it through a port");
                 return Err(Refusal::unsupported(WHAT, reason));
             }
             if let Some(other) = nets.section[net].replace(section) {
@@ -488,12 +495,13 @@ fn match_pins<'a, 'n>(
                     return Err(invalid(reason));
                 }
                 (None, Some(_), None) => {
-                    let reason = format!(
-                        "net {:?} is annotated, but terminal {} of {:?} has no name: the netlist does not define its subcircuit with that many ports",
-                        circuit.nets[net],
-                        terminal + 1,
-                        circuit.element_name(element)
-                    );
+                    let (net, name) = (circuit.nets[net], circuit.element_name(element));
+                    let reason = if element < circuit.subcircuit.devices.len() {
+                        format!("net {net:?} is annotated, but {name:?} on it is no part of a layout")
+                    } else {
+                        let why = "the netlist does not define its subcircuit with that many ports";
+                        format!("net {net:?} is annotated, but terminal {} of {name:?} has no name: {why}", terminal + 1)
+                    };
                     return Err(invalid(reason));
                 }
                 (None, None, _) => {}
@@ -504,7 +512,9 @@ fn match_pins<'a, 'n>(
         let names: Vec<_> =
             (0..circuit.terminals[element].len()).filter_map(|terminal| circuit.pin_names(element, terminal)).map(|[name, _]| name).collect();
         let (pin, name) = (spelled(unmatched), circuit.element_name(element));
-        return Err(invalid(if names.len() < circuit.terminals[element].len() {
+        return Err(invalid(if names.is_empty() && element < circuit.subcircuit.devices.len() {
+            format!("the SPEF pin {pin:?} cannot be matched: {name:?} is no part of a layout, so its terminals have no names")
+        } else if names.len() < circuit.terminals[element].len() {
             format!(
                 "the SPEF pin {pin:?} cannot be matched: the netlist does not define the subcircuit of {name:?} with as many ports as that has nets"
             )
@@ -630,6 +640,7 @@ impl Added {
             value: Some(value),
             model: None,
             parameters: Vec::new(),
+            stimulus: None,
         })
     }
 }

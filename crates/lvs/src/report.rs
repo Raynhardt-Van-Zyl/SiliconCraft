@@ -5,7 +5,7 @@ use std::fmt;
 use siliconcraft_database::{Provenance, Revision};
 use siliconcraft_pdk::PdkLock;
 
-use crate::{Merge, Reduction};
+use crate::{LayoutScope, Merge, Reduction};
 
 /// How to compare. The default is exact and merges nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -19,7 +19,13 @@ pub struct CompareOptions {
     pub reduction: Reduction,
     /// The design that both netlists were made from, for [`LvsReport::provenance`]. A netlist does not
     /// name its origin, so only the caller can know it. It stays `None` for netlist files.
+    /// [`compare_layout`](crate::compare_layout) takes it from the extraction.
     pub design: Option<DesignRevision>,
+    /// Subcircuits that a model library defines and that are one MOS transistor each, with the terminals drain,
+    /// gate, source and bulk. An `X` line of one is compared as an `M` with that name as its model, on both
+    /// sides. The names are compared without regard to case. [`compare_layout`](crate::compare_layout) adds
+    /// those that the technology declares.
+    pub device_subcircuits: Vec<String>,
 }
 
 /// A committed state of a design and the technology it is bound to.
@@ -72,7 +78,8 @@ pub struct LvsReport {
     pub schematic_defaults: Vec<(String, String)>,
     /// The options the verdict depends on, with every tolerance and ignored parameter.
     pub options: CompareOptions,
-    /// The parameters that could not be read as numbers on some device, and were compared as text there.
+    /// The parameters that were compared as text on some device, without a tolerance: those that are no numbers, and
+    /// numbers with more than 18 decimal places or 36 digits.
     pub text_parameters: Vec<TextParameter>,
     /// What [`CompareOptions::reduction`] merged in the layout netlist. The verdict names merged devices.
     pub layout_merges: Vec<Merge>,
@@ -80,10 +87,13 @@ pub struct LvsReport {
     pub schematic_merges: Vec<Merge>,
     /// Present when the caller named the design in [`CompareOptions::design`].
     pub provenance: Option<Provenance>,
+    /// What the layout side covers and rests on, if it was extracted from a layout. `None` for two netlists.
+    pub layout: Option<LayoutScope>,
 }
 
 impl LvsReport {
-    /// Whether a complete mapping was found and checked. `false` also covers [`Verdict::Undecided`].
+    /// Whether a complete mapping was found and checked. `false` also covers [`Verdict::Undecided`] and
+    /// [`Verdict::Incomplete`].
     pub fn matched(&self) -> bool {
         matches!(self.verdict, Verdict::Matched(_))
     }
@@ -103,6 +113,15 @@ pub enum Verdict {
     },
     /// Neither a mapping nor a proof that there is none was found.
     Undecided { reason: String },
+    /// The layout was not fully understood, whatever the rest of it says. A device that `found` misses may be one
+    /// that extraction could not recognise, so this is no proof of a difference either. Only
+    /// [`compare_layout`](crate::compare_layout) gives this verdict.
+    Incomplete {
+        /// How many [`findings`](crate::Extraction::findings) the extraction has.
+        findings: usize,
+        /// The verdict about the netlist of what was understood. It proves nothing.
+        found: Box<Verdict>,
+    },
 }
 
 /// Which device and which net of the schematic each one of the layout is.
@@ -205,7 +224,7 @@ impl fmt::Display for NetRef {
 }
 
 /// The first few of a list, and how many more there are.
-fn few<T>(items: &[T], show: impl Fn(&T) -> String) -> String {
+pub(crate) fn few<T>(items: &[T], show: impl Fn(&T) -> String) -> String {
     const SHOWN: usize = 4;
     let shown: Vec<_> = items.iter().take(SHOWN).map(show).collect();
     let more = if items.len() > SHOWN { format!(" and {} more", items.len() - SHOWN) } else { String::new() };

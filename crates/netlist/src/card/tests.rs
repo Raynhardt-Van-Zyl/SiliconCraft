@@ -56,7 +56,7 @@ fn device_cards_that_do_not_fit_are_refused() {
     refused("R1 {a} b 10k", ngspice, "a name belongs");
     refused("M1", ngspice, "has 0 fields");
     refused("M1=5", ngspice, "no name");
-    refused("V1 a 0 5", ngspice, "\"V1\" is not an M, Q, R, C, D, L or X element");
+    refused("E1 a 0 b 0 5", ngspice, "\"E1\" is not an M, Q, R, C, D, L, V, I or X element");
     refused("Q1 c b e npn 2", Dialect::Cdl, "CDL tools read differently");
     refused("D1 a k dio 1p", Dialect::Cdl, "CDL tools read differently");
 }
@@ -158,7 +158,40 @@ fn control_cards_take_only_their_own_fields() {
     refused(".param f(x)={x}", Dialect::Ngspice, "neither a name nor a value");
     refused(".param a.b=1", Dialect::Ngspice, "not made of letters");
     refused(".param a-b=1", Dialect::Ngspice, "not made of letters");
-    for line in [".params w=1", ".model nch nmos", ".global vdd", ".lib a tt", ".inc a", ".tran 1n 1u", ".option scale=1u", ".title x"] {
+    for line in [".params w=1", ".lib a tt", ".inc a", ".trans 1n 1u", ".optionss scale=1u", ".title x", "."] {
         refused(line, Dialect::Ngspice, "the control card");
+    }
+}
+
+#[test]
+fn a_name_is_what_a_netlist_reads_back_as_one() {
+    use crate::{Netlist, is_name, parse, write};
+
+    for name in ["out", "VDD!", "0", "_net3", "a/b", "/top/n", "X1.n<3>", "d[3]", "n#1", "+", "5v", "a$b", "a\\b", ".end", "a:b", "a*"] {
+        assert!(is_name(name), "{name:?}");
+    }
+    // Text that is a word to nobody, or that starts a comment, a value or another word somewhere.
+    let marks = [",", ";", "=", "(", ")", "{", "}", "'", "\"", "//"].map(|mark| format!("a{mark}b"));
+    let whole = ["", " ", "a b", "a\tb", " a", "a ", "*a", "$a", "a$", "a\\", "a:", "/", "{a}", "'a'", "n\u{e9}t", "a\nb", "a\0"];
+    for text in marks.iter().map(String::as_str).chain(whole) {
+        assert!(!is_name(text), "{text:?}");
+        let instance = SubcircuitInstance { name: "X1".into(), subcircuit: "s".into(), connections: vec![text.into()], parameters: vec![] };
+        let netlist = Netlist { instances: vec![instance], ..Netlist::default() };
+        assert!([Dialect::Spice3, Dialect::Ngspice, Dialect::Cdl].iter().all(|&dialect| write(&netlist, dialect).is_err()), "{text:?}");
+    }
+    // Every short text of these characters: a name is what every dialect reads back.
+    let characters: Vec<char> = "a0$/*:;\\ =+.".chars().collect();
+    let words =
+        |shorter: Vec<String>| -> Vec<String> { shorter.iter().flat_map(|text| characters.iter().map(move |&c| format!("{text}{c}"))).collect() };
+    let one = words(vec![String::new()]);
+    let two = words(one.clone());
+    for text in one.into_iter().chain(two.clone()).chain(words(two)) {
+        let kept = |dialect| {
+            // CDL has no title line.
+            let title = if dialect == Dialect::Cdl { "" } else { "title\n" };
+            let read = parse(&format!("{title}X1 {text} n s\n"), dialect);
+            read.is_ok_and(|netlist| netlist.instances.iter().any(|instance| instance.connections == [text.as_str(), "n"]))
+        };
+        assert_eq!(is_name(&text), [Dialect::Spice3, Dialect::Ngspice, Dialect::Cdl].into_iter().all(kept), "{text:?}");
     }
 }

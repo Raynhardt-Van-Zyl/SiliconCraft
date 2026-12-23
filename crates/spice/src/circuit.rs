@@ -93,7 +93,10 @@ impl Stop {
 /// Refused, by name: semiconductor devices (DESIGN_SPEC.md §10.2 demands validated models), netlists
 /// with `.include`, elements with a model or a parameter such as `m` or `tc1`, element values that cannot be
 /// worked out from the parameters of the netlist or are not above 0, nets such as `gnd` that some simulators take for ground, repeated names, source
-/// terminals on nets that nothing else uses, and more than 2^20 devices and sources. Errors in the
+/// terminals on nets that nothing else uses, and more than 2^20 devices and sources. So are sources in the
+/// netlist, which go into `sources` instead, and with `None` also its analysis cards, `.save`, `.ic`, `.nodeset`,
+/// `.temp` and `.options`. With a `top` those play no part, like the main circuit that they belong to, except an
+/// option that could change the values of devices. Errors in the
 /// structure depend on the analysis, so each analysis reports its own.
 pub fn build_mna(netlist: &Netlist, top: Option<&str>, sources: &[Source]) -> Result<Mna> {
     build_within(netlist, top, sources, &LIMITS)
@@ -102,8 +105,9 @@ pub fn build_mna(netlist: &Netlist, top: Option<&str>, sources: &[Source]) -> Re
 pub(crate) fn build_within(netlist: &Netlist, top: Option<&str>, sources: &[Source], limits: &Limits) -> Result<Mna> {
     let circuit = flat_circuit(netlist, top)?;
     // Written out in full, so that a field added to the netlist breaks this line instead of being
-    // ignored. Flattening leaves no instances, and it has worked out every value, so no parameters either.
-    let Subcircuit { name: _, ports, parameters: _, local_parameters: _, devices, instances: _ } = circuit;
+    // ignored. Flattening leaves no instances, and it has worked out every value, so no parameters either. A
+    // device that uses a model is refused, so the models change nothing.
+    let Subcircuit { name: _, ports, parameters: _, local_parameters: _, models: _, devices, instances: _ } = circuit;
     if devices.is_empty() && sources.is_empty() {
         return Err(Refusal::invalid(WHAT, "the circuit has no devices and no sources"));
     }
@@ -157,7 +161,7 @@ pub(crate) fn build_within(netlist: &Netlist, top: Option<&str>, sources: &[Sour
 /// The circuit below `top`, or the main circuit, without hierarchy.
 fn flat_circuit(netlist: &Netlist, top: Option<&str>) -> Result<Subcircuit> {
     // Written out in full, as above.
-    let Netlist { title: _, includes, parameters, subcircuits, devices, instances } = netlist;
+    let Netlist { title: _, includes, parameters, globals, models, subcircuits, devices, instances, directives } = netlist;
     if !includes.is_empty() {
         let reason = format!("the netlist includes {}, and included files are not read", listed(includes));
         return Err(Refusal::unsupported(WHAT, reason));
@@ -170,9 +174,14 @@ fn flat_circuit(netlist: &Netlist, top: Option<&str>) -> Result<Subcircuit> {
         let hint = if names.is_empty() { String::new() } else { format!("; name one of the subcircuits as top: {}", listed(&names)) };
         return Err(Refusal::invalid(WHAT, format!("there are no devices outside the subcircuits{hint}")));
     }
+    if !directives.is_empty() {
+        let reason = "the netlist has cards for analyses, saved signals, starting values or options, which are not read";
+        return Err(Refusal::unsupported(WHAT, format!("{reason}; remove them and set up the job instead")));
+    }
     let main = Subcircuit { name: MAIN.into(), devices: devices.clone(), instances: instances.clone(), ..Subcircuit::default() };
     let subcircuits = subcircuits.iter().cloned().chain([main]).collect();
-    flatten(&Netlist { parameters: parameters.clone(), subcircuits, ..Netlist::default() }, MAIN)
+    let (parameters, globals, models) = (parameters.clone(), globals.clone(), models.clone());
+    flatten(&Netlist { parameters, globals, models, subcircuits, ..Netlist::default() }, MAIN)
 }
 
 /// At most 8 quoted names, and how many are left out.
@@ -195,12 +204,14 @@ fn refuse_semiconductors(devices: &[DeviceInstance]) -> Result<()> {
 /// The name, value and nets of a resistor, capacitor or inductor.
 fn passive(device: DeviceInstance) -> Result<(String, Kind, [String; 2])> {
     // Written out in full, as in `build_within`.
-    let DeviceInstance { name, element, terminals, value, model, parameters } = device;
+    // `flatten` has refused a stimulus on anything but a source.
+    let DeviceInstance { name, element, terminals, value, model, parameters, stimulus: _ } = device;
     let unsupported = |reason: String| Err(Refusal::unsupported(WHAT, format!("{name:?} {reason}")));
     let kind = match element {
         'R' => Kind::Resistor,
         'C' => Kind::Capacitor,
         'L' => Kind::Inductor,
+        'V' | 'I' => return unsupported("is a source in the netlist; give it with the sources of the job".into()),
         _ => return unsupported(format!("is an element of kind {element:?}")),
     };
     if !name.starts_with(|first: char| first.eq_ignore_ascii_case(&element)) {
@@ -419,7 +430,7 @@ impl Mna {
             title: self.title.clone(),
             date: String::new(),
             analysis: analysis.into(),
-            commands: vec![format!("siliconcraft-spice {}, not compared with a reference simulator", env!("CARGO_PKG_VERSION"))],
+            commands: vec![format!("siliconcraft-spice {}", env!("CARGO_PKG_VERSION"))],
             sweep: None,
             signals: signals.collect(),
         }

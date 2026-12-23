@@ -1,114 +1,44 @@
 //! Exact rectangle decomposition (DESIGN_SPEC.md §7.2).
 
-use std::collections::{BTreeMap, BTreeSet};
-
-use crate::polygon::polygon_edges;
-use crate::{AngleClass, Coord, Point, Polygon, Rect, Refusal, Result};
+use crate::polygon::{polygon_edges, simple_corners};
+use crate::spans::{MAX_RECTANGLES, Spans, Step, settle};
+use crate::{AngleClass, Coord, Polygon, Rect, Refusal, Result};
 
 const WHAT: &str = "geometry::decompose_rectangles";
-
-fn toggle(crossings: &mut BTreeSet<Coord>, x: Coord) {
-    if !crossings.remove(&x) {
-        crossings.insert(x);
-    }
-}
-
-/// The most rectangles in one result, which take 256 MiB. Crossing shapes make far more rectangles than
-/// there are shapes: n horizontal and n vertical wires make about n^2.
-pub(crate) const MAX_RECTANGLES: usize = 1 << 23;
-
-/// Output rectangles accumulated from successive horizontal slabs with sorted, disjoint spans.
-pub(crate) struct RectangleSlabs {
-    what: &'static str,
-    limit: usize,
-    rectangles: Vec<Rect>,
-    /// The spans of the last slab from left to right, each with the index of its rectangle.
-    previous: Vec<(Coord, Coord, usize)>,
-}
-
-impl RectangleSlabs {
-    /// Collect at most `limit` rectangles for the operation `what`.
-    pub(crate) fn new(what: &'static str, limit: usize) -> Self {
-        Self { what, limit, rectangles: Vec::new(), previous: Vec::new() }
-    }
-
-    pub(crate) fn push(&mut self, bottom: Coord, top: Coord, spans: impl IntoIterator<Item = (Coord, Coord)>) -> Result<()> {
-        let mut current = Vec::with_capacity(self.previous.len());
-        let mut below = self.previous.iter().peekable();
-        for (left, right) in spans {
-            while below.next_if(|&&(start, ..)| start < left).is_some() {}
-            let index = match below.peek() {
-                Some(&&(start, end, index)) if (start, end) == (left, right) => {
-                    self.rectangles[index].max.y = top;
-                    index
-                }
-                _ => {
-                    let index = self.rectangles.len();
-                    if index >= self.limit {
-                        return Err(Refusal::unsupported(self.what, format!("the result has more than the limit of {} rectangles", self.limit)));
-                    }
-                    self.rectangles.push(Rect { min: Point { x: left, y: bottom }, max: Point { x: right, y: top } });
-                    index
-                }
-            };
-            current.push((left, right, index));
-        }
-        // Keep only this slab's spans so an interval cannot bridge a gap.
-        self.previous = current;
-        Ok(())
-    }
-
-    pub(crate) fn into_rectangles(self) -> Vec<Rect> {
-        self.rectangles
-    }
-}
 
 /// Partition a simple Manhattan polygon into positive-area rectangles with disjoint interiors.
 /// Equal horizontal spans in consecutive slabs are joined vertically. Rectangles are returned
 /// in increasing bottom coordinate, then increasing left coordinate. Boundary contact between
 /// output rectangles is allowed. The input boundary must have no retraced edges or self-contact.
-/// Boundary validation compares edge pairs, and the sweep visits the active crossings in each slab.
+/// The time is O(n log n) for n vertices, besides the boundary check ([`Polygon::is_simple`]).
 pub fn decompose_rectangles(polygon: &Polygon) -> Result<Vec<Rect>> {
     if polygon.angle_class()? != AngleClass::Manhattan {
         return Err(Refusal::unsupported(WHAT, "non-Manhattan polygon edges"));
     }
-    if !polygon.is_simple()? {
-        return Err(Refusal::invalid(WHAT, "the polygon needs a simple boundary enclosing a nonzero area"));
-    }
+    let corners = simple_corners(WHAT, polygon)?;
 
-    // Each vertical edge changes the crossing set at both endpoints. A straight subdivision
-    // contributes two changes at the same position and cancels out.
-    let mut levels: BTreeMap<Coord, BTreeSet<Coord>> = BTreeMap::new();
-    for (a, b) in polygon_edges(polygon) {
-        if a.x == b.x && a.y != b.y {
-            toggle(levels.entry(a.y).or_default(), a.x);
-            toggle(levels.entry(b.y).or_default(), b.x);
-        }
-    }
-    levels.retain(|_, changes| !changes.is_empty());
-    let mut levels = levels.into_iter().peekable();
-    let mut active = BTreeSet::new();
-    let mut slabs = RectangleSlabs::new(WHAT, MAX_RECTANGLES);
-    while let Some((bottom, changes)) = levels.next() {
-        for x in changes {
-            toggle(&mut active, x);
-        }
-        let Some(&(top, _)) = levels.peek() else {
-            break;
+    // Going around counter-clockwise, the inside is on the left. So an edge that goes down starts a span,
+    // and one that goes up ends it.
+    let mut changes: Vec<(Coord, Step)> = Vec::with_capacity(corners.points.len());
+    for (a, b) in polygon_edges(&corners) {
+        let (bottom, top, side) = match (a.y, b.y) {
+            (from, to) if to < from => (to, from, 1),
+            (from, to) if from < to => (from, to, -1),
+            _ => continue,
         };
+        changes.extend([(bottom, (a.x, side)), (top, (a.x, -side))]);
+    }
+    changes.sort_unstable();
 
-        // Within this open slab, sorted crossings alternate between entering and leaving the polygon.
-        if active.len() % 2 != 0 {
-            return Err(Refusal::invalid(WHAT, format!("an unpaired boundary crossing above y={bottom}")));
-        }
-        let mut crossings = active.iter().copied();
-        slabs.push(bottom, top, std::iter::from_fn(|| crossings.next().zip(crossings.next())))?;
+    let mut spans = Spans::new(WHAT, MAX_RECTANGLES);
+    let mut steps = Vec::new();
+    for level in changes.chunk_by(|a, b| a.0 == b.0) {
+        steps.clear();
+        steps.extend(level.iter().map(|&(_, step)| step));
+        settle(&mut steps);
+        spans.change(level[0].0, &steps)?;
     }
-    let rectangles = slabs.into_rectangles();
-    if !active.is_empty() || rectangles.is_empty() {
-        return Err(Refusal::invalid(WHAT, "the polygon needs a closed boundary enclosing a nonzero area"));
-    }
-    Ok(rectangles)
+    Ok(spans.into_rectangles())
 }
 
 #[cfg(test)]
@@ -116,6 +46,8 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+    use crate::test_polygons::{manhattan_polygon, scaled};
+    use crate::{Point, reference};
 
     fn p(x: Coord, y: Coord) -> Point {
         Point { x, y }
@@ -190,6 +122,20 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn rectangles_are_those_of_visiting_every_crossing(polygon in manhattan_polygon(), scale in prop::sample::select(&[1, i64::MAX / 128][..])) {
+            let polygon = scaled(&polygon, scale, scale);
+            prop_assert_eq!(decompose_rectangles(&polygon), reference::decompose_rectangles(&polygon));
+        }
+
+        #[test]
+        fn refusals_are_those_of_visiting_every_crossing(points in prop::collection::vec((-2i64..=2, -2i64..=2), 0..9), manhattan in any::<bool>()) {
+            let next = points.iter().cycle().skip(1);
+            let corners = points.iter().zip(next).flat_map(|(&(x, y), &(next, _))| [(x, y), (if manhattan { next } else { x }, y)]);
+            let polygon = polygon(&corners.collect::<Vec<_>>());
+            prop_assert_eq!(decompose_rectangles(&polygon), reference::decompose_rectangles(&polygon));
+        }
+
         #[test]
         fn rectangle_interiors_cover_each_occupied_square_once(columns in prop::collection::vec((1i64..=5, 1i64..=8), 1..8)) {
             let width: Coord = columns.iter().map(|&(width, _)| width).sum();

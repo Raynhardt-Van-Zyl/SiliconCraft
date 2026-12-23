@@ -1,13 +1,15 @@
 //! A flat subcircuit with its nets numbered and its values read.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use siliconcraft_netlist::{DeviceInstance, Subcircuit, parse_spice_number};
+use siliconcraft_netlist::{DeviceInstance, Netlist, Subcircuit, parse_spice_number};
 
 use crate::{Check, ParameterRule, Refusal, Result, Side};
 
-/// 1 in the unit of [`Value::Number`]: 10^-18, the finest step `parse_spice_number` reads.
+/// 1 in the unit of [`Value::Number`]: 10^-18, a thousandth of a femto.
 pub(crate) const ONE: i128 = 1_000_000_000_000_000_000;
+/// The zeros in [`ONE`].
+const PLACES: usize = 18;
 
 /// Parameters of a transistor's drain and the same for its source: areas, perimeters and squares, BSIM4's
 /// body resistances, contact resistances, BSIMSOI's body contacts, the junctions of PSP, and BSIM-CMG's junctions,
@@ -39,10 +41,19 @@ pub(crate) fn folded(name: &str) -> String {
     name.to_ascii_lowercase()
 }
 
-/// Whether some tools join nets of this name across a whole design. `flatten` leaves such a net without a
-/// port only in the top circuit.
-pub(crate) fn is_global(net: &str) -> bool {
-    net == "0" || net.eq_ignore_ascii_case("gnd") || net.ends_with('!')
+/// The nets that are one net in a whole design: those that a `.global` card names, and those that some tools join
+/// by their name. `flatten` leaves one of the latter without a port only in the top circuit.
+pub(crate) struct Globals(HashSet<String>);
+
+impl Globals {
+    /// Both sides of a comparison share these. The other side may have such a net without declaring it.
+    pub(crate) fn new<'a>(netlists: impl IntoIterator<Item = &'a Netlist>) -> Self {
+        Self(netlists.into_iter().flat_map(|netlist| &netlist.globals).map(|net| folded(net)).collect())
+    }
+
+    pub(crate) fn has(&self, net: &str) -> bool {
+        net == "0" || net.eq_ignore_ascii_case("gnd") || net.ends_with('!') || (!self.0.is_empty() && self.0.contains(&folded(net)))
+    }
 }
 
 /// Report a refusal under the public function that was called, with the place it applies to.
@@ -87,8 +98,13 @@ pub(crate) fn positional(element: char) -> Option<&'static str> {
 
 /// Netlists built in code can break the rules `parse` applies to a device.
 pub(crate) fn check_device(device: &DeviceInstance, what: &'static str, place: &str) -> Result<()> {
-    let DeviceInstance { name, element, terminals, value, model, parameters } = device;
+    // `flatten` has refused a stimulus on anything but a source.
+    let DeviceInstance { name, element, terminals, value, model, parameters, stimulus: _ } = device;
     let invalid = |reason: String| Err(Refusal::invalid(what, format!("{place}{name:?} {reason}")));
+    if matches!(element, 'V' | 'I') {
+        let reason = "is an independent source, which is not compared; keep sources outside the subcircuit";
+        return Err(Refusal::unsupported(what, format!("{place}{name:?} {reason}")));
+    }
     let roles = terminal_names(*element).len();
     if roles == 0 {
         return invalid(format!("has the element letter {element:?}, not M, Q, R, C, D or L"));
@@ -113,7 +129,8 @@ pub(crate) fn check_device(device: &DeviceInstance, what: &'static str, place: &
 pub(crate) enum Value {
     /// A multiple of 10^-18.
     Number(i128),
-    /// A word, or a number outside the limits of `parse_spice_number`, in lower case.
+    /// A number with more places than that, as its canonical decimal. Otherwise a word, or a number outside the
+    /// limits of `parse_spice_number`, in lower case.
     Text(String),
 }
 
@@ -121,17 +138,23 @@ impl Value {
     /// Read a value, or say why it has none. `flatten` leaves numbers and words, and no expressions.
     pub(crate) fn read(text: &str) -> std::result::Result<Self, String> {
         match parse_spice_number(text) {
+            Ok(decimal) if places(&decimal) > PLACES => Ok(Self::Text(decimal)),
             Ok(decimal) => number(&decimal).map(Self::Number).ok_or_else(|| format!("{text} is beyond 1.7e20 either way")),
             Err(_) => Ok(Self::Text(folded(text))),
         }
     }
 }
 
+/// How many digits a canonical decimal has after the point.
+fn places(decimal: &str) -> usize {
+    decimal.split_once('.').map_or(0, |(_, fraction)| fraction.len())
+}
+
 /// A canonical decimal as a multiple of 10^-18.
 fn number(decimal: &str) -> Option<i128> {
     let (negative, digits) = decimal.strip_prefix('-').map_or((false, decimal), |digits| (true, digits));
     let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
-    if fraction.len() > 18 {
+    if fraction.len() > PLACES {
         return None;
     }
     let fraction = format!("{fraction:0<18}").parse::<i128>().ok()?;
@@ -362,7 +385,7 @@ pub(crate) struct Circuit<'a> {
 
 impl<'a> Circuit<'a> {
     /// Number a flattened circuit, in which every net has one spelling.
-    pub(crate) fn new(source: &'a Subcircuit, side: Side, kinds: &mut Kinds<'a>, rules: &Rules) -> Result<Self> {
+    pub(crate) fn new(source: &'a Subcircuit, side: Side, kinds: &mut Kinds<'a>, rules: &Rules, globals: &Globals) -> Result<Self> {
         const WHAT: &str = crate::compare::WHAT;
         let mut nets: Vec<&'a str> = Vec::new();
         let mut numbers: HashMap<&'a str, u32> = HashMap::new();
@@ -382,7 +405,7 @@ impl<'a> Circuit<'a> {
                 *terminal = *numbers.entry(name).or_insert_with(|| {
                     let net = nets.len() as u32;
                     nets.push(name);
-                    if is_global(name) {
+                    if globals.has(name) {
                         named.insert(folded(name), Named { net, port: false });
                     }
                     net

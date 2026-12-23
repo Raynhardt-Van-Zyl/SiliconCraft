@@ -10,8 +10,12 @@ use siliconcraft_database::{ArraySpec, Database, Geometry, ViewKind};
 use siliconcraft_engine::{LayerId, ShapeId};
 use siliconcraft_geometry::{Path as WirePath, PathEnd, Point, Polygon, Rect, Rotation, Transform};
 
+#[path = "project/lvs.rs"]
+mod lvs;
 #[path = "project/nets.rs"]
 mod nets;
+#[path = "project/schematic.rs"]
+mod schematic;
 
 struct Sandbox(PathBuf);
 
@@ -178,8 +182,10 @@ fn failed_imports_leave_the_project_folder_intact() {
     let original = siliconcraft_storage::load(&destination).unwrap();
     let design_json = destination.join("design.json");
     let contents = fs::read(&design_json).unwrap();
-    stream.push(0);
+    let end = stream.len();
+    stream.extend_from_slice(&[0, 0, 0, 1]);
     fs::write(sandbox.0.join("malformed.gds"), stream).unwrap();
+    let trailing = format!("at byte {}, trailing data after ENDLIB", end + 3);
 
     let examples: &[(&[&str], &str)] = &[
         (&["array.gds"], "--library is required"),
@@ -189,7 +195,7 @@ fn failed_imports_leave_the_project_folder_intact() {
         (&["array.gds", "--library", "incoming", "--layer-map", "91=5/0", "--layer-map", "92=5/0"], "GDSII pair 5/0 is mapped more than once"),
         (&["array.gds", "--library", "incoming", "--layer-map", "91=5/0", "--layer-map", "91=6/0"], "native layer 91 is mapped more than once"),
         (&["array.gds", "--library", "incoming", "--layer-map", "91=5/0"], "unmapped GDSII pair"),
-        (&["malformed.gds", "--library", "incoming", "--layer-map", "91=5/0", "--layer-map", "92=6/0"], "trailing data after ENDLIB"),
+        (&["malformed.gds", "--library", "incoming", "--layer-map", "91=5/0", "--layer-map", "92=6/0"], &trailing),
     ];
     for (args, reason) in examples {
         let output = sandbox.cli().args(["import-gds", "received", "--json"]).args(*args).output().unwrap();
@@ -283,6 +289,72 @@ fn imports_wires_labels_and_slopes_and_lists_what_was_not_kept() {
     assert!(stderr(&export("strict.gds", &["--gds-limits", "release-6"])).contains("1 to 32 ASCII letters"));
     assert!(stderr(&export("strict.gds", &["--gds-limits", "7"])).contains("must be release-6, current or long-records"));
     assert!(!sandbox.0.join("strict.gds").exists());
+}
+
+/// An octagon with an octagonal hole: twice its area, and one boundary around it. The boundary goes around
+/// one half, across to the other half, around that and back, so there is a cut line on both sides of the hole.
+fn chamfered_ring() -> (i128, Vec<(i32, i32)>) {
+    let octagon = |reach: i32, chamfer: i32| {
+        let cut = reach - chamfer;
+        [(-cut, -reach), (cut, -reach), (reach, -cut), (reach, cut), (cut, reach), (-cut, reach), (-reach, cut), (-reach, -cut)]
+    };
+    let (outer, hole) = (octagon(500, 60), octagon(480, 50));
+    let half = |from: usize, to: usize| {
+        let outside = (from..=to).map(move |index| outer[index % 8]);
+        outside.chain((from..=to).rev().map(move |index| hole[index % 8])).chain([outer[from]])
+    };
+    let points = half(0, 4).chain(half(4, 8)).collect::<Vec<_>>();
+    (2 * (1000 * 1000 - 2 * 60 * 60 - (960 * 960 - 2 * 50 * 50)), points)
+}
+
+#[test]
+fn imports_a_padded_file_with_a_chamfered_ring_and_exports_the_same_area() {
+    let sandbox = Sandbox::new();
+    let (_, mut stream) = project_with_exported_hierarchy(&sandbox);
+    let destination = import_destination(&sandbox);
+    stdout(&sandbox.cli().args(["add-library", "received", "again"]).output().unwrap());
+    // Put the ring before the ENDSTR and ENDLIB of the last cell, and fill the last block.
+    stream.truncate(stream.len() - 8);
+    let ring_at = stream.len();
+    let (area, points) = chamfered_ring();
+    let xy: Vec<u8> = points.iter().chain([&points[0]]).flat_map(|&(x, y)| [x.to_be_bytes(), y.to_be_bytes()].concat()).collect();
+    let records: [(u16, &[u8]); 7] =
+        [(0x0800, &[]), (0x0d02, &[0, 7]), (0x0e02, &[0, 0]), (0x1003, &xy), (0x1100, &[]), (0x0700, &[]), (0x0400, &[])];
+    for (code, payload) in records {
+        stream.extend_from_slice(&(payload.len() as u16 + 4).to_be_bytes());
+        stream.extend_from_slice(&code.to_be_bytes());
+        stream.extend_from_slice(payload);
+    }
+    stream.resize(stream.len().next_multiple_of(2048), 0);
+    fs::write(sandbox.0.join("ring.gds"), &stream).unwrap();
+
+    let layers = ["--layer-map", "91=5/0", "--layer-map", "92=6/0", "--layer-map", "93=7/0"];
+    let import = |file: &str, library: &str| {
+        summary(&sandbox.cli().args(["import-gds", "received", file, "--library", library, "--json"]).args(layers).output().unwrap())
+    };
+    let ring = |library: &str| -> Vec<Polygon> {
+        let (_, saved) = siliconcraft_storage::load(&destination).unwrap();
+        let library = saved.libraries().find(|other| other.name == library).unwrap().id;
+        let view = saved.find_view(saved.find_cell(library, "AMP").unwrap(), ViewKind::Layout).unwrap().unwrap();
+        let shapes = saved.view(view).unwrap().shapes.values().filter(|shape| shape.layer == LayerId(93));
+        shapes
+            .map(|shape| match &shape.geometry {
+                Geometry::Polygon(polygon) => polygon.clone(),
+                other => panic!("expected a polygon, not {other:?}"),
+            })
+            .collect()
+    };
+    let warning = "BOUNDARY elements with sloped edges that touch themselves and became simple polygons, with the same area: 1";
+    assert_eq!(import("ring.gds", "incoming")["warnings"], json!([format!("{warning}, first at byte {ring_at} in structure \"AMP\"")]));
+    let polygons = ring("incoming");
+    assert_eq!(polygons.len(), 2);
+    assert!(polygons.iter().all(|polygon| polygon.is_simple().unwrap()));
+    assert_eq!(polygons.iter().map(|polygon| polygon.signed_area2().unwrap()).sum::<i128>(), area);
+
+    let export = ["export-gds", "received", "AMP", "copy.gds", "--library", "incoming"];
+    stdout(&sandbox.cli().args(export).args(layers).output().unwrap());
+    assert_eq!(import("copy.gds", "again")["warnings"], Value::Null);
+    assert_eq!(ring("again"), polygons);
 }
 
 #[test]
@@ -1193,6 +1265,7 @@ fn shows_help_and_refuses_invalid_usage() {
     assert!(stdout(&help).contains("siliconcraft-cli export-gds <dir> <cell> <file> --library <name>"));
     assert!(stdout(&help).contains("siliconcraft-cli drc <dir> <cell> --library <name> --pdk <dir>"));
     assert!(stdout(&help).contains("siliconcraft-cli nets <dir> <cell> --library <name> --pdk <dir>"));
+    assert!(stdout(&help).contains("siliconcraft-cli lvs <dir> <cell> --library <name> --pdk <dir> --netlist <file> --top <name>"));
     assert!(stdout(&help).contains("siliconcraft-cli shapes <dir> <cell> --library <name>"));
     assert!(stdout(&help).contains("siliconcraft-cli off-grid <dir> <cell> --library <name> --pdk <dir>"));
     assert!(stdout(&help).contains("siliconcraft-cli snap <dir> <cell> --library <name> --pdk <dir>"));

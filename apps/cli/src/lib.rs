@@ -3,7 +3,8 @@
 //! - Design: DESIGN_SPEC.md §19
 //! - Milestone: M0
 //!
-//! Create, inspect, edit or check a native project folder using the shared engine.
+//! Create, inspect, edit or check a native project folder using the shared engine. Draw a schematic, check it
+//! and write its netlist, one edit for each command.
 
 use siliconcraft_engine::{Command, DrcReport, DrcStatus, GdsImport, GdsLayer, GdsLimits, LayerId, Origin, ProjectSummary, Session, Transaction};
 pub use siliconcraft_refusal::{Refusal, Result};
@@ -14,8 +15,13 @@ use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod lvs;
 mod nets;
+mod schematic;
 mod shapes;
+
+pub use lvs::LvsArgs;
+pub use schematic::{NamedAnchor, SchematicAction, SchematicCommand, SchematicRequest};
 
 const HELP: &str = "\
 Usage
@@ -29,9 +35,12 @@ Usage
       [--layer-map <native-id>=<layer>/<datatype>]... [--json]
   siliconcraft-cli drc <dir> <cell> --library <name> --pdk <dir> [--json]
   siliconcraft-cli nets <dir> <cell> --library <name> --pdk <dir> [--json]
+  siliconcraft-cli lvs <dir> <cell> --library <name> --pdk <dir> --netlist <file> --top <name>
+      [--merge <multipliers|widths>] [--json]
   siliconcraft-cli shapes <dir> <cell> --library <name> [--layer <native-id>] [--json]
   siliconcraft-cli off-grid <dir> <cell> --library <name> --pdk <dir> [--json]
   siliconcraft-cli snap <dir> <cell> --library <name> --pdk <dir> [--shape <id>]... [--json]
+  siliconcraft-cli schematic --help
   siliconcraft-cli --help
 
 The directory name is used as the project name unless --name is supplied.
@@ -59,11 +68,19 @@ counts what it left out.
 nets exits with 0 when it found none of these, 2 when it found one, or when labels name a net in fewer
 than two places and no short or open could have shown, and 1 when it could not run. A short shows
 between two names and an open for a name in two places. The report says which of them it could check.
+lvs finds the MOS transistors of the cell and the cells placed in it, and compares them and their nets
+with the subcircuit --top of an ngspice netlist file. The devices of the PDK say what is a transistor.
+Its first line is the title. Each finger is a transistor of its own. --merge combines parallel ones on both
+sides, by adding their multipliers if they are equal or by adding their widths.
+lvs exits with 0 only for a match, 2 when the two differ, when it cannot decide, or when a part of the
+layout is not understood, such as a bent gate or a well without a tap, and 1 when it could not run.
+The report lists what the verdict depends on and what the layout does not say. It is not a sign-off result.
 shapes, off-grid and snap cover the cell's own shapes, not the cells placed in it.
 off-grid exits with 0 when no shape is off the manufacturing grid, 2 when one is, and 1 when the
 check could not run. It does not check labels.
 snap moves the given shapes, or every shape off the grid, to the grid and saves the project.
 It changes nothing when one of the shapes cannot be snapped.
+schematic draws, checks and netlists the schematic of a cell. Its own help lists the actions.
 ";
 
 /// A CLI command.
@@ -144,10 +161,8 @@ pub enum CliCommand {
         selected: Vec<siliconcraft_engine::ShapeId>,
         json: bool,
     },
-    Lvs {
-        dir: PathBuf,
-        cell: String,
-    },
+    Schematic(SchematicCommand),
+    Lvs(LvsArgs),
     Simulate {
         dir: PathBuf,
         testbench: String,
@@ -164,6 +179,7 @@ enum Subcommand {
     ExportGds,
     Drc,
     Nets,
+    Lvs,
     Shapes,
     OffGrid,
     Snap,
@@ -188,22 +204,26 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
         Some("export-gds") => Subcommand::ExportGds,
         Some("drc") => Subcommand::Drc,
         Some("nets") => Subcommand::Nets,
+        Some("lvs") => Subcommand::Lvs,
         Some("shapes") => Subcommand::Shapes,
         Some("off-grid") => Subcommand::OffGrid,
         Some("snap") => Subcommand::Snap,
+        Some("schematic") => return schematic::parse(args).map(CliCommand::Schematic),
         Some("help" | "--help" | "-h") => return Ok(CliCommand::Help),
-        Some("lvs" | "simulate" | "tools") => {
+        Some("simulate" | "tools") => {
             return Err(Refusal::unsupported(WHAT, format!("{command:?} is planned")));
         }
         _ => return Err(Refusal::invalid(WHAT, format!("unknown command {command:?}. Use --help for usage."))),
     };
 
     let is_gds = matches!(subcommand, Subcommand::ImportGds | Subcommand::ExportGds);
-    let takes_pdk =
-        matches!(subcommand, Subcommand::New | Subcommand::Info | Subcommand::Drc | Subcommand::Nets | Subcommand::OffGrid | Subcommand::Snap);
+    let takes_pdk = matches!(
+        subcommand,
+        Subcommand::New | Subcommand::Info | Subcommand::Drc | Subcommand::Nets | Subcommand::Lvs | Subcommand::OffGrid | Subcommand::Snap
+    );
     let takes_cell = matches!(
         subcommand,
-        Subcommand::ExportGds | Subcommand::Drc | Subcommand::Nets | Subcommand::Shapes | Subcommand::OffGrid | Subcommand::Snap
+        Subcommand::ExportGds | Subcommand::Drc | Subcommand::Nets | Subcommand::Lvs | Subcommand::Shapes | Subcommand::OffGrid | Subcommand::Snap
     );
     let takes_library = takes_cell || subcommand == Subcommand::ImportGds;
     let mut dir = None;
@@ -214,6 +234,9 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
     let mut gds_library = None;
     let mut gds_limits = None;
     let mut layer_map = BTreeMap::new();
+    let mut netlist = None;
+    let mut top = None;
+    let mut merge = None;
     let mut layer = None;
     let mut selected = Vec::new();
     let mut json = false;
@@ -246,6 +269,13 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
                 if layer_map.insert(native, target).is_some() {
                     return Err(Refusal::invalid(WHAT, format!("native layer {} is mapped more than once", native.0)));
                 }
+            }
+            Some("--netlist") if subcommand == Subcommand::Lvs && netlist.is_none() => {
+                netlist = Some(PathBuf::from(option_value(&mut args, "--netlist")?));
+            }
+            Some("--top") if subcommand == Subcommand::Lvs && top.is_none() => top = Some(text_option(&mut args, "--top")?.to_owned()),
+            Some("--merge") if subcommand == Subcommand::Lvs && merge.is_none() => {
+                merge = Some(lvs::parse_merge(text_option(&mut args, "--merge")?)?);
             }
             Some("--layer") if subcommand == Subcommand::Shapes && layer.is_none() => {
                 layer = Some(shapes::parse_layer(text_option(&mut args, "--layer")?)?);
@@ -311,6 +341,14 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
             let library = library.ok_or_else(|| Refusal::invalid(WHAT, "--library is required to select a cell's library"))?;
             let pdk = pdk.ok_or_else(|| Refusal::invalid(WHAT, "--pdk is required to load the project's layers and vias"))?;
             Ok(CliCommand::Nets { dir, cell, library, pdk, json })
+        }
+        Subcommand::Lvs => {
+            let cell = name.ok_or_else(|| Refusal::invalid(WHAT, "a cell name is required. Use --help for usage."))?;
+            let library = library.ok_or_else(|| Refusal::invalid(WHAT, "--library is required to select a cell's library"))?;
+            let pdk = pdk.ok_or_else(|| Refusal::invalid(WHAT, "--pdk is required to load the project's devices"))?;
+            let netlist = netlist.ok_or_else(|| Refusal::invalid(WHAT, "--netlist is required to select the netlist file"))?;
+            let top = top.ok_or_else(|| Refusal::invalid(WHAT, "--top is required to select a subcircuit of the netlist"))?;
+            Ok(CliCommand::Lvs(LvsArgs { dir, cell, library, pdk, netlist, top, merge: merge.unwrap_or_default(), json }))
         }
         Subcommand::Shapes | Subcommand::OffGrid | Subcommand::Snap => {
             let cell = name.ok_or_else(|| Refusal::invalid(WHAT, "a cell name is required. Use --help for usage."))?;
@@ -568,6 +606,13 @@ pub fn execute(command: &CliCommand) -> Result<ExitCode> {
             }
             report
         }
+        CliCommand::Lvs(args) => {
+            let (report, matched) = lvs::check(args)?;
+            if !matched {
+                exit = ExitCode::from(2);
+            }
+            report
+        }
         CliCommand::Shapes { dir, cell, library, layer, json } => shapes::list(dir, library, cell, *layer, *json)?,
         CliCommand::OffGrid { dir, cell, library, pdk, json } => {
             let (report, any_off_grid) = shapes::off_grid(dir, library, cell, pdk, *json)?;
@@ -577,6 +622,13 @@ pub fn execute(command: &CliCommand) -> Result<ExitCode> {
             report
         }
         CliCommand::Snap { dir, cell, library, pdk, selected, json } => shapes::snap(dir, library, cell, pdk, selected, *json)?,
+        CliCommand::Schematic(command) => {
+            let (report, passed) = schematic::run(command)?;
+            if !passed {
+                exit = ExitCode::from(2);
+            }
+            report
+        }
         CliCommand::Help => HELP.trim_end().to_owned(),
         _ => return Err(Refusal::unsupported("cli::execute", "this workflow is planned")),
     };

@@ -14,6 +14,8 @@ fn reads_what_layout_extractors_write() -> Result<()> {
         ("1e-19", 1e-19),
         ("-2.5e-20", -2.5e-20),
         ("1.3e-9p", 1.3e-21),
+        ("1.2345678e-30", 1.2345678e-30),
+        ("1.2345678901234mil", 3.135_802_440_913_436e-5),
         ("0.123456789012345678901ohm", 0.123_456_789_012_345_68),
     ] {
         assert_eq!(read_number(text)?.to_bits(), value.to_bits(), "{text}");
@@ -27,7 +29,7 @@ fn text_with_two_readings_or_no_number_stays_refused() {
     refused(read_number("1e-12F"), "Unsupported", &["ambiguous"]);
     refused(read_number("1e-99999999999999999999"), "Unsupported", &["out of range"]);
     // MIL is not a power of ten, so nothing rounds it here.
-    refused(read_number("1.2345678901234mil"), "Unsupported", &["out of range"]);
+    refused(read_number("1.2345678901234567890123456789012345mil"), "Unsupported", &["out of range"]);
     for text in ["{r}", "nan", "inf", "", "1.5.0", "1e", "1ohm2"] {
         refused(read_number(text), "Invalid", &["not a SPICE number"]);
     }
