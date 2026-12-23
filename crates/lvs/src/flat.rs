@@ -11,7 +11,8 @@ use crate::{Refusal, Result, Source};
 /// Flatten one side, without reading the values that `rules` ignore. `place` starts the reason of a refusal.
 ///
 /// This refuses some netlists that `flatten` accepts: one with files that were not read, which could define or join
-/// anything, and one in which [`Hierarchy`] finds something that the flat circuit would not show.
+/// anything, one with models inside a subcircuit, which have no name that the other side could use, and one in which
+/// [`Hierarchy`] finds something that the flat circuit would not show.
 pub(crate) fn flat(source: Source<'_>, rules: &Rules, what: &'static str, place: &str) -> Result<Subcircuit> {
     let unsupported = |reason: String| Refusal::unsupported(what, format!("{place}{reason}"));
     if let Some(path) = source.netlist.includes.first() {
@@ -21,6 +22,10 @@ pub(crate) fn flat(source: Source<'_>, rules: &Rules, what: &'static str, place:
     let circuit = flatten(&netlist, source.top).map_err(|refusal| locate(refusal, what, place))?;
     let hierarchy = Hierarchy::new(&netlist, source.top);
     hierarchy.refuse_empty().and_then(|()| hierarchy.refuse_outer_words()).map_err(unsupported)?;
+    if let Some(model) = circuit.models.first() {
+        let reason = "is defined inside a subcircuit, so a device elsewhere with a model of that name could be another one";
+        return Err(unsupported(format!("the model {:?} {reason}; define it outside the subcircuits", model.name)));
+    }
     Ok(circuit)
 }
 

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use siliconcraft_database::Provenance;
 
 use crate::align::{Pairing, align};
-use crate::circuit::{Circuit, Kinds, Rules, Value, name_at_end, parameter_differences};
+use crate::circuit::{Circuit, Globals, Kinds, Rules, Value, name_at_end, parameter_differences};
 use crate::explain::{differences, size};
 use crate::partition::Partition;
 use crate::problem::{Level, Problem};
@@ -62,6 +62,8 @@ const MAX_MISMATCHES: usize = 100;
 /// - An instance of a subcircuit with nothing in it, which flattening would drop.
 /// - A word that has a value only in a circuit further out, and the model of an `M`, `Q` or `D` with the name of a
 ///   parameter.
+/// - An independent source in either circuit. Those of a testbench, outside every subcircuit, do no harm.
+/// - A model that is defined inside a subcircuit.
 /// - A number beyond 1.7e20 either way, unless it has more than 36 digits and is compared as text.
 /// - Two circuits without devices, because a match would say nothing.
 /// - Contradicting parameter rules, or a tolerance of 1,000,000 ppm or more.
@@ -72,15 +74,16 @@ pub fn compare(layout: Source<'_>, schematic: Source<'_>, options: &CompareOptio
 fn compare_within(layout: Source<'_>, schematic: Source<'_>, options: &CompareOptions, effort: Effort) -> Result<LvsReport> {
     let rules = Rules::new(&options.parameters, WHAT)?;
     let (layout_defaults, schematic_defaults) = (defaults(layout), defaults(schematic));
-    let read = |source, side: Side| reduce_side(source, &options.reduction, &rules, WHAT, &format!("{side}: "));
+    let globals = Globals::new([layout.netlist, schematic.netlist]);
+    let read = |source, side: Side| reduce_side(source, &options.reduction, &rules, &globals, WHAT, &format!("{side}: "));
     let (layout, schematic) = (read(layout, Side::Layout)?, read(schematic, Side::Schematic)?);
     if layout.circuit.devices.is_empty() && schematic.circuit.devices.is_empty() {
         return Err(Refusal::invalid(WHAT, "neither circuit has a device, so there is nothing to compare"));
     }
 
     let mut kinds = Kinds::default();
-    let circuits =
-        [Circuit::new(&layout.circuit, Side::Layout, &mut kinds, &rules)?, Circuit::new(&schematic.circuit, Side::Schematic, &mut kinds, &rules)?];
+    let mut number = |circuit, side| Circuit::new(circuit, side, &mut kinds, &rules, &globals);
+    let circuits = [number(&layout.circuit, Side::Layout)?, number(&schematic.circuit, Side::Schematic)?];
     let problem = Problem::new(circuits, kinds, rules);
     let verdict = decide(&problem, effort);
     let text_parameters = text_parameters(&problem);

@@ -54,6 +54,7 @@ fn an_inverter_drawn_from_nothing_becomes_a_netlist() -> Result<()> {
         value: None,
         model: Some(model.into()),
         parameters: vec![("w".into(), width.into()), ("l".into(), "130n".into())],
+        stimulus: None,
     };
     let inv = Subcircuit {
         name: "inv".into(),

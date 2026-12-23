@@ -1,7 +1,7 @@
 use siliconcraft_netlist::{Dialect, Netlist, Subcircuit, parse};
 
 use super::*;
-use crate::circuit::{Circuit, Kinds, Rules};
+use crate::circuit::{Circuit, Globals, Kinds, Rules};
 use crate::{Check, ParameterRule, Side};
 
 fn top(ports: &str, cards: &str) -> Subcircuit {
@@ -13,7 +13,7 @@ fn holds(layout: &Subcircuit, schematic: &Subcircuit, devices: &[u32], nets: &[u
     let rules = Rules::new(&[ParameterRule { element: 'M', parameter: "w".into(), check: Check::Within { ppm: 1000 } }], "test").unwrap();
     let mut kinds = Kinds::default();
     let circuits = [(layout, Side::Layout), (schematic, Side::Schematic)];
-    let circuits = circuits.map(|(source, side)| Circuit::new(source, side, &mut kinds, &rules).unwrap());
+    let circuits = circuits.map(|(source, side)| Circuit::new(source, side, &mut kinds, &rules, &Globals::new([])).unwrap());
     is_isomorphism(&Problem::new(circuits, kinds, rules), devices, nets)
 }
 

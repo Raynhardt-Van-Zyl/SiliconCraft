@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use proptest::prelude::*;
 use proptest::sample::Index as Pick;
 use proptest::test_runner::TestCaseResult;
-use siliconcraft_netlist::{Dialect, flatten, parse, write};
+use siliconcraft_netlist::{Dialect, flatten, parse, parse_spice_number, resolve_parameters, write};
 
 use super::*;
 use crate::read::tests::spef;
@@ -323,6 +323,81 @@ fn a_global_net_is_only_split_at_a_port() -> Result<()> {
     Ok(())
 }
 
+/// A net that the netlist declares global is one in every tool, whatever its name.
+#[test]
+fn a_declared_global_net_is_only_split_at_a_port() -> Result<()> {
+    let circuit = |ports: &str| {
+        let text = format!("g\n.global VDD n:1\n.subckt t a {ports}\nR1 a vdd 1\nR2 a vdd 1\nR3 n 0 1\n.ends");
+        parse(&text, Dialect::Ngspice).expect("a netlist")
+    };
+    let body = "*D_NET vdd 0\n*CONN\n*I R1:2 B\n*I R2:2 B\n*RES\n1 R1:2 R2:2 1\n*END";
+    let refusal = back_annotate(&circuit(""), "t", &read_spef(&spef(body))?, "0").expect_err("a global net").to_string();
+    assert!(refusal.contains("net \"vdd\" is global, and its nodes would not have that name"), "{refusal}");
+    let with_port = body.replace("*CONN", "*CONN\n*P vdd B").replace("*RES", "*RES\n0 vdd R1:2 1");
+    assert_eq!(back_annotate(&circuit("vdd"), "t", &read_spef(&spef(&with_port))?, "0")?.netlist.globals, ["VDD", "n:1"]);
+    // A new node cannot take the name of a global net either, though nothing in the subcircuit uses it.
+    let node = "*D_NET n 0\n*CONN\n*I R3:1 B\n*RES\n1 R3:1 n:1 1\n*END";
+    let refusal = back_annotate(&circuit(""), "t", &read_spef(&spef(node))?, "0").expect_err("a global name").to_string();
+    assert!(refusal.contains("a node would be named \"n:1\", but there is another net with that name"), "{refusal}");
+    Ok(())
+}
+
+/// A source has no pins in a layout, and it is not passed over.
+#[test]
+fn a_source_on_an_annotated_net_is_refused() -> Result<()> {
+    for source in ["V1 n 0 1", "I1 n 0 1"] {
+        let circuit = netlist(&format!("t\n.subckt top\nR1 n q 1\n{source}\n.ends"));
+        let refused = |body: &str, reason: &str| {
+            let refusal = back_annotate(&circuit, "top", &read_spef(&spef(body)).expect(body), "0").expect_err(reason).to_string();
+            assert!(refusal.contains(reason), "{reason:?} gave {refusal}");
+        };
+        let name = &source[..2];
+        refused("*D_NET n 0\n*CONN\n*I R1:1 B\n*END", &format!("net \"n\" is annotated, but \"{name}\" on it is no part of a layout"));
+        let pin = format!("*D_NET q 0\n*CONN\n*I R1:2 B\n*CAP\n1 R1:2 {name}:p 1\n*END");
+        refused(&pin, &format!("the SPEF pin \"{name}:p\" cannot be matched: \"{name}\" is no part of a layout"));
+        let beside = "*D_NET q 0\n*CONN\n*I R1:2 B\n*END";
+        assert_eq!(back_annotate(&circuit, "top", &read_spef(&spef(beside))?, "0")?.netlist, circuit);
+    }
+    Ok(())
+}
+
+/// Canonical decimals of every length up to 36 digits, 18 of them after the point.
+fn values() -> impl Strategy<Value = String> {
+    ("[1-9][0-9]{0,17}|0", "[0-9]{0,17}[1-9]|").prop_map(|(whole, fraction)| if fraction.is_empty() { whole } else { format!("{whole}.{fraction}") })
+}
+
+proptest! {
+    /// SiliconCraft reads every value that it adds, exactly, and works with the circuit.
+    #[test]
+    fn added_values_are_read_exactly(capacitance in values(), resistance in values()) {
+        // The units of the file are 1 PF and 1 KOHM.
+        let body = "*D_NET a 0\n*CONN\n*P a I\n*I R1:1 B\n*CAP\n1 a 1\n*RES\n1 a R1:1 1\n*END";
+        let mut parasitics = read_spef(&spef(body))?;
+        parasitics.nets[0].capacitors[0].value.clone_from(&capacitance);
+        parasitics.nets[0].resistors[0].value.clone_from(&resistance);
+        let annotated = back_annotate(&netlist("t\n.subckt top a\nR1 a 0 1\n.ends"), "top", &parasitics, "0")?.netlist;
+
+        let devices = &annotated.subcircuits[0].devices;
+        let value = |device: &DeviceInstance| parse_spice_number(device.value.as_deref().unwrap());
+        prop_assert_eq!(devices.iter().map(|device| device.name.as_str()).collect::<Vec<_>>(), ["R1", "R.a.1", "C.a.1"]);
+        prop_assert_eq!(value(&devices[1])?, resistance);
+        // Fifteen places from femtofarads to farads, by moving the point in the text.
+        let (whole, fraction) = capacitance.split_once('.').unwrap_or((&capacitance, ""));
+        let moved = format!("{whole:0>16}");
+        let (whole, places) = moved.split_at(moved.len() - 15);
+        let whole = match whole.trim_start_matches('0') { "" => "0", whole => whole };
+        let farads = format!("{whole}.{places}{fraction}");
+        prop_assert_eq!(value(&devices[2])?, farads.trim_end_matches('0').trim_end_matches('.'));
+
+        prop_assert_eq!(&resolve_parameters(&annotated)?, &annotated);
+        prop_assert_eq!(&flatten(&annotated, "top")?, &annotated.subcircuits[0]);
+        // As a parameter of a calculation too.
+        let mut doubled = annotated.clone();
+        doubled.subcircuits[0].devices[2].value = Some(format!("{{{capacitance}f*1}}"));
+        prop_assert_eq!(value(&flatten(&doubled, "top")?.devices[2])?, value(&devices[2])?);
+    }
+}
+
 /// `r1:2` could be node 2 of the ideal net `r1`, or the pin of `R1` on the ideal net `b`.
 #[test]
 fn a_place_on_an_ideal_net_that_could_be_a_pin_is_refused() -> Result<()> {
@@ -479,6 +554,7 @@ fn design(choices: &Choices) -> (Netlist, Parasitics, usize) {
         value: None,
         model: Some("nch".into()),
         parameters: Vec::new(),
+        stimulus: None,
     });
     let ports = (0..choices.ports).map(net_name).collect();
     let circuit = Subcircuit { name: "top".into(), ports, devices: devices.collect(), ..Subcircuit::default() };

@@ -2,7 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::card::{BLANKS, Card, comment_markers};
+use crate::card::{Card, comment_markers};
+use crate::token::BLANKS;
 use crate::{Dialect, Netlist, Refusal, Result, Subcircuit, folded, locate};
 
 const WHAT: &str = "netlist::parse";
@@ -18,6 +19,10 @@ const WHAT: &str = "netlist::parse";
 ///   in the result. An `.include` inside a subcircuit is refused.
 /// - Two elements in one circuit, two subcircuits, or two parameters that one circuit defines, may
 ///   not share a name. Simulators differ on which of two definitions of a parameter holds.
+/// - Two models in one circuit may not share a name either, and an option, the temperature, or the voltage of a
+///   net in `.ic` or `.nodeset` may be set once. Of two, ngspice 42 takes the first model and the first option, but
+///   the last temperature and the last voltage.
+/// - A `.global` or a card of [`directives`](crate::Netlist::directives) inside a subcircuit is refused.
 /// - Expressions are kept as text and not checked. [`resolve_parameters`](crate::resolve_parameters)
 ///   and [`flatten`](crate::flatten()) read them.
 ///
@@ -99,6 +104,8 @@ pub(crate) struct Builder {
     open: Option<(Subcircuit, Names)>,
     defined: HashSet<String>,
     subcircuits: Spellings,
+    /// What the directives set that only one may set.
+    settings: HashSet<String>,
     ended: bool,
 }
 
@@ -108,6 +115,7 @@ struct Names {
     elements: HashSet<String>,
     /// The parameters the circuit defines, on its `.subckt` card and on `.param` cards.
     parameters: HashSet<String>,
+    models: HashSet<String>,
     nets: Spellings,
 }
 
@@ -137,6 +145,7 @@ impl Builder {
             open: None,
             defined: HashSet::new(),
             subcircuits: Spellings::default(),
+            settings: HashSet::new(),
             ended: false,
         }
     }
@@ -159,9 +168,11 @@ impl Builder {
             return Err(Refusal::invalid(WHAT, "a card after .end"));
         }
         if let Some((circuit, _)) = &self.open {
-            let outside = match card {
+            let outside = match &card {
                 Card::Include(_) => ".include",
                 Card::Subckt(_) => ".subckt",
+                Card::Global(_) => ".global",
+                Card::Directive(directive) => directive.head(),
                 Card::End => ".end",
                 _ => "",
             };
@@ -170,14 +181,30 @@ impl Builder {
             }
         }
         let dialect = self.dialect;
-        let (parameters, devices, instances, names) = match &mut self.open {
-            Some((circuit, names)) => (&mut circuit.local_parameters, &mut circuit.devices, &mut circuit.instances, names),
-            None => (&mut self.netlist.parameters, &mut self.netlist.devices, &mut self.netlist.instances, &mut self.main),
+        let (parameters, models, devices, instances, names) = match &mut self.open {
+            Some((Subcircuit { local_parameters, models, devices, instances, .. }, names)) => (local_parameters, models, devices, instances, names),
+            None => {
+                let Netlist { parameters, models, devices, instances, .. } = &mut self.netlist;
+                (parameters, models, devices, instances, &mut self.main)
+            }
         };
         match card {
             Card::Param(definitions) => {
                 definitions.iter().try_for_each(|(name, _)| names.parameter(name))?;
                 parameters.extend(definitions);
+            }
+            Card::Model(model) => {
+                if !names.models.insert(folded(&model.name)) {
+                    return Err(Refusal::invalid(WHAT, format!("the model {:?} is defined twice in one circuit", model.name)));
+                }
+                models.push(model);
+            }
+            Card::Global(nets) => self.netlist.globals.extend(nets),
+            Card::Directive(directive) => {
+                if let Some(setting) = directive.settings().into_iter().find(|setting| !self.settings.insert(setting.clone())) {
+                    return Err(Refusal::invalid(WHAT, format!("{setting} is set twice; keep the one that should hold")));
+                }
+                self.netlist.directives.push(directive);
             }
             Card::Device(device) => {
                 names.element(&device.name)?;

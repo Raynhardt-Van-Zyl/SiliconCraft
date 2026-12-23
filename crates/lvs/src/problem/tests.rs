@@ -2,6 +2,7 @@ use proptest::prelude::*;
 use siliconcraft_netlist::{Dialect, Subcircuit, parse};
 
 use super::*;
+use crate::circuit::Globals;
 use crate::{Check, ParameterRule, Side};
 
 fn resistors(values: &[i64]) -> Subcircuit {
@@ -20,7 +21,8 @@ proptest! {
         let rules = Rules::new(&[ParameterRule { element: 'R', parameter: "r".into(), check: Check::Within { ppm } }], "test")?;
         let (layout, schematic) = (resistors(&left), resistors(&right));
         let mut kinds = Kinds::default();
-        let circuits = [Circuit::new(&layout, Side::Layout, &mut kinds, &rules)?, Circuit::new(&schematic, Side::Schematic, &mut kinds, &rules)?];
+        let mut number = |circuit, side| Circuit::new(circuit, side, &mut kinds, &rules, &Globals::new([]));
+        let circuits = [number(&layout, Side::Layout)?, number(&schematic, Side::Schematic)?];
         let problem = Problem::new(circuits, kinds, rules);
         let [a, b] = problem.device_classes(Level::Exact);
         let mut loose = false;
