@@ -319,7 +319,11 @@ fn off_grid_refuses_what_it_cannot_check() -> Result<()> {
     }
     // MAX - 2 is a multiple of 5, but the side of the wire lies beyond the range.
     let edge = wire(&[(0, Coord::MAX - 2), (50, Coord::MAX - 2)], 10, PathEnd::Flush);
-    assert!(matches!(off_grid_of(&[edge], 5), Err(Refusal::Overflow { .. })));
+    let (database, view, ids) = layout_of([clean, edge])?;
+    let named = format!("{:?}: geometry::Path::to_polygon would overflow", ids[1]);
+    for refusal in [off_grid(&database, view, &technology(5)).err(), align(&database, view, &ids, AlignEdge::Left).err()] {
+        assert!(refusal.map(reason).is_some_and(|reason| reason.contains(&named)));
+    }
 
     let (mut database, view, _) = layout_of([])?;
     for grid in [0, -5] {

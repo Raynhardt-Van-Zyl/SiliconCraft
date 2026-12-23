@@ -1,4 +1,7 @@
-//! Creating, finding and removing design objects (DESIGN_SPEC.md §6).
+//! Creating, finding, changing and removing design objects (DESIGN_SPEC.md §6).
+//!
+//! Setting a value an object already has changes nothing, so the revision stays and results derived
+//! from the design stay valid. That holds for every method here that replaces a value.
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
@@ -7,8 +10,8 @@ use siliconcraft_geometry::Transform;
 use siliconcraft_pdk::LayerId;
 
 use crate::{
-    ArraySpec, Cell, CellId, CellView, Database, Geometry, Instance, InstanceId, Library, LibraryId, Net, NetId, Refusal, Result, Revision, Shape,
-    ShapeId, ViewId, ViewKind,
+    ArraySpec, Cell, CellId, CellView, Database, Geometry, Instance, InstanceId, Library, LibraryId, Net, NetId, Port, PortDirection, PortId,
+    Refusal, Result, Revision, Shape, ShapeId, ViewId, ViewKind,
 };
 
 /// Names must be non-empty and free of surrounding whitespace, so they round-trip through every format.
@@ -38,6 +41,13 @@ impl Revision {
     fn next(self, what: &'static str) -> Result<Self> {
         self.0.checked_add(1).map(Self).ok_or(Refusal::overflow(what))
     }
+}
+
+/// Put `value` in place of what is stored. Returns the old value and the revision afterwards, which
+/// is only a new one if the two differ.
+fn replace<T: PartialEq>(what: &'static str, revision: Revision, stored: &mut T, value: T) -> Result<(T, Revision)> {
+    let revision = if *stored == value { revision } else { revision.next(what)? };
+    Ok((std::mem::replace(stored, value), revision))
 }
 
 impl Database {
@@ -112,9 +122,7 @@ impl Database {
     pub fn set_read_only(&mut self, library: LibraryId, read_only: bool) -> Result<()> {
         const WHAT: &str = "database::Database::set_read_only";
         let entry = self.libraries.get_mut(&library).ok_or_else(|| Refusal::invalid(WHAT, format!("no library {library:?}")))?;
-        let revision = self.revision.next(WHAT)?;
-        entry.read_only = read_only;
-        self.revision = revision;
+        self.revision = replace(WHAT, self.revision, &mut entry.read_only, read_only)?.1;
         Ok(())
     }
 
@@ -181,7 +189,32 @@ impl Database {
         Ok(id)
     }
 
-    /// Remove a shape, returning it.
+    /// Replace a shape's geometry, keeping its id, layer and net. Returns the old geometry. The checks
+    /// are those of [`Self::insert_shape`].
+    pub fn set_shape_geometry(&mut self, view: ViewId, shape: ShapeId, geometry: Geometry) -> Result<Geometry> {
+        const WHAT: &str = "database::Database::set_shape_geometry";
+        check_geometry(WHAT, &geometry)?;
+        let revision = self.revision;
+        let (old, revision) = replace(WHAT, revision, &mut self.editable_shape(WHAT, view, shape)?.geometry, geometry)?;
+        self.revision = revision;
+        Ok(old)
+    }
+
+    /// Move a shape to another layer, keeping its id, geometry and net. Returns the old layer.
+    pub fn set_shape_layer(&mut self, view: ViewId, shape: ShapeId, layer: LayerId) -> Result<LayerId> {
+        const WHAT: &str = "database::Database::set_shape_layer";
+        let revision = self.revision;
+        let (old, revision) = replace(WHAT, revision, &mut self.editable_shape(WHAT, view, shape)?.layer, layer)?;
+        self.revision = revision;
+        Ok(old)
+    }
+
+    fn editable_shape(&mut self, what: &'static str, view: ViewId, shape: ShapeId) -> Result<&mut Shape> {
+        let shapes = &mut self.editable_view(what, view)?.shapes;
+        shapes.get_mut(&shape).ok_or_else(|| Refusal::invalid(what, format!("no shape {shape:?} in {view:?}")))
+    }
+
+    /// Remove a shape, returning it. The net it was on stays.
     pub fn remove_shape(&mut self, view: ViewId, shape: ShapeId) -> Result<Shape> {
         const WHAT: &str = "database::Database::remove_shape";
         let revision = self.revision;
@@ -276,9 +309,8 @@ impl Database {
             .instances
             .get_mut(&instance)
             .ok_or_else(|| Refusal::invalid(WHAT, format!("no instance {instance:?} in {view:?}")))?;
-        let next_revision = revision.next(WHAT)?;
-        let old = std::mem::replace(&mut entry.transform, transform);
-        self.revision = next_revision;
+        let (old, revision) = replace(WHAT, revision, &mut entry.transform, transform)?;
+        self.revision = revision;
         Ok(old)
     }
 
@@ -293,15 +325,18 @@ impl Database {
             .instances
             .get_mut(&instance)
             .ok_or_else(|| Refusal::invalid(WHAT, format!("no instance {instance:?} in {view:?}")))?;
-        let next_revision = revision.next(WHAT)?;
-        let old = match entry.parameters.iter_mut().find(|(n, _)| n == name) {
-            Some((_, existing)) => Some(std::mem::replace(existing, value.to_string())),
+        let (old, revision) = match entry.parameters.iter_mut().find(|(n, _)| n == name) {
+            Some((_, existing)) => {
+                let (old, revision) = replace(WHAT, revision, existing, value.to_string())?;
+                (Some(old), revision)
+            }
             None => {
+                let revision = revision.next(WHAT)?;
                 entry.parameters.push((name.to_string(), value.to_string()));
-                None
+                (None, revision)
             }
         };
-        self.revision = next_revision;
+        self.revision = revision;
         Ok(old)
     }
 
@@ -314,9 +349,8 @@ impl Database {
             return Err(Refusal::invalid(WHAT, format!("no net {net:?} in {view:?}")));
         }
         let entry = here.shapes.get_mut(&shape).ok_or_else(|| Refusal::invalid(WHAT, format!("no shape {shape:?} in {view:?}")))?;
-        let next_revision = revision.next(WHAT)?;
-        let old = std::mem::replace(&mut entry.net, net);
-        self.revision = next_revision;
+        let (old, revision) = replace(WHAT, revision, &mut entry.net, net)?;
+        self.revision = revision;
         Ok(old)
     }
 
@@ -339,6 +373,36 @@ impl Database {
         let id = NetId(self.allocate(WHAT)?);
         self.editable_view(WHAT, view)?.nets.insert(id, Net { id, name: name.to_string(), global: false });
         Ok(id)
+    }
+
+    /// Create a port on one of the view's own nets. Port names are unique per view, and several ports
+    /// may share a net.
+    pub fn create_port(&mut self, view: ViewId, name: &str, net: NetId, direction: PortDirection) -> Result<PortId> {
+        const WHAT: &str = "database::Database::create_port";
+        check_name(WHAT, name)?;
+        let here = self.editable_view(WHAT, view)?;
+        if !here.nets.contains_key(&net) {
+            return Err(Refusal::invalid(WHAT, format!("no net {net:?} in {view:?}")));
+        }
+        if here.ports.values().any(|p| p.name == name) {
+            return Err(Refusal::invalid(WHAT, format!("a port named {name:?} already exists in this view")));
+        }
+        let id = PortId(self.allocate(WHAT)?);
+        self.editable_view(WHAT, view)?.ports.insert(id, Port { id, name: name.to_string(), net, direction });
+        Ok(id)
+    }
+
+    /// Remove a port, returning it. The net it was on stays.
+    pub fn remove_port(&mut self, view: ViewId, port: PortId) -> Result<Port> {
+        const WHAT: &str = "database::Database::remove_port";
+        let revision = self.revision;
+        let Entry::Occupied(entry) = self.editable_view(WHAT, view)?.ports.entry(port) else {
+            return Err(Refusal::invalid(WHAT, format!("no port {port:?} in {view:?}")));
+        };
+        let next_revision = revision.next(WHAT)?;
+        let removed = entry.remove();
+        self.revision = next_revision;
+        Ok(removed)
     }
 
     /// Every reference that points at nothing; empty when the database is consistent (DB-005).
