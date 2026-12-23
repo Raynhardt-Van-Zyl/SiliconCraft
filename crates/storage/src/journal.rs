@@ -108,6 +108,8 @@ struct Prepared {
     stage: Option<PathBuf>,
     /// Document folders that did not exist.
     folders: Vec<PathBuf>,
+    /// Whether the rename that commits the save has been tried.
+    renames: bool,
 }
 
 impl Prepared {
@@ -132,16 +134,39 @@ pub(crate) struct Committed {
     since: u32,
 }
 
-/// Commit the edits, which are in the order of their paths, so that the folder will hold all of them. An error
-/// means that it holds none of them.
-pub(crate) fn commit(root: &Path, edits: &[Edit<'_>], patience: &mut Patience, checkpoint: Checkpoint<'_>) -> Result<Committed> {
+/// A save that failed at its commit or before.
+pub(crate) struct Uncommitted {
+    pub(crate) refusal: Refusal,
+    /// Whether the edits can be committed all the same, because the rename that does it may have taken effect.
+    pub(crate) in_doubt: bool,
+}
+
+/// Commit the edits, which are in the order of their paths, so that the folder will hold all of them. After an
+/// error it holds none of them, unless that is in doubt.
+pub(crate) fn commit(
+    root: &Path,
+    edits: &[Edit<'_>],
+    patience: &mut Patience,
+    checkpoint: Checkpoint<'_>,
+) -> std::result::Result<Committed, Uncommitted> {
     if let Some(edit) = edits.iter().find(|edit| !is_document_path(&edit.path)) {
-        return Err(Refusal::invalid(SAVE, format!("{:?} is not a project document path", edit.path)));
+        let refusal = Refusal::invalid(SAVE, format!("{:?} is not a project document path", edit.path));
+        return Err(Uncommitted { refusal, in_doubt: false });
     }
     let mut prepared = Prepared::default();
-    // A rename of the staging folder that reports an error can have taken effect all the same. The journal then
-    // finds no siblings, and the next save or load undoes the save.
-    prepare_and_commit(root, edits, &mut prepared, patience, checkpoint).inspect_err(|_| prepared.discard(patience))
+    prepare_and_commit(root, edits, &mut prepared, patience, checkpoint).map_err(|refusal| {
+        // A rename of the staging folder that reports an error can have taken effect all the same. The journal then
+        // finds no siblings, and the next save or load undoes the save. If they could not be removed, it finishes it.
+        let renames = prepared.renames;
+        prepared.discard(patience);
+        Uncommitted { refusal, in_doubt: renames && may_have_journal(root, patience) }
+    })
+}
+
+/// Whether there is a journal, or no way to tell. A folder on a disk or a network share that is gone looks as if it had
+/// none, so the folder itself has to be there.
+fn may_have_journal(root: &Path, patience: &mut Patience) -> bool {
+    has_journal(root, patience).unwrap_or(true) || !patience.retry(Step::Read, root, || root.try_exists()).unwrap_or(false)
 }
 
 impl Committed {
@@ -224,6 +249,7 @@ fn prepare_and_commit(
         Err(e) => Err(e),
     };
     let commit = || disk::rename(&stage, &journal_dir);
+    prepared.renames = true;
     patience.repeat(Step::Rename, &journal_dir, checked, commit, look, |e| io_error(SAVE, &journal_dir, e))?;
     Ok(Committed { changes, journal: written, since: checked })
 }

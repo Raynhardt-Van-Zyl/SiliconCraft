@@ -10,7 +10,7 @@
 //! | at its commit, and the system reports an error but may have done it | either |
 //! | after its commit, with none of the new documents in place | the new design, or the earlier one if the new contents are lost before the save is finished |
 //! | after its commit, with some of them in place | the new design |
-//! | after its commit, because another program changed a document | nothing until that document holds its earlier or its new contents again, and then as above |
+//! | after its commit, and another program changed a document before the save was finished | nothing until that document holds its earlier or its new contents again, and then as above |
 //!
 //! [`SavedDesign`] keeps the designs that are possible, which are never more than two: a save finds out which of
 //! them is there before it changes anything.
@@ -29,14 +29,23 @@ pub struct SavedDesign {
     design: Database,
     /// What it can give instead, after a save that failed.
     other: Option<Database>,
-    /// The journal of the save that committed `design`, if that save is not finished.
-    journal: Option<Fingerprint>,
+    /// The save that committed `design`, if that save is not finished.
+    unfinished: Option<Unfinished>,
+    /// Whether another program's change keeps such a save from being finished, and the project from opening.
+    is_stopped: bool,
+}
+
+#[derive(Debug, Clone)]
+struct Unfinished {
+    journal: Fingerprint,
+    /// The design from before the save.
+    earlier: Database,
 }
 
 impl SavedDesign {
     /// The design of a project that was just opened.
     pub fn new(design: Database) -> Self {
-        Self { design, other: None, journal: None }
+        Self { design, other: None, unfinished: None, is_stopped: false }
     }
 
     /// The revision that opening the project gives, unless another program has saved it since. After a save that
@@ -47,6 +56,12 @@ impl SavedDesign {
         self.design.revision()
     }
 
+    /// Whether the project opens, as far as the session knows. It does not while another program's change keeps a
+    /// committed save of this session from being finished.
+    pub fn opens(&self) -> bool {
+        !self.is_stopped
+    }
+
     /// The designs that are this session's own work if they are in the folder.
     pub(crate) fn known(&self) -> impl Iterator<Item = &Database> {
         [&self.design].into_iter().chain(&self.other)
@@ -54,7 +69,7 @@ impl SavedDesign {
 
     /// Whether the last save left nothing to be done.
     pub(crate) fn is_settled(&self) -> bool {
-        self.other.is_none() && self.journal.is_none()
+        self.other.is_none() && self.unfinished.is_none()
     }
 
     /// The folder holds this design and nothing of an interrupted save.
@@ -66,8 +81,17 @@ impl SavedDesign {
     /// no longer be undone.
     pub(crate) fn commit(&mut self, design: &Database, journal: Fingerprint, is_final: bool) {
         let earlier = std::mem::replace(&mut self.design, design.clone());
-        self.other = (!is_final).then_some(earlier);
-        self.journal = Some(journal);
+        self.other = (!is_final).then(|| earlier.clone());
+        self.unfinished = Some(Unfinished { journal, earlier });
+    }
+
+    /// The committed save, if one is not finished, stays so until a person has dealt with what another program changed.
+    /// Until then the project does not open, so its design does not count as saved.
+    pub(crate) fn stop(&mut self) {
+        if let Some(Unfinished { earlier, .. }) = self.unfinished.take() {
+            self.other = Some(std::mem::replace(&mut self.design, earlier));
+            self.is_stopped = true;
+        }
     }
 
     /// A save of `design` failed, and either design can turn out to be the one in the folder.
@@ -77,7 +101,7 @@ impl SavedDesign {
 
     /// The journal of an unfinished save of this very design.
     pub(crate) fn journal_of(&self, design: &Database) -> Option<Fingerprint> {
-        self.journal.filter(|_| self.design == *design)
+        self.unfinished.as_ref().filter(|_| self.design == *design).map(|unfinished| unfinished.journal)
     }
 
     /// Whether it is open if this design is in the folder.

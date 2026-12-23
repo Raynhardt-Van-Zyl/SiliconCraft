@@ -170,6 +170,35 @@ fn a_session_goes_on_after_a_save_that_failed_at_any_step() -> TestResult {
     Ok(())
 }
 
+/// Another program changes a file before a committed save is finished. The project does not open then, so the session
+/// must not go on calling its design saved, and must not announce the earlier one either.
+#[test]
+fn a_design_that_another_program_keeps_from_opening_is_not_called_saved() -> TestResult {
+    let scratch = Scratch::new()?;
+    let dir = scratch.0.join("amplifier");
+    let mut session = open_project(&dir)?;
+    let earlier = session.saved_revision()?;
+    let events = session.subscribe()?;
+    let revision = add_library(&mut session, "digital")?.revision;
+    let is_committed = |step: &str| if step == "committed" { Err(Refusal::io("test", "simulated failure")) } else { Ok(()) };
+    assert!(during_saves(is_committed, || session.save()).is_err());
+    assert_eq!((session.saved_revision()?, saved_events(&events)), (revision, vec![revision]));
+
+    let target = dir.join("design.json");
+    let contents = fs::read(&target)?;
+    fs::write(&target, "written by another program")?;
+    for _ in 0..2 {
+        assert!(matches!(session.save(), Err(Refusal::Conflict { reason, .. }) if reason.contains("design.json")));
+        assert_eq!((session.saved_revision()?, saved_events(&events)), (earlier, vec![]));
+    }
+
+    fs::write(&target, contents)?;
+    assert_eq!(session.save()?, revision);
+    assert_eq!((session.saved_revision()?, saved_events(&events)), (revision, vec![revision]));
+    assert_eq!(Session::open(&dir)?.database()?, session.database()?);
+    Ok(())
+}
+
 /// The process ends after a save that failed: the next session has the committed design, and nothing of the edits
 /// that came after it.
 #[test]

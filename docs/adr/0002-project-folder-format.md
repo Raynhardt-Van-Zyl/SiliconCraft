@@ -87,7 +87,8 @@ amplifier/
 - **What a failed save says:** a file error says that nothing was saved, that the design is saved all the same, or
   in the case of the second row above that this is not known. The last saved revision of the session and what the
   MCP server says about unsaved changes agree with it. If it is not known, they count the design as unsaved until
-  the next save.
+  the next save. A disk or a network folder that is gone when the commit fails is such a case: the journal that is
+  not found there may exist.
 - **Journal versions:** this is version 2. Version 1 kept the old and the new contents of every changed
   file in the journal, and so wrote and flushed up to three files for each. A save of version 1 that was
   cut off is finished by this version. A program that knows only version 1 refuses to open or save a
@@ -163,7 +164,8 @@ amplifier/
 - If another program changes a document while a committed save waits, no save and no load finishes that save,
   because this would overwrite the change. They are refused as a conflict that names the document, until it
   holds what it held before the save or what the save was to write. The new contents may still be beside it, in
-  its `*.siliconcraft-tmp` file. The session can save again after that.
+  its `*.siliconcraft-tmp` file. The session can save again after that. Until then it counts its design as unsaved,
+  also if an earlier message said that the design is saved, because the project does not open.
 - One change by another program is not noticed: putting back exactly the design from before a failed save,
   when this looks the same as a save that was undone. That is so if none of the new files was in place when
   the save failed or if another program's change had stopped it, and if the session has not seen the new design

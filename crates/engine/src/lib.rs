@@ -425,7 +425,7 @@ impl Session {
         let earlier = self.saved.revision()?;
         let result = storage::save_checked(&self.dir, &self.project, &mut self.saved, &self.database);
         let revision = self.saved.revision()?;
-        if result.is_ok() || revision != earlier {
+        if result.is_ok() || (revision != earlier && self.saved.opens()) {
             self.publish(Event::Saved { revision });
         }
         result
@@ -435,7 +435,8 @@ impl Session {
     /// design has unsaved changes when it is at another one.
     ///
     /// After a save that failed this is the new revision if the design is saved all the same. If the save could not
-    /// find that out, this is the earlier revision until the next save, which does.
+    /// find that out, this is the earlier revision until the next save, which does. It is the earlier one too while
+    /// another program's change keeps the project from opening.
     pub fn saved_revision(&self) -> Result<Revision> {
         self.saved.revision()
     }

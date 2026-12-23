@@ -88,7 +88,9 @@ fn check(dir: &Path, program: &Program, before: &Database, result: &Result<Revis
         Ok(revision) => {
             assert_eq!(*revision, program.design.revision()?);
             assert_eq!(after, program.design);
-            assert!(leftovers(dir).is_empty() && !dir.join(JOURNAL_DIR).exists());
+            assert!(!dir.join(JOURNAL_DIR).exists());
+            // A save without a change may leave what a save of another program has left behind.
+            assert!(leftovers(dir).is_empty() || *before == program.design);
         }
         Err(Refusal::Io { reason, .. }) => {
             let committed = steps.iter().any(|step| step == "renamed");
@@ -292,6 +294,7 @@ proptest! {
                 }
                 Action::Save(number, stop) => {
                     let program = &mut programs[number];
+                    let settles = !program.saved.is_settled();
                     let (result, steps) = program.save_until(dir.path(), stop.unwrap_or(usize::MAX));
                     prop_assert!(stop.is_some() || !matches!(result, Err(Refusal::Io { .. })), "{:?}", result);
                     let may_save = held == known[number] || held == program.design;
@@ -310,6 +313,7 @@ proptest! {
                         continue;
                     }
                     held = check(dir.path(), program, &held, &result, &steps)?;
+                    prop_assert!(!settles || result.is_err() || leftovers(dir.path()).is_empty());
                     known[number] = held.clone();
                 }
                 Action::Reopen(program) => {
@@ -399,6 +403,47 @@ fn a_session_saves_on_after_a_save_that_does_not_know_of_its_commit() -> Result<
             assert_eq!(ours.save(dir.path())?, ours.design.revision()?);
             assert_eq!(snapshot(dir.path()), undisturbed(&ours.design)?);
         }
+    }
+    Ok(())
+}
+
+/// A disk or a network share goes away just as the save is committed. What is on it then looks as if it did not exist,
+/// so a journal that is not found proves nothing.
+#[test]
+fn a_commit_is_in_doubt_if_its_folder_is_gone_when_it_fails() -> Result<()> {
+    let (old, new) = versions()?;
+    // The step that fails, whether it took effect, whether the folder goes away, and what is known then.
+    let failures = [
+        (Step::Rename, Fault::TookEffect(64), true, true),
+        (Step::Rename, Fault::Denied(64), true, true),
+        (Step::Rename, Fault::Denied(64), false, false),
+        (Step::Write, Fault::Denied(64), true, false),
+    ];
+    for (step, fault, goes_away, in_doubt) in failures {
+        let (dir, away) = (project(&old)?, Scratch::new());
+        let edits = plan("test", dir.path(), None, &new, &mut Patience::new())?.edits;
+        let (from, to) = (dir.path().to_path_buf(), away.path().to_path_buf());
+        let (mut failed, mut gone) = (false, false);
+        let (mut patience, _) = rehearse(
+            move |operation, _| {
+                if failed && goes_away && !std::mem::replace(&mut gone, true) {
+                    Patience::new().retry(Step::Rename, &to, || fs::rename(&from, &to)).unwrap();
+                }
+                let fails = !failed && operation.0 == step;
+                failed |= fails;
+                if fails { fault } else { Fault::None }
+            },
+            |_| {},
+        );
+        let result = journal::commit(dir.path(), &edits, &mut patience, &|_| Ok(()));
+        let context = format!("{step:?} {fault:?} {goes_away}");
+        assert_eq!(result.err().map(|uncommitted| uncommitted.in_doubt), Some(in_doubt), "{context}");
+        if goes_away {
+            Patience::new()
+                .retry(Step::Rename, dir.path(), || fs::rename(away.path(), dir.path()))
+                .map_err(|e| folder::io_error("test", dir.path(), e))?;
+        }
+        assert_eq!(next_opening(dir.path())?, if fault == Fault::TookEffect(64) { new.clone() } else { old.clone() }, "{context}");
     }
     Ok(())
 }
@@ -503,6 +548,53 @@ fn a_session_saves_on_once_a_document_that_stopped_its_save_is_put_right() -> Re
         assert_eq!(ours.save(dir.path())?, ours.design.revision()?);
         assert_eq!(snapshot(dir.path()), undisturbed(&ours.design)?);
         assert_eq!(leftovers(dir.path()), Vec::<String>::new());
+    }
+    Ok(())
+}
+
+/// The save is committed and fails, and the design counts as saved. Then another program changes one of its files, and
+/// the project does not open any more until a person puts that right.
+#[test]
+fn a_committed_design_counts_as_unsaved_while_another_program_keeps_the_project_from_opening() -> Result<()> {
+    let (old, new) = versions()?;
+    let sibling = format!("libraries/L3.json{}", folder::TEMP_SUFFIX);
+    // Where the save stops, what another program then changes or removes, and what the project needs to open again.
+    let changes = [
+        ("committed", "design.json", Some("written by another program"), texts(&old)?.remove("design.json")),
+        ("published", "design.json", Some("written by another program"), texts(&new)?.remove("design.json")),
+        ("durable", "libraries/L3.json", Some("written by another program"), texts(&new)?.remove("libraries/L3.json")),
+        ("published", sibling.as_str(), None, texts(&new)?.remove("libraries/L3.json")),
+    ];
+    for (failed_at, changed, contents, right) in changes {
+        for edits in [false, true] {
+            let context = format!("{failed_at} {changed} {edits}");
+            let dir = project(&old)?;
+            let mut ours = Program::open(dir.path())?;
+            ours.design = new.clone();
+            assert!(reason(ours.save_through(dir.path(), &mut power::one_thread(), &crash_at(failed_at))).contains(COMMITTED), "{context}");
+            assert_eq!((ours.saved.revision()?, ours.saved.opens()), (new.revision()?, true), "{context}");
+            let target = folder::document_path(dir.path(), changed);
+            contents
+                .map_or_else(|| fs::remove_file(&target), |contents| fs::write(&target, contents))
+                .map_err(|e| folder::io_error("test", &target, e))?;
+            if edits {
+                ours.add_library("later")?;
+            }
+            let stopped = snapshot(dir.path());
+            for _ in 0..2 {
+                let result = ours.save(dir.path());
+                assert!(matches!(result, Err(Refusal::Conflict { .. })), "{context}: {result:?}");
+                assert!(next_opening(dir.path()).is_err(), "{context}");
+                assert_eq!((ours.saved.revision()?, ours.saved.opens()), (old.revision()?, false), "{context}");
+                assert_eq!(snapshot(dir.path()), stopped, "{context}");
+            }
+
+            fs::write(&target, right.as_deref().unwrap_or_default()).map_err(|e| folder::io_error("test", &target, e))?;
+            assert_eq!(next_opening(dir.path())?, new, "{context}");
+            assert_eq!(ours.save(dir.path())?, ours.design.revision()?, "{context}");
+            assert_eq!((ours.saved.revision()?, ours.saved.opens()), (ours.design.revision()?, true), "{context}");
+            assert_eq!(snapshot(dir.path()), undisturbed(&ours.design)?, "{context}");
+        }
     }
     Ok(())
 }

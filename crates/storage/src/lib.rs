@@ -73,7 +73,7 @@ pub use export::publish_export;
 #[cfg(feature = "fault-injection")]
 use faults::at_step;
 use fingerprint::Fingerprint;
-use journal::Edit;
+use journal::{Edit, Uncommitted};
 use retry::{Look, Patience, Step};
 use saved::Outcome;
 pub use saved::SavedDesign;
@@ -279,7 +279,8 @@ fn create_project(what: &'static str, dir: &Path, manifest: &ProjectManifest, te
         let empty = Database::new()?;
         let edits: Vec<_> =
             documents::documents(&empty)?.into_iter().map(|(path, document)| Edit { path, before: None, after: Some(document) }).collect();
-        journal::commit(dir, &edits, patience, &|_| Ok(()))?.finish(dir, patience, &|_| Ok(()))?;
+        let committed = journal::commit(dir, &edits, patience, &|_| Ok(())).map_err(|uncommitted| uncommitted.refusal)?;
+        committed.finish(dir, patience, &|_| Ok(()))?;
         if let Some(technology) = technology {
             write_technology_lock(what, dir, technology, patience)?;
         }
@@ -390,6 +391,7 @@ pub fn save_checked(dir: &Path, project: &ProjectIdentity, saved: &mut SavedDesi
 fn at_step() -> impl Fn(&str) -> Result<()> + Sync {
     |_: &str| Ok(())
 }
+
 fn save_with(
     dir: &Path,
     known: Option<(&ProjectIdentity, &mut SavedDesign)>,
@@ -405,7 +407,12 @@ fn save_with(
     };
 
     let _lock = lock_opened(what, dir, project, patience).map_err(|e| early(Outcome::NothingSaved, e, saved.as_deref(), patience))?;
-    journal::recover(dir, patience, checkpoint).map_err(|e| early(Outcome::EarlierSaveFirst, e, saved.as_deref(), patience))?;
+    if let Err(refusal) = journal::recover(dir, patience, checkpoint) {
+        if let (Some(saved), false) = (saved.as_deref_mut(), matches!(refusal, Refusal::Io { .. })) {
+            saved.stop();
+        }
+        return Err(early(Outcome::EarlierSaveFirst, refusal, saved.as_deref(), patience));
+    }
     // The save that settles what a failed one left open also takes away what that one could not.
     let settles = saved.as_deref().is_some_and(|saved| !saved.is_settled());
     let Plan { edits, mut siblings, folders } =
@@ -414,12 +421,8 @@ fn save_with(
     if !edits.is_empty() {
         let committed = match journal::commit(dir, &edits, patience, checkpoint) {
             Ok(committed) => committed,
-            Err(refusal) => {
-                // There was no journal when the save began. If there is one now, the rename that commits the save may
-                // have taken effect although an error came back.
-                if !journal::has_journal(dir, patience).unwrap_or(true) {
-                    return Err(Outcome::NothingSaved.explain(what, refusal));
-                }
+            Err(Uncommitted { refusal, in_doubt: false }) => return Err(Outcome::NothingSaved.explain(what, refusal)),
+            Err(Uncommitted { refusal, in_doubt: true }) => {
                 if let Some(saved) = saved {
                     saved.leave_open(database);
                 }
@@ -428,10 +431,9 @@ fn save_with(
         };
         if let Err(refusal) = committed.finish(dir, patience, checkpoint) {
             if let Some(saved) = saved {
-                match refusal {
-                    Refusal::Io { .. } => saved.commit(database, committed.journal, committed.is_final(dir, patience)),
-                    // The project does not open until a person has dealt with what another program changed.
-                    _ => saved.leave_open(database),
+                saved.commit(database, committed.journal, committed.is_final(dir, patience));
+                if !matches!(refusal, Refusal::Io { .. }) {
+                    saved.stop();
                 }
             }
             return Err(Outcome::Committed.explain(what, refusal));
