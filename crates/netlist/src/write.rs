@@ -13,8 +13,9 @@ const WHAT: &str = "netlist::write";
 /// an element letter that does not match its name, a title in CDL. Each card is read back as it is
 /// written, under the rules `parse` applies.
 ///
-/// The text holds the title, the includes, the subcircuits and then the main circuit, with one card
-/// on each line however long it is. SPICE text ends with `.end`.
+/// The text holds the title, the includes, the parameters, the subcircuits and then the main circuit,
+/// with one card on each line however long it is. Each `.param` card defines one parameter, and those
+/// of a subcircuit follow its `.subckt` card. SPICE text ends with `.end`.
 pub fn write(netlist: &Netlist, dialect: Dialect) -> Result<String> {
     let mut writer = Writer { text: String::new(), builder: Builder::new(dialect), dialect };
     if dialect != Dialect::Cdl {
@@ -26,10 +27,12 @@ pub fn write(netlist: &Netlist, dialect: Dialect) -> Result<String> {
     for path in &netlist.includes {
         writer.card(&Card::Include(path.clone()), || format!("include {path:?}"))?;
     }
-    for Subcircuit { name, ports, parameters, devices, instances } in &netlist.subcircuits {
+    writer.definitions(&netlist.parameters, "the main circuit")?;
+    for Subcircuit { name, ports, parameters, local_parameters, devices, instances } in &netlist.subcircuits {
         let place = format!("subcircuit {name:?}");
         let header = Subcircuit { name: name.clone(), ports: ports.clone(), parameters: parameters.clone(), ..Subcircuit::default() };
         writer.card(&Card::Subckt(header), || place.clone())?;
+        writer.definitions(local_parameters, &place)?;
         writer.elements(devices, instances, &place)?;
         writer.card(&Card::Ends(Some(name.clone())), || place.clone())?;
     }
@@ -50,6 +53,12 @@ impl Writer {
     fn line(&mut self, line: &str) {
         self.text.push_str(line);
         self.text.push('\n');
+    }
+
+    fn definitions(&mut self, parameters: &[(String, String)], place: &str) -> Result<()> {
+        parameters
+            .iter()
+            .try_for_each(|parameter| self.card(&Card::Param(vec![parameter.clone()]), || format!("parameter {:?} in {place}", parameter.0)))
     }
 
     fn elements(&mut self, devices: &[DeviceInstance], instances: &[SubcircuitInstance], place: &str) -> Result<()> {
