@@ -147,8 +147,7 @@ fn edit(db: &mut Database, model: &mut Model, op: &Op) -> Option<(Outcome, Outco
             let expected = model.editable(library).and(if twin { Err(format!("the cell already has a {kind:?} view")) } else { Ok(()) });
             if expected.is_ok() {
                 let id = ViewId(model.new_id());
-                let (shapes, instances, nets, ports) = Default::default();
-                model.0.views.push(CellView { id, cell, kind, shapes, instances, nets, ports });
+                model.0.views.push(CellView::empty(id, cell, kind));
                 model.0.cells.iter_mut().filter(|entry| entry.id == cell).for_each(|entry| entry.views.push(id));
             }
             (result, expected)
@@ -364,7 +363,7 @@ fn a_design_prints_as_its_tables_and_counters() -> Result<()> {
     let expected = "Database { \
         libraries: {LibraryId(1): Library { id: LibraryId(1), name: \"lib\", cells: [CellId(2)], read_only: false }}, \
         cells: {CellId(2): Cell { id: CellId(2), library: LibraryId(1), name: \"a\", views: [ViewId(3)] }}, \
-        views: {ViewId(3): CellView { id: ViewId(3), cell: CellId(2), kind: Layout, shapes: {}, instances: {}, nets: {}, ports: {} }}, \
+        views: {ViewId(3): CellView { id: ViewId(3), cell: CellId(2), kind: Layout, shapes: {}, instances: {}, nets: {}, ports: {}, abstract_info: None }}, \
         next_id: 4, revision: Revision(3) }";
     assert_eq!(format!("{db:?}"), expected);
     Ok(())

@@ -165,6 +165,34 @@ with sloped edges that cross.
 The file may end with null bytes, which some tools use to fill the last block. The import accepts up to
 64 MiB of them and refuses anything else after the end of the library.
 
+## Importing and exporting cell abstracts
+
+A LEF file has the abstracts of cells: the area of each, its pins and the areas it blocks. Import one into a
+library with a native layer for every LEF layer that the cells use:
+
+```sh
+cargo run -p siliconcraft-cli -- import-lef ./amplifier ./cells.lef \
+  --library analog --layer-map 11=met1 --layer-map 12=met2 --skip-layer OVERLAP
+```
+
+A cell that the library has by the same name keeps its layout and gets an abstract beside it. Other names become
+new cells. If there are layouts, import them first. The file then has to say with `FOREIGN` that both use the same
+coordinates, or its cell has to start at 0 0. The command warns about pins with no layout shape under them.
+`--skip-layer` leaves out the geometry on a layer.
+
+The whole file is imported or nothing is. Coordinates are kept exactly, and one that is not a whole number of
+nanometres is refused with its line. Statements without a place in the design, such as antenna values and the
+technology part, are counted and listed in the report. Unknown ones are refused.
+
+```sh
+cargo run -p siliconcraft-cli -- export-lef ./amplifier ./out.lef \
+  --library analog --layer-map 11=met1 --layer-map 12=met2
+```
+
+This writes every abstract of the library to a new file, or only the cells given with `--cell`. The file has no
+technology part and no `UNITS`, so read it with a technology file that has at least 1000 units per micrometre.
+Both commands accept `--json`. [What is kept, counted and refused](docs/lef-abstracts.md)
+
 ## Checking design rules
 
 Check a layout cell and its placed hierarchy against the project's installed package:

@@ -8,7 +8,7 @@ use siliconcraft_geometry::{Path, PathEnd, Point, Polygon, Rect, Rotation, Trans
 use siliconcraft_pdk::{GdsLayer, LayerId};
 
 use super::*;
-use crate::{ImportReport, Refusal, Result};
+use crate::{ImportReport, Refusal, Result, outline};
 
 mod findings;
 mod record;

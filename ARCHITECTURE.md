@@ -46,11 +46,11 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `geometry` | §7 | M0-M1 | done | | Exact polygons, paths and what they cover, transforms, Manhattan region booleans and sizing, trapezoid decomposition, triangulation, and splitting of contours that touch themselves |
 | `spatial` | §7.3 | M1 | done | geometry | Balanced incremental bounds index with exact range and nearest queries |
 | `pdk` | §8 | M2 | 1 | geometry, units | Installed package locks, layer maps, and native rule, via, device and corner declarations, with the parameters a device needs. Installation is planned. |
-| `database` | §6 | M0 | done | geometry, pdk | Libraries, cells, views, instances, shapes, nets, ports, revisions, with indexes that keep edits fast in large designs |
+| `database` | §6 | M0 | done | geometry, pdk | Libraries, cells, views, instances, shapes, nets, ports, abstracts of cells, revisions, with indexes that keep edits fast in large designs |
 | `commands` | §14.2 | M0 | done | database, geometry, pdk | Commands that create, change and remove design objects, transactions, undo, redo, audit, and drafts of transactions that refer to their own new objects |
 | `storage` | §12.3 | M0 | 4 | database, pdk | Project folders, deterministic saves, recovery, archives |
-| `engine` | §5 | M0-M2 | done | everything below the apps | Project sessions, commands, events, transactional layer Boolean, alignment and grid snapping edits, layout snapshots, verified PDK binding, native DRC, net and transistor extraction, comparison of a layout with a netlist, schematic edits, ERC and netlists, and simulation of a drawn cell with ngspice, which the browser build leaves out |
-| `formats` | §12.1 | M1 | 6 | database, geometry, pdk | GDSII import and export of boundaries, wires, labels and hierarchy, with import of padded files and of boundaries that touch themselves. OASIS, LEF and DEF are planned. |
+| `engine` | §5 | M0-M2 | done | everything below the apps | Project sessions, commands, events, transactional layer Boolean, alignment and grid snapping edits, layout snapshots, verified PDK binding, native DRC, net and transistor extraction, comparison of a layout with a netlist, GDSII and LEF import and export, schematic edits, ERC and netlists, and simulation of a drawn cell with ngspice, which the browser build leaves out |
+| `formats` | §12.1 | M1 | 4 | database, geometry, pdk | GDSII import and export of boundaries, wires, labels and hierarchy, with import of padded files and of boundaries that touch themselves. LEF import and export of cell abstracts. OASIS and DEF are planned. |
 | `layout` | §4.2, §7.3 | M1 | 3 | database, geometry, pdk, spatial | Hierarchical layer queries and booleans, authored and placed spatial snapshots, groups of placed shapes for drawing, alignment, grid snapping, off-grid checks and measuring. Via stacks and matching are planned. |
 | `rendering` | §13 | M1 | done | database, geometry, layout, pdk | Pictures of placed layouts with an exact level of detail, picking through the hierarchy, facts about a shape, and the state of a viewer, all without an interface library. Also a display camera, default layer styles and exact Manhattan triangles. Schematics are planned. |
 | `netlist` | §12.2 | M2 | done | | SPICE and CDL netlist parsing, writing and flattening, with sources, models, global nets and analyses, exact parameter expressions, SPICE numbers |
@@ -70,12 +70,12 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `routing` | §11.1 | M2-M6 | 4 | geometry, pdk, database, synthesis, placement, floorplan | Analog routes, global and detailed routing |
 | `timing` | §11.1 | M6 | 3 | synthesis, pex | Static timing analysis |
 | `plugins` | §14.2 | M7 | 3 | | Plugin manifests and permissions |
-| `apps/cli` | §19 | M0-M1 | done | engine, geometry, storage, formats, drc, lvs, netlist, adapters | Project creation, library creation, inspection, shape listing, grid checks and snapping, hierarchical GDSII import and export, native DRC, nets with shorts and opens, comparison of a layout with a netlist, and drawing, checking, netlisting and simulating schematics. |
+| `apps/cli` | §19 | M0-M1 | done | engine, geometry, storage, formats, drc, lvs, netlist, adapters | Project creation, library creation, inspection, shape listing, grid checks and snapping, hierarchical GDSII import and export, LEF abstracts, native DRC, nets with shorts and opens, comparison of a layout with a netlist, and drawing, checking, netlisting and simulating schematics. |
 | `apps/mcp` | §14 | M2 | done | engine, commands, database, geometry, layout, pdk | `siliconcraft-mcp`: one project's inspection, layout edits, native DRC and GDSII export as tools for AI agents over stdio |
 | `apps/desktop` | §13 | M1 | done | engine, geometry, rendering | `siliconcraft`: a window that shows layouts, and pictures of them without a window ([ADR 0004](docs/adr/0004-desktop-interface.md)). The other workspaces are planned. |
 | `apps/web` | §13.3 | M1 | 1 | engine, rendering | Browser build |
 
-64 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
+62 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
 dependency graph above is declared before code uses it; set it back to `warn` once the crates are
 implemented.
 
