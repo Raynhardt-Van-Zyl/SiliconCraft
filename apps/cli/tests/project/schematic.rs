@@ -7,10 +7,10 @@ use siliconcraft_netlist::{Dialect, Netlist, flatten, parse};
 
 use super::*;
 
-const PDK: &str = "pdks/example/1.0.0";
+pub(super) const PDK: &str = "pdks/example/1.0.0";
 
 /// The file blocks of the page that describes a package, in the folder that the README uses.
-fn write_documented_package(sandbox: &Sandbox) {
+pub(super) fn write_documented_package(sandbox: &Sandbox) {
     let package = sandbox.0.join(PDK);
     fs::create_dir_all(package.join("models")).unwrap();
     for (fence, comment) in [("```toml\n", "# "), ("```spice\n", "* ")] {
@@ -23,7 +23,7 @@ fn write_documented_package(sandbox: &Sandbox) {
 
 /// Run a command that is written with single spaces and expect this exit code. A report goes to standard output,
 /// and a refusal to standard error.
-fn run(sandbox: &Sandbox, line: &str, code: i32) -> String {
+pub(super) fn run(sandbox: &Sandbox, line: &str, code: i32) -> String {
     let output = sandbox.cli().args(line.split(' ').map(|word| word.trim_matches('"'))).output().unwrap();
     let (report, refusal) = (String::from_utf8(output.stdout).unwrap(), String::from_utf8(output.stderr).unwrap());
     assert_eq!(output.status.code(), Some(code), "{line}\n{report}{refusal}");
@@ -32,7 +32,7 @@ fn run(sandbox: &Sandbox, line: &str, code: i32) -> String {
 }
 
 /// An action on a cell of the library `work` in the project `chip`.
-fn act(sandbox: &Sandbox, action: &str, cell: &str, rest: &str, code: i32) -> String {
+pub(super) fn act(sandbox: &Sandbox, action: &str, cell: &str, rest: &str, code: i32) -> String {
     run(sandbox, format!("schematic {action} chip {cell} {rest}").trim_end(), code)
 }
 
@@ -44,7 +44,7 @@ const WORK: &str = "--library work";
 const WORK_PDK: &str = "--library work --pdk pdks/example/1.0.0";
 
 /// The project `chip` with the empty library `work`.
-fn project() -> Sandbox {
+pub(super) fn project() -> Sandbox {
     let sandbox = Sandbox::new();
     write_documented_package(&sandbox);
     run(&sandbox, &format!("new chip --pdk {PDK}"), 0);
@@ -62,7 +62,7 @@ fn view_of(database: &Database, cell: &str) -> ViewId {
 }
 
 /// The inverter of the README, as the cell INV of `chip`.
-fn draw_inverter(sandbox: &Sandbox) {
+pub(super) fn draw_inverter(sandbox: &Sandbox) {
     act(sandbox, "create", "INV", WORK_PDK, 0);
     act(sandbox, "device", "INV", &format!("MN nmos_core --at 0,0 --set w=1u --set l=130n {WORK_PDK}"), 0);
     act(sandbox, "device", "INV", &format!("MP pmos_core --at 0,600 --set w=2u --set l=130n {WORK_PDK}"), 0);
@@ -114,6 +114,40 @@ fn the_commands_of_the_readme_make_an_inverter() {
         assert_eq!(device.parameters, sizes(w));
     }
     assert_eq!((flat.devices.len(), found.len(), flat.instances.len()), (2, 2, 0));
+}
+
+#[test]
+fn a_drawn_schematic_matches_the_layout_of_its_cell_until_one_changes() {
+    let sandbox = project();
+    act(&sandbox, "create", "INV", WORK_PDK, 0);
+    act(&sandbox, "device", "INV", &format!("MN nmos_core --at 0,0 --set w=240n --set l=100n {WORK_PDK}"), 0);
+    // The model library defines this one as a subcircuit, so the netlist has an X line for it.
+    act(&sandbox, "device", "INV", &format!("MP pmos_low_vt --at 0,600 --set w=300n --set l=150n {WORK_PDK}"), 0);
+    for wire in ["MN.d MP.d", "MN.g MP.g", "MP.s MP.b", "MN.s MN.b"] {
+        act(&sandbox, "wire", "INV", &format!("{wire} {WORK}"), 0);
+    }
+    for port in ["IN input MN.g", "OUT output MN.d", "VDD supply MP.s", "VSS ground MN.s"] {
+        act(&sandbox, "port", "INV", &format!("{port} {WORK}"), 0);
+    }
+    let mut database = load(&sandbox);
+    let cell = database.view(view_of(&database, "INV")).unwrap().cell;
+    let layout = database.add_view(cell, ViewKind::Layout).unwrap();
+    let (shapes, labels) = lvs::inverter();
+    lvs::draw(&mut database, layout, &shapes);
+    for (layer, [x, y], text) in labels {
+        database.insert_shape(layout, LayerId(layer), Geometry::Label { at: Point { x, y }, text: text.into() }).unwrap();
+    }
+    siliconcraft_storage::save(&sandbox.0.join("chip"), &database).unwrap();
+
+    let compare = |file: &str, code: i32| {
+        act(&sandbox, "netlist", "INV", &format!("{file} {WORK_PDK}"), 0);
+        run(&sandbox, &format!("lvs chip INV {WORK_PDK} --netlist {file} --top INV"), code)
+    };
+    let report = compare("drawn.cir", 0);
+    assert!(report.contains("\nMatched: 2 device(s) and 4 net(s) correspond\n"), "{report}");
+    act(&sandbox, "set", "INV", &format!("MP w=301n {WORK_PDK}"), 0);
+    let report = compare("wider.cir", 2);
+    assert!(report.contains("300n") && report.contains("301n"), "{report}");
 }
 
 #[test]

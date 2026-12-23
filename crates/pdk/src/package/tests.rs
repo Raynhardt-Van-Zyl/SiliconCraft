@@ -160,6 +160,32 @@ fn lock_binds_relative_names_metadata_and_model_bytes() -> std::result::Result<(
 }
 
 #[test]
+fn a_file_is_identified_only_while_the_package_matches_its_lock() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let scratch = Scratch::new()?;
+    write_release(&scratch.0, "example", "1")?;
+    let model = scratch.0.join("models/models.spice");
+    // The SHA-256 of "abc" from FIPS 180-4.
+    fs::write(&model, b"abc")?;
+    let lock = load(&scratch.0)?.lock;
+    let found = locked_file(&lock, &scratch.0, "models/models.spice")?;
+    assert_eq!(fs::canonicalize(&found.path)?, fs::canonicalize(&model)?);
+    assert_eq!(found.sha256, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    for other in ["models.spice", "models", "MODELS/models.spice", "../models.spice", "pdk.toml", ""] {
+        let refused = locked_file(&lock, &scratch.0, other);
+        assert!(matches!(&refused, Err(Refusal::Invalid { reason, .. }) if reason.contains("has no model file")), "{other}: {refused:?}");
+    }
+    let renamed = PdkLock { version: "2".into(), ..lock.clone() };
+    for wrong in [renamed, PdkLock { name: "other".into(), ..lock.clone() }, PdkLock { sha256: "0".repeat(64), ..lock.clone() }] {
+        let refused = locked_file(&wrong, &scratch.0, "models/models.spice");
+        assert!(matches!(&refused, Err(Refusal::Conflict { reason, .. }) if reason.contains("no longer holds")), "{refused:?}");
+    }
+    // Another file of the package counts as well.
+    fs::write(scratch.0.join("notes.txt"), b"new")?;
+    assert!(matches!(locked_file(&lock, &scratch.0, "models/models.spice"), Err(Refusal::Conflict { .. })));
+    Ok(())
+}
+
+#[test]
 fn package_manifest_refuses_unsupported_schema_and_inconsistent_metadata() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let scratch = Scratch::new()?;
     write_release(&scratch.0, "example", "1")?;

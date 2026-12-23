@@ -40,6 +40,13 @@ pub(super) struct HashedPackage {
     pub(super) sha256: String,
 }
 
+/// What to keep of a file's bytes besides their part of the package digest.
+enum Keep<'a> {
+    Contents(&'a mut Vec<u8>),
+    /// A digest of the content alone.
+    Digest(&'a mut Sha256),
+}
+
 struct PackageFile {
     relative: String,
     path: PathBuf,
@@ -101,6 +108,20 @@ pub(super) fn read_package(dir: &Path) -> Result<HashedPackage> {
 /// Capture the declaration files that `select` names, given the manifest, from the same bytes fed
 /// into the digest. Every other file is hashed without buffering it.
 pub(super) fn read_package_with_declarations(dir: &Path, select: impl FnOnce(&[u8]) -> Result<Vec<&'static str>>) -> Result<HashedPackage> {
+    read(dir, select, None).map(|(package, _)| package)
+}
+
+/// Hash a package, and from the same bytes the one of its files with this relative path. The second value is
+/// that file's own path and SHA-256, or `None` if the package has no such file.
+pub(super) fn read_package_and_file(dir: &Path, relative: &str) -> Result<(HashedPackage, Option<(PathBuf, String)>)> {
+    read(dir, |_| Ok(Vec::new()), Some(relative))
+}
+
+fn read(
+    dir: &Path,
+    select: impl FnOnce(&[u8]) -> Result<Vec<&'static str>>,
+    single: Option<&str>,
+) -> Result<(HashedPackage, Option<(PathBuf, String)>)> {
     let files = package_files(dir)?;
     let Some(manifest_file) = files.iter().find(|file| file.relative == MANIFEST) else {
         return Err(Refusal::invalid(WHAT, format!("{} has no {MANIFEST}", dir.display())));
@@ -122,6 +143,7 @@ pub(super) fn read_package_with_declarations(dir: &Path, select: impl FnOnce(&[u
     let mut manifest = Vec::new();
     let mut layer_map = None;
     let mut declarations = BTreeMap::new();
+    let mut found = None;
     let mut buffer = [0; 32 * 1024];
     for file in &files {
         let capture = match file.relative.as_str() {
@@ -129,7 +151,13 @@ pub(super) fn read_package_with_declarations(dir: &Path, select: impl FnOnce(&[u
             LAYERS => Some(layer_map.insert(Vec::new())),
             other => selected.iter().find(|name| **name == other).map(|name| declarations.entry(*name).or_default()),
         };
-        hash_file(file, &mut digest, &mut buffer, capture)?;
+        if single == Some(file.relative.as_str()) && capture.is_none() {
+            let mut own = Sha256::new();
+            hash_file(file, &mut digest, &mut buffer, Some(Keep::Digest(&mut own)))?;
+            found = Some((file.path.clone(), lower_hex(own.finalize())));
+        } else {
+            hash_file(file, &mut digest, &mut buffer, capture.map(Keep::Contents))?;
+        }
     }
     if manifest != selecting {
         return Err(Refusal::conflict(WHAT, format!("{} changed while reading", manifest_file.path.display())));
@@ -137,7 +165,7 @@ pub(super) fn read_package_with_declarations(dir: &Path, select: impl FnOnce(&[u
     check_package_snapshot(dir, &files)?;
     let sha256 = lower_hex(digest.finalize());
     let members = files.into_iter().map(|file| file.relative).collect();
-    Ok(HashedPackage { manifest, layer_map, declarations, members, sha256 })
+    Ok((HashedPackage { manifest, layer_map, declarations, members, sha256 }, found))
 }
 
 /// Two lowercase hexadecimal digits for each byte.
@@ -148,7 +176,7 @@ fn lower_hex(bytes: impl IntoIterator<Item = u8>) -> String {
 /// Contents of a listed file, with the same checks for a concurrent change as when it is hashed.
 fn read_file(file: &PackageFile) -> Result<Vec<u8>> {
     let mut contents = Vec::new();
-    hash_file(file, &mut Sha256::new(), &mut [0; 8 * 1024], Some(&mut contents))?;
+    hash_file(file, &mut Sha256::new(), &mut [0; 8 * 1024], Some(Keep::Contents(&mut contents)))?;
     Ok(contents)
 }
 
@@ -208,7 +236,7 @@ fn check_entry(path: &Path, kind: FileType) -> Result<()> {
     Ok(())
 }
 
-fn hash_file(file: &PackageFile, digest: &mut Sha256, buffer: &mut [u8], capture: Option<&mut Vec<u8>>) -> Result<()> {
+fn hash_file(file: &PackageFile, digest: &mut Sha256, buffer: &mut [u8], keep: Option<Keep>) -> Result<()> {
     let path = &file.path;
     file.check_path()?;
     let mut input = File::open(path).map_err(|error| io_error(path, error))?;
@@ -219,20 +247,13 @@ fn hash_file(file: &PackageFile, digest: &mut Sha256, buffer: &mut [u8], capture
     digest.update(path_length.to_be_bytes());
     digest.update(file.relative.as_bytes());
     digest.update(size.to_be_bytes());
-    hash_contents(&mut input, path, size, digest, buffer, capture)?;
+    hash_contents(&mut input, path, size, digest, buffer, keep)?;
     let finished = input.metadata().map_err(|error| io_error(path, error))?;
     file.check_metadata(&finished)?;
     file.check_path()
 }
 
-fn hash_contents(
-    input: &mut impl Read,
-    path: &Path,
-    size: u64,
-    digest: &mut Sha256,
-    buffer: &mut [u8],
-    mut capture: Option<&mut Vec<u8>>,
-) -> Result<()> {
+fn hash_contents(input: &mut impl Read, path: &Path, size: u64, digest: &mut Sha256, buffer: &mut [u8], mut keep: Option<Keep>) -> Result<()> {
     let mut received = 0_u64;
     loop {
         let count = match input.read(buffer) {
@@ -248,9 +269,13 @@ fn hash_contents(
         }
         let bytes = &buffer[..count];
         digest.update(bytes);
-        if let Some(contents) = capture.as_mut() {
-            contents.try_reserve(bytes.len()).map_err(|error| io_error(path, error))?;
-            contents.extend_from_slice(bytes);
+        match &mut keep {
+            Some(Keep::Contents(contents)) => {
+                contents.try_reserve(bytes.len()).map_err(|error| io_error(path, error))?;
+                contents.extend_from_slice(bytes);
+            }
+            Some(Keep::Digest(own)) => own.update(bytes),
+            None => {}
         }
     }
     check_length(path, size, received)
@@ -455,7 +480,7 @@ mod tests {
         let mut buffer = [0; 3];
         let mut digest = Sha256::new();
         let mut capture = Vec::new();
-        hash_contents(&mut bytes.as_slice(), file, 9, &mut digest, &mut buffer, Some(&mut capture))?;
+        hash_contents(&mut bytes.as_slice(), file, 9, &mut digest, &mut buffer, Some(Keep::Contents(&mut capture)))?;
         assert_eq!(capture, bytes);
         assert_eq!(digest.finalize(), Sha256::digest(bytes));
 

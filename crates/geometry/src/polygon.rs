@@ -38,7 +38,7 @@ fn doubles_back(points: &[Point]) -> bool {
 }
 
 /// The polygon's edges as (start, end) pairs, closing back to the first vertex.
-fn edges(points: &[Point]) -> impl Iterator<Item = (Point, Point)> + '_ {
+pub(crate) fn edges(points: &[Point]) -> impl Iterator<Item = (Point, Point)> + '_ {
     points.iter().enumerate().map(|(i, &start)| (start, points[(i + 1) % points.len()]))
 }
 

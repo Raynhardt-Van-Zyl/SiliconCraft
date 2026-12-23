@@ -3,10 +3,10 @@
 **An open-source semiconductor design suite, from transistor to tapeout. Built in Rust.**
 
 > **Status: engineering foundations.** The headless engine supports project creation, editing,
-> undo, redo and saves. The CLI can create and inspect project folders, and draw, check and netlist a
-> schematic. An AI agent can work on a layout over MCP. The desktop app shows layouts and cannot
-> change them yet. See [CAPABILITIES.md](CAPABILITIES.md) for
-> implemented features and [ARCHITECTURE.md](ARCHITECTURE.md) for planned work.
+> undo, redo and saves. The CLI can create and inspect project folders, draw, check and netlist a
+> schematic, and simulate it with ngspice. An AI agent can work on a layout over MCP. The desktop app
+> shows layouts and cannot change them yet. See [CAPABILITIES.md](CAPABILITIES.md) for implemented
+> features and [ARCHITECTURE.md](ARCHITECTURE.md) for planned work.
 
 SiliconCraft aims to be a free, cross-platform EDA platform for designing, simulating, verifying and
 laying out integrated circuits: schematic capture, physical layout, circuit simulation, DRC/LVS/PEX
@@ -154,6 +154,17 @@ one is. With `--json` they are in `not_kept`, and changes such as a converted da
 dates that every file has are not kept, and are not in the list. A file with geometry that cannot be
 kept exactly is refused, with the byte offset of the reason.
 
+A native shape does not touch itself, but a ring in a GDSII file is often one boundary with a cut line
+to its hole. The import divides such a boundary into rectangles, or into polygons if it has sloped edges,
+for example a seal ring with chamfered corners. The area stays exactly the same, and `warnings` says how
+many boundaries were divided. The polygons only have corners where the boundary has points. The
+rectangles can have new corners, but only on whole nanometres. A boundary that winds around some area
+twice, or around two areas in opposite ways, is refused, because programs fill it differently. So is one
+with sloped edges that cross.
+
+The file may end with null bytes, which some tools use to fill the last block. The import accepts up to
+64 MiB of them and refuses anything else after the end of the library.
+
 ## Checking design rules
 
 Check a layout cell and its placed hierarchy against the project's installed package:
@@ -201,9 +212,10 @@ A shape inside a placed cell is named by the instances on the way down, such as
 `X1/bars[2,0]/shape 17 of cell "LEAF" on metal1`, with the column and row of an array element. The
 library is added when it is not the listed cell's.
 
-This is not LVS. It follows conductors and knows no devices: diffusion stays connected under a gate, so a
-chain of shapes through a transistor counts as a short. A cell that places this one can still connect
-the pieces of an open. Labels inside placed cells name no net, so run the command on those cells too.
+This is not LVS, which has [a command of its own](#comparing-a-layout-with-a-netlist). It follows
+conductors and knows no devices: diffusion stays connected under a gate, so a chain of shapes through a
+transistor counts as a short. A cell that places this one can still connect the pieces of an open. Labels
+inside placed cells name no net, so run the command on those cells too.
 
 The exit code is 0 when nothing was found, 2 when there is a short, an open or a loose end, and 1 when
 the command could not run. It is also 2 when labels name a net in fewer than two places, because no
@@ -220,6 +232,46 @@ shape count and first shape, whole chains and paths, and every finding. It stops
 
 The shared Rust session returns the same nets for a design that is not saved yet. It can look up the net
 at a point or of a placed shape, and the rectangles or merged geometry of a net on each layer.
+
+## Comparing a layout with a netlist
+
+Find the MOS transistors of a layout cell and the cells placed in it, and compare them and their nets with a
+subcircuit of an ngspice netlist file (layout versus schematic):
+
+```sh
+cargo run -p siliconcraft-cli -- lvs ./amplifier Amp --library analog --pdk ./pdks/example/1.0.0 --netlist ./amp.cir --top amp
+```
+
+The package's devices say which layers make a transistor. Its channel has to be a rectangle with diffusion
+along two opposite sides, under exactly the implants, wells and markers of one device. The net of its bulk
+comes from the taps in its well or in the substrate. The cell's own labels name the nets, without regard to
+case. The ports are those of the layout view, or every labelled net if it has none.
+
+Everything that this leaves open is a finding with its place and reason, such as a bent gate, a layer that
+covers half a transistor, a transistor in a well without a tap, or one name on two nets. While there is a
+finding the result is incomplete and never a match. The report then shows how the rest compares, which proves
+nothing.
+
+Each finger is one transistor. If the schematic has one transistor for all fingers, `--merge multipliers`
+combines equal ones for `m=2`, and `--merge widths` adds up their widths. Only `w` and `l` are compared, and a
+schematic that sets another parameter, such as `nf`, mismatches.
+
+The report lists what the verdict depends on, such as merges, default parameters, the ports and the net of the
+substrate. It also lists what it does not cover: declared devices that cannot be recognised, models that several
+devices share, layers that took no part, and wells with neither a transistor nor a tap. Differences come with
+the channels of the layout transistors they are about, or of the first one after a merge. The text has up to 20
+entries of each kind and `--json` up to 64 MiB of them. The first line of the netlist is its title and is shown,
+because a device on that line is not read.
+
+The netlist may be a testbench: models, sources and analyses beside the compared subcircuit play no part, and
+models are compared by name alone. A source inside it is refused, because no layout has one.
+
+The exit code is 0 only for a match. It is 2 when the two differ, when the comparison is undecided or when the
+layout is not understood, and 1 when the command could not run, as for a netlist of more than 16 MiB.
+
+Resistors, capacitors, diodes and bipolar devices are not recognised, and a drawn resistor counts as a wire. A
+gate that does not reach beyond the active still counts as a transistor, so run `drc` as well. The results have
+not been compared with a reference LVS tool, and a match is not a sign-off result.
 
 ## Editing shapes
 
@@ -312,17 +364,81 @@ voltages or which supply a bulk is on, and a transistor's drain counts as someth
 `netlist` never replaces a file. It also runs `erc`, and exits with 2 when the file is written but the check
 did not pass. No file is written when a net or a parameter is in doubt, and the exit code is then 1. The file
 only defines subcircuits and has no `.end`. Add the models of the PDK, sources and an analysis in a file of
-your own that includes it.
+your own that includes it, or let [`simulate`](#simulating-a-drawn-circuit) put them together.
 
 The devices are cells in a library that has the name of the PDK. A cell of yours can't have the name of a
 device. A CLI command can't be undone, so keep the project folder in Git. The shared Rust session makes the
 same edits with undo and redo.
 
+## Simulating a drawn circuit
+
+The CLI runs a drawn cell in [ngspice](https://ngspice.sourceforge.io), which you install yourself. What is
+around the cell comes from a testbench, a SPICE file of your own. This one sweeps the input of the inverter from
+above. Save it as `./inverter_dc.cir`:
+
+```spice
+Transfer curve of the inverter
+VDD vdd 0 1.8
+VIN in 0 0
+X1 in out vdd 0 INV
+.dc VIN 0 1.8 0.1m
+.save v(in) v(out) i(VDD)
+.end
+```
+
+These commands simulate it with the typical and the slow transistors of the example package:
+
+```sh
+cargo run -p siliconcraft-cli -- simulate ./inverter INV --library work --pdk ./pdks/example/1.0.0 --testbench ./inverter_dc.cir --corner typical --measure "max v(out)" --measure "min v(out)" --measure "cross v(out) falling 0.9" --measure "min i(vdd)" --waveforms ./inverter_typical.csv
+cargo run -p siliconcraft-cli -- simulate ./inverter INV --library work --pdk ./pdks/example/1.0.0 --testbench ./inverter_dc.cir --corner slow --measure "max v(out)" --measure "min v(out)" --measure "cross v(out) falling 0.9" --measure "min i(vdd)" --waveforms ./inverter_slow.csv
+```
+
+With ngspice 42 the reports have these values:
+
+```text
+typical
+  max v(out) = 1.8000011885412608 V
+  min v(out) = 1.809999996940503e-9 V
+  cross v(out) falling 0.9 = 0.8777475053397087 V
+  min i(vdd) = -5.4868189854449724e-5 A
+slow
+  max v(out) = 1.7999999967334077 V
+  min v(out) = 2.451041661248719e-9 V
+  cross v(out) falling 0.9 = 0.8784483409009036 V
+  min i(vdd) = -2.38528284611537e-5 A
+```
+
+`cross` is the input voltage where the output passes half the supply, and `i(vdd)` is negative because the
+supply delivers current. Calculated by hand from the parameters of these models, the inverter switches at
+0.87771 V with 54.87 uA in the typical corner, and at 0.87846 V with 23.86 uA in the slow one. The sweep has
+steps of 0.1 mV, and ngspice stops at an error of some microvolts unless `.options` asks for less.
+
+- **Testbench.** An `X` line places the cell by name, with a net for each port in the order that
+  `schematic netlist` prints. The file has one analysis: `.op`, `.dc`, `.ac dec` or `.tran`. The netlist of the
+  cell and the models of the corner are added to it, so it needs no `.include`. Cards that could start a program
+  or read another file are refused, and so are names that the testbench and the design or its PDK both define.
+  Random values, such as `agauss` in a `.param`, differ from run to run unless `.options` has a `seed`.
+- **Corner.** `--corner` names a process corner of the PDK package. It can be left out if there is only one. A
+  model library that includes further files is refused, which rules out some PDKs as they are shipped.
+- **Measurements.** `simulate --help` lists what `--measure` takes: values, extremes, averages, crossings, delays,
+  rise times and bandwidths. Each is printed with its unit and every digit. `--waveforms` writes all signals to a
+  new CSV file, with the numbers as ngspice wrote them.
+- **ngspice.** It is the program in `--ngspice`, in the environment variable `SILICONCRAFT_NGSPICE`, or in `PATH`.
+  SiliconCraft has been tried with ngspice 42 on Linux only. On Windows, give the console program,
+  `ngspice_con.exe`, which has not been tried yet. If you have ngspice inside WSL, build SiliconCraft there and
+  run it there.
+- **Files.** The files of a run are in a temporary folder. It is removed after a good run and kept with the log
+  after a failed one. `--run-folder` names a new folder that is always kept.
+
+The report names the revision, the corner, the version of ngspice and the SHA-256 of the PDK, the testbench and
+the circuit that ran. `erc` runs too. The exit code is 0 when it passed and every measurement was taken, 2 when
+the result is there but one of the two is not so, and 1 when there is no result.
+
 ## Reading a SPICE testbench
 
-No command reads netlists yet. The Rust crate `siliconcraft-netlist` reads a whole testbench in SPICE3 or
-ngspice syntax, with its sources, models, analyses and options, works out the parameters exactly, and
-writes it again:
+`simulate` reads a testbench with the Rust crate `siliconcraft-netlist`, which other programs can use too. The
+crate reads a whole testbench in SPICE3 or ngspice syntax, with its sources, models, analyses and options,
+works out the parameters exactly, and writes it again:
 
 ```rust
 use siliconcraft_netlist::{Dialect, Refusal, TimeFunction, parse, parse_spice_number, resolve_parameters, write};

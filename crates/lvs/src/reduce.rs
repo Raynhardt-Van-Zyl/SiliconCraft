@@ -4,8 +4,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use siliconcraft_netlist::{DeviceInstance, Subcircuit};
 
-use crate::circuit::{Globals, ONE, POLAR, Rules, Value, check_device, decimal, end_parameter, folded, positional};
+use crate::circuit::{Globals, POLAR, Rules, Value, check_device, end_parameter, folded, positional};
 use crate::flat::flat;
+use crate::number::{Number, Sum};
 use crate::{Result, Source};
 
 /// What to merge. The default merges nothing.
@@ -52,8 +53,8 @@ pub struct Merge {
 /// Flatten a circuit and merge devices that are electrically equal to one.
 ///
 /// Flattening comes first and works out every parameter and expression for each instance, so nothing is merged by
-/// the text of an expression. Values are added as exact decimals. A merged device keeps the name, place and orientation
-/// of its first device. The rules are chosen one by one in [`Reduction`]:
+/// the text of an expression. Values are added exactly, whatever their size, and nothing is rounded. A merged device
+/// keeps the name, place and orientation of its first device. The rules are chosen one by one in [`Reduction`]:
 ///
 /// - Parallel transistors, as [`ParallelTransistors`] says. Sources and drains may be exchanged. Adding widths
 ///   also adds `ad`, `as`, `pd` and `ps` at each net. Any other parameter than those, `w`, `l` and `m` rules it
@@ -69,11 +70,11 @@ pub struct Merge {
 /// - parallel resistors and series capacitors, whose value need not be a finite decimal;
 /// - transistors in series, even with a common gate, because the net between them matters;
 /// - diodes, bipolar transistors and inductors;
-/// - widths, capacitances and resistances that are words or numbers with more than 18 decimal places or outside
-///   the limits of [`parse_spice_number`](siliconcraft_netlist::parse_spice_number), widths that are not positive,
-///   widths and capacitances with an `m` that is not a positive whole number, and sums that `parse_spice_number`
-///   could not read back;
-/// - devices with any number beyond 1.7e20 either way.
+/// - widths, capacitances and resistances that are words or outside the limits of
+///   [`parse_spice_number`](siliconcraft_netlist::parse_spice_number), widths that are not positive, and widths and
+///   capacitances with an `m` that is not a positive whole number;
+/// - devices whose sum needs more than 36 digits, such as `1e35` and `0.5`. Then all devices that would be one stay
+///   apart, a whole chain of resistors too, so that the result does not depend on their order.
 ///
 /// # Refusals
 ///
@@ -127,37 +128,35 @@ struct Merger<'r> {
 }
 
 /// Take `m` out of the values. It is 1 if it is not given.
-fn take_multiplier(values: &mut BTreeMap<String, Value>) -> Option<i128> {
+fn take_multiplier(values: &mut BTreeMap<String, Value>) -> Option<Number> {
     match values.remove("m") {
-        None => Some(ONE),
-        Some(Value::Number(m)) if m > 0 => Some(m),
+        None => Some(Number::ONE),
+        Some(Value::Number(m)) if m.is_positive() => Some(m),
         Some(_) => None,
     }
 }
 
 /// Take `m` out of the values if it is a whole number, which can be multiplied into other values.
-fn take_whole_multiplier(values: &mut BTreeMap<String, Value>) -> Option<i128> {
-    take_multiplier(values).filter(|m| m % ONE == 0)
+fn take_whole_multiplier(values: &mut BTreeMap<String, Value>) -> Option<Number> {
+    take_multiplier(values).filter(|m| m.is_whole())
 }
 
 fn is_only(values: &BTreeMap<String, Value>, names: &[&str]) -> bool {
     values.iter().all(|(name, value)| names.contains(&name.as_str()) && matches!(value, Value::Number(_)))
 }
 
-fn number(values: &BTreeMap<String, Value>, name: &str) -> Option<i128> {
+fn number(values: &BTreeMap<String, Value>, name: &str) -> Option<Number> {
     match values.get(name)? {
         Value::Number(number) => Some(*number),
         Value::Text(_) => None,
     }
 }
 
-/// The exact sum of values, each times a whole multiplier, as text.
-fn total(terms: impl IntoIterator<Item = (i128, i128)>) -> Option<String> {
-    let mut sum = 0_i128;
-    for (value, multiplier) in terms {
-        sum = sum.checked_add(value.checked_mul(multiplier / ONE)?)?;
-    }
-    decimal(sum)
+/// The exact sum of values, each times a whole multiplier, as text. There is none if it does not fit a decimal.
+fn total(terms: impl IntoIterator<Item = (Number, Number)>) -> Option<String> {
+    let mut sum = Sum::default();
+    terms.into_iter().for_each(|(value, multiplier)| sum.add(value, multiplier));
+    sum.decimal()
 }
 
 fn set(device: &mut DeviceInstance, name: &str, text: String) {
@@ -183,7 +182,7 @@ fn set_value(device: &mut DeviceInstance, text: String) {
 struct Finger {
     device: usize,
     values: BTreeMap<String, Value>,
-    multiplier: i128,
+    multiplier: Number,
     /// Which end, 0 for the drain and 1 for the source, comes first and second.
     ends: [usize; 2],
 }
@@ -192,20 +191,20 @@ const AREAS: [&str; 2] = ["ad", "as"];
 const PERIMETERS: [&str; 2] = ["pd", "ps"];
 
 impl Merger<'_> {
-    /// The values of a device by folded name, unless one of them cannot be read. Ignored ones are left out. If the
-    /// value that adds up is ignored, so is the sum, and it is 1 for every device.
+    /// The values of a device by folded name, unless one is given twice. Ignored ones are left out. If the value that
+    /// adds up is ignored, so is the sum, and it is 1 for every device.
     fn values(&self, device: &DeviceInstance) -> Option<BTreeMap<String, Value>> {
         let mut values = BTreeMap::new();
         let ignored = |name: &str| self.checks.ignores(device.element, name);
         let by_position = device.value.iter().filter_map(|value| Some((positional(device.element)?.to_owned(), value)));
         let by_name = device.parameters.iter().map(|(name, value)| (folded(name), value));
         for (name, text) in by_position.chain(by_name).filter(|(name, _)| !ignored(name)) {
-            if values.insert(name, Value::read(text).ok()?).is_some() {
+            if values.insert(name, Value::read(text)).is_some() {
                 return None;
             }
         }
         let added = if device.element == 'M' { Some("w") } else { positional(device.element) };
-        values.extend(added.filter(|name| ignored(name)).map(|name| (name.to_owned(), Value::Number(ONE))));
+        values.extend(added.filter(|name| ignored(name)).map(|name| (name.to_owned(), Value::Number(Number::ONE))));
         Some(values)
     }
 
@@ -227,7 +226,7 @@ impl Merger<'_> {
         /// The net of one end and the parameters that belong to it.
         type End<'a> = (&'a str, BTreeMap<String, Value>);
         type Key<'a> = (Option<String>, [&'a str; 2], bool, [End<'a>; 2], BTreeMap<String, Value>);
-        let mut groups: BTreeMap<Key<'_>, Vec<(usize, i128)>> = BTreeMap::new();
+        let mut groups: BTreeMap<Key<'_>, Vec<(usize, Number)>> = BTreeMap::new();
         for (index, device) in self.devices('M') {
             let Some(mut values) = self.values(device) else { continue };
             let Some(multiplier) = take_multiplier(&mut values) else { continue };
@@ -249,8 +248,7 @@ impl Merger<'_> {
         }
         let groups: Vec<_> = groups.into_values().filter(|group| group.len() > 1).collect();
         for group in groups {
-            let sum = group.iter().try_fold(0_i128, |sum, (_, multiplier)| sum.checked_add(*multiplier));
-            if let Some(text) = sum.and_then(decimal) {
+            if let Some(text) = total(group.iter().map(|&(_, multiplier)| (multiplier, Number::ONE))) {
                 set(&mut self.circuit.devices[group[0].0], "m", text);
                 self.merge(&group.iter().map(|(device, _)| *device).collect::<Vec<_>>());
             }
@@ -258,12 +256,12 @@ impl Merger<'_> {
     }
 
     fn add_widths(&mut self) {
-        type Key<'a> = (Option<String>, [&'a str; 2], [(&'a str, bool, bool); 2], Option<i128>);
+        type Key<'a> = (Option<String>, [&'a str; 2], [(&'a str, bool, bool); 2], Option<Number>);
         let mut groups: BTreeMap<Key<'_>, Vec<Finger>> = BTreeMap::new();
         for (index, device) in self.devices('M') {
             let Some(mut values) = self.values(device) else { continue };
             let Some(multiplier) = take_whole_multiplier(&mut values) else { continue };
-            if !is_only(&values, &["w", "l", "ad", "as", "pd", "ps"]) || number(&values, "w").is_none_or(|width| width <= 0) {
+            if !is_only(&values, &["w", "l", "ad", "as", "pd", "ps"]) || !number(&values, "w").is_some_and(Number::is_positive) {
                 continue;
             }
             let end = |end: usize| (device.terminals[2 * end].as_str(), values.contains_key(AREAS[end]), values.contains_key(PERIMETERS[end]));
@@ -274,7 +272,7 @@ impl Merger<'_> {
             let key = (model, [device.terminals[1].as_str(), device.terminals[3].as_str()], ends.map(end), number(&values, "l"));
             groups.entry(key).or_default().push(Finger { device: index, values, multiplier, ends });
         }
-        let groups: Vec<_> = groups.into_values().filter(|group| group.len() > 1 || group[0].multiplier != ONE).collect();
+        let groups: Vec<_> = groups.into_values().filter(|group| group.len() > 1 || group[0].multiplier != Number::ONE).collect();
         for group in groups {
             let sum = |name: &dyn Fn(&Finger) -> &'static str| {
                 total(group.iter().filter_map(|finger| Some((number(&finger.values, name(finger))?, finger.multiplier))))
@@ -297,7 +295,7 @@ impl Merger<'_> {
     }
 
     fn add_capacitors(&mut self) {
-        let mut groups: BTreeMap<[&str; 2], Vec<(usize, i128, i128)>> = BTreeMap::new();
+        let mut groups: BTreeMap<[&str; 2], Vec<(usize, Number, Number)>> = BTreeMap::new();
         for (index, device) in self.devices('C').filter(|(_, device)| device.model.is_none()) {
             let Some(mut values) = self.values(device) else { continue };
             let Some(multiplier) = take_whole_multiplier(&mut values) else { continue };
@@ -306,7 +304,7 @@ impl Merger<'_> {
             nets.sort_unstable();
             groups.entry(nets).or_default().push((index, value, multiplier));
         }
-        let groups: Vec<_> = groups.into_values().filter(|group| group.len() > 1 || group[0].2 != ONE).collect();
+        let groups: Vec<_> = groups.into_values().filter(|group| group.len() > 1 || group[0].2 != Number::ONE).collect();
         for group in groups {
             let Some(text) = total(group.iter().map(|&(_, value, multiplier)| (value, multiplier))) else { continue };
             let device = &mut self.circuit.devices[group[0].0];
@@ -333,11 +331,11 @@ impl Merger<'_> {
                 *count += 1;
             }
         }
-        // For each resistor that can be merged, its value and the nets of its ends.
-        let mut resistors: BTreeMap<usize, (i128, [usize; 2])> = BTreeMap::new();
+        // For each resistor that can be merged, its value and the nets of its ends. In the end those are the ends of its chain.
+        let mut resistors: BTreeMap<usize, (Number, [usize; 2])> = BTreeMap::new();
         for (index, device) in self.devices('R').filter(|(_, device)| device.model.is_none()) {
             let Some(mut values) = self.values(device) else { continue };
-            let plain = take_multiplier(&mut values) == Some(ONE) && values.len() == 1;
+            let plain = take_multiplier(&mut values) == Some(Number::ONE) && values.len() == 1;
             if let Some(value) = number(&values, "r").filter(|_| plain) {
                 resistors.insert(index, (value, [0, 1].map(|end| numbers[device.terminals[end].as_str()])));
             }
@@ -355,10 +353,9 @@ impl Merger<'_> {
             if first == second {
                 continue;
             }
-            let (Some(&(value, ends)), Some(&(added, [near, far]))) = (resistors.get(&first), resistors.get(&second)) else { continue };
-            let Some(sum) = value.checked_add(added).filter(|&sum| decimal(sum).is_some()) else { continue };
+            let (Some(&(value, ends)), Some(&(_, [near, far]))) = (resistors.get(&first), resistors.get(&second)) else { continue };
             let far = if near == net { far } else { near };
-            resistors.insert(first, (sum, ends.map(|end| if end == net { far } else { end })));
+            resistors.insert(first, (value, ends.map(|end| if end == net { far } else { end })));
             stands_for[second] = first;
         }
 
@@ -368,7 +365,10 @@ impl Merger<'_> {
         }
         let mut merged = Vec::new();
         for (first, group) in groups.into_iter().filter(|(_, group)| group.len() > 1) {
-            if let Some((text, ends)) = resistors.get(&first).and_then(|&(sum, ends)| Some((decimal(sum)?, ends))) {
+            // A chain merges as a whole or not at all, so that the result does not depend on the order of its resistors.
+            let values = group.iter().map(|device| resistors.get(device).map(|&(value, _)| (value, Number::ONE)));
+            let sum = values.collect::<Option<Vec<_>>>().and_then(total);
+            if let (Some(text), Some((_, ends))) = (sum, resistors.get(&first)) {
                 merged.push((group, text, ends.map(|end| nets[end].0.to_owned())));
             }
         }

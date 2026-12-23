@@ -11,6 +11,8 @@ use super::*;
 use crate::folder::{JOURNAL_DIR, RETIRED_PREFIX};
 
 mod denials;
+mod journals;
+mod power;
 
 /// A fresh, empty scratch folder, removed when dropped.
 struct Scratch(PathBuf);
@@ -68,6 +70,21 @@ fn design() -> Result<Database> {
         shape.net = Some(out);
     }
     Database::from_parts(parts)
+}
+
+/// A crash, or before the commit an error, at one step of a save.
+fn crash_at(step: &str) -> impl Fn(&str) -> Result<()> + Sync {
+    move |at| if at == step { Err(Refusal::io("test", "simulated crash")) } else { Ok(()) }
+}
+
+/// The documents of a design as their files hold them.
+fn texts(database: &Database) -> Result<BTreeMap<String, Vec<u8>>> {
+    let text = |(path, document): (String, Document<'_>)| {
+        let mut text = Vec::new();
+        document.write(&mut text).map_err(|e| Refusal::io("test", e.to_string()))?;
+        Ok((path, text))
+    };
+    documents::documents(database)?.into_iter().map(text).collect()
 }
 
 /// Every file under `dir`, relative, with its bytes.
@@ -238,19 +255,18 @@ fn competing_checked_saves_preserve_the_winning_design() -> Result<()> {
 
 #[test]
 fn a_checked_save_can_retry_an_interrupted_commit() -> Result<()> {
-    for step in ["journal", "retirement-renamed", "retirement-synced"] {
+    for step in ["renamed", "committed", "published", "durable", "retirement-renamed", "retirement-synced"] {
         let dir = Scratch::new();
         create(dir.path(), &manifest())?;
         let (identity, base, _) = load_with_technology(dir.path())?;
         let mut next = base.clone();
         next.create_library("extra")?;
-        let mut crash = |at: &str| if at == step { Err(Refusal::io("test", "simulated crash")) } else { Ok(()) };
-        assert!(save_with(dir.path(), Some((&identity, &base)), &next, &mut Patience::new(), &mut crash).is_err());
+        assert!(save_with(dir.path(), Some((&identity, &base)), &next, &mut Patience::new(), &crash_at(step)).is_err());
         let entries = fs::read_dir(dir.path()).map_err(|e| folder::io_error("test", dir.path(), e))?;
         let retired = entries.flatten().find(|entry| entry.file_name().to_string_lossy().starts_with(RETIRED_PREFIX));
         if step == "retirement-synced" {
             let entry = retired.as_ref().ok_or_else(|| Refusal::invalid("test", "missing retired journal"))?;
-            let index = entry.path().join(JOURNAL_DIR).join("journal.json");
+            let index = entry.path().join("changes.json");
             // Simulate an interruption halfway through deleting the durable retired journal.
             fs::remove_file(&index).map_err(|e| folder::io_error("test", &index, e))?;
         }
@@ -259,7 +275,7 @@ fn a_checked_save_can_retry_an_interrupted_commit() -> Result<()> {
         assert!(!dir.path().join(JOURNAL_DIR).exists());
         if step == "retirement-renamed" {
             let entry = retired.ok_or_else(|| Refusal::invalid("test", "missing retired journal"))?;
-            assert!(entry.path().join(JOURNAL_DIR).join("journal.json").is_file());
+            assert!(entry.path().join("journal.json").is_file());
         }
     }
     Ok(())
@@ -291,10 +307,10 @@ fn a_save_error_before_publication_cleans_up_its_staging_data() -> Result<()> {
     let before = snapshot(dir.path());
     let next = design()?;
 
-    for step in ["payload", "staged"] {
-        let mut fail = |at: &str| if at == step { Err(Refusal::io("test", "simulated write error")) } else { Ok(()) };
-        assert!(save_with(dir.path(), None, &next, &mut Patience::new(), &mut fail).is_err());
+    for step in ["sibling", "changes", "journal", "prepared", "checked"] {
+        assert!(save_with(dir.path(), None, &next, &mut Patience::new(), &crash_at(step)).is_err());
         assert_eq!(snapshot(dir.path()), before);
+        assert!(!dir.path().join("layouts").exists(), "{step} left a new folder behind");
     }
     assert_eq!(save(dir.path(), &next)?, next.revision()?);
     Ok(())
@@ -488,12 +504,10 @@ fn an_interrupted_save_leaves_the_old_or_the_new_design() -> Result<()> {
         let dir = Scratch::new();
         create(dir.path(), &manifest())?;
         save(dir.path(), &old)?;
-        let mut calls = 0;
-        let mut crash = |_: &str| {
-            calls += 1;
-            if calls > crash_at { Err(Refusal::io("test", "simulated crash")) } else { Ok(()) }
-        };
-        let finished = save_with(dir.path(), None, &new, &mut Patience::new(), &mut crash).is_ok();
+        // The threads that publish the documents all stop at the first step after the crash.
+        let calls = AtomicUsize::new(0);
+        let crash = |_: &str| if calls.fetch_add(1, Ordering::Relaxed) >= crash_at { Err(Refusal::io("test", "simulated crash")) } else { Ok(()) };
+        let finished = save_with(dir.path(), None, &new, &mut Patience::new(), &crash).is_ok();
         let (_, loaded) = load(dir.path())?;
         assert!(loaded == old || loaded == new, "crash after {crash_at} steps left a mixed design");
         assert!(!dir.path().join(JOURNAL_DIR).exists(), "loading completed or discarded the journal");
@@ -506,7 +520,7 @@ fn an_interrupted_save_leaves_the_old_or_the_new_design() -> Result<()> {
         assert_eq!(load(dir.path())?.1, new);
         crash_at += 1;
     }
-    assert!(crash_at > 5, "the save has several steps to interrupt, not {crash_at}");
+    assert!(crash_at > 15, "the save has several steps to interrupt, not {crash_at}");
     Ok(())
 }
 
@@ -518,8 +532,7 @@ fn recovery_stops_when_another_program_changed_a_file() -> Result<()> {
     save(dir.path(), &old)?;
     let mut new = old.clone();
     new.create_library("extra")?;
-    let mut crash = |step: &str| if step == "journal" { Err(Refusal::io("test", "simulated crash")) } else { Ok(()) };
-    assert!(save_with(dir.path(), None, &new, &mut Patience::new(), &mut crash).is_err());
+    assert!(save_with(dir.path(), None, &new, &mut Patience::new(), &crash_at("committed")).is_err());
     write(&dir.path().join("design.json"), "{}")?;
     assert!(matches!(load(dir.path()), Err(Refusal::Conflict { .. })));
     assert!(dir.path().join(JOURNAL_DIR).exists(), "the journal is kept for a person to look at");

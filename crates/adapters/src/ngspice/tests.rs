@@ -41,6 +41,44 @@ fn analyses_become_cards_with_plain_decimals() -> Result<()> {
 }
 
 #[test]
+fn an_analysis_is_shown_as_it_was_given() {
+    for (analysis, card) in [
+        (Analysis::OperatingPoint, ".op"),
+        (dc("Vin", "-1", "1.8", "10m"), ".dc Vin -1 1.8 10m"),
+        (ac(20, "1", "1MEG"), ".ac dec 20 1 1MEG"),
+        (transient("1p", "10ns", None), ".tran 1p 10ns"),
+        (transient("1p", "10ns", Some("2p")), ".tran 1p 10ns 0 2p"),
+    ] {
+        assert_eq!(analysis.to_string(), card);
+    }
+    let refused = Plan::new(&transient("1n", &format!("1.{}", "0".repeat(400)), Some("0"))).expect_err("no longest step").to_string();
+    assert!(refused.contains("the analysis \".tran 1n 1.000") && refused.ends_with("a positive longest step") && refused.len() < 500, "{refused}");
+}
+
+/// The same refusals as those of a run, without a tool.
+#[test]
+fn a_job_can_be_checked_without_ngspice() -> Result<()> {
+    let netlist = parse("title\nV1 in 0 1\nR1 in 0 1k\n", Dialect::Ngspice)?;
+    let good = NgspiceJob { netlist: &netlist, testbench: "", models: &[], analysis: &Analysis::OperatingPoint };
+    assert_eq!(check_ngspice(&good), Ok(()));
+    let refused = |job: &NgspiceJob| check_ngspice(job).expect_err("a mistake").to_string();
+    assert!(refused(&NgspiceJob { analysis: &dc("V1", "1", "0", "-0.1"), ..good }).contains("a start below its stop"));
+    assert!(refused(&NgspiceJob { testbench: ".control", ..good }).contains("a control block"));
+
+    let folder = files::TemporaryFolder::new()?;
+    let path = folder.path().join("core.lib");
+    let library = b".lib tt\n.model nch nmos level=1\n.endl\n";
+    std::fs::write(&path, library).expect("a file");
+    let model = |sha256: &str, section: &str| [ModelFile { path: path.clone(), sha256: Some(sha256.to_owned()), section: Some(section.to_owned()) }];
+    let sha256 = files::sha256(library);
+    assert_eq!(check_ngspice(&NgspiceJob { models: &model(&sha256, "tt"), ..good }), Ok(()));
+    assert!(refused(&NgspiceJob { models: &model(&sha256, "ff"), ..good }).contains("no section \"ff\""));
+    assert!(refused(&NgspiceJob { models: &model(&"0".repeat(64), "tt"), ..good }).contains("has changed since it was checked"));
+    assert!(refused(&NgspiceJob { testbench: ".model NCH nmos", models: &model(&sha256, "tt"), ..good }).contains("both define the model \"nch\""));
+    Ok(())
+}
+
+#[test]
 fn analyses_that_make_no_sense_are_refused() {
     let wrong = [
         dc("R1", "0", "1", "0.1"),
@@ -162,7 +200,9 @@ fn the_circuit_file_starts_with_a_fixed_title_and_ends_with_the_analysis() -> Re
     let netlist = parse("*ng_script\n.subckt cell a b\nR1 a b 1k\n.ends cell\nX1 in 0 cell\n", Dialect::Ngspice)?;
     let job = NgspiceJob { netlist: &netlist, testbench: "V1 in 0 1", models: &[], analysis: &Analysis::OperatingPoint };
     let expected = "SiliconCraft\n.lib models-1.spice tt\n.subckt cell a b\nR1 a b 1k\n.ends cell\nX1 in 0 cell\nV1 in 0 1\n.op\n.end\n";
-    assert_eq!(circuit(&job, ".lib models-1.spice tt\n", ".op")?, (expected.to_owned(), Vec::new()));
+    let (text, saved, defined) = circuit(&job, ".lib models-1.spice tt\n", ".op")?;
+    assert_eq!((text.as_str(), saved.as_slice()), (expected, &[][..]));
+    assert_eq!(defined.names, [(cards::Kind::Subcircuit, "cell".to_owned())].into());
     let saving = NgspiceJob { testbench: "V1 in 0 1\n.save v(in)", ..job };
     assert_eq!(circuit(&saving, "", ".op")?.1, ["v(in)"]);
     // The netlist can ask for signals too.
@@ -173,6 +213,10 @@ fn the_circuit_file_starts_with_a_fixed_title_and_ends_with_the_analysis() -> Re
     assert!(refused.to_string().contains("line 2 of the testbench"), "{refused}");
     let refused = circuit(&NgspiceJob { testbench: "+ .control", ..job }, "", ".op").expect_err("a loose continuation");
     assert!(refused.to_string().contains("line 1 of the testbench"), "{refused}");
+    // Nobody has seen the text of a netlist, so a line number alone would not help.
+    let listing = parse("title\nR1 a 0 1k\n.options list\n", Dialect::Ngspice)?;
+    let refused = circuit(&NgspiceJob { netlist: &listing, ..job }, "", ".op").expect_err("an option that is not passed on").to_string();
+    assert!(refused.contains("line 2 of the netlist: \".options list\": the option \"list\" is not one"), "{refused}");
     let including = Netlist { includes: vec!["/etc/passwd".into()], ..netlist.clone() };
     let refused = circuit(&NgspiceJob { netlist: &including, ..job }, "", ".op").expect_err("an include");
     assert!(refused.to_string().contains("\"/etc/passwd\""), "{refused}");
@@ -181,7 +225,7 @@ fn the_circuit_file_starts_with_a_fixed_title_and_ends_with_the_analysis() -> Re
 
 #[test]
 fn models_with_sections_need_one_of_them() -> Result<()> {
-    let model = |section: Option<&str>| ModelFile { path: "corners.lib".into(), section: section.map(str::to_owned) };
+    let model = |section: Option<&str>| ModelFile { path: "corners.lib".into(), sha256: None, section: section.map(str::to_owned) };
     let sections = b".lib tt\n.endl\n.lib ss\n.endl\n";
     assert_eq!(include(&model(Some("TT")), sections, "models-1.spice")?, ".lib models-1.spice TT\n");
     assert_eq!(include(&model(None), b".model d1 d", "models-1.spice")?, ".include models-1.spice\n");
@@ -195,6 +239,103 @@ fn models_with_sections_need_one_of_them() -> Result<()> {
     }
     let refused = include(&model(None), b"* models\n.include more.spice", "m").expect_err("a nested file").to_string();
     assert!(refused.contains("line 2 of corners.lib"), "{refused}");
+    Ok(())
+}
+
+#[test]
+fn a_name_has_one_meaning_in_a_circuit_and_its_models() -> Result<()> {
+    let library = b".lib tt\n.model nch.1 nmos level=1\n.model d1 d\n.param dvt=0\n.options scale=1u\n.global vpb!\n.subckt res a b\n.model own r\n\
+        .param inner=1\n.ends\n.endl\n.lib ss\n.model only_ss d\n.param dvt=1\n.endl\n";
+    let corner = |section: &str| ModelFile { path: "corners.lib".into(), sha256: None, section: Some(section.to_owned()) };
+    let run = |netlist: &str, testbench: &str, sections: &[&str]| {
+        let netlist = parse(&format!("title\n{netlist}\n"), Dialect::Ngspice)?;
+        let job = NgspiceJob { netlist: &netlist, testbench, models: &[], analysis: &Analysis::OperatingPoint };
+        let (_, _, defined) = circuit(&job, "", ".op")?;
+        let models: Vec<_> = sections.iter().map(|section| corner(section)).collect();
+        refuse_second_meanings(&defined, &netlist, models.iter().map(|model| (model, &library[..])))
+    };
+    for (netlist, testbench) in [
+        ("M1 d g s b nch w=1u l=1u", ".param other=1\n.options reltol=1e-4"),
+        // The first is a model in a subcircuit of the library, and the second is in another section.
+        (".model own r", ".model only_ss d"),
+        (".model res r\n.param d1=1", ""),
+        // The net is the same one for both.
+        (".global VPB!\n.subckt cell a\nR1 a vpb! 1k\n.ends", ""),
+        (".subckt cell a\nR1 a 0 1k\n.ends\nR2 vpb! 0 1k", ""),
+    ] {
+        assert_eq!(run(netlist, testbench, &["tt"]), Ok(()), "{netlist} {testbench}");
+    }
+    let circuit = "the circuit and corners.lib both define";
+    for (netlist, testbench, expected) in [
+        (".model NCH nmos", "", "the model \"nch\""),
+        (".model nch.2 nmos", "", "the model \"nch\""),
+        ("", ".model D1 d", "the model \"d1\""),
+        (".param DVT=1", "", "the parameter or function \"dvt\""),
+        ("", ".func dvt(x) {x}", "the parameter or function \"dvt\""),
+        (".options scale=1", "", "the option \"scale\""),
+        (".subckt RES a b\nR1 a b 1\n.ends", "", "the subcircuit \"res\""),
+    ] {
+        let refused = run(netlist, testbench, &["tt"]).expect_err("two meanings").to_string();
+        assert!(refused.contains(&format!("{circuit} {expected}")), "{refused}");
+    }
+    let refused = run("", "", &["tt", "ss"]).expect_err("two values").to_string();
+    assert!(refused.contains("corners.lib and corners.lib both define the parameter or function \"dvt\""), "{refused}");
+    for netlist in [".subckt cell a vpb!\nR1 a vpb! 1k\n.ends", ".subckt cell a\nR1 a VPB! 1k\n.ends", ".subckt cell a\nX1 a vpb! other\n.ends"] {
+        let refused = run(netlist, "", &["tt"]).expect_err("a net that is not its own any more").to_string();
+        assert!(refused.contains("\"vpb!\" one net in every subcircuit, but \"cell\" has a net of its own"), "{refused}");
+    }
+    Ok(())
+}
+
+/// ngspice 42 shows a subcircuit the parameters of the circuits that place it, before those outside every subcircuit.
+/// So `vtn` of a circuit around a transistor of the library would be the threshold voltage of that transistor.
+#[test]
+fn a_circuit_around_a_library_device_does_not_set_its_parameters() -> Result<()> {
+    let library = b".param vtn=0.5 shift=0\n.subckt nfet d g s b w=1u\n.model core nmos (vto={vtn})\nM1 d g s b core w={w}\n.ends\n";
+    let run = |netlist: &str, testbench: &str| {
+        let netlist = parse(&format!("title\n{netlist}\n"), Dialect::Ngspice)?;
+        let job = NgspiceJob { netlist: &netlist, testbench, models: &[], analysis: &Analysis::OperatingPoint };
+        let (_, _, defined) = circuit(&job, "", ".op")?;
+        let model = ModelFile { path: "core.lib".into(), sha256: None, section: None };
+        refuse_second_meanings(&defined, &netlist, std::iter::once((&model, &library[..])))
+    };
+    let cell = ".subckt cell a y\nX1 y a 0 0 nfet\n.ends";
+    for wrapper in [".subckt around a y VTN=0.1\nX1 a y cell\n.ends", ".subckt around a y\nX1 a y cell\nR1 a y 1k\n.param r=1 vtn=0.1\n.ends"] {
+        for (netlist, testbench) in [(format!("{cell}\n{wrapper}"), ""), (cell.to_owned(), wrapper)] {
+            let refused = run(&netlist, testbench).expect_err("another transistor").to_string();
+            assert!(refused.contains("core.lib defines the parameter \"vtn\", and a subcircuit of the circuit"), "{refused}");
+        }
+    }
+    // Nothing of the library is in the first one, and the names of the others are their own.
+    for own in [".subckt load a b vtn=1k\nR1 a b {vtn}\n.ends", ".subckt around a y w=2u\n.param core=1\nX1 a y cell\n.ends"] {
+        assert_eq!(run(&format!("{cell}\n{own}"), ""), Ok(()), "{own}");
+    }
+    Ok(())
+}
+
+/// ngspice 42 connects a net or port `b` of a library subcircuit to the net that the circuit makes global, and not to
+/// the net on the line that places it.
+#[test]
+fn a_global_net_is_not_one_that_the_library_has_for_itself() -> Result<()> {
+    let library = b".lib tt\n.model other r\n.subckt nfet d g s b w=1u\nM1 d g ss b core w = {w}\nRs ss s 1\nR0 s 0 1\nRg s gnd 1\n\
+        .subckt inner a\nR1 a 0 1\n.ends\nB1 d s i=v(deep,s)*1\nE1 x1 s vol=\'v(net_e)\'\nF1 x2 s vol=\'v(net_f)\'\n\
+        G1 x3 s cur=\'v(net_g)\'\nH1 x4 s vol=\'v(net_h)\'\n.ends\n.endl\n\
+        .lib ss\n.subckt only_ss q\nR1 q 0 1\n.ends\n.endl\n";
+    let run = |global: &str| {
+        let netlist = parse(&format!("title\n.global {global}\nR1 vdd 0 1k\n"), Dialect::Ngspice)?;
+        let job = NgspiceJob { netlist: &netlist, testbench: "", models: &[], analysis: &Analysis::OperatingPoint };
+        let (_, _, defined) = circuit(&job, "", ".op")?;
+        let model = ModelFile { path: "core.lib".into(), sha256: None, section: Some("tt".into()) };
+        refuse_second_meanings(&defined, &netlist, std::iter::once((&model, &library[..])))
+    };
+    for net in ["b", "SS", "deep", "net_e", "net_f", "net_g", "net_h"] {
+        let refused = run(&format!("vdd {net}")).expect_err("a net of the library").to_string();
+        let expected = format!("the circuit makes {:?} one net in every subcircuit, but core.lib has a subcircuit", net.to_ascii_lowercase());
+        assert!(refused.contains(&expected), "{refused}");
+    }
+    for net in ["vdd", "0", "gnd", "q", "w", "other", "nfet"] {
+        assert_eq!(run(net), Ok(()), "{net}");
+    }
     Ok(())
 }
 

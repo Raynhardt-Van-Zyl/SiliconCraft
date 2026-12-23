@@ -5,7 +5,7 @@ use std::fmt;
 use std::rc::Rc;
 
 use crate::card::is_passive;
-use crate::expression::{Expression, is_identifier, is_like_an_expression};
+use crate::expression::{Expression, is_identifier, is_like_an_expression, mil_is_ambiguous};
 use crate::rational::Rational;
 use crate::source::is_well_formed;
 use crate::{DeviceInstance, Directive, Model, Refusal, Result, Stimulus, Subcircuit, SubcircuitInstance, brief, folded, locate, number};
@@ -39,7 +39,7 @@ impl Names<'_> {
 }
 
 /// A parameter, by its position in the circuit that defines it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Symbol {
     Own(usize),
     Global(usize),
@@ -144,6 +144,23 @@ impl<'a> Value<'a> {
         Ok(self)
     }
 
+    /// Refuse a plain number with the scale factor `MIL`, on a parameter. ngspice 42 reads it there as it does in an
+    /// expression.
+    fn refuse_mil(self) -> Result<Self> {
+        if !number::split(self.text).is_ok_and(|number| number.is_mil()) {
+            return Ok(self);
+        }
+        let shown = |number: Result<Rational>| number.map_or_else(|_| "out of range".into(), Rational::shown);
+        let here = Rational::read(self.text);
+        let there = here.clone().and_then(|number| number.times(Rational::MILLI_IN_MIL));
+        Err(blame(self.place, self.text, mil_is_ambiguous(&shown(here), &shown(there))))
+    }
+
+    /// The word that this is, if a parameter could have that name.
+    pub(crate) fn word(&self) -> Option<&'a str> {
+        if let Form::Plain(Meaning::Word(word)) = self.form { Some(word).filter(|word| is_identifier(word)) } else { None }
+    }
+
     pub(crate) fn meaning(&self, find: impl Fn(Symbol) -> Found<'a>) -> Found<'a> {
         let refuse = |refusal| Rc::new(blame(self.place, self.text, refusal));
         let meaning = match &self.form {
@@ -163,6 +180,16 @@ impl<'a> Value<'a> {
             (Form::Expression(_), Meaning::Number(number)) => number.decimal().map(Some).map_err(|refusal| blame(self.place, self.text, refusal)),
             _ => Ok(None),
         }
+    }
+
+    /// The number that `meaning` is.
+    pub(crate) fn number(&self, meaning: Meaning<'a>) -> Result<Rational> {
+        found_number(meaning).map_err(|refusal| self.blame(refusal))
+    }
+
+    /// The refusal of this value for the reason that `refusal` gives.
+    pub(crate) fn blame(&self, refusal: Refusal) -> Refusal {
+        blame(self.place, self.text, refusal)
     }
 
     /// The multiplier `meaning` stands for, on an instance.
@@ -192,12 +219,12 @@ impl<'a> Value<'a> {
     }
 
     /// The work of evaluating this once.
-    fn work(&self) -> usize {
+    pub(crate) fn work(&self) -> usize {
         let steps = if let Form::Expression(expression) = &self.form { expression.steps() } else { 0 };
         self.text.len() + STEP_WORK * (1 + steps)
     }
 
-    fn symbols(&self) -> impl Iterator<Item = Symbol> {
+    pub(crate) fn symbols(&self) -> impl Iterator<Item = Symbol> {
         let expression = if let Form::Expression(expression) = &self.form { Some(expression) } else { None };
         expression.into_iter().flat_map(Expression::symbols)
     }
@@ -250,7 +277,7 @@ impl<'a> From<&'a Subcircuit> for Source<'a> {
 
 /// A circuit whose values have been read and whose names have been found.
 pub(crate) struct Circuit<'a> {
-    name: Option<&'a str>,
+    pub(crate) name: Option<&'a str>,
     /// The parameters: the defaults, then the `.param` definitions.
     parameters: Vec<(&'a str, std::result::Result<Value<'a>, Rc<Refusal>>)>,
     positions: HashMap<String, usize>,
@@ -294,7 +321,7 @@ impl<'a> Circuit<'a> {
         let mut parameters = Vec::new();
         let mut uses = Vec::new();
         for (at, (name, text)) in defaults.iter().chain(definitions).enumerate() {
-            let value = Value::read(text, at >= defaults.len(), names, Place { card: None, field: Some(name), circuit });
+            let value = Value::read(text, at >= defaults.len(), names, Place { card: None, field: Some(name), circuit }).and_then(Value::refuse_mil);
             let own = |symbol| if let Symbol::Own(at) = symbol { Some(at) } else { None };
             uses.push(value.iter().flat_map(Value::symbols).filter_map(own).collect::<Vec<_>>());
             parameters.push((name.as_str(), value.map_err(Rc::new)));
@@ -327,7 +354,8 @@ impl<'a> Circuit<'a> {
         let devices = devices.iter().map(|device| read_device(device, names, circuit)).collect::<Result<Vec<_>>>()?;
         let read_instance = |instance: &'a SubcircuitInstance| {
             let is_numeric = |name: &str| name.eq_ignore_ascii_case("m");
-            read_parameters(&instance.parameters, is_numeric, names, Place { card: Some(&instance.name), field: None, circuit }).collect()
+            let values = read_parameters(&instance.parameters, is_numeric, names, Place { card: Some(&instance.name), field: None, circuit });
+            values.map(|value| value.and_then(Value::refuse_mil)).collect()
         };
         let instances = instances.iter().map(read_instance).collect::<Result<Vec<Vec<_>>>>()?;
         let read_directive = |directive: &'a Directive| {
@@ -335,10 +363,30 @@ impl<'a> Circuit<'a> {
             directive.texts().into_iter().map(|(field, text)| Value::read(text, true, names, place(field))).collect()
         };
         let directives = directives.iter().map(read_directive).collect::<Result<Vec<Vec<_>>>>()?;
-        let defined = parameters.iter().map(|(_, value)| value.as_ref().map_or(STEP_WORK, Value::work));
-        let work = defined.chain(models.iter().chain(&devices).chain(&instances).chain(&directives).flatten().map(Value::work)).sum();
+        let work = models.iter().chain(&devices).chain(&instances).chain(&directives).flatten().map(Value::work).sum();
         let settable = defaults.len();
-        Ok(Self { name: circuit, parameters, positions, numeric, circle, settable, order, models, devices, instances, directives, work })
+        let mut circuit =
+            Self { name: circuit, parameters, positions, numeric, circle, settable, order, models, devices, instances, directives, work };
+        circuit.work += circuit.parameter_work();
+        Ok(circuit)
+    }
+
+    /// The position of the parameter with this name, in lower case.
+    pub(crate) fn position(&self, folded: &str) -> Option<usize> {
+        self.positions.get(folded).copied()
+    }
+
+    /// The name of a parameter that values here can use. `main` is the main circuit.
+    pub(crate) fn name(&self, symbol: Symbol, main: &Circuit<'a>) -> &'a str {
+        match symbol {
+            Symbol::Own(at) => self.parameters[at].0,
+            Symbol::Global(at) => main.parameters[at].0,
+        }
+    }
+
+    /// The work of [`evaluate`](Self::evaluate).
+    pub(crate) fn parameter_work(&self) -> usize {
+        self.parameters.iter().map(|(_, value)| value.as_ref().map_or(STEP_WORK, Value::work)).sum()
     }
 
     /// Refuse parameters that depend on themselves, even if the instances break the circle: which of
@@ -479,20 +527,18 @@ pub(crate) fn refuse_captured(main: &Circuit<'_>, circuits: &[&Circuit<'_>], use
     Err(Refusal::unsupported(WHAT, format!("{reason}, and {advice}")))
 }
 
-/// Refuse a word on a model that names a parameter of a subcircuit above, or `m`. ngspice 42 takes the value there,
-/// and others keep the word. A flat circuit has neither the parameter nor the instance. `uses` and `users_first` are
-/// those of [`refuse_captured`].
+/// Refuse a word on a model or an instance that names a parameter of a subcircuit above, or `m`. ngspice 42 takes the
+/// value there, and others keep the word. A flat circuit has neither the parameter nor the instance. `uses` and
+/// `users_first` are those of [`refuse_captured`].
 pub(crate) fn refuse_outer_words(circuits: &[&Circuit<'_>], uses: &[Vec<usize>], users_first: &[usize]) -> Result<()> {
-    let word = |value: &Value<'_>| match value.form {
-        Form::Plain(Meaning::Word(word)) if is_identifier(word) => Some(folded(word)),
-        _ => None,
-    };
+    let word = |value: &Value<'_>| value.word().map(folded);
     let mut numbers: HashMap<String, usize> = HashMap::new();
     let mut number = |word| {
         let next = numbers.len();
         *numbers.entry(word).or_insert(next)
     };
-    let reads: Vec<Vec<usize>> = circuits.iter().map(|circuit| circuit.models.iter().flatten().filter_map(word).map(&mut number).collect()).collect();
+    let values = |at: usize| circuits[at].models.iter().chain(&circuits[at].instances).flatten();
+    let reads: Vec<Vec<usize>> = (0..circuits.len()).map(|at| values(at).filter_map(word).map(&mut number).collect()).collect();
     let defines = circuits.iter().map(|circuit| circuit.positions.keys().filter_map(|name| numbers.get(name).copied()).collect()).collect();
 
     let multiplier = numbers.get("m").and_then(|&m| Some((reads.iter().position(|reads| reads.contains(&m))?, m)));
@@ -503,7 +549,7 @@ pub(crate) fn refuse_outer_words(circuits: &[&Circuit<'_>], uses: &[Vec<usize>],
     let Some((at, name)) = multiplier.or_else(|| first_captured(reads, defines, uses, users_first)) else { return Ok(()) };
     let is_it = |value: &&Value<'_>| word(value).and_then(|word| numbers.get(&word).copied()) == Some(name);
     let refuse = |value: &Value<'_>| Err(blame(value.place, value.text, Refusal::unsupported(WHAT, reason)));
-    circuits[at].models.iter().flatten().find(is_it).map_or(Ok(()), refuse)
+    values(at).find(is_it).map_or(Ok(()), refuse)
 }
 
 /// A circuit and a name it reads that a circuit above it defines, if there is one. Names are numbers here, and each
