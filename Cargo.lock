@@ -411,6 +411,7 @@ dependencies = [
 name = "siliconcraft-formats"
 version = "0.0.1"
 dependencies = [
+ "proptest",
  "siliconcraft-database",
  "siliconcraft-geometry",
  "siliconcraft-pdk",

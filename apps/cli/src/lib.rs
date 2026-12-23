@@ -5,7 +5,7 @@
 //!
 //! Create, inspect or edit a native project folder using the shared engine.
 
-use siliconcraft_engine::{Command, DrcReport, DrcStatus, GdsLayer, LayerId, Origin, ProjectSummary, Session, Transaction};
+use siliconcraft_engine::{Command, DrcReport, DrcStatus, GdsImport, GdsLayer, GdsLimits, LayerId, Origin, ProjectSummary, Session, Transaction};
 pub use siliconcraft_refusal::{Refusal, Result};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -22,7 +22,8 @@ Usage
   siliconcraft-cli import-gds <dir> <file> --library <name>
       [--layer-map <native-id>=<layer>/<datatype>]... [--json]
   siliconcraft-cli export-gds <dir> <cell> <file> --library <name>
-      [--gds-library <name>] [--layer-map <native-id>=<layer>/<datatype>]... [--json]
+      [--gds-library <name>] [--gds-limits <release-6|current|long-records>]
+      [--layer-map <native-id>=<layer>/<datatype>]... [--json]
   siliconcraft-cli drc <dir> <cell> --library <name> --pdk <dir> [--json]
   siliconcraft-cli --help
 
@@ -30,7 +31,12 @@ The directory name is used as the project name unless --name is supplied.
 Use new --pdk to bind an installed package and info --pdk to verify its lock.
 GDSII import requires an existing destination library and a mapping for every GDSII pair in use.
 GDSII export requires a new output file and a mapping for every native layer in use.
+A label's text type takes the place of the datatype in a mapping.
+GDSII import lists every kind of record in the file that the design could not keep, except the
+library name and the dates, which every file has.
 The GDSII library name defaults to the selected native library name.
+--gds-limits release-6 keeps to the manual's names, layers up to 63 and 200 points. The default
+allows current names and layers up to 65535. long-records also allows 8191 points per shape.
 Use --library=<name> for a native library name that starts with --.
 DRC checks minimum-area rules and names every declared rule it could not check.
 DRC exits with 0 when all checked rules pass, 2 when a rule is broken or no rule could be checked,
@@ -75,6 +81,7 @@ pub enum CliCommand {
         library: String,
         gds_library: Option<String>,
         layer_map: BTreeMap<LayerId, GdsLayer>,
+        limits: GdsLimits,
         json: bool,
     },
     Drc {
@@ -138,6 +145,7 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
     let mut file = None;
     let mut library = None;
     let mut gds_library = None;
+    let mut gds_limits = None;
     let mut layer_map = BTreeMap::new();
     let mut json = false;
     let mut positional_only = false;
@@ -160,6 +168,9 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
             }
             Some("--gds-library") if subcommand == Subcommand::ExportGds && gds_library.is_none() => {
                 gds_library = Some(text_option(&mut args, "--gds-library")?.to_owned());
+            }
+            Some("--gds-limits") if subcommand == Subcommand::ExportGds && gds_limits.is_none() => {
+                gds_limits = Some(parse_gds_limits(text_option(&mut args, "--gds-limits")?)?);
             }
             Some("--layer-map") if is_gds => {
                 let (native, target) = parse_layer_map(text_option(&mut args, "--layer-map")?)?;
@@ -208,7 +219,7 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
             let cell = name.ok_or_else(|| Refusal::invalid(WHAT, "a cell name is required. Use --help for usage."))?;
             let file = file.ok_or_else(|| Refusal::invalid(WHAT, "an output file is required. Use --help for usage."))?;
             let library = library.ok_or_else(|| Refusal::invalid(WHAT, "--library is required to select a cell's library"))?;
-            Ok(CliCommand::ExportGds { dir, cell, file, library, gds_library, layer_map, json })
+            Ok(CliCommand::ExportGds { dir, cell, file, library, gds_library, layer_map, limits: gds_limits.unwrap_or_default(), json })
         }
         Subcommand::Drc => {
             let cell = name.ok_or_else(|| Refusal::invalid(WHAT, "a cell name is required. Use --help for usage."))?;
@@ -227,6 +238,15 @@ fn option_value<'a>(args: &mut impl Iterator<Item = &'a OsStr>, option: &str) ->
 
 fn text_option<'a>(args: &mut impl Iterator<Item = &'a OsStr>, option: &str) -> Result<&'a str> {
     option_value(args, option)?.to_str().ok_or_else(|| Refusal::invalid("cli::parse_args", format!("{option} must be valid UTF-8")))
+}
+
+fn parse_gds_limits(value: &str) -> Result<GdsLimits> {
+    match value {
+        "release-6" => Ok(GdsLimits::Release6),
+        "current" => Ok(GdsLimits::Current),
+        "long-records" => Ok(GdsLimits::LongRecords),
+        _ => Err(Refusal::invalid("cli::parse_args", format!("--gds-limits {value:?} must be release-6, current or long-records"))),
+    }
 }
 
 fn parse_layer_map(value: &str) -> Result<(LayerId, GdsLayer)> {
@@ -325,6 +345,31 @@ fn drc_text(library: &str, cell: &str, report: &DrcReport) -> String {
     lines.join("\n")
 }
 
+/// The import result, with a member for what was not kept and one for warnings when there are any.
+fn import_json(library: &str, file: &Path, cells: &[(u64, String)], revision: u64, import: &GdsImport) -> String {
+    let cells: Vec<_> = cells.iter().map(|(id, name)| serde_json::json!({ "id": id, "name": name })).collect();
+    let mut output = serde_json::json!({ "library": library, "cells": cells, "file": file.to_str(), "revision": revision });
+    if !import.not_kept.is_empty() {
+        let records = import.not_kept.iter().map(|item| serde_json::json!({ "record": item.record, "count": item.count, "first": item.location }));
+        output["not_kept"] = records.collect();
+    }
+    if !import.warnings.is_empty() {
+        output["warnings"] = serde_json::json!(import.warnings);
+    }
+    output.to_string()
+}
+
+fn import_text(library: &str, file: &Path, cells: &[(u64, String)], revision: u64, import: &GdsImport) -> String {
+    let cells = cells.iter().map(|(id, name)| format!("{name:?} (ID {id})")).collect::<Vec<_>>().join(", ");
+    let mut lines = vec![format!("Imported {cells} into library {library:?} at revision {revision} from {}", file.display())];
+    if !import.not_kept.is_empty() {
+        lines.push("The file has records that the design could not keep:".to_owned());
+        lines.extend(import.not_kept.iter().map(|item| format!("  {}: {}, first {}", item.record, item.count, item.location)));
+    }
+    lines.extend(import.warnings.iter().map(|warning| format!("Warning: {warning}")));
+    lines.join("\n")
+}
+
 /// Run a command and write its result to standard output. The exit code is a failure when a check
 /// ran to completion without passing. A command that could not run returns its refusal.
 pub fn execute(command: &CliCommand) -> Result<ExitCode> {
@@ -363,23 +408,19 @@ pub fn execute(command: &CliCommand) -> Result<ExitCode> {
             let base = session.database()?.revision()?;
             let source = File::open(file).map_err(|error| Refusal::io("cli::import_gds", format!("{}: {error}", file.display())))?;
             let origin = Origin::Script { name: "siliconcraft-cli".to_owned() };
-            let changes = session.import_gds(library, BufReader::new(source), layer_map, base, origin)?;
+            let import = session.import_gds(library, BufReader::new(source), layer_map, base, origin)?;
             let database = session.database()?;
-            let cells = changes.cells.iter().map(|&id| database.cell(id).map(|cell| (cell.id.0, cell.name.clone()))).collect::<Result<Vec<_>>>()?;
+            let cells =
+                import.changes.cells.iter().map(|&id| database.cell(id).map(|cell| (cell.id.0, cell.name.clone()))).collect::<Result<Vec<_>>>()?;
             let revision = session.save()?;
-            if *json {
-                let cells: Vec<_> = cells.iter().map(|(id, name)| serde_json::json!({ "id": id, "name": name })).collect();
-                serde_json::json!({ "library": library, "cells": cells, "file": file.to_str(), "revision": revision.0 }).to_string()
-            } else {
-                let cells = cells.iter().map(|(id, name)| format!("{name:?} (ID {id})")).collect::<Vec<_>>().join(", ");
-                format!("Imported {cells} into library {library:?} at revision {} from {}", revision.0, file.display())
-            }
+            let render = if *json { import_json } else { import_text };
+            render(library, file, &cells, revision.0, &import)
         }
-        CliCommand::ExportGds { dir, cell, file, library, gds_library, layer_map, json } => {
+        CliCommand::ExportGds { dir, cell, file, library, gds_library, layer_map, limits, json } => {
             let session = Session::open(dir)?;
             let revision = session.database()?.revision()?;
             let gds_library = gds_library.as_deref().unwrap_or(library);
-            let bytes = session.export_gds_file(library, cell, gds_library, layer_map.clone(), file)?;
+            let bytes = session.export_gds_file(library, cell, gds_library, layer_map.clone(), *limits, file)?;
             if *json {
                 serde_json::json!({
                     "library": library,
