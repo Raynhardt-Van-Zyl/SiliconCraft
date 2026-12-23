@@ -29,7 +29,8 @@ pub(crate) fn delta(a: Point, b: Point) -> (i128, i128) {
 }
 
 /// Twice the signed area of the triangle `o, a, b`: positive when `o -> a -> b` turns
-/// counter-clockwise, zero when the three points are collinear.
+/// counter-clockwise, zero when the three points are collinear. The tests compare [`turn`] and areas with it.
+#[cfg(test)]
 pub(crate) fn cross(what: &'static str, o: Point, a: Point, b: Point) -> Result<i128> {
     let (ax, ay) = delta(o, a);
     let (bx, by) = delta(o, b);
@@ -37,7 +38,7 @@ pub(crate) fn cross(what: &'static str, o: Point, a: Point, b: Point) -> Result<
 }
 
 /// Which way `o -> a -> b` turns: `Greater` counter-clockwise, `Less` clockwise and `Equal` when the
-/// three points are collinear. This is the sign of [`cross`], but it can't overflow: a coordinate
+/// three points are collinear. This is the sign of the triangle's area, and it can't overflow: a coordinate
 /// difference has a magnitude of at most `2^64 - 1`, so the magnitude of each product fits `u128`.
 pub(crate) fn turn(o: Point, a: Point, b: Point) -> Ordering {
     // (p.x - o.x) * (q.y - o.y) as a sign and a magnitude. The magnitude is 0 when the sign is.
@@ -61,8 +62,8 @@ pub(crate) fn within_box(p: Point, a: Point, b: Point) -> bool {
 }
 
 /// Whether `p` lies on the closed segment `a`-`b`.
-pub(crate) fn on_segment(what: &'static str, p: Point, a: Point, b: Point) -> Result<bool> {
-    Ok(cross(what, a, b, p)? == 0 && within_box(p, a, b))
+pub(crate) fn on_segment(p: Point, a: Point, b: Point) -> bool {
+    turn(a, b, p) == Ordering::Equal && within_box(p, a, b)
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 
 use std::cmp::Ordering;
 
-use crate::arith::{cross, delta, on_segment, turn};
+use crate::arith::{delta, on_segment, turn};
 use crate::segment::segments_intersect;
 use crate::{AngleClass, Point, Polygon, Rect, Refusal, Result, Transform};
 
@@ -150,21 +150,20 @@ impl Polygon {
         Ok(!doubles_back(&points) && !contact::touches_itself(&points)?)
     }
 
-    /// Point-in-polygon, boundary counted as inside. Exact integer arithmetic. Needs at least three points.
+    /// Point-in-polygon, boundary counted as inside. Exact over the full coordinate range. Needs at least three points.
     pub fn contains(&self, point: Point) -> Result<bool> {
         const WHAT: &str = "geometry::Polygon::contains";
         at_least_three(WHAT, self)?;
         let mut inside = false;
         for (a, b) in edges(&self.points) {
-            if on_segment(WHAT, point, a, b)? {
+            if on_segment(point, a, b) {
                 return Ok(true);
             }
             // Count edges crossing the horizontal ray to the right of the point, half-open in y so a
             // vertex on the ray counts once.
             if (a.y > point.y) != (b.y > point.y) {
-                let side = cross(WHAT, a, b, point)?;
-                let upward = b.y > a.y;
-                if (upward && side > 0) || (!upward && side < 0) {
+                let on_the_left = if b.y > a.y { Ordering::Greater } else { Ordering::Less };
+                if turn(a, b, point) == on_the_left {
                     inside = !inside;
                 }
             }
@@ -245,6 +244,7 @@ mod tests {
 
     use super::*;
     use crate::Rotation;
+    use crate::arith::cross;
 
     fn poly(points: &[(i64, i64)]) -> Polygon {
         Polygon { points: points.iter().map(|&(x, y)| Point { x, y }).collect() }
@@ -298,6 +298,19 @@ mod tests {
         assert_eq!(cancelled.signed_area2(), Ok(0));
         cancelled.points.reverse();
         assert_eq!(cancelled.signed_area2(), Ok(0));
+    }
+
+    #[test]
+    fn containment_is_exact_across_the_whole_range() {
+        let (lo, hi) = (i64::MIN, i64::MAX);
+        let triangle = poly(&[(lo, lo), (hi, lo), (lo, hi)]);
+        for (x, y, inside) in [(lo, lo), (0, -1), (-1, -1), (hi, lo), (hi - 1, lo + 1)].map(|(x, y)| (x, y, true)).into_iter().chain([
+            (0, 0, false),
+            (hi, hi, false),
+            (hi, lo + 1, false),
+        ]) {
+            assert_eq!(triangle.contains(Point { x, y }), Ok(inside), "({x}, {y})");
+        }
     }
 
     #[test]

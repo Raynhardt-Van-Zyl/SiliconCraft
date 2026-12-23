@@ -3,7 +3,7 @@
 use std::array;
 use std::collections::BTreeSet;
 
-use siliconcraft_pdk::{LayerPurpose, Technology};
+use siliconcraft_pdk::{LayerId, LayerPurpose, Technology};
 
 use crate::{Fill, LayerStyle, Refusal, Result};
 
@@ -77,17 +77,39 @@ pub fn default_styles(technology: &Technology) -> Result<Vec<LayerStyle>> {
             if !ids.insert(layer.id) {
                 return Err(Refusal::invalid(WHAT, format!("the technology has two layers with ID {}", layer.id.0)));
             }
-            let fill = fill(layer.purpose);
-            let [red, green, blue] = colour(position);
-            let alpha = if fill == Fill::Solid { SOLID_ALPHA } else { u8::MAX };
-            Ok(LayerStyle { layer: layer.id, rgba: [red, green, blue, alpha], fill, visible: true, selectable: true })
+            Ok(style(position, layer.id, fill(layer.purpose)))
         })
         .collect()
 }
 
+fn style(position: usize, layer: LayerId, fill: Fill) -> LayerStyle {
+    let [red, green, blue] = colour(position);
+    let alpha = if fill == Fill::Solid { SOLID_ALPHA } else { u8::MAX };
+    LayerStyle { layer, rgba: [red, green, blue, alpha], fill, visible: true, selectable: true }
+}
+
+/// The styles for a project: those of the technology's layers, then one for each other layer that is used,
+/// by ID. With all layers used in any layout of the project, a layer has the same colour in every cell.
+///
+/// Refuses what [`default_styles`] refuses, and more than 30,720 layers together.
+pub fn project_styles(technology: Option<&Technology>, used: &BTreeSet<LayerId>) -> Result<Vec<LayerStyle>> {
+    let mut styles = technology.map(default_styles).transpose()?.unwrap_or_default();
+    let known: BTreeSet<LayerId> = styles.iter().map(|style| style.layer).collect();
+    let others: Vec<LayerId> = used.difference(&known).copied().collect();
+    let count = styles.len() + others.len();
+    if count > MAX_LAYERS {
+        return Err(Refusal::unsupported(
+            "rendering::project_styles",
+            format!("{count} layers, when only {MAX_LAYERS} can have a colour of their own"),
+        ));
+    }
+    styles.extend(others.into_iter().zip(known.len()..).map(|(layer, position)| style(position, layer, Fill::Solid)));
+    Ok(styles)
+}
+
 #[cfg(test)]
 mod tests {
-    use siliconcraft_pdk::{GdsLayer, LayerDef, LayerId, PdkLock, Qualification};
+    use siliconcraft_pdk::{GdsLayer, LayerDef, PdkLock, Qualification};
 
     use super::*;
 
@@ -153,6 +175,21 @@ mod tests {
         assert_eq!(default_styles(&drawing_layers(100))?, all[..100]);
         assert_eq!(MAX_LAYERS, 30_720, "the documented limit");
         assert!(matches!(default_styles(&drawing_layers(MAX_LAYERS + 1)), Err(Refusal::Unsupported { .. })));
+        Ok(())
+    }
+
+    #[test]
+    fn layers_that_the_package_does_not_know_come_after_its_own() -> Result<()> {
+        let technology = drawing_layers(3);
+        let used = BTreeSet::from([LayerId(77), LayerId(1), LayerId(9)]);
+        let styles = project_styles(Some(&technology), &used)?;
+        assert_eq!(styles.iter().map(|style| style.layer.0).collect::<Vec<_>>(), [0, 1, 2, 9, 77]);
+        assert_eq!(styles[..3], default_styles(&technology)?);
+        assert_eq!(styles.iter().map(|style| style.rgba).collect::<BTreeSet<_>>().len(), 5);
+        assert_eq!(project_styles(None, &used)?.iter().map(|style| style.layer.0).collect::<Vec<_>>(), [1, 9, 77]);
+        let all = (0..MAX_LAYERS as u32).map(LayerId).collect();
+        assert_eq!(project_styles(Some(&technology), &all)?.len(), MAX_LAYERS);
+        assert!(matches!(project_styles(Some(&technology), &(1..=MAX_LAYERS as u32).map(LayerId).collect()), Err(Refusal::Unsupported { .. })));
         Ok(())
     }
 

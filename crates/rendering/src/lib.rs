@@ -1,30 +1,57 @@
-//! Layout and schematic drawing data: layer styles, level of detail, tessellation and picking
+//! Layout drawing without an interface library: what is visible, level of detail, pictures, picking and the state of a viewer
 //!
 //! - Design: DESIGN_SPEC.md §13
 //! - Milestone: M1
-//! - Reuse: Draw through SolidCraft's shared viewport crates (`solidcraft-viewport`, `-viewport-gpu`, `-viewport-egui`, tangency-labs/solidcraft) as git dependencies, as PCBCraft does.
-//! - Reuse: Nothing ported. The camera is SiliconCraft's own, because it has to stay accurate over the full `i64` nanometre range.
+//! - Reuse: Nothing ported. The camera is SiliconCraft's own, because it has to stay accurate over the full `i64` nanometre range. A later graphics-card viewport can draw through SolidCraft's shared viewport crates (docs/adr/0004-desktop-interface.md).
 //!
-//! **Status: partly implemented.** Working, with tests: the display [`Camera`], [`default_styles`],
-//! [`tessellate`] for Manhattan shapes and [`pick()`] for one layout view. [`visible_shapes`] is still
-//! a stub that returns [`Refusal::NotImplemented`], and its documentation says what it needs.
+//! **Status: implemented for layouts.** [`Viewer`] is everything that a window remembers: the open layout,
+//! where it is looked at, the layers, the selection and the sentences for the reader. Apps pass events to it
+//! and show what it answers. Below it are [`SceneIndex`], which draws a layout with everything placed in it on
+//! a [`PixelGrid`] and says what it merged, approximated or left out, and [`paint()`], which turns that into a
+//! [`Picture`]. For apps that draw on a graphics card there are the [`Camera`], [`tessellate`] for Manhattan
+//! shapes and [`pick()`] for one layout view. Schematics are not drawn yet.
 //!
-//! Only the camera uses rounded floating point (DESIGN_SPEC.md §7.1). Mesh vertices and hit tests
-//! are exact, or refused.
+//! Which pixels a shape lights is decided with integers. Only the camera and the size of a pixel in text use
+//! rounded floating point (DESIGN_SPEC.md §7.1). Mesh vertices and hit tests are exact, or refused.
 
-use siliconcraft_database::{Database, ShapeId, ViewId};
+use siliconcraft_database::{Database, ViewId};
 use siliconcraft_geometry::{Coord, Point, Rect};
 use siliconcraft_pdk::LayerId;
 pub use siliconcraft_refusal::{Refusal, Result};
 
 mod camera;
+#[cfg(test)]
+mod designs;
+#[cfg(test)]
+mod exact;
+mod facts;
+mod grid;
+mod hits;
+mod labels;
+mod mask;
 mod mesh;
+mod outline;
+mod paint;
 mod pick;
+mod png;
+mod raster;
+mod scene;
 mod styles;
+mod text;
+mod viewer;
 
+pub use facts::{ShapeFacts, ShapeKind};
+pub use grid::{MAX_CANVAS_PIXELS, MAX_CANVAS_SIDE, PixelGrid, TICKS_PER_NM};
+pub use hits::{Hit, Hits};
+pub use labels::{Labels, SceneLabel, fit_labels};
+pub use mask::Mask;
 pub use mesh::{MAX_MESH_OFFSET, tessellate};
+pub use paint::{Picture, Theme, paint};
 pub use pick::pick;
-pub use styles::default_styles;
+pub use scene::{Counts, FRAME_STEPS, Frame, SceneIndex};
+pub use styles::{default_styles, project_styles};
+pub use text::{LengthUnit, length_number, length_text, shown_text, with_glyphs};
+pub use viewer::{LayerRow, LayoutEntry, Selection, Viewer};
 
 /// How a layer is drawn.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,15 +97,4 @@ pub struct LayerMesh {
     pub origin: Point,
     pub vertices: Vec<[f32; 2]>,
     pub indices: Vec<u32>,
-}
-
-/// TODO(M1): Shapes to draw in an area, skipping cells smaller than `min_pixels` on screen (level of detail).
-///
-/// This stays a stub because its result cannot describe what to draw. A [`ShapeId`] names a shape in
-/// a cell definition, not where that cell is placed, and a skipped cell would go unreported. It needs
-/// to return placements and the cells it left out. `siliconcraft_layout::HierarchySpatialIndex`
-/// already finds the placed shapes in an area.
-#[allow(unused_variables)] // Stub parameters.
-pub fn visible_shapes(database: &Database, view: ViewId, area: &Rect, nm_per_pixel: f64, min_pixels: f32) -> Result<Vec<ShapeId>> {
-    Err(Refusal::not_implemented("rendering::visible_shapes", "§13"))
 }

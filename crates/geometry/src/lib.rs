@@ -7,7 +7,8 @@
 //! **Status: implemented for M0-M1.** Working, with tests: grid checks and snapping, checked point
 //! arithmetic, [`Rect`], [`Transform`], the [`Polygon`] predicates and measurements,
 //! [`segments_intersect`], [`min_distance_squared`] (Manhattan) and Manhattan path lengths and
-//! outlines ([`Path::length`], [`Path::to_polygon`]), Manhattan rectangle decomposition
+//! outlines ([`Path::length`], [`Path::to_polygon`]), the rectangles that a Manhattan path covers even
+//! where it touches itself ([`Path::to_strips`]), Manhattan rectangle decomposition
 //! ([`decompose_rectangles`]), exact Manhattan region booleans and sizing with square corners
 //! ([`size`]), trapezoid decomposition with integer vertices ([`decompose_trapezoids`]) and
 //! triangulation of any simple polygon ([`triangulate`]). Regions, paths and distances are
