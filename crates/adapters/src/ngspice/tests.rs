@@ -190,7 +190,7 @@ fn a_signal_that_was_saved_must_be_in_the_plot() {
     for present in ["v(out)", "out", "i(v1)", "@m1[id]", "@m1[gm]", "0", "v(0)", "gnd", "v(gnd)", "all", "allv", "time", "frequency"] {
         assert_eq!(missing(present), None, "{present:?}");
     }
-    for absent in ["v(in)", "in", "i(r1)", "i(out)", "vdb(out)", "@m1[vth]", "v1", "v(v1)", "ou"] {
+    for absent in ["v(gnd!)", "i(gnd)", "v(gnd", "v(in)", "in", "i(r1)", "i(out)", "vdb(out)", "@m1[vth]", "v1", "v(v1)", "ou"] {
         assert_eq!(missing(absent).as_deref(), Some(absent));
     }
 }
@@ -200,25 +200,25 @@ fn the_circuit_file_starts_with_a_fixed_title_and_ends_with_the_analysis() -> Re
     let netlist = parse("*ng_script\n.subckt cell a b\nR1 a b 1k\n.ends cell\nX1 in 0 cell\n", Dialect::Ngspice)?;
     let job = NgspiceJob { netlist: &netlist, testbench: "V1 in 0 1", models: &[], analysis: &Analysis::OperatingPoint };
     let expected = "SiliconCraft\n.lib models-1.spice tt\n.subckt cell a b\nR1 a b 1k\n.ends cell\nX1 in 0 cell\nV1 in 0 1\n.op\n.end\n";
-    let (text, saved, defined) = circuit(&job, ".lib models-1.spice tt\n", ".op")?;
+    let (text, saved, defined) = circuit(&job, &[], ".lib models-1.spice tt\n", ".op")?;
     assert_eq!((text.as_str(), saved.as_slice()), (expected, &[][..]));
     assert_eq!(defined.names, [(cards::Kind::Subcircuit, "cell".to_owned())].into());
     let saving = NgspiceJob { testbench: "V1 in 0 1\n.save v(in)", ..job };
-    assert_eq!(circuit(&saving, "", ".op")?.1, ["v(in)"]);
+    assert_eq!(circuit(&saving, &[], "", ".op")?.1, ["v(in)"]);
     // The netlist can ask for signals too.
     let bench = parse("title\nV1 in 0 1\nR1 in 0 1k\n.save i(V1)\n", Dialect::Ngspice)?;
-    assert_eq!(circuit(&NgspiceJob { netlist: &bench, testbench: ".save v(in)", ..job }, "", ".op")?.1, ["i(v1)", "v(in)"]);
+    assert_eq!(circuit(&NgspiceJob { netlist: &bench, testbench: ".save v(in)", ..job }, &[], "", ".op")?.1, ["i(v1)", "v(in)"]);
 
-    let refused = circuit(&NgspiceJob { testbench: "V1 in 0 1\n.control", ..job }, "", ".op").expect_err("a control block");
+    let refused = circuit(&NgspiceJob { testbench: "V1 in 0 1\n.control", ..job }, &[], "", ".op").expect_err("a control block");
     assert!(refused.to_string().contains("line 2 of the testbench"), "{refused}");
-    let refused = circuit(&NgspiceJob { testbench: "+ .control", ..job }, "", ".op").expect_err("a loose continuation");
+    let refused = circuit(&NgspiceJob { testbench: "+ .control", ..job }, &[], "", ".op").expect_err("a loose continuation");
     assert!(refused.to_string().contains("line 1 of the testbench"), "{refused}");
     // Nobody has seen the text of a netlist, so a line number alone would not help.
     let listing = parse("title\nR1 a 0 1k\n.options list\n", Dialect::Ngspice)?;
-    let refused = circuit(&NgspiceJob { netlist: &listing, ..job }, "", ".op").expect_err("an option that is not passed on").to_string();
+    let refused = circuit(&NgspiceJob { netlist: &listing, ..job }, &[], "", ".op").expect_err("an option that is not passed on").to_string();
     assert!(refused.contains("line 2 of the netlist: \".options list\": the option \"list\" is not one"), "{refused}");
     let including = Netlist { includes: vec!["/etc/passwd".into()], ..netlist.clone() };
-    let refused = circuit(&NgspiceJob { netlist: &including, ..job }, "", ".op").expect_err("an include");
+    let refused = circuit(&NgspiceJob { netlist: &including, ..job }, &[], "", ".op").expect_err("an include");
     assert!(refused.to_string().contains("\"/etc/passwd\""), "{refused}");
     Ok(())
 }
@@ -250,7 +250,7 @@ fn a_name_has_one_meaning_in_a_circuit_and_its_models() -> Result<()> {
     let run = |netlist: &str, testbench: &str, sections: &[&str]| {
         let netlist = parse(&format!("title\n{netlist}\n"), Dialect::Ngspice)?;
         let job = NgspiceJob { netlist: &netlist, testbench, models: &[], analysis: &Analysis::OperatingPoint };
-        let (_, _, defined) = circuit(&job, "", ".op")?;
+        let (_, _, defined) = circuit(&job, &[], "", ".op")?;
         let models: Vec<_> = sections.iter().map(|section| corner(section)).collect();
         refuse_second_meanings(&defined, &netlist, models.iter().map(|model| (model, &library[..])))
     };
@@ -295,7 +295,7 @@ fn a_circuit_around_a_library_device_does_not_set_its_parameters() -> Result<()>
     let run = |netlist: &str, testbench: &str| {
         let netlist = parse(&format!("title\n{netlist}\n"), Dialect::Ngspice)?;
         let job = NgspiceJob { netlist: &netlist, testbench, models: &[], analysis: &Analysis::OperatingPoint };
-        let (_, _, defined) = circuit(&job, "", ".op")?;
+        let (_, _, defined) = circuit(&job, &[], "", ".op")?;
         let model = ModelFile { path: "core.lib".into(), sha256: None, section: None };
         refuse_second_meanings(&defined, &netlist, std::iter::once((&model, &library[..])))
     };
@@ -324,7 +324,7 @@ fn a_global_net_is_not_one_that_the_library_has_for_itself() -> Result<()> {
     let run = |global: &str| {
         let netlist = parse(&format!("title\n.global {global}\nR1 vdd 0 1k\n"), Dialect::Ngspice)?;
         let job = NgspiceJob { netlist: &netlist, testbench: "", models: &[], analysis: &Analysis::OperatingPoint };
-        let (_, _, defined) = circuit(&job, "", ".op")?;
+        let (_, _, defined) = circuit(&job, &[], "", ".op")?;
         let model = ModelFile { path: "core.lib".into(), sha256: None, section: Some("tt".into()) };
         refuse_second_meanings(&defined, &netlist, std::iter::once((&model, &library[..])))
     };
@@ -336,6 +336,31 @@ fn a_global_net_is_not_one_that_the_library_has_for_itself() -> Result<()> {
     for net in ["vdd", "0", "gnd", "q", "w", "other", "nfet"] {
         assert_eq!(run(net), Ok(()), "{net}");
     }
+    Ok(())
+}
+
+/// `.global gnd` in a library says what is so anyway. The port `gnd` of a cell in it is a reason to refuse a circuit.
+#[test]
+fn the_ground_of_a_library_is_that_of_the_circuit() -> Result<()> {
+    let folder = std::env::temp_dir().join(format!("siliconcraft ground {}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("cells.lib");
+    std::fs::write(&path, ".lib tt\n.global GND 0\n.subckt inv a y vdd gnd\nR1 y gnd 1\n.ends\n.endl\n").unwrap();
+    let models = [ModelFile { path, sha256: None, section: Some("tt".into()) }];
+    let run = |circuit: &str| {
+        let netlist = parse(&format!("title\n{circuit}\n"), Dialect::Ngspice)?;
+        check_ngspice(&NgspiceJob { netlist: &netlist, testbench: "V1 a gnd 1", models: &models, analysis: &Analysis::OperatingPoint })
+    };
+    let results = [
+        ".subckt cell a y\nX1 a y y gnd inv\nR1 a gnd 1k\nR2 y 0 1k\n.ends\nX1 a y cell",
+        ".subckt cell a y gnd\nX1 a y y gnd inv\nR1 a 0 1k\n.ends\nX1 a y 0 cell",
+        ".subckt cell a y vss\nX1 a y y vss inv\n.ends\nX1 a y vss cell",
+    ]
+    .map(run);
+    std::fs::remove_dir_all(folder).unwrap();
+    assert_eq!(results[..2], [Ok(()), Ok(())]);
+    let refused = results[2].as_ref().expect_err("another net").to_string();
+    assert!(refused.contains("of the netlist: \"X1 a y y vss inv\" connects \"vss\" to the port \"gnd\" of \"inv\""), "{refused}");
     Ok(())
 }
 

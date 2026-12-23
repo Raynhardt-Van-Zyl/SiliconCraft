@@ -69,6 +69,8 @@ pub enum Problem {
     Short { net: usize, names: Vec<String> },
     /// One name is on several nets, which stay apart. The first keeps the name.
     NameOnSeveralNets { name: String, nets: Vec<usize> },
+    /// The names `0` and `gnd` of the ground are on several nets, which stay apart. The first is the ground.
+    GroundOnSeveralNets { names: Vec<String>, nets: Vec<usize> },
     /// A name that cannot stand in a netlist, or that another port already has in other letter case.
     UnusableName { name: String },
     /// No label puts this port of the view on a net.
@@ -101,6 +103,7 @@ impl Problem {
             | Self::BodyWithoutTap { .. }
             | Self::Short { .. }
             | Self::NameOnSeveralNets { .. }
+            | Self::GroundOnSeveralNets { .. }
             | Self::UnusableName { .. }
             | Self::PortWithoutNet { .. }
             | Self::LooseLabel { .. }
@@ -165,6 +168,10 @@ impl fmt::Display for Problem {
             Self::Short { net, names } => write!(f, "net {net} has several names: {}", few(names, String::clone)),
             Self::NameOnSeveralNets { name, nets } => {
                 write!(f, "{name:?} names nets that do not connect: {}", few(nets, usize::to_string))
+            }
+            Self::GroundOnSeveralNets { names, nets } => {
+                let names = few(names, |name| format!("{name:?}"));
+                write!(f, "{names} are all names of the ground, but the nets with them do not connect: {}", few(nets, usize::to_string))
             }
             Self::UnusableName { name } => write!(
                 f,

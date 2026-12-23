@@ -11,9 +11,13 @@
 
 use std::collections::BTreeSet;
 
+pub(crate) use ports::{Text, refuse_ground_ports};
+
 use crate::log::quoted;
 use crate::ngspice::WHAT;
 use crate::{Refusal, Result};
+
+mod ports;
 
 /// Where a text stands in the input of ngspice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,7 +33,7 @@ pub(crate) enum Role {
 const ELEMENTS: &[u8] = b"bcdefghijklmoqrstvwxz";
 
 /// Cards that need no check of their own.
-const CARDS: [&str; 12] = [".else", ".elseif", ".endif", ".ends", ".func", ".global", ".ic", ".if", ".nodeset", ".param", ".subckt", ".temp"];
+const CARDS: [&str; 9] = [".else", ".elseif", ".endif", ".ends", ".global", ".ic", ".if", ".nodeset", ".temp"];
 
 /// The model types of the elements above that are built into ngspice and only calculate. Code models
 /// have types of their own, such as `d_process`, and so have numerical models.
@@ -340,6 +344,7 @@ fn check_card(card: &str, role: Role) -> std::result::Result<Vec<String>, String
             if !is_plain(name) {
                 return Err(format!("the model name {} has characters that could hide the type of the model", quoted(name)));
             }
+            refuse_replaced("the model", [name])?;
             let kind = words.flat_map(|word| word.split(SEPARATORS)).find(|field| !field.is_empty()).unwrap_or_default();
             if !MODEL_TYPES.contains(&kind) {
                 return Err(format!("the model type {} is not one that this adapter passes on", quoted(kind)));
@@ -359,6 +364,12 @@ fn check_card(card: &str, role: Role) -> std::result::Result<Vec<String>, String
             };
         }
         (".endl", Role::Models) => {}
+        (".subckt", _) => {
+            refuse_replaced("the subcircuit", [words.next().unwrap_or_default()])?;
+            refuse_replaced("the parameter", assigned(&card[head.len()..]).iter().map(String::as_str))?;
+        }
+        (".param", _) => refuse_replaced("the parameter", assigned(&card[head.len()..]).iter().map(String::as_str))?,
+        (".func", _) => refuse_replaced("the function", words.next().unwrap_or_default().split('(').take(1))?,
         (".include" | ".inc" | ".lib", _) => {
             return Err("it reads another file; pass every file of models by itself".to_owned());
         }
@@ -371,6 +382,15 @@ fn check_card(card: &str, role: Role) -> std::result::Result<Vec<String>, String
         _ => return Err(format!("{} is not a card that this adapter passes on", quoted(head))),
     }
     Ok(Vec::new())
+}
+
+/// Refuse to define `gnd` as anything else than a net. ngspice replaces the word by `0` wherever it stands, so
+/// `{2*(gnd)}` is 0 whatever the parameter is, and a resistor with a model `gnd` has a thousandth of an ohm.
+fn refuse_replaced<'a>(kind: &str, names: impl IntoIterator<Item = &'a str>) -> std::result::Result<(), String> {
+    match names.into_iter().find(|name| *name == "gnd") {
+        Some(name) => Err(format!("{kind} {name:?}: ngspice replaces the word gnd by 0, wherever it stands; use another name")),
+        None => Ok(()),
+    }
 }
 
 /// The signals that a `.save` card asks for, as ngspice names them in a raw file: `v(node)`,

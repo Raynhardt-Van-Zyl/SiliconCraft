@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use siliconcraft_netlist::{DeviceInstance, Netlist, Subcircuit};
+use siliconcraft_netlist::{DeviceInstance, Netlist, Subcircuit, is_ground, net_key};
 
 use crate::check::{Entry, Index};
 use crate::decimal::Decimal;
@@ -40,9 +40,19 @@ pub struct TotalDifference {
 ///
 /// The devices and instances directly in `subcircuit` get the parasitics. What is inside its instances
 /// stays as it is, so to annotate a hierarchy with a transistor-level SPEF file, flatten it first.
-/// Capacitors to ground go to `ground`, which is `0` or a net of the subcircuit without a `*D_NET`
+/// Capacitors to ground go to `ground`, which is `0`, `gnd` or a net of the subcircuit without a `*D_NET`
 /// section. The design named in the header and the lists of power and ground nets are not compared with
 /// the netlist.
+///
+/// # Ground
+///
+/// `0` and `gnd` are one net, in the netlist, in the SPEF and as `ground`, as [`is_ground`] says. The result calls it as the
+/// subcircuit does first, and `0` if that does not use it. Two consequences of how ngspice 42 reads the names:
+///
+/// - The ground can only have resistors where it is a port of the subcircuit. That port stays the ground, and capacitors to
+///   ground go there and not behind its resistors. A ground that is no port and has only capacitors stays one net.
+/// - A port `gnd` of an instance cannot get resistors in front of it. ngspice connects the port to the ground whatever the
+///   instance says, so they would have no effect.
 ///
 /// # How names correspond
 ///
@@ -92,11 +102,11 @@ pub struct TotalDifference {
 ///   `x` without a `*D_NET` section and an element `x` with a pin `1`.
 /// - A net with resistors that do not connect all its nodes, which would leave part of it open.
 /// - Two annotated nets that do not list the same capacitors between them.
-/// - A net with resistors that is in `netlist.globals`, named `gnd` or ending in `!`, and is not a port. Tools connect
-///   it to nets elsewhere by its name, and the nodes would no longer have that.
+/// - A net with resistors that is the ground, is in `netlist.globals` or has a name ending in `!`, and is not a port. Tools
+///   connect it to nets elsewhere by its name, and the nodes would no longer have that.
+/// - A port `gnd` of an instance on a net with resistors. Flatten the netlist first, or rename the port.
 /// - An annotated net with an independent source on it, since a layout has none.
-/// - A new name that is already in use, net `0`, and more than 1 GiB of added text, counting 64 bytes on
-///   top of each word.
+/// - A new name that is already in use, and more than 1 GiB of added text, counting 64 bytes on top of each word.
 pub fn back_annotate(netlist: &Netlist, subcircuit: &str, parasitics: &Parasitics, ground: &str) -> Result<Annotated> {
     annotate_within(netlist, subcircuit, parasitics, ground, MAX_BYTES)
 }
@@ -123,12 +133,13 @@ fn annotate_within(netlist: &Netlist, subcircuit: &str, parasitics: &Parasitics,
             return Err(invalid(format!("the SPEF port {name:?} is the second one in *PORTS that stands for the port {:?}", circuit.nets[port])));
         }
     }
-    let ground = match circuit.net_by_name.get(&folded(ground)) {
-        Some(&net) if nets.section[net].is_some() => {
+    let ground = match circuit.net_by_name.get(&net_key(ground)) {
+        // The real ground is one net with a section too: a port of that name is on it, and other nets are not split.
+        Some(&net) if nets.section[net].is_some() && !is_ground(ground) => {
             return Err(invalid(format!("the ground net {ground:?} has a *D_NET section, so it is not one net")));
         }
         Some(&net) => circuit.nets[net],
-        None if ground == "0" => ground,
+        None if is_ground(ground) => "0",
         None => return Err(invalid(format!("the ground net {ground:?} is not in the subcircuit {:?}", target.name))),
     };
 
@@ -170,7 +181,17 @@ fn annotate_within(netlist: &Netlist, subcircuit: &str, parasitics: &Parasitics,
 
     let mut annotated = netlist.clone();
     let circuit_after = &mut annotated.subcircuits[position];
-    for &Pin { element, terminal, node, .. } in &pins {
+    for &Pin { element, terminal, name, node } in &pins {
+        let net = circuit.nets[circuit.terminals[element][terminal]];
+        // Only the port of an instance can have this name. Behind resistors its net has another one than before.
+        if is_ground(name) && names[node] != net {
+            let element = circuit.element_name(element);
+            let reason = format!(
+                "the port {name:?} of {element:?} would be behind the resistors of net {net:?}, but ngspice 42 connects a port of that name to \
+                 the ground and ignores the net; rename the port, or flatten the netlist first"
+            );
+            return Err(Refusal::unsupported(WHAT, reason));
+        }
         added.charge(names[node].len())?;
         let terminals = match element.checked_sub(target.devices.len()) {
             None => &mut circuit_after.devices[element].terminals,
@@ -183,7 +204,7 @@ fn annotate_within(netlist: &Netlist, subcircuit: &str, parasitics: &Parasitics,
     Ok(Annotated { netlist: annotated, ideal_nets, total_differences })
 }
 
-/// The form in which names are compared.
+/// The form in which names are compared, except those of nets: `net_key` is for them.
 fn folded(name: &str) -> String {
     name.to_ascii_lowercase()
 }
@@ -211,6 +232,7 @@ struct Circuit<'a> {
     subcircuit: &'a Subcircuit,
     /// The distinct nets in the spelling of their first use: the ports, then the others.
     nets: Vec<&'a str>,
+    /// By their `net_key`.
     net_by_name: HashMap<String, usize>,
     /// Devices, then instances.
     element_by_name: HashMap<String, usize>,
@@ -255,7 +277,7 @@ impl<'a> Circuit<'a> {
     }
 
     fn position(&mut self, net: &'a str) -> usize {
-        *self.net_by_name.entry(folded(net)).or_insert_with(|| {
+        *self.net_by_name.entry(net_key(net)).or_insert_with(|| {
             self.nets.push(net);
             self.nets.len() - 1
         })
@@ -285,7 +307,7 @@ impl<'a> Circuit<'a> {
 
     /// The net that a SPEF name stands for.
     fn net(&self, name: &str, divider: char) -> Option<usize> {
-        self.net_by_name.get(&folded(&levels(name, divider).join("."))).copied()
+        self.net_by_name.get(&net_key(&levels(name, divider).join("."))).copied()
     }
 
     /// The port that a SPEF name stands for. The ports are the first nets.
@@ -326,14 +348,17 @@ impl AnnotatedNets {
                 return Err(invalid(format!("the SPEF net {name:?} is not in the subcircuit {:?}", circuit.subcircuit.name)));
             };
             let own = circuit.nets[net];
-            if own == "0" {
-                return Err(invalid("net 0 is ground everywhere, so it cannot be split into nodes".into()));
-            }
             let is_port = net < circuit.subcircuit.ports.len();
             let is_declared = globals.contains(&folded(own));
-            if !is_port && !parasitics_of_net.resistors.is_empty() && (is_declared || own.eq_ignore_ascii_case("gnd") || own.ends_with('!')) {
-                let global = if is_declared { "is global" } else { "may be global, depending on the tool" };
-                let reason = format!("net {own:?} {global}, and its nodes would not have that name; connect it through a port");
+            if !is_port && !parasitics_of_net.resistors.is_empty() && (is_ground(own) || is_declared || own.ends_with('!')) {
+                let why = if is_ground(own) {
+                    "is ground everywhere"
+                } else if is_declared {
+                    "is global"
+                } else {
+                    "may be global, depending on the tool"
+                };
+                let reason = format!("net {own:?} {why}, and its nodes would not have that name; connect it through a port");
                 return Err(Refusal::unsupported(WHAT, reason));
             }
             if let Some(other) = nets.section[net].replace(section) {

@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 
+use siliconcraft_netlist::net_key;
+
 use crate::circuit::{Circuit, Kind, Kinds, Parameter, Rules, Value, ends, folded};
 use crate::number::Number;
 use crate::partition::Graph;
@@ -169,12 +171,12 @@ impl<'a> Problem<'a> {
     /// For every layout vertex, a schematic vertex with the same name.
     pub(crate) fn same_names(&self) -> Vec<Option<u32>> {
         let [layout, schematic] = &self.circuits;
-        let positions = |names: &mut dyn Iterator<Item = &str>| names.map(folded).zip(0..).collect::<BTreeMap<String, u32>>();
-        let devices = positions(&mut schematic.source.devices.iter().map(|device| device.name.as_str()));
-        let nets = positions(&mut schematic.nets.iter().copied());
+        let positions = |names: &mut dyn Iterator<Item = String>| names.zip(0..).collect::<BTreeMap<String, u32>>();
+        let devices = positions(&mut schematic.source.devices.iter().map(|device| folded(&device.name)));
+        let nets = positions(&mut schematic.nets.iter().map(|net| net_key(net)));
         let first_net = schematic.devices.len() as u32;
         let same_device = layout.source.devices.iter().map(|device| devices.get(&folded(&device.name)).copied());
-        same_device.chain(layout.nets.iter().map(|net| nets.get(&folded(net)).map(|net| first_net + net))).collect()
+        same_device.chain(layout.nets.iter().map(|net| nets.get(&net_key(net)).map(|net| first_net + net))).collect()
     }
 }
 

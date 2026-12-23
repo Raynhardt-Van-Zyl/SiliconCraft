@@ -90,6 +90,27 @@ fn refuses_whatever_could_run_or_read_something() {
 }
 
 /// The names come from somebody else's file. A person or an agent reads the refusal.
+/// ngspice reads `0` there, so `{2*(gnd)}` is 0 and a resistor with this model has a thousandth of an ohm.
+#[test]
+fn refuses_to_define_gnd_as_anything_but_a_net() -> Result<()> {
+    for (card, kind) in [
+        (".model GND r rsh=1", "the model"),
+        (".subckt gnd a b", "the subcircuit"),
+        (".subckt s a b w=1 gnd=2", "the parameter"),
+        (".param w=1 Gnd = 2", "the parameter"),
+        (".param gnd(x)='x'", "the parameter"),
+        (".func gnd(x) {x}", "the function"),
+        (".func gnd (x) {x}", "the function"),
+    ] {
+        for role in [Role::Circuit, Role::Models] {
+            let refused = refusal(card, role);
+            assert!(refused.contains(&format!("line 1 of the text: {kind} \"gnd\": ngspice replaces the word gnd by 0")), "{refused}");
+        }
+    }
+    let nets = ".subckt gnd_cell a gnd\nR1 a gnd {w}\n.ends\n.param w='v(gnd)' gnd2=1\n.global gnd\n.ic v(gnd)=0\n.model gndx r\nRgnd a GND 1";
+    check(nets.as_bytes(), Role::Circuit, "the text").map(drop)
+}
+
 #[test]
 fn a_refusal_quotes_only_the_start_of_a_long_name() {
     let long = "x".repeat(100_000);

@@ -57,6 +57,44 @@ fn labels_name_nets_without_regard_to_case_and_never_join_them() -> Result<()> {
     Ok(())
 }
 
+/// The ground has two names. On one net they are no short, and on two nets they do not join them.
+#[test]
+fn the_labels_0_and_gnd_are_one_name() -> Result<()> {
+    let (bench, view) = wires(&[(0, "0"), (0, "gnd"), (0, "GND"), (2, "gnd!"), (3, "x.gnd")])?;
+    let extraction = bench.extract(view)?;
+    assert_eq!(extraction.findings(), []);
+    // Of the two, gnd can be a port.
+    assert_eq!(names(&extraction)[..4], ["GND", "_net1", "gnd!", "x.gnd"]);
+    assert_eq!(ports(&extraction), ["GND", "gnd!", "x.gnd"]);
+    for name in ["0", "gnd", "Gnd"] {
+        assert_eq!(extraction.net(name), Some(NetPlace::Conductors(0)));
+    }
+
+    // An open names both labels and the nets, whichever comes first.
+    for (first, second, names_found) in [("gnd", "0", ["0", "gnd"]), ("0", "GND", ["0", "GND"])] {
+        let (bench, view) = wires(&[(1, first), (4, second)])?;
+        let extraction = bench.extract(view)?;
+        let problem = Problem::GroundOnSeveralNets { names: names_found.map(str::to_owned).to_vec(), nets: vec![1, 4] };
+        assert_eq!(extraction.findings(), [Finding { problem, places: vec![anchor(1), anchor(4)] }]);
+        assert_eq!(names(&extraction), ["_net0", first, "_net2", "_net3", "_net4", "_net5"]);
+        assert_eq!((extraction.net("0"), extraction.net("gnd")), (Some(NetPlace::Conductors(1)), Some(NetPlace::Conductors(1))));
+    }
+    let (bench, view) = wires(&[(1, "gnd"), (4, "GND")])?;
+    assert_eq!(problems(&bench.extract(view)?), [Problem::NameOnSeveralNets { name: "GND".into(), nets: vec![1, 4] }]);
+
+    // A port gnd of the view is on the net labelled 0, and gives it the name that a port can have.
+    let (mut bench, view) = wires(&[(0, "A"), (2, "0")])?;
+    let net = bench.database.create_net(view, "intended")?;
+    for name in ["0", "gnd", "GND", "A"] {
+        bench.database.create_port(view, name, net, PortDirection::InOut)?;
+    }
+    let extraction = bench.extract(view)?;
+    assert_eq!(problems(&extraction), [Problem::UnusableName { name: "0".into() }, Problem::UnusableName { name: "GND".into() }]);
+    assert_eq!((ports(&extraction), names(&extraction)[2]), (&["gnd".to_owned(), "A".to_owned()][..], "gnd"));
+    write(extraction.partial_netlist(), Dialect::Ngspice)?;
+    Ok(())
+}
+
 #[test]
 fn generated_names_give_way_to_labels() -> Result<()> {
     let (bench, view) = wires(&[(0, "_NET3"), (1, "_net3_"), (2, "_Substrate"), (4, "0")])?;

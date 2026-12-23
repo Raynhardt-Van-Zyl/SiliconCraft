@@ -34,7 +34,9 @@
 //! - Nets are those of [`extract_separated`](siliconcraft_connectivity::extract_separated) with every active layer
 //!   cut under every gate. Only labels of the extracted view name them, and never join them.
 //! - The ports are those of the layout view, each on the net with a label of its name. If the view has none, every
-//!   labelled net is a port.
+//!   labelled net is a port, except one labelled only `0`: no port has that name.
+//! - The labels `0` and `gnd` are two names of the ground. On one net they are no short. On nets that do not connect they are
+//!   an open like any other name on two nets, and are reported.
 //! - The bulk of a device in a declared well is that connected well, and of any other device the substrate, which
 //!   is one p-type body for the whole view. A body is on the net of its taps. Those are pieces of diffusion beside
 //!   no channel, under the layers of a declared tap, that something connects to. A label or the name of a
@@ -64,9 +66,12 @@
 //! - Names of devices and of nets inside the circuit are free. Names, models and words used as values
 //!   are compared without regard to ASCII case.
 //! - Ports correspond by name, in any order. So do nets that a `.global` card of either side names, and those
-//!   named `0`, `gnd` or ending in `!`, which some tools make global. A name that only one side has is a
+//!   with a name ending in `!`, which some tools make global. A name that only one side has is a
 //!   mismatch, and so is a side without ports when the other has some. If neither side has ports or such nets,
 //!   connections alone decide.
+//! - The ground corresponds to the ground, whether a side calls it `0` or `gnd`
+//!   ([`is_ground`](siliconcraft_netlist::is_ground)). Reports call it `0`, or by the name of the port on it. A side on which
+//!   it is a port does not match one on which it is none, except for a layout whose ports are its labels.
 //! - The source and drain of an `M` are interchangeable, and so are the two ends of an `R` or `C`. Every other
 //!   terminal has its own role, including both ends of an `L` or `D`.
 //! - When a transistor is turned around, the parameters of its drain are compared with those of the source:
@@ -85,9 +90,14 @@
 //!
 //! # Subcircuits
 //!
-//! Both sides are flattened by [`flatten`](siliconcraft_netlist::flatten) first, which gives every device the
-//! values of its own instance.
+//! Both sides are flattened by [`flatten_as_drawn`](siliconcraft_netlist::flatten_as_drawn) first, which gives every device
+//! the values of its own instance.
 //!
+//! - A port `gnd` of a subcircuit is on the net that the instance connects to it, as in a library cell with the ports `VDD` and
+//!   `GND` in a circuit with the supplies `vdd` and `vss`. That is how a layout is connected. ngspice 42 connects such a
+//!   port to the ground and ignores the instance, so [`LvsReport::ground_ports`] lists each one that is on another net. A
+//!   subcircuit that has a port `gnd` on another net and also uses `0`, in itself or in a subcircuit under it, is refused: it
+//!   calls two nets the ground.
 //! - Only what reaches a device counts. The sides may divide the circuit into other subcircuits, call their
 //!   parameters something else, and come to a value by other defaults, `.param` definitions and expressions.
 //! - The top circuits have their default parameters, and a match holds for those. The [`LvsReport`] lists them. For
@@ -151,7 +161,8 @@ pub use extract::{
 pub use layout::compare_layout;
 pub use reduce::{Merge, ParallelTransistors, Reduced, Reduction, reduce};
 pub use report::{
-    Check, CompareOptions, DesignRevision, LvsReport, Mapping, Mismatch, NetRef, Pair, ParameterRule, Side, Terminal, TextParameter, Verdict,
+    Check, CompareOptions, DesignRevision, GroundPort, LvsReport, Mapping, Mismatch, NetRef, Pair, ParameterRule, Side, Terminal, TextParameter,
+    Verdict,
 };
 pub use siliconcraft_refusal::{Refusal, Result};
 

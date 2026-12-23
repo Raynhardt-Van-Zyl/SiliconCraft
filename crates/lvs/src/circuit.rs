@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use siliconcraft_netlist::{DeviceInstance, Netlist, Subcircuit, parse_spice_number};
+use siliconcraft_netlist::{DeviceInstance, Netlist, Subcircuit, is_ground, net_key, parse_spice_number};
 
 use crate::number::Number;
 use crate::{Check, ParameterRule, Refusal, Result, Side};
@@ -32,13 +32,13 @@ const END_PAIRS: [(&str, &str); 16] = [
 /// coefficient, and the choice of end geometry.
 pub(crate) const POLAR: [&str; 10] = ["ic", "icvds", "icvgs", "icvbs", "vc1", "geo", "geomod", "rgeomod", "min", "minz"];
 
-/// Names are compared in this form.
+/// Names are compared in this form, except those of nets: [`net_key`] is for them.
 pub(crate) fn folded(name: &str) -> String {
     name.to_ascii_lowercase()
 }
 
-/// The nets that are one net in a whole design: those that a `.global` card names, and those that some tools join
-/// by their name. `flatten` leaves one of the latter without a port only in the top circuit.
+/// The nets that are one net in a whole design: the ground, those that a `.global` card names, and those that some tools
+/// join by their name. `flatten` leaves one of the latter without a port only in the top circuit.
 pub(crate) struct Globals(HashSet<String>);
 
 impl Globals {
@@ -48,7 +48,7 @@ impl Globals {
     }
 
     pub(crate) fn has(&self, net: &str) -> bool {
-        net == "0" || net.eq_ignore_ascii_case("gnd") || net.ends_with('!') || (!self.0.is_empty() && self.0.contains(&folded(net)))
+        is_ground(net) || net.ends_with('!') || (!self.0.is_empty() && self.0.contains(&folded(net)))
     }
 }
 
@@ -338,22 +338,26 @@ pub(crate) struct Circuit<'a> {
     pub(crate) nets: Vec<&'a str>,
     /// For each device, its kind and its nets. Places without a terminal are unused.
     pub(crate) devices: Vec<(u32, [u32; 4])>,
-    /// The ports and global nets, by folded name.
+    /// The ports and global nets, by their [`net_key`].
     pub(crate) named: BTreeMap<String, Named>,
 }
 
 impl<'a> Circuit<'a> {
-    /// Number a flattened circuit, in which every net has one spelling.
+    /// Number a flattened circuit, in which every net has one spelling on the devices. That of the ground can be `0`
+    /// although the port on it is called `gnd`.
     pub(crate) fn new(source: &'a Subcircuit, side: Side, kinds: &mut Kinds<'a>, rules: &Rules, globals: &Globals) -> Result<Self> {
         const WHAT: &str = crate::compare::WHAT;
         let mut nets: Vec<&'a str> = Vec::new();
         let mut numbers: HashMap<&'a str, u32> = HashMap::new();
         let mut named = BTreeMap::new();
+        fn spelled(net: &str) -> &str {
+            if is_ground(net) { "0" } else { net }
+        }
         for port in &source.ports {
             let net = nets.len() as u32;
-            numbers.insert(port, net);
+            numbers.insert(spelled(port), net);
             nets.push(port);
-            named.insert(folded(port), Named { net, port: true });
+            named.insert(net_key(port), Named { net, port: true });
         }
         let mut devices = Vec::with_capacity(source.devices.len());
         for device in &source.devices {
@@ -361,11 +365,11 @@ impl<'a> Circuit<'a> {
             let kind = kinds.of(device, rules).map_err(|refusal| locate(refusal, WHAT, &format!("{side}: {:?}: ", device.name)))?;
             let mut terminals = [0; 4];
             for (terminal, name) in terminals.iter_mut().zip(&device.terminals) {
-                *terminal = *numbers.entry(name).or_insert_with(|| {
+                *terminal = *numbers.entry(spelled(name)).or_insert_with(|| {
                     let net = nets.len() as u32;
                     nets.push(name);
                     if globals.has(name) {
-                        named.insert(folded(name), Named { net, port: false });
+                        named.insert(net_key(name), Named { net, port: false });
                     }
                     net
                 });

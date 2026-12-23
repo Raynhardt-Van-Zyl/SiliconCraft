@@ -6,7 +6,7 @@ use std::fmt;
 use siliconcraft_connectivity::{Connectivity, ExtractedNet, PlacedShape, Separation, extract_separated};
 use siliconcraft_database::{Database, Geometry, Provenance, ViewId, ViewKind};
 use siliconcraft_geometry::{Point, Rect, Transform};
-use siliconcraft_netlist::{DeviceInstance, Netlist, Subcircuit, SubcircuitInstance, is_name};
+use siliconcraft_netlist::{DeviceInstance, Netlist, Subcircuit, SubcircuitInstance, is_ground, is_name};
 use siliconcraft_pdk::{DeviceDef, DeviceKind, LayerId, SizeLimits, SpiceDefinition, Technology};
 
 use crate::circuit::{folded, locate};
@@ -240,10 +240,12 @@ impl Extraction {
     }
 
     /// What a net name of the netlist stands for, in any case. A body whose taps are on one net has the name of
-    /// that net, which leads to its conductors.
+    /// that net, which leads to its conductors. `0` and `gnd` both stand for the net that has either name: a comparison
+    /// calls it `0` if it is no port.
     pub fn net(&self, name: &str) -> Option<NetPlace> {
-        let found = self.net_order.binary_search_by(|&net| compare_folded(&self.net_names[net], name));
-        let conductors = found.ok().map(|at| NetPlace::Conductors(self.net_order[at]));
+        let find = |name: &str| self.net_order.binary_search_by(|&net| compare_folded(&self.net_names[net], name)).ok();
+        let found = if is_ground(name) { find("0").or_else(|| find("gnd")) } else { find(name) };
+        let conductors = found.map(|at| NetPlace::Conductors(self.net_order[at]));
         conductors.or_else(|| self.bodies.iter().position(|body| body.net.eq_ignore_ascii_case(name)).map(NetPlace::Body))
     }
 

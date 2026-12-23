@@ -4,7 +4,7 @@
 //! - Milestone: M2
 //!
 //! **Status: implemented.** Working, with tests: [`parse`], [`write`](fn@write), [`flatten`](fn@flatten),
-//! [`resolve_parameters`] and [`parse_spice_number`].
+//! [`flatten_as_drawn`], [`resolve_parameters`] and [`parse_spice_number`].
 //!
 //! ```
 //! use siliconcraft_netlist::{Dialect, Refusal, TimeFunction, parse, parse_spice_number, resolve_parameters, write};
@@ -74,6 +74,40 @@
 //! A name is one word of printable ASCII. It has none of `, ; = ( ) { } ' "` and no `//`. It does
 //! not start with `*` or `$`, does not end with `$`, `\` or `:`, and is not a lone `/`. Some tool gives
 //! each of these a meaning of its own.
+//!
+//! # Ground
+//!
+//! `0` and `gnd` are one net, the ground, in any case of the letters and in every circuit, port or not. [`is_ground`] says
+//! whether a name is one of them, and [`net_key`] gives all of them the same key. Other names, such as `gnd!`, `00` and
+//! `X1.gnd`, are nets like any other.
+//!
+//! This is the reading of ngspice 42, which was measured. It replaces the word `gnd` by `0` on every card before it reads
+//! the circuit, unless its variable `no_auto_gnd` is set. [`parse`] and [`write`](fn@write) keep the names as they are.
+//!
+//! What a net `gnd` is depends on the dialect, and a [`Netlist`] does not say which one it was read from:
+//!
+//! | Dialect | A net `gnd` | What is done |
+//! | --- | --- | --- |
+//! | ngspice | is the ground | It is read. |
+//! | SPICE3 | is an ordinary net, and another one in each subcircuit | It is refused, unless it is a port. |
+//! | CDL | is the ground to some tools and an ordinary net to others | It is refused, unless it is a port. |
+//!
+//! In SPICE3 and CDL a subcircuit with a port `gnd` that also reaches the net `0`, in itself or below, is refused too: it
+//! can have two nets there, and would have one here. A netlist that is built in code is taken as one for ngspice.
+//!
+//! **A port `gnd`** is common in library cells. In ngspice 42 everything on it is on the ground, and the net that an instance
+//! connects to it is left open, without a warning. The same goes for a port `0`. What is right depends on the use:
+//!
+//! - For a simulation, [`flatten`](fn@flatten) refuses an instance that connects such a port to another net than the ground.
+//!   The author can only have meant the net, and the simulator would not use it.
+//! - For a comparison with a layout, [`flatten_as_drawn`] takes the port as connected to that net. A layout has no names that
+//!   join nets by themselves, so for it there is no other reading.
+//! - [`ignored_connection`] finds such an instance.
+//! - A port `0` is refused everywhere. No cell has one that means anything else than the ground.
+//!
+//! ngspice 42 replaces the word in other places as well. A transistor with a model `gnd` stops it, a resistor with one gets a
+//! thousandth of an ohm without a warning, and with `.param gnd=3` it takes `{2*(gnd)}` for 0. So a model, a subcircuit and a
+//! parameter with that name are refused in ngspice syntax.
 //!
 //! # Values
 //!
@@ -204,6 +238,7 @@ mod card;
 mod directive;
 mod expression;
 mod flatten;
+mod ground;
 mod model;
 mod number;
 mod parse;
@@ -217,7 +252,8 @@ mod write;
 
 pub use card::is_name;
 pub use directive::{Directive, FrequencySpacing, Sweep};
-pub use flatten::flatten;
+pub use flatten::{flatten, flatten_as_drawn};
+pub use ground::{ignored_connection, is_ground, net_key};
 pub use model::Model;
 pub use number::parse_spice_number;
 pub use parse::parse;
@@ -304,16 +340,17 @@ pub struct Netlist {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dialect {
     /// The first line is the title. A line starting with `*` is a comment, but one starting with `*#`
-    /// is a command that the simulator runs, and is refused if there is a letter or digit in it.
+    /// is a command that the simulator runs, and is refused if there is a letter or digit in it. The ground is `0`
+    /// alone. A net `gnd` is another one, and is refused unless it is a port.
     Spice3,
     /// As [`Spice3`](Self::Spice3), and `;`, `//` or `$` with a blank after it starts a comment
     /// that runs to the end of the line. The marker needs a blank before it. In `.ic`, `.nodeset` and a source,
-    /// except for its AC magnitude, the name of a parameter is a value without braces too.
+    /// except for its AC magnitude, the name of a parameter is a value without braces too. The ground is `0` or `gnd`.
     Ngspice,
     /// There is no title line, and sources, `.model`, `.global` and the cards of a [`Directive`] are not read. `/` may
     /// stand between the nets and the subcircuit of an `X` line.
     /// `*.` directives such as `*.PININFO`, and `$` fields such as `$[model]`, carry data this
-    /// crate cannot hold and are refused.
+    /// crate cannot hold and are refused. So is a net `gnd` that is no port, because tools disagree on what it is.
     Cdl,
 }
 

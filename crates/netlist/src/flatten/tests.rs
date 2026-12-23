@@ -4,10 +4,14 @@ use std::time::Instant;
 use proptest::prelude::*;
 
 use super::*;
-use crate::{Dialect, SubcircuitInstance, parse, write};
+use crate::{Dialect, SubcircuitInstance, ignored_connection, parse, write};
 
 fn netlist(text: &str) -> Netlist {
     parse(&format!("title\n{text}"), Dialect::Ngspice).unwrap()
+}
+
+fn flatten_within(netlist: &Netlist, top: &str, budget: usize) -> Result<Subcircuit> {
+    super::flatten_within(netlist, top, GroundPorts::AreGround, budget)
 }
 
 #[track_caller]
@@ -18,7 +22,7 @@ fn refused(text: &str, reason: &str) {
 
 /// The cards of a flattened circuit, as `write` gives them.
 fn cards(circuit: Subcircuit) -> Vec<String> {
-    let text = write(&Netlist { subcircuits: vec![circuit], ..Netlist::default() }, Dialect::Spice3).unwrap();
+    let text = write(&Netlist { subcircuits: vec![circuit], ..Netlist::default() }, Dialect::Ngspice).unwrap();
     text.lines().filter(|line| !line.is_empty() && !line.starts_with(".end")).map(str::to_owned).collect()
 }
 
@@ -755,13 +759,13 @@ V9 VDD! 0 'vdd'
             ".model X2.pch.2 pmos lmin=1u",
             "M1 in in 0 0 nch",
             "V9 VDD! 0 DC 1.8",
-            "M.X1.M1 n1 in GND GND X1.NCH w=0.000001",
+            "M.X1.M1 n1 in 0 0 X1.NCH w=0.000001",
             "M.X1.M2 n1 in VDD! VDD! X1.pch m=2",
             "M.X1.M3 n1 in 0 0 other",
             "V.X1.V1 n1 in DC 1 AC 0.000001 0 PULSE(0 1.8 0 0.000000001)",
             "I.X1.I1 in n1 DC 1m SIN(0 0.000001 1.0k)",
             "I.X1.I2 in n1 PWL(0 0 1n 0.000001) m=4",
-            "M.X2.M1 n2 n1 GND GND X2.NCH w=0.000002",
+            "M.X2.M1 n2 n1 0 0 X2.NCH w=0.000002",
             "M.X2.M2 n2 n1 VDD! VDD! X2.pch m=6",
             "M.X2.M3 n2 n1 0 0 other",
             "V.X2.V1 n2 n1 DC 2 AC 0.000002 0 PULSE(0 1.8 0 0.000000001)",
@@ -831,9 +835,11 @@ X2 n vdd low
     // A net that is not global cannot take the name of one, used or not.
     let local = ".global X1.n\n.subckt low p\nR1 p n 1\n.ends\n.subckt top\nX1 a low\n.ends";
     refused(local, "two different nets would both be named \"X1.n\"");
-    // Ground is ground.
-    let ground = ".global 0\n.subckt low p\nR1 p 0 1\n.ends\n.subckt top\nX1 0 low\n.ends";
-    assert_eq!(cards(flatten(&netlist(ground), "top")?)[1], "R.X1.R1 0 0 1");
+    // Ground is ground, with a card or without one.
+    for card in ["", ".global 0\n", ".global gnd\n", ".global GND x 0\n"] {
+        let ground = format!("{card}.subckt low p\nR1 p 0 1\n.ends\n.subckt top\nX1 gnd low\n.ends");
+        assert_eq!(cards(flatten(&netlist(&ground), "top")?)[1], "R.X1.R1 0 0 1");
+    }
     Ok(())
 }
 
@@ -874,18 +880,16 @@ V1 a gnd AC 1
 X1 a cell r={v*1k}
 .save @r.x1.r1[i] v(x1.n)",
     );
-    refused(".subckt cell p\nR1 p gnd 1\n.ends\n.subckt top\nX1 a cell\n.ends", "net \"gnd\" in \"cell\" may be global or local");
-    source.globals.push("gnd".into());
     let main = Subcircuit { name: "main".into(), devices: source.devices.clone(), instances: source.instances.clone(), ..Subcircuit::default() };
     source.subcircuits.push(main);
     let expected = [
         ".subckt main",
         ".model X1.own r rsh=2000",
         "Vdd vdd 0 DC 2",
-        "V1 a gnd AC 1 0",
+        "V1 a 0 AC 1 0",
         "R.X1.R1 a X1.n X1.own",
         "R.X1.R2 X1.n vdd rm m=2",
-        "I.X1.I1 X1.n gnd DC 1u",
+        "I.X1.I1 X1.n 0 DC 1u",
     ];
     assert_eq!(cards(flatten(&source, "main")?), expected);
     Ok(())
@@ -951,11 +955,119 @@ fn names_that_would_collide_are_refused() {
 
 #[test]
 fn nets_that_some_tools_make_global_are_refused_below_the_top() -> Result<()> {
-    for net in ["gnd", "GND", "vdd!"] {
+    for net in ["vdd!", "GND!", "0!"] {
         refused(&format!(".subckt s p\nR1 p {net} 1\n.ends\n.subckt top\nX1 a s\n.ends"), "may be global or local");
         let text = format!(".subckt s {net}\nR1 {net} 0 1\n.ends\n.subckt top\nX1 {net} s\n.ends");
         assert_eq!(flatten(&netlist(&text), "top")?.devices[0].terminals, [net, "0"]);
     }
+    Ok(())
+}
+
+#[test]
+fn the_ground_is_one_net_by_each_of_its_names() -> Result<()> {
+    let text = "\
+.subckt low p q
+R1 p gnd 1
+R2 p GND 1
+R3 q 0 1
+.ends
+.subckt cell p Gnd
+R1 p gnd 1
+X1 p GND low
+.ends
+.subckt top a
+R1 a Gnd 1
+R2 a 0 1
+X1 a gnd cell
+X2 a 0 cell
+.ends";
+    let expected = [
+        ".subckt top a",
+        "R1 a 0 1",
+        "R2 a 0 1",
+        "R.X1.R1 a 0 1",
+        "R.X1.X1.R1 a 0 1",
+        "R.X1.X1.R2 a 0 1",
+        "R.X1.X1.R3 0 0 1",
+        "R.X2.R1 a 0 1",
+        "R.X2.X1.R1 a 0 1",
+        "R.X2.X1.R2 a 0 1",
+        "R.X2.X1.R3 0 0 1",
+    ];
+    assert_eq!(cards(flatten(&netlist(text), "top")?), expected);
+    assert_eq!(cards(flatten_as_drawn(&netlist(text), "top")?), expected);
+    // Names that only look like it are other nets.
+    let others = "X1 a low\n.ends\n.subckt low p\nR1 p 00 1\nR2 p gnd_a 1\n.ends";
+    let flat = flatten(&netlist(&format!(".subckt top a\nR1 a gnd.x 1\nR2 a x.gnd 1\n{others}")), "top")?;
+    let nets: Vec<_> = flat.devices.iter().map(|device| device.terminals[1].as_str()).collect();
+    assert_eq!(nets, ["gnd.x", "x.gnd", "X1.00", "X1.gnd_a"]);
+    Ok(())
+}
+
+/// The devices are on the name of the port only if that is the one way to the ground. Otherwise the result would lose that
+/// they are on the ground whatever the port is connected to.
+#[test]
+fn a_port_of_the_top_named_gnd_is_the_ground_and_keeps_its_name() -> Result<()> {
+    let leaf = ".subckt leaf p gnd\nR1 p gnd 1\n.ends\n";
+    let top = |cards: &str| format!("{leaf}.subckt top a GND\nR1 a gnd 1\nX1 a GND leaf\n{cards}.ends\n");
+    let with = |ground: &str| [".subckt top a GND".to_owned(), format!("R1 a {ground} 1"), format!("R.X1.R1 a {ground} 1")];
+    assert_eq!(cards(flatten(&netlist(&top("")), "top")?), with("GND"));
+    // A subcircuit that is not under it does not count.
+    let beside = top("") + ".subckt other a\nR1 a 0 1\n.ends";
+    assert_eq!(cards(flatten(&netlist(&beside), "top")?), with("GND"));
+    for own in ["R2 a 0 1\n", "X2 a 0 leaf\n", "X2 a low\n"] {
+        let text = top(own) + ".subckt low p\nR1 p gnd 1\n.ends";
+        let flat = flatten(&netlist(&text), "top")?;
+        assert_eq!(cards(flat.clone())[..2], with("0")[..2]);
+        assert!(flat.devices.iter().all(|device| device.terminals == ["a", "0"]), "{flat:?}");
+        // It is the same as a part of another netlist.
+        let above =
+            Netlist { subcircuits: vec![flat.clone(), netlist(".subckt above\nX1 b 0 top\n.ends").subcircuits.remove(0)], ..Netlist::default() };
+        assert!(flatten(&above, "above")?.devices.iter().all(|device| device.terminals == ["b", "0"]));
+        assert_eq!(flatten(&above, "top")?, flat);
+    }
+    Ok(())
+}
+
+/// ngspice 42 connects a port of that name to the ground and leaves the net of the instance open.
+#[test]
+fn a_port_named_gnd_on_another_net_is_refused_for_a_simulation_and_kept_as_drawn() -> Result<()> {
+    let text = |port: &str, inside: &str| {
+        format!(
+            ".subckt inv a y {port}\nR1 a {port} 1\nR2 y {inside} 1\n.ends\n.subckt buf a y vss\nX1 a n vss inv\nX2 n y vss inv\n.ends\n\
+             .subckt top a y vss\nR1 a gnd 1\nX1 a y vss buf\n.ends"
+        )
+    };
+    let reason = "but ngspice 42 connects a port of that name to the ground and ignores the net; rename the port";
+    for port in ["gnd", "GND"] {
+        let source = netlist(&text(port, port));
+        refused(&text(port, port), &format!("instance \"X1\": the port {port:?} of \"inv\" is connected to \"vss\", {reason}"));
+        let [inv, buf, _] = &source.subcircuits[..] else { panic!("three") };
+        assert_eq!(ignored_connection(&buf.instances[0], inv), Some((port, "vss")));
+        let expected =
+            [".subckt top a y vss", "R1 a 0 1", "R.X1.X1.R1 a vss 1", "R.X1.X1.R2 X1.n vss 1", "R.X1.X2.R1 X1.n vss 1", "R.X1.X2.R2 y vss 1"];
+        assert_eq!(cards(flatten_as_drawn(&source, "top")?), expected);
+        // On its own the cell has one ground, which is the port.
+        for flatten in [flatten, flatten_as_drawn] {
+            assert_eq!(cards(flatten(&source, "inv")?), [format!(".subckt inv a y {port}"), format!("R1 a {port} 1"), format!("R2 y {port} 1")]);
+        }
+    }
+    // The netlist itself says that the port is the ground.
+    let drawn = |text: &str| flatten_as_drawn(&netlist(text), "top").expect_err(text).to_string();
+    let both = drawn(&text("gnd", "0"));
+    assert!(both.contains("but the subcircuit uses the net \"0\" too, in itself or under it, which is the same ground"), "{both}");
+    for (inside, own) in [("R1 a 0 1", "0"), ("X1 a leaf", "gnd"), ("R1 a gnd 1", "gnd")] {
+        let below = format!("X1 y middle\n.ends\n.subckt middle a\n{inside}\n.ends\n.subckt leaf a\nR1 a gnd 1\n.ends\n.subckt buf");
+        let below = drawn(&text("gnd", "gnd").replace(".ends\n.subckt buf", &below));
+        assert!(below.contains(&format!("but the subcircuit uses the net {own:?} too, in itself or under it")), "{below}");
+    }
+    let declared = drawn(&format!(".global gnd\n{}", text("gnd", "gnd")));
+    assert!(declared.contains("but a .global card makes that name one net everywhere"), "{declared}");
+    assert!(flatten_as_drawn(&netlist(&format!(".global 0\n{}", text("gnd", "gnd"))), "top").is_ok());
+    // The other way round it is an ordinary port on the ground.
+    let source = netlist(".subckt s vss\nR1 vss a 1\n.ends\n.subckt top\nX1 gnd s\n.ends");
+    assert_eq!(ignored_connection(&source.subcircuits[1].instances[0], &source.subcircuits[0]), None);
+    assert_eq!(flatten(&source, "top")?.devices[0].terminals, ["0", "X1.a"]);
     Ok(())
 }
 
@@ -967,6 +1079,7 @@ fn repeated_definitions_ports_and_devices_are_refused() {
         ((|n| n.subcircuits.push(n.subcircuits[0].clone())) as fn(&mut Netlist), "defined twice"),
         (|n| n.subcircuits[0].ports[1] = "A".into(), "port \"A\" twice"),
         (|n| n.subcircuits[0].ports[1] = "0".into(), "or it is ground"),
+        (|n| n.subcircuits[0].ports = vec!["gnd".into(), "GND".into()], "port \"GND\" twice"),
         (|n| n.subcircuits[0].devices = vec![n.subcircuits[0].devices[0].clone(); 2], "two different devices"),
         (|n| n.subcircuits[0].models = vec![Model { name: "m".into(), ..Model::default() }; 2], "two different models"),
     ] {
@@ -1131,6 +1244,136 @@ proptest! {
         let once = Netlist { subcircuits: vec![flat.clone()], ..Netlist::default() };
         prop_assert_eq!(parse(&write(&once, Dialect::Cdl)?, Dialect::Cdl)?, once.clone());
         prop_assert_eq!(flatten(&once, "s0")?, flat);
+    }
+}
+
+/// Subcircuits `s0` to `s3` with two ports, the second of which can be named `gnd`, on nets that are often the ground.
+fn grounded_hierarchies() -> impl Strategy<Value = Netlist> {
+    let net = prop::sample::select(vec!["p", "q", "q", "a", "0", "gnd", "GND"]);
+    let pair = (net.clone(), net);
+    let instances = prop::collection::vec((1_usize..4, pair.clone()), 0..3);
+    let level = (prop::sample::select(vec!["q", "gnd", "GND"]), prop::collection::vec(pair, 1..3), instances);
+    prop::collection::vec(level, 4).prop_map(|levels| {
+        let mut text = String::new();
+        for (index, (port, devices, instances)) in levels.iter().enumerate() {
+            text += &format!(".subckt s{index} p {port}\n");
+            for (number, (a, b)) in devices.iter().enumerate() {
+                text += &format!("R{number} {a} {b} 1\n");
+            }
+            for (number, (step, (a, b))) in instances.iter().enumerate().filter(|(_, (step, _))| index + step < 4) {
+                text += &format!("X{number} {a} {b} S{}\n", index + step);
+            }
+            text += ".ends\n";
+        }
+        netlist(&text)
+    })
+}
+
+/// The same netlist with another name for the ground in each place that is no port, as `picks` say in turn.
+fn renamed(netlist: &Netlist, picks: &[usize]) -> Netlist {
+    let mut picks = picks.iter().cycle();
+    let mut netlist = netlist.clone();
+    for circuit in &mut netlist.subcircuits {
+        let nets = circuit.devices.iter_mut().flat_map(|device| &mut device.terminals);
+        for net in nets.chain(circuit.instances.iter_mut().flat_map(|instance| &mut instance.connections)).filter(|net| is_ground(net)) {
+            *net = ["0", "gnd", "GND"][*picks.next().unwrap()].to_owned();
+        }
+        for port in circuit.ports.iter_mut().filter(|port| is_ground(port)) {
+            *port = ["gnd", "GND"][picks.next().unwrap() % 2].to_owned();
+        }
+    }
+    netlist
+}
+
+/// Whether a subcircuit, or one under it, has the ground without a port.
+fn has_own_ground(netlist: &Netlist, name: &str) -> bool {
+    let circuit = netlist.subcircuits.iter().find(|circuit| circuit.name.eq_ignore_ascii_case(name)).unwrap();
+    let has_port = is_ground(&circuit.ports[1]);
+    let mut nets =
+        circuit.devices.iter().flat_map(|device| &device.terminals).chain(circuit.instances.iter().flat_map(|instance| &instance.connections));
+    nets.any(|net| net == "0" || !has_port && is_ground(net))
+        || circuit.instances.iter().any(|instance| has_own_ground(netlist, &instance.subcircuit))
+}
+
+/// The nets of the devices under one placement, each by its place, given those on the ports. Nothing if an instance gives a
+/// port `gnd` another net, unless `as_drawn` and nothing in its circuit has the ground without the port.
+fn connected(netlist: &Netlist, name: &str, path: &str, outer: [&str; 2], as_drawn: bool) -> Option<Vec<[String; 2]>> {
+    let circuit = netlist.subcircuits.iter().find(|circuit| circuit.name.eq_ignore_ascii_case(name))?;
+    let has_port = is_ground(&circuit.ports[1]);
+    let node = |net: &str| match net {
+        "p" => outer[0].to_owned(),
+        "0" => "ground".to_owned(),
+        "gnd" | "GND" => if has_port { outer[1] } else { "ground" }.to_owned(),
+        "q" if !has_port => outer[1].to_owned(),
+        _ => format!("{path}/{net}"),
+    };
+    if has_port && outer[1] != "ground" && (!as_drawn || has_own_ground(netlist, name)) {
+        return None;
+    }
+    let mut found: Vec<_> = circuit.devices.iter().map(|device| [node(&device.terminals[0]), node(&device.terminals[1])]).collect();
+    for instance in &circuit.instances {
+        let [p, q] = [0, 1].map(|at| node(&instance.connections[at]));
+        found.extend(connected(netlist, &instance.subcircuit, &format!("{path}/{}", instance.name), [&p, &q], as_drawn)?);
+    }
+    Some(found)
+}
+
+proptest! {
+    /// The oracle follows each net by itself, with the rules of the documentation.
+    #[test]
+    fn the_ground_and_ports_named_gnd_are_connected_as_documented(netlist in grounded_hierarchies(), as_drawn in any::<bool>()) {
+        let port = &netlist.subcircuits[0].ports[1];
+        let outer = ["p", if is_ground(port) { "ground" } else { "q" }];
+        let found = if as_drawn { flatten_as_drawn(&netlist, "s0") } else { flatten(&netlist, "s0") };
+        let Some(expected) = connected(&netlist, "s0", "", outer, as_drawn) else {
+            let refusal = found.expect_err("refused").to_string();
+            prop_assert!(refusal.contains("rename the port"), "{}", refusal);
+            return Ok(());
+        };
+        let flat = found?;
+        let node = |net: &str| if is_ground(net) { "ground".to_owned() } else if let Some((path, net)) = net.rsplit_once('.') {
+            format!("/{}/{net}", path.replace('.', "/"))
+        } else if ["p", "q"].contains(&net) && outer.contains(&net) {
+            net.to_owned()
+        } else {
+            format!("/{net}")
+        };
+        let nets: Vec<_> = flat.devices.iter().map(|device| [node(&device.terminals[0]), node(&device.terminals[1])]).collect();
+        prop_assert_eq!(nets, expected);
+        // One spelling, and that of the port only if nothing else leads to the ground.
+        let mut spellings: Vec<_> = flat.devices.iter().flat_map(|device| &device.terminals).filter(|net| is_ground(net)).collect();
+        spellings.sort();
+        spellings.dedup();
+        prop_assert!(spellings.is_empty() || spellings == ["0"] || spellings == [port], "{:?}", spellings);
+        // Flattening it again changes nothing, and it is the same circuit under another one.
+        let once = Netlist { subcircuits: vec![flat.clone()], ..Netlist::default() };
+        prop_assert_eq!(parse(&write(&once, Dialect::Ngspice)?, Dialect::Ngspice)?, once.clone());
+        prop_assert_eq!(&flatten(&once, "s0")?, &flat);
+    }
+
+    /// It does not matter which name the ground has in which place.
+    #[test]
+    fn renaming_the_ground_changes_no_flattened_circuit(
+        netlist in grounded_hierarchies(), picks in prop::collection::vec(0_usize..3, 1..40), is_port in any::<bool>()
+    ) {
+        let mut netlist = netlist;
+        // A port of the top keeps its name, so the devices on it can be on that name or on 0.
+        if !is_port && is_ground(&netlist.subcircuits[0].ports[1]) {
+            netlist.subcircuits[0].ports[1] = "vss".into();
+        }
+        let other = renamed(&netlist, &picks);
+        let flat = |netlist: &Netlist| flatten(netlist, "s0").map(|mut flat| {
+            if is_ground(&flat.ports[1]) {
+                flat.ports[1] = "gnd".into();
+                let nets = flat.devices.iter_mut().flat_map(|device| &mut device.terminals);
+                nets.filter(|net| is_ground(net)).for_each(|net| *net = "0".into());
+            }
+            flat
+        });
+        match (flat(&netlist), flat(&other)) {
+            (Ok(one), Ok(two)) => prop_assert_eq!(one, two),
+            (one, two) => prop_assert!(one.is_err() && two.is_err(), "{:?} and {:?}", one, two),
+        }
     }
 }
 

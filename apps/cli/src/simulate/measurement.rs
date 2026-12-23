@@ -1,6 +1,6 @@
 //! The text of a measurement on the command line.
 
-use siliconcraft_engine::{Crossing, Edge, Measurement, Result, WaveformSet, measure, parse_spice_number};
+use siliconcraft_engine::{Crossing, Edge, Measurement, Result, WaveformSet, is_ground, measure, parse_spice_number};
 
 use super::invalid;
 use crate::nets::{listing, quoted};
@@ -41,6 +41,9 @@ impl AskedMeasurement {
     pub(super) fn take(&self, waveforms: &WaveformSet) -> Measured {
         for name in signals(&self.measurement) {
             if !waveforms.signals.iter().any(|signal| signal.name == *name) {
+                if name.strip_prefix("v(").and_then(|name| name.strip_suffix(')')).is_some_and(is_ground) {
+                    return Err(format!("{} is the ground, which is 0 V and has no signal", quoted(name)));
+                }
                 let known = listing(waveforms.signals.iter().map(|signal| quoted(&signal.name)));
                 return Err(format!("the result has no signal {}, only {known}", quoted(name)));
             }

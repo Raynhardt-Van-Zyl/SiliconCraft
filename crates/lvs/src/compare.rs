@@ -3,11 +3,12 @@
 use std::collections::BTreeMap;
 
 use siliconcraft_database::Provenance;
+use siliconcraft_netlist::net_key;
 
 use crate::align::{Pairing, align};
 use crate::circuit::{Circuit, Globals, Kinds, Rules, Value, name_at_end, parameter_differences};
 use crate::explain::{differences, size};
-use crate::flat::with_transistors;
+use crate::flat::{ground_ports, with_transistors};
 use crate::partition::Partition;
 use crate::problem::{Level, Problem};
 use crate::reduce::reduce_side;
@@ -55,8 +56,8 @@ const MAX_MISMATCHES: usize = 100;
 ///
 /// The reason names the side, and the device or instance if there is one.
 ///
-/// - What [`flatten`](siliconcraft_netlist::flatten) refuses, except for faults in values that are ignored. This
-///   includes a value that cannot be worked out exactly, a parameter that a subcircuit does not have, and a
+/// - What [`flatten_as_drawn`](siliconcraft_netlist::flatten_as_drawn) refuses, except for faults in values that are
+///   ignored. This includes a value that cannot be worked out exactly, a parameter that a subcircuit does not have, and a
 ///   subcircuit that is not defined. So a device that a PDK describes in a file of its own, called by an `X`
 ///   line, needs that subcircuit in the netlist, or a transistor its name in
 ///   [`CompareOptions::device_subcircuits`].
@@ -71,10 +72,17 @@ const MAX_MISMATCHES: usize = 100;
 /// - Two circuits without devices, because a match would say nothing.
 /// - Contradicting parameter rules, or a tolerance of 1,000,000 ppm or more.
 pub fn compare(layout: Source<'_>, schematic: Source<'_>, options: &CompareOptions) -> Result<LvsReport> {
-    compare_within(layout, schematic, options, EFFORT)
+    compare_within(layout, schematic, options, true, EFFORT)
 }
 
-fn compare_within(layout: Source<'_>, schematic: Source<'_>, options: &CompareOptions, effort: Effort) -> Result<LvsReport> {
+/// As [`compare`], for a layout whose labels are its ports. They do not say whether the ground is one, so it is if it is a
+/// port of the schematic.
+pub(crate) fn compare_labelled(layout: Source<'_>, schematic: Source<'_>, options: &CompareOptions) -> Result<LvsReport> {
+    compare_within(layout, schematic, options, false, EFFORT)
+}
+
+/// Compare two circuits. `is_port_certain` says whether the layout knows if the ground is one of its ports.
+fn compare_within(layout: Source<'_>, schematic: Source<'_>, options: &CompareOptions, is_port_certain: bool, effort: Effort) -> Result<LvsReport> {
     let rules = Rules::new(&options.parameters, WHAT)?;
     let (layout_defaults, schematic_defaults) = (defaults(layout), defaults(schematic));
     let globals = Globals::new([layout.netlist, schematic.netlist]);
@@ -83,14 +91,23 @@ fn compare_within(layout: Source<'_>, schematic: Source<'_>, options: &CompareOp
         let netlist = with_transistors(source.netlist, &options.device_subcircuits, WHAT, &place)?;
         reduce_side(Source { netlist: &netlist, ..source }, &options.reduction, &rules, &globals, WHAT, &place)
     };
+    let sources = [(layout, Side::Layout), (schematic, Side::Schematic)];
     let (layout, schematic) = (read(layout, Side::Layout)?, read(schematic, Side::Schematic)?);
+    let ground_ports = sources.into_iter().flat_map(|(source, side)| ground_ports(source, side)).collect();
     if layout.circuit.devices.is_empty() && schematic.circuit.devices.is_empty() {
         return Err(Refusal::invalid(WHAT, "neither circuit has a device, so there is nothing to compare"));
     }
 
     let mut kinds = Kinds::default();
     let mut number = |circuit, side| Circuit::new(circuit, side, &mut kinds, &rules, &globals);
-    let circuits = [number(&layout.circuit, Side::Layout)?, number(&schematic.circuit, Side::Schematic)?];
+    let mut circuits = [number(&layout.circuit, Side::Layout)?, number(&schematic.circuit, Side::Schematic)?];
+    if !is_port_certain {
+        let [layout, schematic] = &mut circuits;
+        let grounds = (layout.named.get_mut(&net_key("0")), schematic.named.get(&net_key("0")));
+        if let (Some(ground), Some(other)) = grounds {
+            ground.port = other.port;
+        }
+    }
     let problem = Problem::new(circuits, kinds, rules);
     let verdict = decide(&problem, effort);
     let text_parameters = text_parameters(&problem);
@@ -107,6 +124,7 @@ fn compare_within(layout: Source<'_>, schematic: Source<'_>, options: &CompareOp
         schematic_defaults,
         options: options.clone(),
         text_parameters,
+        ground_ports,
         layout_merges: layout.merges,
         schematic_merges: schematic.merges,
         provenance,

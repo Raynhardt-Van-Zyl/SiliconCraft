@@ -81,6 +81,10 @@ pub struct LvsReport {
     /// The parameters that were compared as text on some device, without a tolerance: those that are no numbers, and
     /// numbers with more than 36 digits or decimal places.
     pub text_parameters: Vec<TextParameter>,
+    /// The ports named `gnd` on another net than the ground, of the layout and then of the schematic. The verdict takes
+    /// each as connected to that net. ngspice 42 connects it to the ground and ignores the net, so **a simulation of the
+    /// same netlist is about another circuit**.
+    pub ground_ports: Vec<GroundPort>,
     /// What [`CompareOptions::reduction`] merged in the layout netlist. The verdict names merged devices.
     pub layout_merges: Vec<Merge>,
     /// The same for the schematic netlist.
@@ -147,6 +151,17 @@ pub struct TextParameter {
     pub parameter: String,
     /// The number of devices it is text on, over both sides.
     pub devices: usize,
+}
+
+/// A port of a subcircuit that is named `gnd` and is on another net than the ground, in at least one place under the top.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroundPort {
+    pub side: Side,
+    pub subcircuit: String,
+    /// The port, as its `.subckt` card spells it.
+    pub port: String,
+    /// The number of `X` lines that connect it to another net. One in a subcircuit that is placed twice counts once.
+    pub instances: usize,
 }
 
 /// One difference between layout and schematic. Differences with one cause share an entry.

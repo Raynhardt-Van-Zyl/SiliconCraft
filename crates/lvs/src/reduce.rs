@@ -52,7 +52,7 @@ pub struct Merge {
 
 /// Flatten a circuit and merge devices that are electrically equal to one.
 ///
-/// Flattening comes first and works out every parameter and expression for each instance, so nothing is merged by
+/// Flattening comes first, with every port on the net that its instance gives it, and works out every parameter and expression for each instance, so nothing is merged by
 /// the text of an expression. Values are added exactly, whatever their size, and nothing is rounded. A merged device
 /// keeps the name, place and orientation of its first device. The rules are chosen one by one in [`Reduction`]:
 ///
@@ -78,7 +78,7 @@ pub struct Merge {
 ///
 /// # Refusals
 ///
-/// - What [`flatten`](siliconcraft_netlist::flatten) refuses, such as an expression with an undefined name or
+/// - What [`flatten_as_drawn`](siliconcraft_netlist::flatten_as_drawn) refuses, such as an expression with an undefined name or
 ///   without an exact decimal as its result.
 /// - A netlist with `.include` files, because they are not read and could give a net inside the circuit another
 ///   connection, and an instance of a subcircuit with nothing in it, for the same reason.

@@ -92,9 +92,10 @@ fn what_is_not_exact_or_needs_a_pdk_rule_stays() {
     unchanged("a b", "R1 a x 1 tc1=1\nR2 x b 1 tc1=1\nR3 a y 1 m=2\nR4 y b 1 m=2");
     // Nets that something else could be connected to.
     unchanged("a b x", "R1 a x 1\nR2 x b 1");
-    for net in ["0", "gnd", "vdd!"] {
+    for net in ["0", "vdd!"] {
         unchanged("a b", &format!("R1 a {net} 1\nR2 {net} b 1"));
     }
+    assert_eq!(reduced("a b", "R1 a gnd 1\nR2 0 b 1", &ALL_WIDTHS), (vec!["R1 a 0 1".to_owned(), "R2 0 b 1".to_owned()], vec![]));
     unchanged("a b c", "R1 a x 1\nR2 x b 1\nC1 x c 1");
     // Multipliers that are not whole, and numbers outside the limits.
     unchanged("a b", "C1 a b 1 m=1.5\nC2 b b 1 m=0.5");

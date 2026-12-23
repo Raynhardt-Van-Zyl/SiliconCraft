@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::card::{Card, comment_markers};
+use crate::ground::{refuse_other_ground, refuse_replaced_name, refuse_second_ground};
 use crate::token::BLANKS;
 use crate::{Dialect, Netlist, Refusal, Result, Subcircuit, folded, locate};
 
@@ -22,6 +23,9 @@ const WHAT: &str = "netlist::parse";
 /// - Two models in one circuit may not share a name either, and an option, the temperature, or the voltage of a
 ///   net in `.ic` or `.nodeset` may be set once. Of two, ngspice 42 takes the first model and the first option, but
 ///   the last temperature and the last voltage.
+/// - In ngspice syntax `gnd` is another name of the ground `0`, so a `.ic` with both sets one net twice. In SPICE3 and CDL a
+///   net `gnd` that is no port is refused, and so is a subcircuit with a port `gnd` that also reaches the net `0`. The
+///   crate documentation says why, under "Ground".
 /// - A `.global` or a card of [`directives`](crate::Netlist::directives) inside a subcircuit is refused.
 /// - Expressions are kept as text and not checked. [`resolve_parameters`](crate::resolve_parameters)
 ///   and [`flatten`](crate::flatten()) read them.
@@ -60,7 +64,9 @@ pub fn parse(text: &str, dialect: Dialect) -> Result<Netlist> {
     }
     reader.flush()?;
     let opened = reader.opened;
-    reader.builder.finish().map_err(|refusal| locate(refusal, WHAT, &format!("line {opened}")))
+    let netlist = reader.builder.finish().map_err(|refusal| locate(refusal, WHAT, &format!("line {opened}")))?;
+    refuse_second_ground(&netlist.subcircuits, dialect)?;
+    Ok(netlist)
 }
 
 struct Reader {
@@ -181,19 +187,23 @@ impl Builder {
             }
         }
         let dialect = self.dialect;
-        let (parameters, models, devices, instances, names) = match &mut self.open {
-            Some((Subcircuit { local_parameters, models, devices, instances, .. }, names)) => (local_parameters, models, devices, instances, names),
+        let (ports, parameters, models, devices, instances, names) = match &mut self.open {
+            Some((Subcircuit { ports, local_parameters, models, devices, instances, .. }, names)) => {
+                (&ports[..], local_parameters, models, devices, instances, names)
+            }
             None => {
                 let Netlist { parameters, models, devices, instances, .. } = &mut self.netlist;
-                (parameters, models, devices, instances, &mut self.main)
+                (&[][..], parameters, models, devices, instances, &mut self.main)
             }
         };
+        let refuse_net = |net: &String| refuse_other_ground(net, ports, dialect);
         match card {
             Card::Param(definitions) => {
-                definitions.iter().try_for_each(|(name, _)| names.parameter(name))?;
+                definitions.iter().try_for_each(|(name, _)| names.parameter(name, dialect))?;
                 parameters.extend(definitions);
             }
             Card::Model(model) => {
+                refuse_replaced_name("model", &model.name, dialect)?;
                 if !names.models.insert(folded(&model.name)) {
                     return Err(Refusal::invalid(WHAT, format!("the model {:?} is defined twice in one circuit", model.name)));
                 }
@@ -201,6 +211,7 @@ impl Builder {
             }
             Card::Global(nets) => self.netlist.globals.extend(nets),
             Card::Directive(directive) => {
+                directive.voltages().iter().try_for_each(|(net, _)| refuse_net(net))?;
                 if let Some(setting) = directive.settings().into_iter().find(|setting| !self.settings.insert(setting.clone())) {
                     return Err(Refusal::invalid(WHAT, format!("{setting} is set twice; keep the one that should hold")));
                 }
@@ -208,13 +219,15 @@ impl Builder {
             }
             Card::Device(device) => {
                 names.element(&device.name)?;
-                device.terminals.iter().try_for_each(|net| names.nets.check(dialect, net))?;
+                device.terminals.iter().try_for_each(|net| names.nets.check(dialect, net).and_then(|()| refuse_net(net)))?;
+                device.model.iter().try_for_each(|model| refuse_replaced_name("model", model, dialect))?;
                 devices.push(device);
             }
             Card::Instance(instance) => {
                 names.element(&instance.name)?;
                 self.subcircuits.check(dialect, &instance.subcircuit)?;
-                instance.connections.iter().try_for_each(|net| names.nets.check(dialect, net))?;
+                refuse_replaced_name("subcircuit", &instance.subcircuit, dialect)?;
+                instance.connections.iter().try_for_each(|net| names.nets.check(dialect, net).and_then(|()| refuse_net(net)))?;
                 instances.push(instance);
             }
             Card::Ends(name) => {
@@ -235,9 +248,10 @@ impl Builder {
                     return Err(Refusal::invalid(WHAT, format!("subcircuit {:?} is defined twice", circuit.name)));
                 }
                 self.subcircuits.check(dialect, &circuit.name)?;
+                refuse_replaced_name("subcircuit", &circuit.name, dialect)?;
                 let mut names = Names::default();
                 circuit.ports.iter().try_for_each(|net| names.nets.check(dialect, net))?;
-                circuit.parameters.iter().try_for_each(|(name, _)| names.parameter(name))?;
+                circuit.parameters.iter().try_for_each(|(name, _)| names.parameter(name, dialect))?;
                 self.open = Some((circuit, names));
             }
             Card::End => self.ended = true,
@@ -258,7 +272,8 @@ impl Names {
         if self.elements.insert(folded(name)) { Ok(()) } else { Err(Refusal::invalid(WHAT, format!("the element name {name:?} is used twice"))) }
     }
 
-    fn parameter(&mut self, name: &str) -> Result<()> {
+    fn parameter(&mut self, name: &str, dialect: Dialect) -> Result<()> {
+        refuse_replaced_name("parameter", name, dialect)?;
         if self.parameters.insert(folded(name)) {
             return Ok(());
         }
