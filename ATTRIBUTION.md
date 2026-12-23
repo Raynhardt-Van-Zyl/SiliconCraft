@@ -61,13 +61,16 @@ open project manifest on Windows. [Crates.io](https://crates.io/crates/winapi-ut
 
 ## Geometry and spatial tests
 
-`siliconcraft-geometry` and `siliconcraft-spatial` use `proptest` 1.12.0 (MIT OR Apache-2.0) to check
-geometric invariants and spatial queries across generated inputs. [Crates.io](https://crates.io/crates/proptest/1.12.0)
+`siliconcraft-geometry`, `siliconcraft-spatial`, `siliconcraft-layout` and `siliconcraft-formats` use
+`proptest` 1.12.0 (MIT OR Apache-2.0) to check geometric invariants, spatial queries and GDSII round trips
+across generated inputs. [Crates.io](https://crates.io/crates/proptest/1.12.0)
 
 ## GDSII stream format
 
 The GDSII reader and writer follow the public translation of the Calma GDSII Stream Format Release 6 manual
-at revision `9b181ad`. The generated streams were checked with GDSTK 1.0.0 (BSL-1.0).
+at revision `9b181ad`. Exports of axis-parallel boundaries were checked with GDSTK 1.0.0 (BSL-1.0), and a
+reader test has placement records from it. Wires, labels and sloped boundaries have not been compared with
+another tool.
 [Stream format reference](https://github.com/nescirem/GDSII_Stream_Format/blob/9b181ad6b57037acca16f6f69e23407fa06d74e4/README.md)
 · [GDSTK release](https://github.com/heitzmann/gdstk/releases/tag/v1.0.0)
 

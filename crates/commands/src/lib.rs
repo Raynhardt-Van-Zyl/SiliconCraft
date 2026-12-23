@@ -9,12 +9,16 @@
 //!
 //! **Status: implemented for M0.** A [`Transaction`] applies all of its commands or none. It names the
 //! revision it was written against, and a transaction written against an older revision is refused as
-//! a [`Refusal::Conflict`]. [`History`] keeps undo and redo as snapshots of the whole database, which
-//! is simple and exact; sharing structure between snapshots is a later optimisation.
+//! a [`Refusal::Conflict`]. One that changes nothing, such as moving an instance to where it already is,
+//! leaves the revision, the history and the audit log as they were. [`History`] keeps undo and redo as
+//! snapshots of the whole database, which is simple and exact; sharing structure between snapshots is a
+//! later optimisation.
 
 use std::collections::BTreeSet;
 
-use siliconcraft_database::{ArraySpec, CellId, Database, Geometry, InstanceId, LibraryId, NetId, Revision, ShapeId, ViewId, ViewKind};
+use siliconcraft_database::{
+    ArraySpec, CellId, Database, Geometry, InstanceId, LibraryId, NetId, PortDirection, PortId, Revision, ShapeId, ViewId, ViewKind,
+};
 use siliconcraft_geometry::Transform;
 use siliconcraft_pdk::LayerId;
 pub use siliconcraft_refusal::{Refusal, Result};
@@ -26,6 +30,10 @@ mod tests;
 pub const UNDO_LIMIT: usize = 200;
 
 /// Every change to a design. Each variant's [`Command::name`] is its MCP tool name (DESIGN_SPEC.md §14.1).
+///
+/// The commands that set one value of a shape or an instance keep its id and everything else about it.
+/// Setting a value that is already there changes nothing. Array pitches are in the parent view's
+/// coordinates. A port is on a net of its own view, and removing a shape or a port keeps its net.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Command {
@@ -34,12 +42,18 @@ pub enum Command {
     AddView { cell: CellId, kind: ViewKind },
     AddShape { view: ViewId, layer: LayerId, geometry: Geometry },
     AppendLayouts { library: LibraryId, layouts: Vec<LayoutDefinition> },
+    SetShapeGeometry { view: ViewId, shape: ShapeId, geometry: Geometry },
+    SetShapeLayer { view: ViewId, shape: ShapeId, layer: LayerId },
     RemoveShape { view: ViewId, shape: ShapeId },
     PlaceInstance { view: ViewId, master: CellId, name: String, transform: Transform },
+    PlaceArray { view: ViewId, master: CellId, name: String, transform: Transform, array: ArraySpec },
     MoveInstance { view: ViewId, instance: InstanceId, transform: Transform },
+    RemoveInstance { view: ViewId, instance: InstanceId },
     SetParameter { view: ViewId, instance: InstanceId, name: String, value: String },
     CreateNet { view: ViewId, name: String },
     AssignNet { view: ViewId, shape: ShapeId, net: Option<NetId> },
+    CreatePort { view: ViewId, name: String, net: NetId, direction: PortDirection },
+    RemovePort { view: ViewId, port: PortId },
 }
 
 /// A new layout cell and its contents, ready to append to a library.
@@ -97,6 +111,7 @@ pub enum Created {
     Shape(ShapeId),
     Instance(InstanceId),
     Net(NetId),
+    Port(PortId),
 }
 
 /// What a committed transaction changed: drives undo, result invalidation and the audit log.
@@ -171,6 +186,12 @@ impl Touched {
         Ok(())
     }
 
+    fn extend(&mut self, other: Touched) {
+        self.cells.extend(other.cells);
+        self.views.extend(other.views);
+        self.created.extend(other.created);
+    }
+
     fn into_changes(self, revision: Revision) -> ChangeSet {
         ChangeSet { revision, cells: self.cells.into_iter().collect(), views: self.views.into_iter().collect(), created: self.created }
     }
@@ -185,12 +206,18 @@ impl Command {
             Command::AddView { .. } => "cell.add_view",
             Command::AddShape { .. } => "layout.create_shape",
             Command::AppendLayouts { .. } => "layout.append",
+            Command::SetShapeGeometry { .. } => "layout.set_shape_geometry",
+            Command::SetShapeLayer { .. } => "layout.set_shape_layer",
             Command::RemoveShape { .. } => "layout.remove_shape",
             Command::PlaceInstance { .. } => "cell.place_instance",
+            Command::PlaceArray { .. } => "cell.place_array",
             Command::MoveInstance { .. } => "cell.move_instance",
+            Command::RemoveInstance { .. } => "cell.remove_instance",
             Command::SetParameter { .. } => "cell.set_parameter",
             Command::CreateNet { .. } => "net.create",
             Command::AssignNet { .. } => "net.assign_shape",
+            Command::CreatePort { .. } => "port.create",
+            Command::RemovePort { .. } => "port.remove",
         })
     }
 
@@ -225,6 +252,14 @@ impl Command {
                 touched.view(database, *view)?;
             }
             Command::AppendLayouts { library, layouts } => append_layouts(database, *library, layouts, touched)?,
+            Command::SetShapeGeometry { view, shape, geometry } => {
+                database.set_shape_geometry(*view, *shape, geometry.clone())?;
+                touched.view(database, *view)?;
+            }
+            Command::SetShapeLayer { view, shape, layer } => {
+                database.set_shape_layer(*view, *shape, *layer)?;
+                touched.view(database, *view)?;
+            }
             Command::RemoveShape { view, shape } => {
                 database.remove_shape(*view, *shape)?;
                 touched.view(database, *view)?;
@@ -233,8 +268,16 @@ impl Command {
                 touched.created.push(Created::Instance(database.place_instance(*view, *master, name, *transform)?));
                 touched.view(database, *view)?;
             }
+            Command::PlaceArray { view, master, name, transform, array } => {
+                touched.created.push(Created::Instance(database.place_array_instance(*view, *master, name, *transform, *array)?));
+                touched.view(database, *view)?;
+            }
             Command::MoveInstance { view, instance, transform } => {
                 database.move_instance(*view, *instance, *transform)?;
+                touched.view(database, *view)?;
+            }
+            Command::RemoveInstance { view, instance } => {
+                database.remove_instance(*view, *instance)?;
                 touched.view(database, *view)?;
             }
             Command::SetParameter { view, instance, name, value } => {
@@ -247,6 +290,14 @@ impl Command {
             }
             Command::AssignNet { view, shape, net } => {
                 database.assign_net(*view, *shape, *net)?;
+                touched.view(database, *view)?;
+            }
+            Command::CreatePort { view, name, net, direction } => {
+                touched.created.push(Created::Port(database.create_port(*view, name, *net, *direction)?));
+                touched.view(database, *view)?;
+            }
+            Command::RemovePort { view, port } => {
+                database.remove_port(*view, *port)?;
                 touched.view(database, *view)?;
             }
         }
@@ -323,7 +374,13 @@ impl History {
         let mut next = database.clone();
         let mut touched = Touched::default();
         for command in &transaction.commands {
-            command.apply(&mut next, &mut touched)?;
+            let before = next.revision()?;
+            let mut step = Touched::default();
+            command.apply(&mut next, &mut step)?;
+            // A command that set a value the object already had makes no result stale.
+            if next.revision()? != before {
+                touched.extend(step);
+            }
         }
         let revision = next.revision()?;
         Ok((next, touched.into_changes(revision)))
@@ -342,11 +399,12 @@ impl History {
     }
 
     /// Apply a transaction atomically and record it for undo. A refused command leaves the database,
-    /// the history and the audit log as they were. An empty transaction changes nothing and is not
-    /// recorded.
+    /// the history and the audit log as they were. So does a transaction that changes nothing, because
+    /// it is empty or sets only values that are already there: its change set is empty, at the
+    /// revision it was written against.
     pub fn commit(&mut self, database: &mut Database, transaction: Transaction) -> Result<ChangeSet> {
         let (next, changes) = Self::plan(database, &transaction)?;
-        if transaction.commands.is_empty() {
+        if changes.revision == transaction.base {
             return Ok(changes);
         }
         // Changes made outside this history make its older steps unsafe to return to.
@@ -368,7 +426,12 @@ impl History {
     /// What a transaction would change, without changing anything.
     pub fn preview(&self, database: &Database, transaction: &Transaction) -> Result<Preview> {
         let (_, changes) = Self::plan(database, transaction)?;
-        let warnings = if transaction.commands.is_empty() { vec!["the transaction has no commands".to_string()] } else { Vec::new() };
+        let mut warnings = Vec::new();
+        if transaction.commands.is_empty() {
+            warnings.push("the transaction has no commands".to_string());
+        } else if changes.revision == transaction.base {
+            warnings.push("the transaction changes nothing: the design already has these values".to_string());
+        }
         Ok(Preview { changes, warnings })
     }
 

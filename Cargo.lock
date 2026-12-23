@@ -318,6 +318,7 @@ dependencies = [
 name = "siliconcraft-commands"
 version = "0.0.1"
 dependencies = [
+ "proptest",
  "siliconcraft-database",
  "siliconcraft-geometry",
  "siliconcraft-pdk",
@@ -328,11 +329,11 @@ dependencies = [
 name = "siliconcraft-connectivity"
 version = "0.0.1"
 dependencies = [
+ "proptest",
  "siliconcraft-database",
  "siliconcraft-geometry",
  "siliconcraft-pdk",
  "siliconcraft-refusal",
- "siliconcraft-spatial",
 ]
 
 [[package]]
@@ -411,6 +412,7 @@ dependencies = [
 name = "siliconcraft-formats"
 version = "0.0.1"
 dependencies = [
+ "proptest",
  "siliconcraft-database",
  "siliconcraft-geometry",
  "siliconcraft-pdk",
@@ -471,6 +473,7 @@ dependencies = [
 name = "siliconcraft-optimisation"
 version = "0.0.1"
 dependencies = [
+ "proptest",
  "siliconcraft-refusal",
 ]
 
@@ -501,11 +504,13 @@ dependencies = [
 name = "siliconcraft-pex"
 version = "0.0.1"
 dependencies = [
+ "proptest",
  "siliconcraft-connectivity",
  "siliconcraft-database",
  "siliconcraft-netlist",
  "siliconcraft-pdk",
  "siliconcraft-refusal",
+ "siliconcraft-units",
 ]
 
 [[package]]

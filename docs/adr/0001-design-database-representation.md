@@ -18,15 +18,20 @@ instances, nets and ports, also as `BTreeMap`s keyed by id.
 - **Determinism:** every collection is ordered by id, and ids follow creation order, so iterating, and
   therefore serialising, the same edits gives the same result (DB-009).
 - **Revisions:** every successful change advances the revision by one; a refused change does not
-  (DB-010). Transactions in `siliconcraft-commands` group changes; the revision a transaction ends at
-  is the one its results name. At the counter limit the database remains readable, and operations
-  that would advance the revision return `Refusal::Overflow`. A refused transaction, undo or redo
-  leaves the design and its history intact.
+  (DB-010). Setting a value that an object already has is not a change: the revision stays, and a
+  transaction that changes nothing leaves no undo step or audit entry. Transactions in
+  `siliconcraft-commands` group changes; the revision a transaction ends at is the one its results
+  name. At the counter limit the database remains readable, and operations that would advance the
+  revision return `Refusal::Overflow`. A refused transaction, undo or redo leaves the design and its
+  history intact.
 - **Integrity:** the editing methods cannot create a dangling reference or a cyclic hierarchy (a
   placement that would is refused, across every kind of view). `Database::from_parts` checks data
   that arrives another way, such as from disk (DB-005). It also applies the edit-time name and
   geometry checks and rejects repeated cell IDs in a library and repeated parameter names in an
   instance.
+- **Removal:** nothing refers to a shape, an instance or a port, so removing one is never refused for
+  being in use. It takes its own references with it, and the net of a removed shape or port stays.
+  Libraries, cells, views and nets are referred to, and have no removal yet.
 - **Hierarchy:** an instance in a view of one kind places the master's view of the same kind. Array
   pitches are in the parent's coordinates, as in GDSII. Bounding boxes are computed per master and
   reused, not by flattening (DB-001); `flatten` exists but is explicit.
