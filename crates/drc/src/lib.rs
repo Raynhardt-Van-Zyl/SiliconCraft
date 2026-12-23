@@ -342,8 +342,7 @@ impl Check {
 /// does a layer or a hierarchy above the size limits of the checks and of [`merged_layer`]. Layers
 /// without a checked rule are not read.
 ///
-/// The checks take seconds for 100,000 rectangles, but [`merged_layer`] can take much longer: its time
-/// grows with the square of the number of shapes that lie side by side and end at different heights.
+/// The checks and [`merged_layer`] take seconds for 100,000 rectangles.
 pub fn run(database: &Database, view: ViewId, technology: &Technology, engine: Engine) -> Result<DrcReport> {
     const WHAT: &str = "drc::run";
     if engine != Engine::Native {

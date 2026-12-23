@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::mem;
 
-use siliconcraft_geometry::{Point, Rect, segments_intersect};
+use siliconcraft_geometry::{Point, Rect};
 
 use crate::{Refusal, Result};
 
@@ -48,43 +48,6 @@ fn doubles_back(what: &'static str, before: Point, tip: Point, after: Point) -> 
     }
     // The points are collinear, so the two sums of the dot product never have opposite signs.
     Ok(product(ax, bx)? > 0 || product(ay, by)? > 0)
-}
-
-/// Whether a ring that encloses an area, without repeated points, is a simple polygon: its edges meet
-/// only at the vertex two neighbours share.
-///
-/// Neighbours need no test of their own. Where one doubles back over the other, the shorter of the two
-/// ends on the longer one, and the next edge starts there. Only pairs of edges whose bounds overlap get
-/// the exact test, which makes a long boundary far cheaper than testing every pair.
-pub(super) fn is_simple(points: &[Point]) -> Result<bool> {
-    let count = points.len();
-    if count < 3 {
-        return Ok(false);
-    }
-    let edge = |index: usize| (points[index], points[(index + 1) % count]);
-    let mut by_left: Vec<usize> = (0..count).collect();
-    by_left.sort_unstable_by_key(|&index| {
-        let (a, b) = edge(index);
-        a.x.min(b.x)
-    });
-    let mut open: Vec<usize> = Vec::new();
-    for index in by_left {
-        let (a, b) = edge(index);
-        let (left, bottom, top) = (a.x.min(b.x), a.y.min(b.y), a.y.max(b.y));
-        open.retain(|&other| {
-            let (c, d) = edge(other);
-            c.x.max(d.x) >= left
-        });
-        for &other in &open {
-            let (c, d) = edge(other);
-            let neighbours = (index + 1) % count == other || (other + 1) % count == index;
-            if !neighbours && c.y.max(d.y) >= bottom && c.y.min(d.y) <= top && segments_intersect((a, b), (c, d))? {
-                return Ok(false);
-            }
-        }
-        open.push(index);
-    }
-    Ok(true)
 }
 
 pub(super) fn is_manhattan(points: &[Point]) -> bool {

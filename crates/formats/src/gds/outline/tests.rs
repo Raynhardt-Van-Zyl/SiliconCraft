@@ -1,5 +1,5 @@
 use proptest::prelude::*;
-use siliconcraft_geometry::Polygon;
+use siliconcraft_geometry::{Polygon, segments_intersect};
 
 use super::*;
 
@@ -15,6 +15,47 @@ fn rect(x_min: i64, y_min: i64, x_max: i64, y_max: i64) -> Rect {
 
 fn doubled_area(points: &[Point]) -> Result<i128> {
     Polygon { points: points.to_vec() }.signed_area2()
+}
+
+fn is_simple(points: &[Point]) -> Result<bool> {
+    Polygon { points: points.to_vec() }.is_simple()
+}
+
+/// Whether a ring that encloses an area, without repeated points, is a simple polygon: its edges meet
+/// only at the vertex two neighbours share.
+///
+/// Neighbours need no test of their own. Where one doubles back over the other, the shorter of the two
+/// ends on the longer one, and the next edge starts there. So this is a second way to get the kernel's
+/// answer. It compares the pairs of edges whose bounds overlap.
+fn is_simple_by_pruning(points: &[Point]) -> Result<bool> {
+    let count = points.len();
+    if count < 3 {
+        return Ok(false);
+    }
+    let edge = |index: usize| (points[index], points[(index + 1) % count]);
+    let mut by_left: Vec<usize> = (0..count).collect();
+    by_left.sort_unstable_by_key(|&index| {
+        let (a, b) = edge(index);
+        a.x.min(b.x)
+    });
+    let mut open: Vec<usize> = Vec::new();
+    for index in by_left {
+        let (a, b) = edge(index);
+        let (left, bottom, top) = (a.x.min(b.x), a.y.min(b.y), a.y.max(b.y));
+        open.retain(|&other| {
+            let (c, d) = edge(other);
+            c.x.max(d.x) >= left
+        });
+        for &other in &open {
+            let (c, d) = edge(other);
+            let neighbours = (index + 1) % count == other || (other + 1) % count == index;
+            if !neighbours && c.y.max(d.y) >= bottom && c.y.min(d.y) <= top && segments_intersect((a, b), (c, d))? {
+                return Ok(false);
+            }
+        }
+        open.push(index);
+    }
+    Ok(true)
 }
 
 #[test]
@@ -122,21 +163,21 @@ fn winding(points: &[Point], x: i64, y: i64) -> i64 {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 
-    /// The pruned test agrees with the kernel's test of every pair of edges.
+    /// The geometry kernel says of every ring that encloses an area what the pruned test says, with and
+    /// without cleaning first. An import relies on the one and an export on the other.
     #[test]
-    fn simplicity_matches_the_geometry_kernel(points in prop::collection::vec((0i64..7, 0i64..7), 3..9)) {
+    fn simplicity_is_what_pruned_pairs_of_edges_say(points in prop::collection::vec((0i64..7, 0i64..7), 3..9)) {
         let points = ring(&points);
         let tidy = cleaned(WHAT, &points)?;
-        prop_assert_eq!(is_simple(&tidy)?, Polygon { points: tidy.clone() }.is_simple()?);
-        // Spikes are found without cleaning first, as an export relies on.
+        prop_assert_eq!(is_simple(&tidy)?, is_simple_by_pruning(&tidy)?);
         let mut distinct = points.clone();
         distinct.dedup();
         if distinct.first() != distinct.last() && doubled_area(&distinct)? != 0 {
-            prop_assert_eq!(is_simple(&distinct)?, Polygon { points: distinct.clone() }.is_simple()?);
+            prop_assert_eq!(is_simple(&distinct)?, is_simple_by_pruning(&distinct)?);
         }
         prop_assert_eq!(doubled_area(&tidy)?, doubled_area(&points)?);
         prop_assert_eq!(cleaned(WHAT, &tidy)?, tidy.clone(), "cleaning twice changes nothing");
-        if (Polygon { points: points.clone() }).is_simple()? {
+        if is_simple(&points)? {
             prop_assert!(is_simple(&tidy)?);
         }
     }

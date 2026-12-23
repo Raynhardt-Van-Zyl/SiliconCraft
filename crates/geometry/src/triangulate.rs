@@ -21,8 +21,9 @@ const WHAT: &str = "geometry::triangulate";
 ///
 /// Every decision is the sign of an exact 128-bit comparison, so the full coordinate range works.
 ///
-/// The time is O(n²) for n vertices, for the boundary check and for the ear clipping, which compares
-/// each candidate ear with the reflex vertices. The memory is O(n).
+/// The time is up to O(n²) for n vertices, because the ear clipping compares each candidate ear with
+/// the vertices that turn inwards: about half a minute for a comb of 100,000 corners. The boundary check
+/// before it is fast ([`Polygon::is_simple`]). The memory is O(n).
 pub fn triangulate(polygon: &Polygon) -> Result<Vec<[Point; 3]>> {
     let corners = simple_corners(WHAT, polygon)?.points;
     let n = corners.len();

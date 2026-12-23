@@ -3,8 +3,8 @@ use proptest::test_runner::TestCaseResult;
 
 use super::*;
 use crate::arith::on_segment;
-use crate::decompose_rectangles;
-use crate::test_polygons::{p, poly, scaled, simple_45_polygon, simple_polygon};
+use crate::test_polygons::{manhattan_polygon, p, poly, scaled, simple_45_polygon, simple_polygon};
+use crate::{decompose_rectangles, reference};
 
 fn on_boundary(polygon: &Polygon, point: Point) -> Result<bool> {
     polygon_edges(polygon).try_fold(false, |found, (a, b)| Ok(found || on_segment(WHAT, point, a, b)?))
@@ -165,6 +165,16 @@ fn cuts_are_exact_at_the_coordinate_limits() {
 }
 
 proptest! {
+    #[test]
+    fn parts_and_refusals_are_those_of_visiting_every_pair_in_every_slab(
+        polygon in prop_oneof![simple_polygon(), simple_45_polygon(), manhattan_polygon()],
+        x in prop::sample::select(&[1, 60, 840, i64::MAX / 128][..]),
+        y in prop::sample::select(&[1, 60, 840, i64::MAX / 128][..]),
+    ) {
+        let polygon = scaled(&polygon, x, y);
+        prop_assert_eq!(decompose_trapezoids(&polygon), reference::decompose_trapezoids(&polygon));
+    }
+
     #[test]
     fn parts_cover_any_polygon_whose_cuts_are_integers(polygon in simple_polygon()) {
         // The heights span at most 16, and 720720 is a multiple of every number up to 16.

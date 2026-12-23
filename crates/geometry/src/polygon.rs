@@ -1,7 +1,4 @@
 //! Simple polygons: measurements, predicates and the canonical form (DESIGN_SPEC.md §7).
-//!
-//! The simplicity check is a brute-force O(n²) edge comparison. It is exact, which is what M0
-//! needs; a sweep-line check belongs with the boolean operations.
 
 use std::cmp::Ordering;
 
@@ -9,8 +6,10 @@ use crate::arith::{cross, delta, on_segment, turn};
 use crate::segment::segments_intersect;
 use crate::{AngleClass, Point, Polygon, Rect, Refusal, Result, Transform};
 
+mod contact;
+
 /// The polygon's vertices with consecutive repeats removed, including a last point equal to the first.
-fn without_repeats(points: &[Point]) -> Vec<Point> {
+pub(crate) fn without_repeats(points: &[Point]) -> Vec<Point> {
     let mut out: Vec<Point> = Vec::with_capacity(points.len());
     for &point in points {
         if out.last() != Some(&point) {
@@ -24,9 +23,18 @@ fn without_repeats(points: &[Point]) -> Vec<Point> {
 }
 
 /// The vertex before and after index `i`, wrapping around.
-fn neighbours(points: &[Point], i: usize) -> (Point, Point) {
+pub(crate) fn neighbours(points: &[Point], i: usize) -> (Point, Point) {
     let n = points.len();
     (points[(i + n - 1) % n], points[(i + 1) % n])
+}
+
+/// Whether an edge runs back over the one before it. The points have no consecutive repeats.
+fn doubles_back(points: &[Point]) -> bool {
+    points.iter().enumerate().any(|(i, &vertex)| {
+        let (before, after) = neighbours(points, i);
+        let direction = |point: Point| (point.x.cmp(&vertex.x), point.y.cmp(&vertex.y));
+        direction(before) == direction(after) && turn(vertex, before, after) == Ordering::Equal
+    })
 }
 
 /// The polygon's edges as (start, end) pairs, closing back to the first vertex.
@@ -131,37 +139,15 @@ impl Polygon {
     /// non-adjacent edge, and no edge doubling back over its neighbour. Repeated consecutive points
     /// are ignored; collinear points along a straight edge are allowed. Exact over the full
     /// coordinate range.
+    ///
+    /// For n vertices this takes O(n log n) comparisons, whatever the shape. Keeping the edges in order
+    /// also moves up to O(√n) numbers in memory for each vertex, which only shows with millions of them.
     pub fn is_simple(&self) -> Result<bool> {
         let points = without_repeats(&self.points);
-        let n = points.len();
-        if n < 3 {
+        if points.len() < 3 {
             return Ok(false);
         }
-        let manhattan = edges(&points).all(|(a, b)| a.x == b.x || a.y == b.y);
-        // Adjacent edges share a vertex; they overlap if the path doubles back there.
-        for (i, &vertex) in points.iter().enumerate() {
-            let (before, after) = neighbours(&points, i);
-            let direction = |point: Point| (point.x.cmp(&vertex.x), point.y.cmp(&vertex.y));
-            if direction(before) == direction(after) && turn(vertex, before, after) == Ordering::Equal {
-                return Ok(false);
-            }
-        }
-        for i in 0..n {
-            // Edge i and edge j are adjacent when j is the next edge, or when i is the first and j the last.
-            for j in i + 2..n {
-                if i == 0 && j == n - 1 {
-                    continue;
-                }
-                let a = (points[i], points[(i + 1) % n]);
-                let b = (points[j], points[(j + 1) % n]);
-                // An axis-aligned segment fills its bounding rectangle, so only sloped edges need more.
-                let boxes_meet = Rect::from_corners(a.0, a.1).intersects(&Rect::from_corners(b.0, b.1))?;
-                if boxes_meet && (manhattan || segments_intersect(a, b)?) {
-                    return Ok(false);
-                }
-            }
-        }
-        Ok(true)
+        Ok(!doubles_back(&points) && !contact::touches_itself(&points)?)
     }
 
     /// Point-in-polygon, boundary counted as inside. Exact integer arithmetic. Needs at least three points.
@@ -191,6 +177,9 @@ impl Polygon {
     ///
     /// Collinear vertices are dropped, which also removes zero-width spikes. A polygon that is not
     /// simple after that, or has fewer than three vertices left, is refused.
+    ///
+    /// Each pass over the boundary shortens a spike by one vertex, so one that retraces many vertices
+    /// takes quadratic time. Without such spikes the time is that of [`Self::is_simple`].
     pub fn normalized(&self) -> Result<Polygon> {
         let mut points = without_repeats(&self.points);
         // Drop collinear vertices until none remain; each pass can expose new ones at spikes.
