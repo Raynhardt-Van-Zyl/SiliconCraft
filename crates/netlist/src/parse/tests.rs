@@ -69,7 +69,7 @@ fn the_first_line_is_a_title_except_in_cdl() -> Result<()> {
 /// Nothing is skipped: every line that is not read is refused by its number.
 #[test]
 fn unknown_text_is_refused_with_its_line() {
-    refused("t\n\nR1 a b 1\n.param w=1\n", Dialect::Ngspice, "line 4", "\".param\"");
+    refused("t\n\nR1 a b 1\n.global w\n", Dialect::Ngspice, "line 4", "\".global\"");
     refused("t\r\nV1 a 0 5\r\n", Dialect::Spice3, "line 2", "\"V1\"");
     refused("t\nM1 d g s\n+ b nch\n+ w=1 off\n", Dialect::Spice3, "lines 2 to 4", "\"off\"");
     refused("t\nR1 a b\n+", Dialect::Spice3, "lines 2 to 3", "no value");
@@ -145,6 +145,24 @@ fn names_are_unique_without_regard_to_case() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn param_cards_belong_to_the_circuit_they_stand_in() -> Result<()> {
+    let text = "t\n.param b={a} a=1\n.subckt s p w=1\n.param c=1\nR1 p 0 {c}\n.param b='c'\n.ends\n.param c=2";
+    let pairs = |pairs: &[(&str, &str)]| pairs.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect::<Vec<_>>();
+    for dialect in DIALECTS {
+        let netlist = parse(if dialect == Dialect::Cdl { &text[2..] } else { text }, dialect)?;
+        assert_eq!(netlist.parameters, pairs(&[("b", "{a}"), ("a", "1"), ("c", "2")]));
+        assert_eq!(netlist.subcircuits[0].parameters, pairs(&[("w", "1")]));
+        assert_eq!(netlist.subcircuits[0].local_parameters, pairs(&[("c", "1"), ("b", "'c'")]));
+    }
+
+    let ngspice = Dialect::Ngspice;
+    refused("t\n.param a=1\n.param A=2", ngspice, "line 3", "\"A\" is defined twice");
+    refused("t\n.subckt s p w=1\n.param l=1\n+ W=2\n.ends", ngspice, "lines 3 to 4", "\"W\" is defined twice");
+    refused("t\n.end\n.param a=1", ngspice, "line 3", "after .end");
+    Ok(())
+}
+
 /// Some CDL tools would read two spellings as two nets, so neither reading is certain.
 #[test]
 fn cdl_names_have_one_spelling() -> Result<()> {
@@ -211,6 +229,7 @@ fn lines() -> impl Strategy<Value = String> {
         ".include",
         ".include a.sp",
         ".param",
+        ".param w=1",
         "+",
         "+ w=2",
         "*",
@@ -235,6 +254,8 @@ fn lines() -> impl Strategy<Value = String> {
         "X2 a / inv",
         "X3 inv",
         ".include 'a b.sp'",
+        ".param wn=1u wp='2 * wn'",
+        ".param l={lmin}",
         ".subckt inv a y w=1",
         ".subckt buf",
         ".ends",

@@ -1,12 +1,13 @@
-//! The authoritative design database: libraries, cells, views, instances, shapes, nets and revisions
+//! The authoritative design database: libraries, cells, views, instances, shapes, nets, ports and revisions
 //!
 //! - Design: DESIGN_SPEC.md §6
 //! - Milestone: M0
 //! - Reuse: Study PCBCraft's identity and net registry design (tangency-labs/pcbcraft docs/design/net-identity.md, object-queries.md); port with attribution.
 //!
-//! **Status: implemented for M0.** Libraries, cells, views, shapes, instances and nets can be
-//! created, queried and removed; hierarchy, flattening and bounding boxes work without flattening
-//! the stored design. The representation is recorded in
+//! **Status: implemented for M0.** Libraries, cells, views, shapes, instances, nets and ports can be
+//! created and queried. Shapes and instances can be changed under the same id, and shapes, instances
+//! and ports can be removed. Hierarchy, flattening and bounding boxes work without flattening the
+//! stored design. The representation is recorded in
 //! `docs/adr/0001-design-database-representation.md`. Serialisation lives in `siliconcraft-storage`;
 //! transactions, undo and redo in `siliconcraft-commands`.
 
@@ -60,8 +61,8 @@ ids!(
 /// The current native schema version (DB-008).
 pub const SCHEMA_VERSION: u32 = 1;
 
-/// A committed revision. Every transaction makes a new one, and derived results name the revision
-/// they were made from (DB-010).
+/// A committed revision. Every transaction that changes the design makes a new one, and derived
+/// results name the revision they were made from (DB-010).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Revision(pub u64);
