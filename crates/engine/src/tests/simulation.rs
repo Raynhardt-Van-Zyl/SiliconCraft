@@ -177,6 +177,18 @@ fn a_testbench_that_would_not_simulate_the_drawn_circuit_is_refused() -> TestRes
             changed(instance, "X1 a y vdd 0 two\n.subckt two a y d s\nXa a b d s INV\nXb b y d INV\n.ends\n"),
             "\"Xb\" in the subcircuit \"two\" has 3 net(s)",
         ),
+        // A circuit around the cell shows its parameters to everything in it.
+        (
+            changed(instance, "X1 a y vdd 0 two\n.subckt two a y d s Inv=1\nXa a y d s INV\n.ends\n"),
+            "the subcircuit \"two\" has the parameter \"Inv\", which is also the name of a drawn cell or of a device of the PDK in one",
+        ),
+        (
+            changed(
+                instance,
+                "X1 a y vdd 0 two\n.subckt two a y d s\n.param inv=1\nXa a y d s one\n.ends\n.subckt one a y d s\nX1 a y d s INV\n.ends\n",
+            ),
+            "the subcircuit \"two\" has the parameter \"inv\"",
+        ),
         (changed(".save", ".options scale=1u\n.save"), "the option scale would change the size of the drawn devices"),
         (changed(".save", ".options reltol=1e-4 DEFL=1u\n.save"), "the option DEFL would change the size"),
         // The first line is lost.
@@ -215,6 +227,10 @@ fn a_testbench_that_would_not_simulate_the_drawn_circuit_is_refused() -> TestRes
         (changed(".save", "*#shell calc\n.save"), "line 6: \"*#shell calc\" is a simulator command"),
         (changed(".save", ".step param x 1 2 1\n.save"), "line 6: the control card \".step\""),
     ];
+    for option in ["scale", "defl", "defw", "defad", "defas", "defnrd", "defnrs"] {
+        let reason = lab.refused(&changed(".save", &format!(".options {option}=1\n.save")));
+        assert!(reason.contains(&format!("the option {option} would change the size")), "{reason}");
+    }
     for (text, expected) in cases {
         let reason = lab.refused(&text);
         assert!(reason.contains(expected), "{text}\n{reason}\nand not: {expected}");
@@ -228,6 +244,23 @@ fn a_testbench_that_would_not_simulate_the_drawn_circuit_is_refused() -> TestRes
     let long = lab.file(vec![b'*'; (4 << 20) + 1]);
     let reason = reason_of(lab.session.prepare_simulation(&lab.job(&long, Some("slow"))?));
     assert!(reason.contains("more than the 4194304 bytes"), "{reason}");
+    Ok(())
+}
+
+/// What needs no ngspice is checked before there has to be one. The adapter checks these.
+#[test]
+fn a_prepared_simulation_has_passed_every_check_of_its_text_and_models() -> TestResult {
+    let lab = Lab::new()?;
+    for (from, to, expected) in [
+        ("0 1.8 1m", "1.8 0 -1m", "the analysis \".dc VA 1.8 0 -1m\": it needs a start below its stop"),
+        (".dc VA 0 1.8 1m", ".tran 2n 1n", "the analysis \".tran 2n 1n\": it needs a positive step"),
+        (".save", ".options list\n.save", "the option \"list\" is not one"),
+        (".save", ".model gate_resistor_model r\n.save", "both define the model \"gate_resistor_model\""),
+    ] {
+        assert!(TESTBENCH.contains(from), "{from}");
+        let reason = reason_of(lab.prepare(&TESTBENCH.replace(from, to)));
+        assert!(reason.contains(expected), "{reason}\nand not: {expected}");
+    }
     Ok(())
 }
 
@@ -247,6 +280,8 @@ fn what_a_testbench_may_hold_besides_the_cell() -> TestResult {
         ("X1 a y vdd 0 INV", "X1 a y vdd 0 two\n.subckt two a y d s\nXa a b d s INV\nXb b y d s inv\n.ends"),
         (".save v(y)", ".save v(y) i(VDD)\n.ic v(y)=0\n.nodeset v(a)=0\n.temp 85\n.options reltol=1e-4 savecurrents\n.param cl=1f\nC1 y 0 {cl}"),
         (".save v(y)", ".model dclamp d\nD1 y vdd dclamp\n.global vref"),
+        // The cell is not in this one.
+        (".save v(y)", ".subckt load a inv=1k\nR1 a 0 {inv}\n.ends\nX2 y load"),
         ("X1 a y vdd 0 INV", "X1 a y vdd 0 INV\nM1 y a 0 0 nmos_core_model w=1u l=1u"),
     ] {
         let text = TESTBENCH.replace(from, to);

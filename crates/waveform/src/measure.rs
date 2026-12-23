@@ -90,11 +90,12 @@ impl Measurement {
 /// Evaluate a measurement.
 ///
 /// [`Measurement::Value`] needs a set without a sweep. For all others the set needs a finite, strictly
-/// monotonic sweep, and the measured signal needs a finite sample at every point. [`Measurement::Crossing`], [`Measurement::RiseTime`], [`Measurement::Delay`]
-/// and [`Measurement::Bandwidth3Db`] also need a sweep that increases, the last three over time or
-/// frequency. Except for the bandwidth, complex signals are refused. A value outside the sweep, a missing crossing
-/// and a constant signal's rise time are refused too: nothing is extrapolated or guessed. So is a
-/// duration beyond the finite range.
+/// monotonic sweep, and the measured signal needs a finite sample at every point.
+/// [`Measurement::Crossing`], [`Measurement::RiseTime`], [`Measurement::Delay`] and
+/// [`Measurement::Bandwidth3Db`] also need a sweep that increases, the last three over time or
+/// frequency. Except for the bandwidth, complex signals are refused. A value outside the sweep, a
+/// missing crossing and a constant signal's rise time are refused too: nothing is extrapolated or
+/// guessed. So is a duration beyond the finite range.
 ///
 /// Results carry `f64` rounding. For an average of `n` samples it stays near `n * 2^-53` of the
 /// largest magnitude.

@@ -43,7 +43,7 @@ The testbench is a SPICE file with a title in its first line. It places the cell
 net for each port in the order that schematic netlist prints, and has the sources and one analysis: .op, .dc,
 .ac dec or .tran. It can have .save, .ic, .param, .options and models of its own. The netlist of the cell and
 the models of the corner are added, so it needs no .include and may have none: it cannot start a program or
-read a file.
+read a file. Random values, such as agauss in a .param, differ from run to run unless .options has a seed.
 --corner names a process corner of the PDK package. It can be left out if the package has one.
 
 --measure takes a measurement from the result and can be repeated. Signals have the names of ngspice, such as
@@ -59,7 +59,7 @@ as exact as ngspice wrote it. It never replaces a file. A result can have up to 
 
 ngspice is the program given with --ngspice, or in the environment variable SILICONCRAFT_NGSPICE, or the first
 one in PATH. On Windows it must be the console program, ngspice_con.exe. It is stopped after 600 seconds unless
---timeout says otherwise.
+--timeout says otherwise, and when it takes more than 4 GiB of memory.
 The files of the run go to a new folder in the system's temporary folder. It is removed when the simulation
 went well, and kept with its log when ngspice failed. --run-folder names a new or empty folder instead, which
 is always kept.
@@ -230,6 +230,11 @@ fn simulate(request: &SimulateRequest) -> Result<(String, bool)> {
     if let Some(file) = &request.waveforms {
         check_new_file(file)?;
     }
+    if let Some(folder) = &request.run_folder
+        && folder.read_dir().is_ok_and(|mut entries| entries.next().is_some())
+    {
+        return Err(invalid(format!("{} is not empty. --run-folder needs a new or empty folder.", folder.display())));
+    }
     let corners = &session.technology()?.corners;
     if request.corner.is_none() && corners.len() > 1 {
         let names = listing(corners.iter().map(|corner| quoted(&corner.name)));
@@ -290,6 +295,8 @@ fn failed(refusal: Refusal, folder: Folder, timeout: Duration) -> Refusal {
         advice = format!("Raise --timeout, which is {} seconds, or simulate less: a larger step or a shorter time.\n", timeout.as_secs());
     } else if reason.contains("grew beyond") || reason.contains("wrote more than") {
         advice = "Name the signals that you need in a .save card, or simulate less: a larger step or a shorter time.\n".to_owned();
+    } else if reason.contains("bytes of memory") {
+        advice = format!("Simulate a smaller circuit: ngspice may take {} GiB of memory.\n", RunOptions::default().max_memory_bytes >> 30);
     }
     if matches!(folder, Folder::Temporary(_)) {
         advice.push_str("The folder of this run is kept so that you can look at it. Remove it when you are done.\n");

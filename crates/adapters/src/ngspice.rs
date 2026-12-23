@@ -1,6 +1,7 @@
 //! Simulation with ngspice in batch mode.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use siliconcraft_netlist::{Dialect, Netlist, Subcircuit, parse_spice_number, write};
@@ -49,6 +50,19 @@ pub enum Analysis {
     },
 }
 
+/// The analysis as a card, with its numbers as they were given. They can be as long as a circuit file allows.
+impl fmt::Display for Analysis {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::OperatingPoint => f.write_str(".op"),
+            Self::DcSweep { source, start, stop, step } => write!(f, ".dc {source} {start} {stop} {step}"),
+            Self::Ac { points_per_decade, start_hz, stop_hz } => write!(f, ".ac dec {points_per_decade} {start_hz} {stop_hz}"),
+            Self::Transient { step, stop, max_step: None } => write!(f, ".tran {step} {stop}"),
+            Self::Transient { step, stop, max_step: Some(max_step) } => write!(f, ".tran {step} {stop} 0 {max_step}"),
+        }
+    }
+}
+
 /// A file with `.model`, `.subckt` and `.param` cards.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelFile {
@@ -71,6 +85,47 @@ pub struct NgspiceJob<'a> {
     pub testbench: &'a str,
     pub models: &'a [ModelFile],
     pub analysis: &'a Analysis,
+}
+
+/// A job that has passed every check, and what a run of it needs.
+struct Checked {
+    plan: Plan,
+    circuit: String,
+    /// The signals that the circuit asks for by name.
+    saved: Vec<String>,
+    /// Each file of models: the name of its copy, where it came from, and what is in it.
+    models: Vec<(String, FileRecord, Vec<u8>)>,
+}
+
+impl Checked {
+    fn new(job: &NgspiceJob) -> Result<Self> {
+        let plan = Plan::new(job.analysis)?;
+        let mut models = Vec::new();
+        let mut lines = String::new();
+        let mut room = MODELS_LIMIT;
+        for (number, model) in (1..).zip(job.models) {
+            let bytes = files::read(WHAT, &model.path, room)?;
+            room -= bytes.len() as u64;
+            let sha256 = files::sha256(&bytes);
+            if model.sha256.as_ref().is_some_and(|expected| !expected.eq_ignore_ascii_case(&sha256)) {
+                return Err(Refusal::conflict(WHAT, format!("{} has changed since it was checked", model.path.display())));
+            }
+            let name = format!("models-{number}.spice");
+            lines.push_str(&include(model, &bytes, &name)?);
+            models.push((name, FileRecord { path: files::absolute(WHAT, &model.path)?.0, sha256 }, bytes));
+        }
+        let (circuit, saved, defined) = circuit(job, &lines, &plan.card)?;
+        let texts = job.models.iter().zip(&models).map(|(model, (_, _, bytes))| (model, bytes.as_slice()));
+        refuse_second_meanings(&defined, job.netlist, texts)?;
+        Ok(Self { plan, circuit, saved, models })
+    }
+}
+
+/// Check a job as [`run_ngspice`] does before it starts the program: the analysis, the circuit and the files of
+/// models. This needs no ngspice, so a mistake can be shown to somebody who has not installed it yet. A run checks
+/// everything again, because the files can change in between.
+pub fn check_ngspice(job: &NgspiceJob) -> Result<()> {
+    Checked::new(job).map(drop)
 }
 
 /// Simulate a circuit with ngspice and return the waveforms with the record of the run.
@@ -124,24 +179,7 @@ pub struct NgspiceJob<'a> {
 pub fn run_ngspice(tool: &ToolVersion, job: &NgspiceJob, workdir: &Path, options: &RunOptions) -> Result<(WaveformSet, ToolRun)> {
     tool.check(WHAT, Tool::Ngspice)?;
     record::check_options(WHAT, options)?;
-    let plan = Plan::new(job.analysis)?;
-    let mut models = Vec::new();
-    let mut lines = String::new();
-    let mut room = MODELS_LIMIT;
-    for (number, model) in (1..).zip(job.models) {
-        let bytes = files::read(WHAT, &model.path, room)?;
-        room -= bytes.len() as u64;
-        let sha256 = files::sha256(&bytes);
-        if model.sha256.as_ref().is_some_and(|expected| !expected.eq_ignore_ascii_case(&sha256)) {
-            return Err(Refusal::conflict(WHAT, format!("{} has changed since it was checked", model.path.display())));
-        }
-        let name = format!("models-{number}.spice");
-        lines.push_str(&include(model, &bytes, &name)?);
-        models.push((name, FileRecord { path: files::absolute(WHAT, &model.path)?.0, sha256 }, bytes));
-    }
-    let (circuit, saved, defined) = circuit(job, &lines, &plan.card)?;
-    let texts = job.models.iter().zip(&models).map(|(model, (_, _, bytes))| (model, bytes.as_slice()));
-    refuse_second_meanings(&defined, job.netlist, texts)?;
+    let Checked { plan, circuit, saved, models } = Checked::new(job)?;
     let title = &job.netlist.title;
 
     let workdir = Workdir::claim(WHAT, workdir)?;
@@ -370,7 +408,7 @@ const TRANSIENT_END: f64 = 1e-4;
 
 impl Plan {
     fn new(analysis: &Analysis) -> Result<Self> {
-        let invalid = |reason: &str| Refusal::invalid(WHAT, format!("the analysis {analysis:?}: {reason}"));
+        let invalid = |reason: &str| Refusal::invalid(WHAT, format!("the analysis {}: {reason}", quoted(&analysis.to_string())));
         let number = |text: &str| -> Result<(String, f64)> {
             let exact = parse_spice_number(text)?;
             let value = exact.parse().map_err(|_| invalid("a value is out of range"))?;

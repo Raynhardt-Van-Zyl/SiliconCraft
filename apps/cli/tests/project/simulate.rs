@@ -1,9 +1,7 @@
 //! The `simulate` command with a stand-in for ngspice (crates/adapters/tests/support/fake_tool.rs), and with the
 //! real one if it is asked for.
 
-use std::path::Path;
-
-use siliconcraft_adapters::{RunOptions, Tool, detect};
+use siliconcraft_adapters::{RunOptions, Tool, detect, read_input};
 use siliconcraft_engine::{Origin, Session, SimulationJob};
 
 use super::schematic::{PDK, act, draw_inverter, project, write_documented_package};
@@ -224,7 +222,100 @@ X1 in out vdd 0 INV
 ";
     assert!(lab.read("run/circuit.cir").contains(circuit), "{}", lab.read("run/circuit.cir"));
     assert_eq!(lab.read("run/models-1.spice"), lab.read(&format!("{PDK}/models/core.lib")));
-    assert_eq!(report["inputs"].as_array().unwrap().len(), 3);
+    let record = |path: &str| {
+        let (_, record) = read_input(&lab.path(path), u64::MAX).unwrap();
+        json!({ "path": record.path, "sha256": record.sha256 })
+    };
+    let library = format!("{PDK}/models/core.lib");
+    let inputs = report["inputs"].as_array().unwrap();
+    assert_eq!(inputs[..2], [record("run/circuit.cir"), record("run/models-1.spice")]);
+    assert_eq!((inputs.len(), &inputs[2]["sha256"]), (3, &record(&library)["sha256"]));
+    assert_eq!(report["outputs"], json!([record("run/result.raw")]));
+    assert_eq!(report["testbench"]["sha256"], record("tb.cir")["sha256"]);
+    let text = lab.simulate("--run-folder again", 0);
+    for (name, path) in [("Testbench", "tb.cir"), ("Circuit file", "again/circuit.cir"), ("Model library", &library)] {
+        assert!(text.contains(&format!("\n{name} SHA-256 {}", record(path)["sha256"].as_str().unwrap())), "{name}: {text}");
+    }
+    assert!(text.contains(&format!("\nThe files of the run are in {}\n", lab.path("again").display())), "{text}");
+}
+
+/// A design with a cell in a cell, and with a device that is a subcircuit of the PDK.
+#[test]
+fn a_cell_with_cells_in_it_is_simulated_as_a_whole() {
+    let lab = Lab::new("copy result.raw");
+    let pdk = format!("--library work --pdk {PDK}");
+    act(&lab.0, "create", "BUF", &pdk, 0);
+    act(&lab.0, "device", "BUF", &format!("X3 pmos_low_vt --at 2000,0 --set w=1u --set l=1u {pdk}"), 0);
+    for (name, x) in [("X1", 0), ("X2", 1000)] {
+        act(&lab.0, "place", "BUF", &format!("{name} INV --at {x},0 --library work"), 0);
+    }
+    for wire in ["X1.Y X2.A", "X1.VDD X2.VDD", "X1.VSS X2.VSS"] {
+        act(&lab.0, "wire", "BUF", &format!("{wire} --library work"), 0);
+    }
+    for port in ["IN input X1.A", "OUT output X2.Y", "VCC supply X1.VDD", "GROUND ground X1.VSS"] {
+        act(&lab.0, "port", "BUF", &format!("{port} --library work"), 0);
+    }
+    let simulate = |testbench: &str, code: i32| {
+        lab.write("tb.cir", testbench);
+        let line = format!("simulate chip BUF {pdk} --testbench tb.cir --corner typical --ngspice \"{}\" --run-folder run", lab.ngspice().display());
+        lab.run(&mut lab.cli(), &line, code)
+    };
+    let good = TESTBENCH.replace("X1 in out vdd 0 INV", "X1 in out vdd 0 BUF");
+    let line = |line: &str| good.replace(".save", &format!("{line}\n.save"));
+    for (testbench, expected) in [
+        // The cell inside is not the one to simulate.
+        (TESTBENCH.to_owned(), "does not place the drawn cell \"BUF\". Add a line such as X1 <IN> <OUT> <VCC> <GROUND> BUF"),
+        // Its names count as well.
+        (line(".subckt inv a\nR1 a 0 1\n.ends"), "defines the subcircuit \"inv\", which is a drawn cell"),
+        (line(".param inv=1"), "the parameter \"inv\", which is also the name of a drawn cell"),
+        (line(".global vss"), ".global makes \"vss\" one net in every subcircuit, but the drawn cell \"INV\" has a net of its own"),
+        (line("X2 in out3 0 INV"), "\"X2\" has 3 net(s) for the drawn cell \"INV\""),
+        (line("X2 in out3 vdd 0 INV m=2"), "\"X2\" has m= for a circuit with a drawn cell in it"),
+        (line(".subckt PMOS_low_vt a b\nR1 a b 1\n.ends"), "defines the subcircuit \"PMOS_low_vt\", which the drawn devices take from the corner"),
+        (line(".param pmos_low_vt=1"), "the parameter \"pmos_low_vt\", which is also the subcircuit of a drawn device"),
+        (
+            good.replace("vdd 0 BUF", "vdd 0 around").replace(".save", ".subckt around a y d s pmos_LOW_vt=1\nX1 a y d s BUF\n.ends\n.save"),
+            "the subcircuit \"around\" has the parameter \"pmos_LOW_vt\", which is also the name of a drawn cell or of a device of the PDK in one",
+        ),
+    ] {
+        let refusal = simulate(&testbench, 1);
+        assert!(refusal.contains(expected), "{testbench}\n{refusal}\nlacks: {expected}");
+    }
+    assert!(!lab.path("run").exists());
+    // The gate of the third transistor is open, which the check says.
+    let report = simulate(&line("X2 in out3 vdd 0 INV"), 2);
+    assert!(report.contains("Simulated cell \"BUF\"") && report.contains("ERC failed"), "{report}");
+    let circuit = lab.read("run/circuit.cir");
+    let places: Vec<_> =
+        [".subckt INV A Y VDD VSS\n", ".subckt BUF IN OUT VCC GROUND\n", "X1 in out vdd 0 BUF\n"].map(|line| circuit.find(line)).into();
+    assert!(places[0].is_some() && places.is_sorted(), "{circuit}");
+}
+
+#[test]
+fn waveforms_that_cannot_be_written_are_kept_with_the_run() {
+    // Somebody else makes the file while ngspice runs.
+    let lab = Lab::new("copy result.raw\nwrite ../../out.csv");
+    let refusal = lab.simulate("--waveforms out.csv", 1);
+    let [folder] = &lab.left()[..] else { panic!("{:?}", lab.left()) };
+    assert!(refusal.contains("out.csv already exists"), "{refusal}");
+    assert!(refusal.contains(&format!("its waveforms are not written. Its files are kept in {}", folder.display())), "{refusal}");
+    assert_eq!((lab.read("out.csv").as_str(), folder.join("result.raw").exists()), ("from the tool", true));
+}
+
+/// A file name does not have to be Unicode text, except on macOS.
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn a_file_name_that_is_not_text_is_no_reason_to_stop() {
+    #[cfg(windows)]
+    let name: std::ffi::OsString = std::os::windows::ffi::OsStringExt::from_wide(&[0x61, 0xd800, 0x62]);
+    #[cfg(not(windows))]
+    let name: std::ffi::OsString = std::os::unix::ffi::OsStringExt::from_vec(b"a\xffb".to_vec());
+    let lab = Lab::new("copy result.raw");
+    let line =
+        format!("simulate chip INV --library work --pdk {PDK} --testbench tb.cir --corner typical --json --ngspice \"{}\"", lab.ngspice().display());
+    let report = lab.run(lab.cli().args(words(&line)).arg("--waveforms").arg(&name), "", 0);
+    assert!(lab.path("").join(&name).exists());
+    assert_eq!(serde_json::from_str::<Value>(&report).unwrap()["waveforms"], json!("a\u{fffd}b"));
 }
 
 /// A run by the shared session, which has a revision of its own that nobody saved.
@@ -303,6 +394,9 @@ fn a_run_without_a_result_keeps_its_log_and_writes_nothing() {
         ("copy result.raw\ncomplain Error: a model is odd", "Error: a model is odd"),
         ("say done", "result.raw"),
         ("write result.raw", "cannot be used"),
+        // One byte more than a result may have.
+        ("size 134217729 result.raw", "134217728 bytes"),
+        ("size 134217729 result.raw", "Name the signals that you need in a .save card"),
         ("abort", "tool.log"),
     ] {
         lab.write("tool 回路/ngspice.run", script);
@@ -366,6 +460,16 @@ fn mistakes_are_reported_before_anything_runs() {
     lab.write("own.cir", &TESTBENCH.replace(".save", ".include inverter.cir\n.save"));
     let include = refused("--testbench own.cir --corner slow");
     assert!(include.contains("own.cir: line 6 has the card \".include\": it reads another file"), "{include}");
+    // What the adapter refuses, it refuses without ngspice too.
+    for (from, to, expected) in [
+        (".dc VIN 0 1.8 0.1m", ".dc VIN 1.8 0 -10m", "the analysis \".dc VIN 1.8 0 -10m\": it needs a start below its stop, and a positive step"),
+        (".save", ".options list\n.save", "\".options list\": the option \"list\" is not one"),
+        (".save", ".subckt pmos_low_vt a b\nR1 a b 1\n.ends\n.save", "both define the subcircuit \"pmos_low_vt\""),
+    ] {
+        lab.write("own.cir", &TESTBENCH.replace(from, to));
+        let refusal = refused("--testbench own.cir --corner slow");
+        assert!(refusal.contains(expected) && !refusal.contains("Install ngspice"), "{refusal}");
+    }
     let started = refused("--testbench own.cir --corner slow --measure \"peak v(out)\"");
     assert!(started.contains("is none of these forms"), "{started}");
 
@@ -373,6 +477,7 @@ fn mistakes_are_reported_before_anything_runs() {
     assert!(refused("--testbench tb.cir --corner slow --waveforms out.csv").contains("out.csv already exists"));
     assert!(refused("--testbench tb.cir --corner slow --waveforms missing/out.csv").contains("missing is not a folder"));
     assert_eq!(lab.read("out.csv"), "mine");
+    assert!(refused("--testbench tb.cir --corner slow --run-folder chip").contains("chip is not empty"));
     let cell = lab.run(&mut lab.cli(), &line("--testbench tb.cir --corner slow").replace(" INV ", " NAND "), 1);
     assert!(cell.contains("NAND"), "{cell}");
     assert_eq!(lab.left(), Vec::<PathBuf>::new());
@@ -390,6 +495,16 @@ fn long_and_odd_text_is_cut_and_escaped() {
     let report = lab.simulate(&format!("--measure \"max v({})\"", "y".repeat(5000)), 2);
     assert!(report.len() < 12_000 && !report.chars().any(|c| c.is_control() && c != '\n'), "{}: {report}", report.len());
     assert!(report.contains("Warnings of ngspice\n") && report.contains("30 more") && report.contains("a \\u{202e} xxx"), "{report}");
+    // The name of the source that is swept, and a number, as long as somebody likes.
+    let name = format!("V{long}");
+    for (from, to) in [("VIN", name.as_str()), ("0.1m", &format!("0.0001{}", "0".repeat(100_000)))] {
+        lab.write("tb.cir", &TESTBENCH.replace(from, to));
+        let report = lab.simulate("", 0);
+        assert!(report.contains("\nAnalysis .dc V") && report.contains("...\n") && report.len() < 12_000, "{}", report.len());
+    }
+    lab.write("tb.cir", &TESTBENCH.replace("0.1m", &format!("-0.1{}", "0".repeat(100_000))));
+    let refusal = lab.simulate("", 1);
+    assert!(refusal.len() < 6_000 && refusal.contains("it needs a start below its stop"), "{}: {refusal}", refusal.len());
     lab.write("tb.cir", &format!("title\nX1 {} INV\n.op\n", "\u{1b}n ".repeat(50_000)));
     let refusal = lab.simulate("", 1);
     assert!(refusal.len() < 6_000 && !refusal.contains('\u{1b}'), "{}: {refusal}", refusal.len());

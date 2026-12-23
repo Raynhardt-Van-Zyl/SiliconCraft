@@ -55,7 +55,8 @@ pub struct Simulation {
     pub provenance: Provenance,
 }
 
-/// A simulation that has passed every check that needs no ngspice.
+/// A simulation that has passed every check that needs no ngspice. [`Self::run`] can be called in another thread, so
+/// that an interface can go on with the session meanwhile.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PreparedSimulation {
     circuit: Netlist,
@@ -113,8 +114,8 @@ impl Session {
     /// `.op`, `.dc` over a source, `.ac dec` or `.tran` from 0. It can also have `.save`, `.ic`, `.nodeset`,
     /// `.param`, `.options`, `.temp`, models and subcircuits of its own. The values of the analysis can be parameters.
     ///
-    /// The drawn cell and the models of the corner are added to it, so it reads no other file. The adapter
-    /// refuses whatever could start a program or touch a file.
+    /// The drawn cell and the models of the corner are added to it, so it reads no other file.
+    /// [`siliconcraft_adapters::check_ngspice`] refuses whatever could start a program or touch a file.
     ///
     /// # What is refused because the result would not be that of the drawn circuit
     ///
@@ -125,7 +126,8 @@ impl Session {
     /// - An `X` line gives a drawn cell a parameter, which it does not have, or gives `m` to a circuit with a drawn
     ///   cell in it. ngspice 42 would use that `m` in the place of the `m` of a drawn device, and not multiply the two.
     /// - `.options` has `scale`, `defl` or another option that changes the size of a device, or `.param` has the name
-    ///   of a drawn cell, or of the model or subcircuit of a drawn device, which some cards read as a value.
+    ///   of a drawn cell, or of the model or subcircuit of a drawn device, which some cards read as a value. The same
+    ///   goes for the name of a subcircuit in a parameter of a circuit around the cell.
     /// - `.global` names a net of a drawn cell, or of a subcircuit of the model library, which would connect it to every
     ///   other net of that name.
     /// - The first line looks like a card. SPICE takes the first line for the title, so the element would be lost.
@@ -144,7 +146,9 @@ impl Session {
         let package = self.package.as_deref().ok_or_else(|| unsupported("the project is not open with its installed PDK"))?;
         let library = pdk::locked_file(&technology.lock, package, &corner.model_library)?;
         let model = ModelFile { path: library.path, sha256: Some(library.sha256), section: Some(corner.section.clone()) };
-        Ok(PreparedSimulation { circuit, analysis, corner, model, testbench, erc: drawn.erc })
+        let prepared = PreparedSimulation { circuit, analysis, corner, model, testbench, erc: drawn.erc };
+        adapters::check_ngspice(&prepared.job())?;
+        Ok(prepared)
     }
 
     /// Write waveforms to a new file as comma-separated values, with every value as exact as ngspice gave it.
@@ -170,11 +174,14 @@ impl PreparedSimulation {
         &self.circuit
     }
 
+    fn job(&self) -> NgspiceJob<'_> {
+        NgspiceJob { netlist: &self.circuit, testbench: "", models: std::slice::from_ref(&self.model), analysis: &self.analysis }
+    }
+
     /// Run ngspice, as [`Session::simulate`] does. The result is that of the design as it was when it was checked.
     pub fn run(self, tool: &ToolVersion, workdir: &Path, options: &RunOptions) -> Result<Simulation> {
-        let Self { circuit, analysis, corner, model, testbench, erc } = self;
-        let job = NgspiceJob { netlist: &circuit, testbench: "", models: &[model], analysis: &analysis };
-        let (waveforms, run) = adapters::run_ngspice(tool, &job, workdir, options)?;
+        let (waveforms, run) = adapters::run_ngspice(tool, &self.job(), workdir, options)?;
+        let Self { analysis, corner, testbench, erc, .. } = self;
         let provenance = Provenance {
             revision: erc.provenance.revision,
             pdk: erc.provenance.pdk.clone(),
@@ -366,6 +373,21 @@ fn check_instances(circuit: &Netlist, drawn: &Netlist) -> Result<()> {
     let mut next: Vec<String> = cells.keys().cloned().collect();
     while let Some(name) = next.pop() {
         next.extend(users.get(&name).into_iter().flatten().filter(|user| leading.insert((*user).clone())).cloned());
+    }
+    // ngspice 42 shows the parameters of these to the drawn cells, and reads the name of a subcircuit on an X line as a
+    // parameter first.
+    let placed = drawn.subcircuits.iter().flat_map(|cell| &cell.instances).map(|instance| folded(&instance.subcircuit));
+    let placed: BTreeSet<String> = placed.chain(cells.keys().cloned()).collect();
+    for own in circuit.subcircuits.iter().filter(|own| leading.contains(&folded(&own.name))) {
+        if let Some((name, _)) = own.parameters.iter().chain(&own.local_parameters).find(|(name, _)| placed.contains(&folded(name))) {
+            let reason = format!(
+                "the subcircuit {} has the parameter {}, which is also the name of a drawn cell or of a device of the PDK in one. \
+                 Give it another name",
+                quoted(&own.name),
+                quoted(name)
+            );
+            return Err(invalid(reason));
+        }
     }
 
     for (own, instances) in circuits() {

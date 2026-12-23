@@ -97,7 +97,7 @@ fn a_measurement_has_one_meaning() {
     assert_eq!(asked("rise v(y)"), Measurement::RiseTime { signal: y(), low_fraction: 0.1, high_fraction: 0.9 });
     assert_eq!(asked("bandwidth v(y)"), Measurement::Bandwidth3Db { signal: y() });
     let falling = crossing("v(y)", Edge::Falling, 0.9);
-    assert_eq!(asked("cross v(y) falling 0.9"), Measurement::Crossing { crossing: falling.clone(), after: None });
+    assert_eq!(asked("cross V(Y) falling 0.9"), Measurement::Crossing { crossing: falling.clone(), after: None });
     assert_eq!(asked("cross v(y) falling 900m after 1u"), Measurement::Crossing { crossing: falling.clone(), after: Some(1e-6) });
     let from = crossing("v(a)", Edge::Rising, 0.9);
     let delay = Measurement::Delay { from: from.clone(), to: falling.clone(), after: None };
@@ -158,6 +158,8 @@ fn a_failed_run_says_what_to_do_about_it() {
     let large = "\nName the signals that you need in a .save card, or simulate less: a larger step or a shorter time.";
     assert_eq!(after("ngspice was stopped, because result.raw grew beyond 134217728 bytes"), large);
     assert_eq!(after("ngspice wrote more than 134217728 bytes to result.raw"), large);
+    let memory = after("ngspice was stopped, because it took more than 4294967296 bytes of memory; its output is in tool.log");
+    assert_eq!(memory, "\nSimulate a smaller circuit: ngspice may take 4 GiB of memory.");
     // The log says it all.
     assert_eq!(after("ngspice exited with code 1; its output is in tool.log\n  timed out"), "");
 

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde_json::{Value, json};
-use siliconcraft_adapters::{Analysis, FileRecord};
+use siliconcraft_adapters::FileRecord;
 use siliconcraft_engine::{Database, ErcStatus, Result, Signal, Simulation, Values};
 
 use super::SimulateRequest;
@@ -15,17 +15,6 @@ use crate::schematic::report::{erc_json, erc_lines};
 
 /// The version of ngspice that the project has been tried with.
 const TRIED: &str = "42";
-
-/// The analysis as a card.
-fn card(analysis: &Analysis) -> String {
-    match analysis {
-        Analysis::OperatingPoint => ".op".to_owned(),
-        Analysis::DcSweep { source, start, stop, step } => format!(".dc {source} {start} {stop} {step}"),
-        Analysis::Ac { points_per_decade, start_hz, stop_hz } => format!(".ac dec {points_per_decade} {start_hz} {stop_hz}"),
-        Analysis::Transient { step, stop, max_step: None } => format!(".tran {step} {stop}"),
-        Analysis::Transient { step, stop, max_step: Some(max_step) } => format!(".tran {step} {stop} 0 {max_step}"),
-    }
-}
 
 /// The value of a signal in a result without a sweep.
 fn only_value(signal: &Signal) -> Option<f64> {
@@ -60,7 +49,7 @@ fn in_text(
         format!("Simulated cell {cell} of library {library} at revision {} with ngspice {}", provenance.revision.0, provenance.tool_version),
         format!("Testbench {}: {}", request.testbench.display(), quoted(&waveforms.title)),
         format!("Corner {}: section {} of {}", quoted(&corner.name), quoted(&corner.section), quoted(&corner.model_library)),
-        format!("Analysis {}", card(analysis)),
+        format!("Analysis {}", printable(&analysis.to_string())),
     ];
     match &waveforms.sweep {
         Some(sweep) => {
@@ -165,11 +154,12 @@ fn in_json(
         },
         "corner": { "name": corner.name, "model_library": corner.model_library, "section": corner.section },
         "testbench": { "path": testbench.path, "sha256": testbench.sha256, "title": waveforms.title },
-        "analysis": card(analysis),
+        "analysis": analysis.to_string(),
         "sweep": sweep,
         "inputs": run.inputs.iter().map(file).collect::<Vec<_>>(),
         "outputs": run.outputs.iter().map(file).collect::<Vec<_>>(),
-        "waveforms": request.waveforms,
+        // A name can hold what is not text. The others in the report have been checked for that.
+        "waveforms": request.waveforms.as_ref().map(|file| file.display().to_string()),
         "run_folder": kept,
         "left_out": lists.left_out,
     });

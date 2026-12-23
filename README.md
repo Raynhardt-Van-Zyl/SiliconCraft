@@ -322,6 +322,7 @@ steps of 0.1 mV, and ngspice stops at an error of some microvolts unless `.optio
   `schematic netlist` prints. The file has one analysis: `.op`, `.dc`, `.ac dec` or `.tran`. The netlist of the
   cell and the models of the corner are added to it, so it needs no `.include`. Cards that could start a program
   or read another file are refused, and so are names that the testbench and the design or its PDK both define.
+  Random values, such as `agauss` in a `.param`, differ from run to run unless `.options` has a `seed`.
 - **Corner.** `--corner` names a process corner of the PDK package. It can be left out if there is only one. A
   model library that includes further files is refused, which rules out some PDKs as they are shipped.
 - **Measurements.** `simulate --help` lists what `--measure` takes: values, extremes, averages, crossings, delays,
