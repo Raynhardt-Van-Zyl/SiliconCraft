@@ -434,9 +434,9 @@ impl Session {
     /// The revision that the project folder holds, as far as this session knows: the one last loaded or saved. The
     /// design has unsaved changes when it is at another one.
     ///
-    /// After a save that failed this is the new revision if the design is saved all the same. If the save could not
-    /// find that out, this is the earlier revision until the next save, which does. It is the earlier one too while
-    /// another program's change keeps the project from opening.
+    /// After a save that failed this is the new revision if the design is saved all the same. If the last save could
+    /// not find that out, this is the earlier revision until the next save, which does. It is the earlier one too
+    /// while another program's change keeps the save from being finished.
     pub fn saved_revision(&self) -> Result<Revision> {
         self.saved.revision()
     }

@@ -199,6 +199,40 @@ fn a_design_that_another_program_keeps_from_opening_is_not_called_saved() -> Tes
     Ok(())
 }
 
+/// Another program removes the new contents that a committed save has not put in place yet, which undoes the save.
+#[test]
+fn a_design_whose_new_contents_are_lost_is_not_called_saved() -> TestResult {
+    let scratch = Scratch::new()?;
+    let dir = scratch.0.join("amplifier");
+    let mut session = open_project(&dir)?;
+    let earlier = session.database()?.clone();
+    let events = session.subscribe()?;
+    add_library(&mut session, "digital")?;
+    let sibling = dir.join("design.json.siliconcraft-tmp");
+    let removes_it = move |step: &str| {
+        if step == "committed" {
+            // The files are put in place on several threads, so remove all of them.
+            fs::remove_file(&sibling).unwrap();
+            for entry in fs::read_dir(sibling.with_file_name("libraries")).unwrap().flatten() {
+                if entry.path().extension().is_some_and(|extension| extension == "siliconcraft-tmp") {
+                    fs::remove_file(entry.path()).unwrap();
+                }
+            }
+        }
+        Ok(())
+    };
+    let result = during_saves(removes_it, || session.save());
+    assert!(matches!(&result, Err(Refusal::Conflict { reason, .. }) if reason.contains("is not saved")), "{result:?}");
+    assert_eq!(next_opening(&dir)?, earlier);
+    assert_eq!((session.saved_revision()?, saved_events(&events)), (earlier.revision()?, vec![]));
+
+    add_library(&mut session, "later")?;
+    let revision = session.save()?;
+    assert_eq!((session.saved_revision()?, saved_events(&events)), (revision, vec![revision]));
+    assert_eq!(Session::open(&dir)?.database()?, session.database()?);
+    Ok(())
+}
+
 /// The process ends after a save that failed: the next session has the committed design, and nothing of the edits
 /// that came after it.
 #[test]

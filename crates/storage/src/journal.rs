@@ -163,10 +163,15 @@ pub(crate) fn commit(
     })
 }
 
-/// Whether there is a journal, or no way to tell. A folder on a disk or a network share that is gone looks as if it had
-/// none, so the folder itself has to be there.
+/// Whether there is a journal, or no way to tell.
 fn may_have_journal(root: &Path, patience: &mut Patience) -> bool {
-    has_journal(root, patience).unwrap_or(true) || !patience.retry(Step::Read, root, || root.try_exists()).unwrap_or(false)
+    has_journal(root, patience).unwrap_or(true) || !is_there(root, patience)
+}
+
+/// Whether the project folder can be seen. On a disk or a network share that is gone, its files look as if something
+/// had removed them.
+fn is_there(root: &Path, patience: &mut Patience) -> bool {
+    patience.retry(Step::Read, root, || root.try_exists()).unwrap_or(false)
 }
 
 impl Committed {
@@ -182,10 +187,11 @@ impl Committed {
     /// Whether a document already has its new contents, so that no recovery can undo the save any more. One that
     /// cannot be read counts as one that does not.
     pub(crate) fn is_final(&self, root: &Path, patience: &mut Patience) -> bool {
-        self.changes.iter().any(|change| {
+        let in_place = self.changes.iter().any(|change| {
             let target = document_path(root, &change.path);
             patience.retry(Step::Read, &target, || Fingerprint::of_file(&target)).is_ok_and(|now| now == change.after)
-        })
+        });
+        in_place && is_there(root, patience)
     }
 }
 
@@ -318,13 +324,18 @@ fn publish(root: &Path, changes: &[&Change], since: u32, patience: &mut Patience
             let now = Fingerprint::of_file(&target)?;
             Ok(if now == change.after {
                 Look::Done(())
-            } else if now == change.before {
-                Look::Ready
-            } else {
+            } else if now != change.before {
                 Look::Refuse(changed_during_recovery(&change.path))
+            } else if is_lost(root, change) {
+                Look::Refuse(lost_during_save(&target))
+            } else {
+                Look::Ready
             })
         };
-        let refuse = |e| io_error(RECOVER, &target, e);
+        let refuse = |e: io::Error| match e.kind() {
+            ErrorKind::NotFound if is_lost(root, change) => lost_during_save(&target),
+            _ => io_error(RECOVER, &target, e),
+        };
         if change.after.is_some() {
             let sibling = temporary_path(&target);
             patience.repeat(Step::Rename, &target, since, || disk::rename(&sibling, &target), look, refuse)?;
@@ -343,6 +354,25 @@ fn publish(root: &Path, changes: &[&Change], since: u32, patience: &mut Patience
         checkpoint("published")
     })?;
     Ok(())
+}
+
+/// Whether something has removed the new contents of a document before they were put in place.
+fn is_lost(root: &Path, change: &Change) -> bool {
+    let target = document_path(root, &change.path);
+    change.after.is_some()
+        && fs::symlink_metadata(temporary_path(&target)).is_err_and(|e| e.kind() == ErrorKind::NotFound)
+        && Fingerprint::of_file(&target).is_ok_and(|now| now != change.after)
+        && is_there(root, &mut Patience::single_try())
+}
+
+/// The next save or load finds out what this means: it undoes the save, or stops if other documents are in place.
+fn lost_during_save(target: &Path) -> Refusal {
+    let reason = format!(
+        "another program removed {} before a save had put it in place, so the design of that save is not saved. Save again or open the \
+         project to go on from what is there",
+        temporary_path(target).display()
+    );
+    Refusal::conflict(RECOVER, reason)
 }
 
 fn changed_during_recovery(path: &str) -> Refusal {
@@ -373,8 +403,8 @@ fn retire(root: &Path, changes: &[Change], patience: &mut Patience, checkpoint: 
     let since = patience.waits();
     patience.repeat(Step::Rename, &retired, since, || disk::rename(&journal_dir, &retired), look, |e| io_error(RECOVER, &retired, e))?;
     checkpoint("retirement-renamed")?;
-    // A later operation leaves this directory alone, so a crash before the rename is durable
-    // cannot leave a replayable journal with its files removed.
+    // Nothing in this directory is deleted before this flush, here or by a later save, which flushes the
+    // project folder first. So a crash cannot leave a replayable journal with its files removed.
     sync_folder(root)?;
     checkpoint("retirement-synced")?;
     patience.discard(&retired, || disk::remove_folder(&retired));
@@ -417,11 +447,12 @@ pub(crate) fn recover(root: &Path, patience: &mut Patience, checkpoint: Checkpoi
     let lost = changes.iter().zip(&progress).find(|(_, at)| **at == Progress::Lost).map(|(change, _)| change);
     if let Some(lost) = lost {
         if progress.contains(&Progress::Published) {
-            let sibling = temporary_path(&document_path(root, &lost.path));
-            return Err(Refusal::conflict(
-                RECOVER,
-                format!("{} no longer holds what the interrupted save wrote to it; recovery stopped", sibling.display()),
-            ));
+            let reason = format!(
+                "another program changed or removed {} before an interrupted save had put it in place, and other files are new already. \
+                 The project can be opened and saved again once this file holds what that save wrote to it",
+                temporary_path(&document_path(root, &lost.path)).display()
+            );
+            return Err(Refusal::conflict(RECOVER, reason));
         }
         retire(root, &changes, patience, checkpoint)?;
         let siblings: Vec<PathBuf> = changes.iter().map(|change| temporary_path(&document_path(root, &change.path))).collect();

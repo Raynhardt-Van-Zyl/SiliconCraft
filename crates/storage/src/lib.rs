@@ -369,7 +369,8 @@ fn read_design(dir: &Path, patience: &mut Patience) -> Result<(Database, Fingerp
 ///
 /// If another program changes a document while a committed save waits, the save stops half-way with a conflict
 /// that names the document. The project then opens only once that document holds its earlier or its new contents
-/// again.
+/// again. It is a conflict too if another program removes new contents that are not in place yet. The design is not
+/// saved then.
 pub fn save(dir: &Path, database: &Database) -> Result<Revision> {
     save_with(dir, None, database, &mut Patience::new(), &at_step())
 }
@@ -401,22 +402,22 @@ fn save_with(
 ) -> Result<Revision> {
     let what = if known.is_some() { "storage::save_checked" } else { "storage::save" };
     let (project, mut saved) = known.unzip();
-    let early = |outcome, refusal, saved: Option<&SavedDesign>, patience: &mut Patience| match refusal {
+    let early = |outcome, refusal, saved: Option<&mut SavedDesign>, patience: &mut Patience| match refusal {
         Refusal::Io { .. } => before_commit(dir, saved, database, outcome, patience).explain(what, refusal),
         other => other,
     };
 
-    let _lock = lock_opened(what, dir, project, patience).map_err(|e| early(Outcome::NothingSaved, e, saved.as_deref(), patience))?;
+    let _lock = lock_opened(what, dir, project, patience).map_err(|e| early(Outcome::NothingSaved, e, saved.as_deref_mut(), patience))?;
     if let Err(refusal) = journal::recover(dir, patience, checkpoint) {
         if let (Some(saved), false) = (saved.as_deref_mut(), matches!(refusal, Refusal::Io { .. })) {
-            saved.stop();
+            saved.doubt();
         }
-        return Err(early(Outcome::EarlierSaveFirst, refusal, saved.as_deref(), patience));
+        return Err(early(Outcome::EarlierSaveFirst, refusal, saved, patience));
     }
     // The save that settles what a failed one left open also takes away what that one could not.
     let settles = saved.as_deref().is_some_and(|saved| !saved.is_settled());
     let Plan { edits, mut siblings, folders } =
-        plan(what, dir, saved.as_deref_mut(), database, patience).map_err(|e| early(Outcome::NothingSaved, e, saved.as_deref(), patience))?;
+        plan(what, dir, saved.as_deref_mut(), database, patience).map_err(|e| early(Outcome::NothingSaved, e, saved.as_deref_mut(), patience))?;
 
     if !edits.is_empty() {
         let committed = match journal::commit(dir, &edits, patience, checkpoint) {
@@ -433,7 +434,7 @@ fn save_with(
             if let Some(saved) = saved {
                 saved.commit(database, committed.journal, committed.is_final(dir, patience));
                 if !matches!(refusal, Refusal::Io { .. }) {
-                    saved.stop();
+                    saved.doubt();
                 }
             }
             return Err(Outcome::Committed.explain(what, refusal));
@@ -472,17 +473,21 @@ fn lock_opened(what: &'static str, dir: &Path, project: Option<&ProjectIdentity>
     Ok(lock)
 }
 
-/// What a file error before the commit means. That is `otherwise`, unless an earlier save of the same design
-/// failed after its commit or did not find out whether it was committed.
-fn before_commit(dir: &Path, saved: Option<&SavedDesign>, database: &Database, otherwise: Outcome, patience: &mut Patience) -> Outcome {
+/// What a file error before the commit means. That is `otherwise`, unless the project may have this very design
+/// already.
+fn before_commit(dir: &Path, saved: Option<&mut SavedDesign>, database: &Database, otherwise: Outcome, patience: &mut Patience) -> Outcome {
     match saved {
         Some(saved) if saved.is_open(database) => Outcome::Unknown,
-        Some(saved) => match saved.journal_of(database) {
+        Some(saved) if saved.is_saved(database) => match saved.unfinished_journal() {
             Some(journal) if journal::is_current(dir, journal, patience) => Outcome::Committed,
-            Some(_) => Outcome::Unknown,
-            None => otherwise,
+            // That save may have been finished or undone since, or its journal cannot be read.
+            Some(_) if saved.can_be_undone() => {
+                saved.doubt();
+                Outcome::Unknown
+            }
+            _ => Outcome::SavedBefore,
         },
-        None => otherwise,
+        _ => otherwise,
     }
 }
 

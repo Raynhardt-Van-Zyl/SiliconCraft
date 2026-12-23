@@ -11,6 +11,7 @@
 //! | after its commit, with none of the new documents in place | the new design, or the earlier one if the new contents are lost before the save is finished |
 //! | after its commit, with some of them in place | the new design |
 //! | after its commit, and another program changed a document before the save was finished | nothing until that document holds its earlier or its new contents again, and then as above |
+//! | after its commit, with some of them in place and the new contents of another one lost | nothing until those are beside that document again, and then the new design |
 //!
 //! [`SavedDesign`] keeps the designs that are possible, which are never more than two: a save finds out which of
 //! them is there before it changes anything.
@@ -31,8 +32,9 @@ pub struct SavedDesign {
     other: Option<Database>,
     /// The save that committed `design`, if that save is not finished.
     unfinished: Option<Unfinished>,
-    /// Whether another program's change keeps such a save from being finished, and the project from opening.
-    is_stopped: bool,
+    /// Whether the folder may hold `other` or nothing that opens, because such a save cannot be finished or may have
+    /// been finished or undone.
+    is_doubtful: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -45,21 +47,22 @@ struct Unfinished {
 impl SavedDesign {
     /// The design of a project that was just opened.
     pub fn new(design: Database) -> Self {
-        Self { design, other: None, unfinished: None, is_stopped: false }
+        Self { design, other: None, unfinished: None, is_doubtful: false }
     }
 
     /// The revision that opening the project gives, unless another program has saved it since. After a save that
     /// failed this is the new revision if the design is committed all the same, and otherwise the earlier one. It
-    /// is also the earlier one if the save could not find out, or if another program's change keeps the project
-    /// from opening.
+    /// is also the earlier one if the last save could not find out, or if another program's change keeps the save
+    /// from being finished.
     pub fn revision(&self) -> Result<Revision> {
         self.design.revision()
     }
 
-    /// Whether the project opens, as far as the session knows. It does not while another program's change keeps a
-    /// committed save of this session from being finished.
+    /// Whether opening the project gives the design of [`Self::revision`], as far as the session knows. While another
+    /// program's change keeps a committed save of this session from being finished, the project may not open at all.
+    /// And if a later save failed before it could look whether that save was finished or undone, it can be either.
     pub fn opens(&self) -> bool {
-        !self.is_stopped
+        !self.is_doubtful
     }
 
     /// The designs that are this session's own work if they are in the folder.
@@ -85,12 +88,12 @@ impl SavedDesign {
         self.unfinished = Some(Unfinished { journal, earlier });
     }
 
-    /// The committed save, if one is not finished, stays so until a person has dealt with what another program changed.
-    /// Until then the project does not open, so its design does not count as saved.
-    pub(crate) fn stop(&mut self) {
+    /// The design of the committed save, if one is not finished, no longer counts as saved. Another program has
+    /// changed something so that the save cannot be finished, or the save may have been undone.
+    pub(crate) fn doubt(&mut self) {
         if let Some(Unfinished { earlier, .. }) = self.unfinished.take() {
             self.other = Some(std::mem::replace(&mut self.design, earlier));
-            self.is_stopped = true;
+            self.is_doubtful = true;
         }
     }
 
@@ -99,9 +102,19 @@ impl SavedDesign {
         self.other = Some(design.clone());
     }
 
-    /// The journal of an unfinished save of this very design.
-    pub(crate) fn journal_of(&self, design: &Database) -> Option<Fingerprint> {
-        self.unfinished.as_ref().filter(|_| self.design == *design).map(|unfinished| unfinished.journal)
+    /// The journal of the save that committed the design, if that save is not finished as far as the session knows.
+    pub(crate) fn unfinished_journal(&self) -> Option<Fingerprint> {
+        self.unfinished.as_ref().map(|unfinished| unfinished.journal)
+    }
+
+    /// Whether the unfinished save had none of its documents in place, so that losing its new contents undoes it.
+    pub(crate) fn can_be_undone(&self) -> bool {
+        self.unfinished.is_some() && self.other.is_some()
+    }
+
+    /// Whether this is the design that opening the project gives, as far as the session knows.
+    pub(crate) fn is_saved(&self, design: &Database) -> bool {
+        self.design == *design
     }
 
     /// Whether it is open if this design is in the folder.
@@ -118,6 +131,9 @@ pub(crate) enum Outcome {
     /// An earlier save was interrupted, and finishing it failed.
     EarlierSaveFirst,
     Committed,
+    /// The save changes nothing in the design that the session last opened or saved, and could not look whether the
+    /// project still has it.
+    SavedBefore,
     Unknown,
 }
 
@@ -129,6 +145,9 @@ impl Outcome {
             Self::NothingSaved => "nothing was saved, and the project has the design from before. Save again once this is solved",
             Self::EarlierSaveFirst => "nothing was saved, because an interrupted save has to be finished first. Save again once this is solved",
             Self::Committed => "the design is saved all the same, but the save is not finished. To finish it, save again or open the project",
+            Self::SavedBefore => {
+                "the project had this design already when it was last opened or saved here. Save again to make sure that it still has it"
+            }
             Self::Unknown => "it is not known whether the design was saved. Save again to make sure",
         };
         Refusal::io(what, format!("{reason}; {outcome}."))

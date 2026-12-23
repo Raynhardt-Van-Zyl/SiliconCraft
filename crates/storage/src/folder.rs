@@ -251,7 +251,8 @@ pub(crate) fn unused_name(root: &Path, prefix: &str, patience: &mut Patience) ->
 }
 
 /// The staging folders and retired journals that earlier saves left behind. While the caller holds the lock on the
-/// project, no other save uses them. What cannot be listed is left for the next save.
+/// project, no other save uses them. What cannot be listed is left for the next save, and the steps after this can
+/// still wait.
 pub(crate) fn abandoned_folders(root: &Path, patience: &mut Patience) -> Vec<PathBuf> {
     let is_reserved = |name: &str| {
         let number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
@@ -268,7 +269,7 @@ pub(crate) fn abandoned_folders(root: &Path, patience: &mut Patience) -> Vec<Pat
         }
         Ok(found)
     };
-    patience.retry(Step::Read, root, list).unwrap_or_default()
+    patience.sparing(|patience| patience.retry(Step::Read, root, list)).unwrap_or_default()
 }
 
 /// Reserve a fresh directory without moving or deleting any existing project entries.

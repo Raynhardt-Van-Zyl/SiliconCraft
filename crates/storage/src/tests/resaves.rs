@@ -16,6 +16,7 @@ const NOTHING_SAVED: &str = "nothing was saved, and the project has the design f
 const EARLIER_FIRST: &str = "nothing was saved, because an interrupted save has to be finished first";
 const COMMITTED: &str = "the design is saved all the same";
 const UNKNOWN: &str = "it is not known whether the design was saved";
+const SAVED_BEFORE: &str = "the project had this design already";
 
 /// A program that has the project open and an edited design in memory.
 struct Program {
@@ -83,6 +84,12 @@ fn undisturbed(design: &Database) -> Result<Vec<(String, Vec<u8>)>> {
 /// folder held. Returns what it holds.
 fn check(dir: &Path, program: &Program, before: &Database, result: &Result<Revision>, steps: &[String]) -> Result<Database> {
     let after = next_opening(dir)?;
+    if matches!(result, Err(Refusal::Io { reason, .. }) if reason.contains(UNKNOWN)) {
+        // The design counts as unsaved. This is only said when an earlier save of it was committed.
+        assert_ne!(program.saved.revision()?, program.design.revision()?, "{result:?} {steps:?}");
+        assert!(after == program.design && !steps.iter().any(|step| step == "renamed"), "{result:?} {steps:?}");
+        return Ok(after);
+    }
     assert_eq!(program.saved.revision()?, after.revision()?, "{result:?} {steps:?}");
     match result {
         Ok(revision) => {
@@ -96,7 +103,7 @@ fn check(dir: &Path, program: &Program, before: &Database, result: &Result<Revis
             let committed = steps.iter().any(|step| step == "renamed");
             assert_eq!(&after, if committed { &program.design } else { before }, "{reason} {steps:?}");
             if after == program.design {
-                assert!(reason.contains(COMMITTED) || (!committed && reason.contains(UNKNOWN)), "{reason} {steps:?}");
+                assert!(reason.contains(COMMITTED) || (!committed && reason.contains(SAVED_BEFORE)), "{reason} {steps:?}");
             } else {
                 assert!(reason.contains(NOTHING_SAVED) || reason.contains(EARLIER_FIRST), "{reason} {steps:?}");
             }
@@ -283,6 +290,8 @@ proptest! {
         let dir = project(&held)?;
         let mut programs = [Program::open(dir.path())?, Program::open(dir.path())?];
         let mut known = [held.clone(), held.clone()];
+        // What the sessions say, which is an earlier revision than that of the known design if they are in doubt.
+        let mut said = [held.revision()?, held.revision()?];
         for action in actions {
             match action {
                 Action::Edit(program, edit) => {
@@ -301,25 +310,33 @@ proptest! {
                     if let Err(Refusal::Conflict { .. }) = result {
                         prop_assert!(!may_save, "{:?}", result);
                         prop_assert_eq!(&next_opening(dir.path())?, &held);
-                        prop_assert_eq!(program.saved.revision()?, known[number].revision()?);
+                        prop_assert_eq!(program.saved.revision()?, said[number]);
                         continue;
                     }
                     if !may_save {
-                        // It failed before it found that out. If it had saved this design earlier, it cannot tell.
+                        // It failed before it found that out.
                         let failed = reason(result);
-                        prop_assert!(failed.contains("nothing was saved") || (program.design == known[number] && failed.contains(UNKNOWN)), "{}", failed);
                         prop_assert_eq!(&next_opening(dir.path())?, &held);
-                        prop_assert_eq!(program.saved.revision()?, known[number].revision()?);
+                        if failed.contains(UNKNOWN) {
+                            prop_assert!(program.design == known[number] && program.saved.revision()? != known[number].revision()?);
+                            said[number] = program.saved.revision()?;
+                            continue;
+                        }
+                        let says = if program.design == known[number] { SAVED_BEFORE } else { "nothing was saved" };
+                        prop_assert!(failed.contains(says), "{}", failed);
+                        prop_assert_eq!(program.saved.revision()?, said[number]);
                         continue;
                     }
                     held = check(dir.path(), program, &held, &result, &steps)?;
                     prop_assert!(!settles || result.is_err() || leftovers(dir.path()).is_empty());
                     known[number] = held.clone();
+                    said[number] = program.saved.revision()?;
                 }
                 Action::Reopen(program) => {
                     programs[program] = Program::open(dir.path())?;
                     prop_assert_eq!(&programs[program].design, &held);
                     known[program] = held.clone();
+                    said[program] = held.revision()?;
                 }
                 Action::OpenAndStop(steps) => {
                     let _ = journal::recover(dir.path(), &mut Patience::new(), &stop_at(steps, &Mutex::default()));
@@ -470,6 +487,191 @@ fn a_session_saves_on_after_its_committed_save_was_undone() -> Result<()> {
             assert_eq!(snapshot(dir.path()), undisturbed(&ours.design)?);
         }
     }
+    Ok(())
+}
+
+/// Something removes the new contents of a file after the commit and before the save has put them in place. The save can
+/// then not be finished, so its design must not count as saved.
+#[test]
+fn a_save_that_loses_its_new_contents_does_not_call_the_design_saved() -> Result<()> {
+    let (old, new) = versions()?;
+    // The contents of all files are lost before any is in place, or those of one while it is blocked this many times.
+    for denials in [0, 1, u32::MAX] {
+        let all = denials == 0;
+        let dir = project(&old)?;
+        let mut ours = Program::open(dir.path())?;
+        ours.design = new.clone();
+        let siblings = ["design.json", "libraries/L3.json"].map(|path| folder::temporary_path(&folder::document_path(dir.path(), path)));
+        let lost = siblings[0].clone();
+        let (mut left, mut lose) = (denials, Some(lost));
+        let (mut patience, _) = rehearse(
+            move |operation, _| {
+                let denied = left > 0 && *operation == (Step::Rename, "design.json".to_string());
+                left -= u32::from(denied);
+                if denied { Fault::Denied(32) } else { Fault::None }
+            },
+            move |_| lose.take().iter().for_each(|lost| fs::remove_file(lost).unwrap()),
+        );
+        let contents = fs::read(dir.path().join("design.json")).unwrap();
+        let removes_them = |at: &str| {
+            if all && at == "committed" {
+                siblings.iter().for_each(|sibling| fs::remove_file(sibling).unwrap());
+            }
+            Ok(())
+        };
+        let result = ours.save_through(dir.path(), &mut patience, &removes_them);
+        assert_eq!(next_opening(dir.path()).ok(), all.then(|| old.clone()), "{result:?}");
+        assert!(matches!(&result, Err(Refusal::Conflict { reason, .. }) if reason.contains("design.json.siliconcraft-tmp")), "{denials}: {result:?}");
+        assert_eq!((ours.saved.revision()?, ours.saved.opens()), (old.revision()?, false), "{denials}");
+
+        ours.add_library("later")?;
+        if !all {
+            // The other files are new already. Nobody but a person can finish the save now, who is told how.
+            let result = ours.save(dir.path());
+            let says = |reason: &str| reason.contains("design.json.siliconcraft-tmp") && reason.contains("once this file holds");
+            assert!(matches!(&result, Err(Refusal::Conflict { reason, .. }) if says(reason)), "{result:?}");
+            assert_eq!(fs::read(dir.path().join("design.json")).unwrap(), contents);
+            fs::write(&siblings[0], texts(&new)?.remove("design.json").unwrap()).unwrap();
+        }
+        assert_eq!(ours.save(dir.path())?, ours.design.revision()?, "{denials}");
+        assert_eq!(snapshot(dir.path()), undisturbed(&ours.design)?, "{denials}");
+    }
+    Ok(())
+}
+
+/// A network folder can do a rename, lose its answer and be asked again. It then says that there is nothing to rename.
+#[test]
+fn new_contents_that_a_failed_rename_put_in_place_are_not_lost() -> Result<()> {
+    let (old, new) = versions()?;
+    let dir = project(&old)?;
+    let mut ours = Program::open(dir.path())?;
+    ours.design = new.clone();
+    let took_effect = |operation: &(Step, String), _: &Path| {
+        if *operation == (Step::Rename, "design.json".to_string()) { Fault::TookEffect(2) } else { Fault::None }
+    };
+    let failed = reason(ours.save_through(dir.path(), &mut rehearse(took_effect, |_| {}).0, &|_| Ok(())));
+    assert!(failed.contains(COMMITTED), "{failed}");
+    assert_eq!((ours.saved.revision()?, next_opening(dir.path())?), (new.revision()?, new));
+    Ok(())
+}
+
+/// A folder that is gone looks as if the files to remove were removed. That does not make the save final: a server that
+/// loses its power comes back with the design from before.
+#[test]
+fn a_session_saves_on_after_its_folder_went_away_and_came_back_without_the_save() -> Result<()> {
+    let (old, new) = versions()?;
+    let (dir, away) = (project(&old)?, Scratch::new());
+    let mut ours = Program::open(dir.path())?;
+    ours.design = new.clone();
+    // A save has the manifest open, and Windows does not move the folder of an open file. So this does what a save does.
+    let edits = plan("test", dir.path(), None, &new, &mut Patience::new())?.edits;
+    let patience = &mut Patience::new();
+    let committed = journal::commit(dir.path(), &edits, patience, &|_| Ok(())).map_err(|uncommitted| uncommitted.refusal)?;
+    let rename = |from: &Scratch, to: &Scratch| Patience::new().retry(Step::Rename, to.path(), || fs::rename(from.path(), to.path())).unwrap();
+    rename(&dir, &away);
+    // Nothing says that another program has removed a file.
+    reason(committed.finish(dir.path(), patience, &|_| Ok(())));
+    ours.saved.commit(&new, committed.journal, committed.is_final(dir.path(), patience));
+    rename(&away, &dir);
+    // One document in place makes the save final.
+    assert!(!committed.is_final(dir.path(), patience));
+    let removed = dir.path().join("libraries/L2.json");
+    let contents = fs::read(&removed).unwrap();
+    fs::remove_file(&removed).unwrap();
+    assert!(committed.is_final(dir.path(), patience));
+    fs::write(&removed, contents).unwrap();
+
+    fs::remove_dir_all(dir.path().join(JOURNAL_DIR)).unwrap();
+    assert_eq!(next_opening(dir.path())?, old);
+    ours.add_library("later")?;
+    assert_eq!(ours.save(dir.path())?, ours.design.revision()?);
+    assert_eq!(snapshot(dir.path()), undisturbed(&ours.design)?);
+    Ok(())
+}
+
+/// The design was saved before, and saving it again fails before it could look. It must not say that nothing was saved.
+#[test]
+fn saving_a_saved_design_again_does_not_call_it_unsaved() -> Result<()> {
+    let (old, new) = versions()?;
+    let blocked = |path: &'static str| {
+        rehearse(move |operation, _| if operation.0 == Step::Read && operation.1 == path { Fault::Denied(32) } else { Fault::None }, |_| {}).0
+    };
+    for interrupted in [false, true] {
+        let dir = project(&old)?;
+        let mut ours = Program::open(dir.path())?;
+        ours.design = new.clone();
+        if interrupted {
+            assert!(ours.save_through(dir.path(), &mut Patience::new(), &crash_at("published")).is_err());
+            load(dir.path())?;
+        } else {
+            ours.save(dir.path())?;
+        }
+        for path in [PROJECT_FILE, "libraries/L1.json"] {
+            let failed = reason(ours.save_through(dir.path(), &mut blocked(path), &|_| Ok(())));
+            assert!(failed.contains(SAVED_BEFORE), "{interrupted} {path}: {failed}");
+            // The message and the revision tell the same.
+            assert_eq!((ours.saved.revision()?, next_opening(dir.path())?), (new.revision()?, new.clone()), "{interrupted} {path}");
+        }
+        assert_eq!(ours.save(dir.path())?, new.revision()?);
+    }
+    Ok(())
+}
+
+/// A save was committed with none of its files in place, and is not waiting any more. It was finished or undone, and a
+/// save that fails before it can look must not go on counting the design as saved.
+#[test]
+fn a_save_that_may_have_been_undone_counts_as_unsaved_until_the_next_one_looks() -> Result<()> {
+    let (old, new) = versions()?;
+    for undone in [false, true] {
+        for another_program_does_it in [false, true] {
+            let context = format!("{undone} {another_program_does_it}");
+            let dir = project(&old)?;
+            let mut ours = Program::open(dir.path())?;
+            ours.design = new.clone();
+            assert!(reason(ours.save_through(dir.path(), &mut Patience::new(), &crash_at("committed"))).contains(COMMITTED), "{context}");
+            assert_eq!(ours.saved.revision()?, new.revision()?, "{context}");
+            if undone {
+                fs::remove_file(dir.path().join("design.json.siliconcraft-tmp")).unwrap();
+            }
+            if another_program_does_it {
+                load(dir.path())?;
+            }
+            // The save finishes or undoes the earlier one if no other program has, and then cannot read a file.
+            let blocked = |operation: &(Step, String), _: &Path| {
+                if *operation == (Step::Read, "libraries/L1.json".to_string()) { Fault::Denied(32) } else { Fault::None }
+            };
+            for _ in 0..2 {
+                let failed = reason(ours.save_through(dir.path(), &mut rehearse(blocked, |_| {}).0, &|_| Ok(())));
+                assert!(failed.contains(UNKNOWN), "{context}: {failed}");
+                assert_eq!(next_opening(dir.path())?, if undone { old.clone() } else { new.clone() }, "{context}");
+                assert_eq!((ours.saved.revision()?, ours.saved.opens()), (old.revision()?, false), "{context}");
+            }
+            assert_eq!(ours.save(dir.path())?, new.revision()?, "{context}");
+            assert_eq!((ours.saved.revision()?, ours.saved.opens()), (new.revision()?, true), "{context}");
+            assert_eq!(snapshot(dir.path()), undisturbed(&new)?, "{context}");
+        }
+    }
+    Ok(())
+}
+
+/// Looking for what earlier saves left behind is a courtesy, and must not use up the waiting that the save needs.
+#[test]
+fn a_folder_that_cannot_be_listed_does_not_fail_the_save() -> Result<()> {
+    let (old, new) = versions()?;
+    let dir = project(&old)?;
+    let mut ours = Program::open(dir.path())?;
+    ours.design = new;
+    let mut blocked = false;
+    let (mut patience, _) = rehearse(
+        move |operation, _| match operation {
+            (Step::Read, path) if path.is_empty() => Fault::Denied(5),
+            (Step::Rename, path) if path == "design.json" && !std::mem::replace(&mut blocked, true) => Fault::Denied(32),
+            _ => Fault::None,
+        },
+        |_| {},
+    );
+    assert_eq!(ours.save_through(dir.path(), &mut patience, &|_| Ok(()))?, ours.design.revision()?);
+    assert_eq!(snapshot(dir.path()), undisturbed(&ours.design)?);
     Ok(())
 }
 
