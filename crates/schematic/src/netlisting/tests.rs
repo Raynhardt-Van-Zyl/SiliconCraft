@@ -338,6 +338,26 @@ fn values_have_one_meaning_or_are_refused() -> Result<()> {
     Ok(())
 }
 
+/// Reading back what is written gives the same values, so nothing is written that `siliconcraft_netlist` refuses.
+#[test]
+fn mil_is_refused_on_a_device_that_is_a_subcircuit() -> Result<()> {
+    let library = Device { line: DeviceLine::Subcircuit { name: "nmos".into() }, ..mos("nch") };
+    for (value, decimal) in [("3mil", "0.0000762"), ("-1MIL", "-0.0000254"), ("1e3mils", "0.0254")] {
+        assert_eq!(line(&mos("nch"), "M1", &[("w", value), ("l", "1u")])?, format!("M1 nd ng ns nb nch w={value} l=1u"));
+        let reason = refusal(single(&library, "M1", &[("w", value), ("l", "1u")]), WHAT);
+        let expected = format!(
+            "cell \"top\": instance \"M1\": parameter \"w\": ngspice 42 reads MIL as milli on an instance of a subcircuit, and other \
+             simulators as 25.4e-6; write {value:?} as {decimal}"
+        );
+        assert_eq!(reason, expected);
+        assert!(library.check_parameter("w", value).is_err_and(|refusal| refusal.to_string().contains("reads MIL as milli")));
+        assert!(library.check_parameter("w", decimal).is_ok() && mos("nch").check_parameter("w", value).is_ok());
+    }
+    let written = single(&library, "M1", &[("w", "0mil"), ("l", "1m"), ("m", "4")])?;
+    assert!(siliconcraft_netlist::resolve_parameters(&written).is_ok());
+    Ok(())
+}
+
 #[test]
 fn every_placed_cell_is_a_circuit_or_a_device_and_not_both() -> Result<()> {
     let mut bench = Bench::new()?;

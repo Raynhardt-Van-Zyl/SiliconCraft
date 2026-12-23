@@ -1,6 +1,7 @@
 //! The contact graph of the placed shapes: tracing nets, looking up points and joining labels.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use siliconcraft_geometry::{Point, Rect};
 use siliconcraft_pdk::LayerId;
@@ -9,7 +10,8 @@ use crate::expand::Placed;
 use crate::layers::Layer;
 use crate::tree::{Tree, connect, covers_beside, meet, overlap};
 
-/// An index into the placed shapes, which are in path and shape order.
+/// An index into the placed shapes, which are in path and shape order. A shape that a separation cut
+/// has one for each part, one after the other.
 pub(crate) type Node = usize;
 
 /// The rectangles that can touch a conductor, by conducting layer.
@@ -96,7 +98,12 @@ impl Graph {
     }
 
     pub(crate) fn pieces_of(&self, node: Node) -> &[Rect] {
-        &self.pieces[self.starts[node]..self.starts[node + 1]]
+        self.pieces_of_all(node..node + 1)
+    }
+
+    /// The rectangles of consecutive nodes.
+    pub(crate) fn pieces_of_all(&self, nodes: Range<Node>) -> &[Rect] {
+        &self.pieces[self.starts[nodes.start]..self.starts[nodes.end]]
     }
 
     /// The net of every shape, numbered in the order of their first shapes, and the number of
@@ -149,6 +156,13 @@ impl Graph {
 
     pub(crate) fn conducts(&self, layer: LayerId) -> bool {
         self.sheets.conductors.contains_key(&layer)
+    }
+
+    /// The net with a conductor on the unit square whose lower left corner this is. Conductors that
+    /// share a square connect, so there is at most one.
+    pub(crate) fn net_on_square(&self, nets: &[Option<usize>], (layer, corner): Anchor) -> Option<usize> {
+        let conductors = self.sheets.conductors.get(&layer)?;
+        conductors.find(|rect| covers_beside(rect, corner, true, true)).and_then(|node| nets[node])
     }
 
     /// The nets with a conductor on the point, boundary included, in ascending order: at most two.

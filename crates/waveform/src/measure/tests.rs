@@ -83,6 +83,35 @@ fn values_extremes_and_average_follow_the_samples() -> Result<()> {
     Ok(())
 }
 
+/// ngspice adds up the steps of a sweep, so one from 0 to 1.8 V by 0.1 mV ends a little below 1.8 V. The value there
+/// can still be asked for.
+#[test]
+fn an_end_of_a_sweep_that_was_added_up_has_a_value() -> Result<()> {
+    let mut points = vec![0.0_f64];
+    for index in 0..18_000 {
+        points.push(points[index] + 1e-4);
+    }
+    // As ngspice 42 writes it.
+    assert_eq!(points.last(), Some(&1.7999999999998182));
+    let mut samples: Vec<f64> = points.iter().map(|point| 2.0 - point).collect();
+    let up = set(Quantity::Voltage, &points, &[("v", &samples)]);
+    assert_eq!(measure(&up, &value_at(1.8))?, samples[18_000]);
+    assert!(reason(&up, &value_at(1.8 + 1e-6)).contains("outside the sweep"), "a hundredth of a step is not rounding");
+    points.reverse();
+    samples.reverse();
+    let down = set(Quantity::Voltage, &points, &[("v", &samples)]);
+    assert_eq!(measure(&down, &value_at(1.8))?, samples[0]);
+    assert!(reason(&down, &value_at(-1e-6)).contains("outside the sweep"));
+
+    // The last time of a transient to 3.3 us by 0.1 us.
+    let end = transient(&[0.0, 1e-6, 3.2999999999999997e-6], &[0.0, 1.0, 2.0]);
+    assert_eq!(measure(&end, &value_at(3.3e-6))?, 2.0);
+    assert!(reason(&end, &value_at(3.3001e-6)).contains("outside the sweep"));
+    let widest = transient(&[-f64::MAX, f64::MAX], &[1.0, 2.0]);
+    assert!(reason(&widest, &value_at(f64::INFINITY)).contains("outside the sweep"));
+    Ok(())
+}
+
 #[test]
 fn rise_time_spans_the_first_complete_transition() -> Result<()> {
     // A glitch to 3, back to 1 and then the real edge, followed by a second edge.
@@ -132,6 +161,55 @@ fn delay_pairs_the_first_crossings_and_refuses_ambiguous_ones() -> Result<()> {
     let nan = Measurement::Delay { from: crossing("in", f64::NAN, Edge::Rising), to: crossing("out", 1.0, Edge::Falling), after: None };
     assert!(reason(&set, &nan).contains("not finite"));
     Ok(())
+}
+
+#[test]
+fn a_crossing_is_a_point_of_any_increasing_sweep() -> Result<()> {
+    // The transfer curve of an inverter, over its input voltage.
+    let curve = set(Quantity::Voltage, &[0.0, 0.8, 1.0, 1.8], &[("v", &[1.8, 1.6, 0.0, 0.0]), ("w", &[0.0, 2.0, 0.0, 2.0])]);
+    let point = |signal: &str, level, edge, after| Measurement::Crossing { crossing: crossing(signal, level, edge), after };
+    expect_near(measure(&curve, &point("v", 0.8, Edge::Falling, None))?, 0.9, 1e-15);
+    assert_eq!(measure(&curve, &point("v", 1.6, Edge::Falling, Some(0.8)))?, 0.8, "a crossing at `after` counts");
+    expect_near(measure(&curve, &point("w", 1.0, Edge::Rising, None))?, 0.4, 1e-15);
+    expect_near(measure(&curve, &point("w", 1.0, Edge::Rising, Some(0.5)))?, 1.4, 1e-15);
+    assert!(reason(&curve, &point("v", 0.8, Edge::Rising, None)).contains("\"v\" does not rise through 0.8 at or after 0"));
+    assert!(reason(&curve, &point("v", 0.8, Edge::Falling, Some(0.95))).contains("does not fall through 0.8 at or after 0.95"));
+    assert!(reason(&curve, &point("v", f64::NAN, Edge::Falling, None)).contains("not finite"));
+    for after in [-0.1, 1.9, f64::NAN] {
+        assert!(reason(&curve, &point("v", 0.8, Edge::Falling, Some(after))).contains("outside the sweep"), "{after}");
+    }
+    let down = set(Quantity::Voltage, &[1.0, 0.0], &[("v", &[0.0, 1.0])]);
+    assert!(reason(&down, &point("v", 0.5, Edge::Rising, None)).contains("increasing sweep"));
+    let complex = response(&[0.0, 1.0], vec![Complex::default(); 2]);
+    assert!(matches!(measure(&complex, &point("v", 0.5, Edge::Rising, None)), Err(Refusal::Unsupported { .. })));
+    Ok(())
+}
+
+#[test]
+fn an_operating_point_has_one_value_and_no_other_measurement() -> Result<()> {
+    let value = |signal: &str| Measurement::Value { signal: signal.into() };
+    let point = WaveformSet { sweep: None, ..set(Quantity::Voltage, &[], &[("v", &[0.9]), ("w", &[1.0, 2.0]), ("n", &[f64::NAN])]) };
+    assert_eq!(measure(&point, &value("v"))?, 0.9);
+    assert_eq!(value("v").unit(&point), Some("V"));
+    assert!(reason(&point, &value("w")).contains("has 2 samples for 1 sweep points"));
+    assert!(reason(&point, &value("n")).contains("is NaN"));
+    assert!(reason(&point, &value("x")).contains("no signal \"x\""));
+    assert!(reason(&point, &value_at(0.0)).contains("no sweep"));
+    assert!(reason(&transient(&[0.0], &[0.9]), &value("v")).contains("for each point of \"sweep\""));
+    Ok(())
+}
+
+#[test]
+fn a_result_has_the_unit_of_what_it_measures() {
+    let mut curve = set(Quantity::Current, &[0.0, 1.0], &[("v", &[0.0, 1.0]), ("n", &[0.0, 1.0])]);
+    curve.signals[1].quantity = Quantity::Other("notype".into());
+    let max = |signal: &str| Measurement::Max { signal: signal.into() };
+    let point = Measurement::Crossing { crossing: crossing("v", 0.5, Edge::Rising), after: None };
+    let delay = Measurement::Delay { from: crossing("v", 0.5, Edge::Rising), to: crossing("v", 0.5, Edge::Rising), after: None };
+    let units = [value_at(0.0), max("v"), max("n"), max("none"), point.clone(), rise(0.1, 0.9), delay, bandwidth()];
+    assert_eq!(units.map(|measurement| measurement.unit(&curve)), [Some("V"), Some("V"), None, None, Some("A"), Some("s"), Some("s"), Some("Hz")]);
+    curve.sweep = None;
+    assert_eq!(point.unit(&curve), None);
 }
 
 #[test]

@@ -5,7 +5,7 @@
 //! - Reuse: Tools are run, never linked or ported: several are GPL (AGENTS.md). Inputs, outputs, versions and logs are recorded for reproducibility.
 //!
 //! **Status: partly implemented.** Working, with tests: [`detect`](fn@detect) for ngspice and KLayout,
-//! [`run_ngspice`] and [`run_klayout_drc`]. The other functions return [`Refusal::NotImplemented`]:
+//! [`run_ngspice`] with [`check_ngspice`], and [`run_klayout_drc`]. The other functions return [`Refusal::NotImplemented`]:
 //! send a PR with tests (CONTRIBUTING.md, "Finding work").
 //!
 //! **Tried with one real program: ngspice 42 on Linux** (`tests/installed_ngspice.rs`, which runs only
@@ -53,9 +53,9 @@ mod process;
 mod record;
 
 pub use detect::detect;
-pub use files::FileRecord;
+pub use files::{FileRecord, TemporaryFolder, read_input};
 pub use klayout::{DrcJob, run_klayout_drc};
-pub use ngspice::{Analysis, ModelFile, NgspiceJob, run_ngspice};
+pub use ngspice::{Analysis, ModelFile, NgspiceJob, check_ngspice, run_ngspice};
 pub use process::{Cancel, Exit, RunOptions};
 pub use record::{ToolRun, ToolVersion};
 

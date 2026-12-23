@@ -6,8 +6,8 @@
 //!
 //! **Status: partly implemented.** Working, with tests: the ngspice rawfile reader
 //! ([`read_ngspice_raw`]), the four-state VCD reader ([`read_vcd`]), measurements ([`measure`]),
-//! run comparison ([`compare`]) and display decimation ([`decimate`]). [`read_fst`] and [`derive()`]
-//! still return [`Refusal::NotImplemented`].
+//! run comparison ([`compare`]), display decimation ([`decimate`]) and comma-separated values
+//! ([`write_csv`]). [`read_fst`] and [`derive()`] still return [`Refusal::NotImplemented`].
 //!
 //! Analog results ([`WaveformSet`]) are samples over one shared sweep. Digital results
 //! ([`DigitalSet`]) are changes of state, each signal at its own integer times. The two are
@@ -15,12 +15,13 @@
 //!
 //! Values are `f64`, as simulators write them. Between two samples a waveform is the straight line
 //! joining them, and nothing is extrapolated. The readers keep a NaN or an infinity that the file
-//! records. [`measure`], [`compare`] and [`decimate`] refuse them.
+//! records. [`measure`], [`compare`], [`decimate`] and [`write_csv`] refuse them.
 #![allow(unused_variables)] // Parameters of remaining stubs.
 
 pub use siliconcraft_refusal::{Refusal, Result};
 
 mod compare;
+mod csv;
 mod decimate;
 mod measure;
 mod raw;
@@ -28,6 +29,7 @@ mod samples;
 mod vcd;
 
 pub use compare::{Difference, Run, Tolerance, compare};
+pub use csv::write_csv;
 pub use decimate::{DisplayPoint, decimate};
 pub use measure::{Crossing, Edge, Measurement, measure};
 pub use raw::read_ngspice_raw;

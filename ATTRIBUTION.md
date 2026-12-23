@@ -64,22 +64,31 @@ that covers this code and its MIT licence text.
   whole-state snapshots for undo and redo, an expected revision on every change, previews that
   change nothing, and identifier counters and revisions that undo never rewinds. The code is
   SiliconCraft's own.
-- `crates/storage/src/folder.rs` follows the crash-safe save of PCBCraft's `pcbcraft-storage`
-  (`crates/storage/src/folder.rs`, same revision): stage changed documents with their previous
-  bytes, publish a journal by renaming the staging folder, replay it, and stop recovery when a
-  file changed outside the save. SiliconCraft compares payloads byte for byte and uses the project
-  manifest for its advisory lock. The code is SiliconCraft's own.
+- `crates/storage/src/journal.rs` follows the crash-safe save of PCBCraft's `pcbcraft-storage`
+  (`crates/storage/src/folder.rs`, same revision): stage a journal of the changed documents, publish it
+  by renaming the staging folder, replay it, and stop recovery when a file changed outside the save.
+  SiliconCraft keeps the new contents beside the documents instead of in the journal, recognises
+  contents by length and SHA-256, and uses the project manifest for its advisory lock. The code is
+  SiliconCraft's own.
 
 ## Windows file identity
 
 `siliconcraft-storage` uses `winapi-util` 0.1.11 (Unlicense OR MIT) to read the file identity of an
 open project manifest on Windows. [Crates.io](https://crates.io/crates/winapi-util/0.1.11)
 
+## Desktop window
+
+`siliconcraft-desktop` uses `eframe` and `egui` 0.38.1 for its window and widgets, and `egui_kittest` 0.38.1
+in tests. All are MIT OR Apache-2.0. The fonts that egui can bring are switched off, so none is
+distributed: the app reads one of the system.
+[Crates.io](https://crates.io/crates/eframe/0.38.1)
+
 ## Geometry and spatial tests
 
-`siliconcraft-geometry`, `siliconcraft-spatial`, `siliconcraft-layout` and `siliconcraft-formats` use
-`proptest` 1.12.0 (MIT OR Apache-2.0) to check geometric invariants, spatial queries and GDSII round trips
-across generated inputs. [Crates.io](https://crates.io/crates/proptest/1.12.0)
+`siliconcraft-geometry`, `siliconcraft-spatial`, `siliconcraft-layout`, `siliconcraft-rendering`,
+`siliconcraft-desktop` and `siliconcraft-formats` use `proptest` 1.12.0 (MIT OR Apache-2.0) to check
+geometric invariants, spatial queries, drawn pixels and GDSII round trips across generated inputs.
+[Crates.io](https://crates.io/crates/proptest/1.12.0)
 
 ## GDSII stream format
 

@@ -211,9 +211,12 @@ fn bounded(text: &str, length: usize) -> String {
 }
 
 /// The refusal of a command, with a reason that is not too long to read.
-pub(super) fn bounded_refusal(mut refusal: Refusal) -> Refusal {
-    if let Refusal::Unsupported { reason, .. } | Refusal::Invalid { reason, .. } | Refusal::Conflict { reason, .. } | Refusal::Io { reason, .. } =
-        &mut refusal
+pub(crate) fn bounded_refusal(mut refusal: Refusal) -> Refusal {
+    if let Refusal::Unsupported { reason, .. }
+    | Refusal::Invalid { reason, .. }
+    | Refusal::Conflict { reason, .. }
+    | Refusal::Io { reason, .. }
+    | Refusal::Tool { reason, .. } = &mut refusal
     {
         *reason = bounded(reason, ALONE);
     }
@@ -469,7 +472,7 @@ fn violations(erc: &SchematicErc) -> Vec<(ViewId, &ErcViolation)> {
 }
 
 /// The verdict of a check, what is wrong, and what was not looked at.
-fn erc_lines(database: &Database, erc: &SchematicErc) -> Result<Vec<String>> {
+pub(crate) fn erc_lines(database: &Database, erc: &SchematicErc) -> Result<Vec<String>> {
     let found = &erc.found;
     let violations = violations(erc);
     let mut lines = vec![match found.status() {
@@ -499,7 +502,7 @@ fn erc_lines(database: &Database, erc: &SchematicErc) -> Result<Vec<String>> {
     Ok(lines)
 }
 
-fn erc_json(database: &Database, lists: &mut Lists, erc: &SchematicErc) -> Result<String> {
+pub(crate) fn erc_json(database: &Database, lists: &mut Lists, erc: &SchematicErc) -> Result<String> {
     let found = &erc.found;
     let violation = |_: &mut Lists, (view, violation): (ViewId, &ErcViolation)| {
         let (library, cell) = cell_names(database, database.view(view)?.cell)?;

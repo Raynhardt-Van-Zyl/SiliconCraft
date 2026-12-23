@@ -17,6 +17,7 @@ siliconcraft-database = { workspace = true }
 siliconcraft-pdk = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 toml = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]

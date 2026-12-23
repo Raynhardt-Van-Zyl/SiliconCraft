@@ -211,6 +211,22 @@ mod tests {
         Ok(())
     }
 
+    /// What a save writes without a copy is what the parts hold.
+    #[test]
+    fn records_can_be_read_in_place_in_the_order_of_the_parts() -> Result<()> {
+        let db = sample()?;
+        let parts = db.to_parts();
+        assert!(parts.cells.len() > 1 && parts.views.len() > 1);
+        assert!(db.libraries().eq(&parts.libraries));
+        assert!(db.cells().eq(&parts.cells));
+        assert!(db.views().eq(&parts.views));
+        assert_eq!((db.next_id(), db.revision()?), (parts.next_id, parts.revision));
+        // A copy shares the records, so they can be told apart from edited ones by their address.
+        let copy = db.clone();
+        assert!(db.views().zip(copy.views()).all(|(a, b)| std::ptr::eq(a, b)));
+        Ok(())
+    }
+
     #[test]
     fn imported_names_follow_the_editing_rules() -> Result<()> {
         let db = sample()?;
