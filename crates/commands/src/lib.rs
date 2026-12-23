@@ -11,8 +11,9 @@
 //! revision it was written against, and a transaction written against an older revision is refused as
 //! a [`Refusal::Conflict`]. One that changes nothing, such as moving an instance to where it already is,
 //! leaves the revision, the history and the audit log as they were. [`History`] keeps undo and redo as
-//! snapshots of the whole database, which is simple and exact; sharing structure between snapshots is a
-//! later optimisation. Until then, a large design can undo fewer transactions than [`UNDO_LIMIT`].
+//! snapshots of the whole database, which is simple and exact. Snapshots share the cells and views that
+//! did not change between them, and an edited view is copied whole. So many edits of a very large view can
+//! undo fewer transactions than [`UNDO_LIMIT`].
 
 use std::collections::BTreeSet;
 
@@ -31,8 +32,8 @@ mod tests;
 pub const UNDO_LIMIT: usize = 200;
 
 /// About how many bytes the snapshots for undo may take. Older ones are dropped beyond it, but never
-/// the last, so the last transaction can always be undone. A design of a million rectangles takes
-/// about 200 MB, and 200 copies of it more memory than most computers have.
+/// the last, so the last transaction can always be undone. Editing a view of a million rectangles takes
+/// about 200 MB for each step, because an edited view is copied whole.
 const UNDO_BYTES: usize = 1 << 30;
 
 /// Every change to a design. Each variant's [`Command::name`] is its MCP tool name (DESIGN_SPEC.md §14.1).
@@ -162,7 +163,7 @@ pub struct AuditEntry {
 struct Step {
     label: String,
     state: Database,
-    /// What `state` takes, from [`copy_bytes`].
+    /// What `state` takes, from [`snapshot_bytes`].
     bytes: usize,
     cells: Vec<CellId>,
     views: Vec<ViewId>,
@@ -187,34 +188,39 @@ impl Default for History {
     }
 }
 
-/// About how many bytes a copy of the design takes.
-fn copy_bytes(database: &Database) -> usize {
+/// About how many bytes a snapshot takes that differs from the next one in these cells and views. The two
+/// share everything else, for which each has a pointer.
+fn snapshot_bytes(database: &Database, cells: &[CellId], views: &[ViewId]) -> usize {
     // The nodes of a map are about half full when its keys were added in order.
     const fn entry<T>() -> usize {
         2 * size_of::<T>()
     }
-    let text = |text: &String| text.len();
+    let shared = |count: usize| count * entry::<(u64, usize)>();
     let mut bytes = 0;
-    for cell in database.libraries().flat_map(|library| &library.cells).filter_map(|&cell| database.cell(cell).ok()) {
-        bytes += entry::<Cell>() + text(&cell.name);
-        for view in cell.views.iter().filter_map(|&view| database.view(view).ok()) {
-            bytes += entry::<CellView>();
-            bytes += view.shapes.len() * entry::<Shape>() + view.instances.len() * entry::<Instance>();
-            bytes += view.nets.len() * entry::<Net>() + view.ports.len() * entry::<Port>();
-            for shape in view.shapes.values() {
-                bytes += match &shape.geometry {
-                    Geometry::Rect(_) => 0,
-                    Geometry::Polygon(polygon) => polygon.points.len() * size_of::<Point>(),
-                    Geometry::Path(path) => path.points.len() * size_of::<Point>(),
-                    Geometry::Label { text, .. } => text.len(),
-                };
-            }
-            for instance in view.instances.values() {
-                let parameters = instance.parameters.iter().map(|(name, value)| size_of::<(String, String)>() + text(name) + text(value));
-                bytes += text(&instance.name) + parameters.sum::<usize>();
-            }
-            bytes += view.nets.values().map(|net| text(&net.name)).chain(view.ports.values().map(|port| text(&port.name))).sum::<usize>();
+    for library in database.libraries() {
+        // A library is copied when it gets a cell: its list of cells, and the index of their names.
+        bytes += shared(1) + library.cells.len() * (size_of::<CellId>() + entry::<(u64, CellId)>());
+        let placed = library.cells.iter().filter_map(|&cell| database.cell(cell).ok());
+        bytes += placed.map(|cell| shared(1 + cell.views.len())).sum::<usize>();
+    }
+    bytes += cells.iter().filter_map(|&cell| database.cell(cell).ok()).map(|cell| entry::<Cell>() + cell.name.len()).sum::<usize>();
+    for view in views.iter().filter_map(|&view| database.view(view).ok()) {
+        bytes += entry::<CellView>();
+        bytes += view.shapes.len() * entry::<Shape>() + view.instances.len() * entry::<Instance>();
+        bytes += view.nets.len() * entry::<Net>() + view.ports.len() * entry::<Port>();
+        for shape in view.shapes.values() {
+            bytes += match &shape.geometry {
+                Geometry::Rect(_) => 0,
+                Geometry::Polygon(polygon) => polygon.points.len() * size_of::<Point>(),
+                Geometry::Path(path) => path.points.len() * size_of::<Point>(),
+                Geometry::Label { text, .. } => text.len(),
+            };
         }
+        for instance in view.instances.values() {
+            let parameters = instance.parameters.iter().map(|(name, value)| size_of::<(String, String)>() + name.len() + value.len());
+            bytes += instance.name.len() + parameters.sum::<usize>();
+        }
+        bytes += view.nets.values().map(|net| net.name.len()).chain(view.ports.values().map(|port| port.name.len())).sum::<usize>();
     }
     bytes
 }
@@ -474,7 +480,7 @@ impl History {
             self.redo.clear();
         }
         let before = std::mem::replace(database, next);
-        let bytes = copy_bytes(&before);
+        let bytes = snapshot_bytes(&before, &changes.cells, &changes.views);
         self.undo.push(Step { label: transaction.label.clone(), state: before, bytes, cells: changes.cells.clone(), views: changes.views.clone() });
         let mut kept: usize = self.undo.iter().map(|step| step.bytes).sum();
         while self.undo.len() > UNDO_LIMIT || (self.undo.len() > 1 && kept > self.undo_bytes) {
@@ -519,7 +525,7 @@ impl History {
         let now = database.clone();
         database.restore(step.state)?;
         let revision = database.revision()?;
-        let bytes = copy_bytes(&now);
+        let bytes = snapshot_bytes(&now, &step.cells, &step.views);
         to.push(Step { label: step.label.clone(), state: now, bytes, cells: step.cells.clone(), views: step.views.clone() });
         self.current = Some(revision);
         self.audit.push(AuditEntry { revision, action, label: step.label, origin });

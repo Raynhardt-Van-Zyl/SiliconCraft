@@ -17,6 +17,8 @@ mod placement;
 mod tests;
 
 const WHAT: &str = "layout::HierarchySpatialIndex";
+/// The most memory the hits of one collected query fill, with their paths: 1 GiB.
+const MAX_QUERY_BYTES: usize = 1 << 30;
 
 /// One authored shape occurrence and its closed bounding box clipped to the top layout's query.
 /// The shape ID identifies the source definition. The path distinguishes its placements, with
@@ -118,13 +120,26 @@ impl HierarchySpatialIndex {
     }
 
     /// Collect the placed bounds touching or overlapping `area`, sorted by instance path and
-    /// shape ID. Use [`Self::visit`] to stop after a bounded number of hits.
+    /// shape ID. Use [`Self::visit`] to stop after a bounded number of hits. Refuses to collect more
+    /// than 1 GiB. The instance path of each hit counts, so a deep hierarchy gets there with fewer hits.
     pub fn query(&self, area: &Rect) -> Result<Vec<PlacedShapeBounds>> {
+        self.query_within(area, MAX_QUERY_BYTES)
+    }
+
+    fn query_within(&self, area: &Rect, max_bytes: usize) -> Result<Vec<PlacedShapeBounds>> {
         let mut hits = Vec::new();
-        let _: ControlFlow<()> = self.visit(area, |hit| {
+        let mut left = max_bytes;
+        let collected = self.visit(area, |hit| {
+            let Some(rest) = left.checked_sub(size_of_val(&hit) + size_of_val(hit.path.as_slice())) else {
+                return ControlFlow::Break(());
+            };
+            left = rest;
             hits.push(hit);
             ControlFlow::Continue(())
         })?;
+        if collected.is_break() {
+            return Err(Refusal::unsupported(WHAT, format!("the shapes in the area and the paths to them take more than {max_bytes} bytes")));
+        }
         hits.sort_unstable_by(|a, b| a.path.cmp(&b.path).then_with(|| a.shape.cmp(&b.shape)));
         Ok(hits)
     }
