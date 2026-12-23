@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 use proptest::prelude::*;
 
 use super::*;
-use crate::{Dialect, flatten, parse, write};
+use crate::{Dialect, Directive, flatten, parse, write};
 
 fn netlist(text: &str) -> Netlist {
     parse(&format!("title\n{text}"), Dialect::Ngspice).unwrap()
@@ -72,7 +72,7 @@ fn only_what_is_the_same_in_every_instance_is_replaced() {
 #[test]
 fn sources_models_and_directives_are_resolved() {
     resolves(
-        ".param v=1.8 f=1meg t='1/f' note=v\n.model nch nmos (version=4.8.2 vto={v/4} kind=v mfg=abc)\nV1 a 0 v AC {v} {2*45} PULSE(0 {v} 0 'f/1e15' 1n)\nI1 a 0 1.0m PWL(0 0 {t} {v}) m={1+1}\n.param gear=1\n.dc V1 0 {v} {v/18}\n.ac dec {5*2} 1 {f}\n.tran {t/1000} {5*t} 0 1n\n.save v(a)\n.ic v(a)={v}\n.nodeset v(a)=v\n.temp {30-3}\n.options reltol={1/1000} method=gear gmin=1e-12 num='2*gear'",
+        ".param v=1.8 f=1meg t='1/f' note=v\n.model nch nmos (version=4.8.2 vto={v/4} kind=v mfg=abc)\nV1 a 0 v AC {v} {2*45} PULSE(0 {v} 0 'f/1e15' 1n)\nI1 a 0 1.0m PWL(0 0 {t} {v}) m={1+1}\n.param gear=1\n.dc V1 0 {v} {v/18} V2 {v} 'v+1' {gear}\n.ac dec {5*2} 1 {f}\n.tran {t/1000} {5*t} {2*t} {t/10}\n.save v(a)\n.ic v(a)={v}\n.nodeset v(a)=v\n.temp {30-3}\n.options reltol={1/1000} method=gear gmin=1e-12 num='2*gear'",
         &[
             ".param v=1.8",
             ".param f=1meg",
@@ -82,9 +82,9 @@ fn sources_models_and_directives_are_resolved() {
             ".model nch nmos version=4.8.2 vto=0.45 kind=1.8 mfg=abc",
             "V1 a 0 DC 1.8 AC 1.8 90 PULSE(0 1.8 0 0.000000001 1n)",
             "I1 a 0 DC 1.0m PWL(0 0 0.000001 1.8) m=2",
-            ".dc V1 0 1.8 0.1",
+            ".dc V1 0 1.8 0.1 V2 1.8 2.8 1",
             ".ac dec 10 1 1000000",
-            ".tran 0.000000001 0.000005 0 1n",
+            ".tran 0.000000001 0.000005 0.000002 0.0000001",
             ".save v(a)",
             ".ic v(a)=1.8",
             ".nodeset v(a)=1.8",
@@ -113,6 +113,12 @@ fn sources_models_and_directives_are_resolved() {
         &[".param v=4", ".model mod r rsh=8 tc1=-4 tc2=8 w=2 l=-1.5e-3k"],
     );
     refused(".tran 1n {x}", "\"stop\" of \".tran\" in the main circuit: \"{x}\"");
+    refused(".ic v(out)=vd", "\"out\" of \".ic\" in the main circuit: \"vd\": \"vd\" at character 1 is not defined");
+    // A netlist that was not read from a file can have a model version here. It is no number, and stays out of the result.
+    let mut source = netlist(".ic v(out)=1");
+    source.directives = vec![Directive::InitialConditions(vec![("out".into(), "4.8.2".into())])];
+    let refusal = resolve_parameters(&source).expect_err("refused").to_string();
+    assert!(refusal.contains("\"out\" of \".ic\" in the main circuit: \"4.8.2\""), "{refusal}");
     refused(".ic v(out)={x}", "\"out\" of \".ic\" in the main circuit: \"{x}\"");
     refused(".options reltol={x}", "\"reltol\" of \".options\" in the main circuit: \"{x}\"");
     refused(".options parhier=global", "the option parhier makes an outer parameter hide an inner one");

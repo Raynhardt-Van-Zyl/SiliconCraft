@@ -122,12 +122,12 @@ fn time_functions_take_their_arguments_by_position() {
 /// `freq`, `file` and others are words of ngspice on the rest of the card. In parentheses it takes them for parameters.
 #[test]
 fn a_parameter_may_have_any_name_that_is_no_part_of_a_source() {
-    for name in ["freq", "z0", "file", "am", "external", "td", "r", "m"] {
+    for name in ["freq", "z0", "file", "am", "sffm", "external", "td", "r", "m"] {
         let TimeFunction::Sine { frequency, .. } = function(&format!("SIN(0 1 {name})")) else { panic!("{name}") };
         assert_eq!(frequency.as_deref(), Some(name));
     }
-    // ngspice 42 reads some of these as the start of the next part, even in parentheses.
-    for name in ["dc", "ac", "pulse", "sin", "exp", "pwl"] {
+    // ngspice 42 reads some of these as the start of the next part, even in parentheses, and stops at others.
+    for name in ["dc", "ac", "pulse", "sin", "exp", "pwl", "pwr"] {
         refused(&format!("V1 a 0 SIN(0 1 {name})"), Dialect::Ngspice, "stands where an argument or the closing parenthesis");
     }
     refused("V1 a 0 SIN 0 1 freq", Dialect::Ngspice, "the source function or parameter \"freq\"");
@@ -216,7 +216,7 @@ fn only_a_current_source_has_a_multiplier() -> Result<()> {
     let device = read("i1 a b 1m M=3 ac 1", Dialect::Ngspice)?;
     assert_eq!((device.element, device.parameters.as_slice()), ('I', &[("M".to_owned(), "3".to_owned())][..]));
     assert_eq!(device.stimulus.map(|stimulus| stimulus.dc), Some(some("1m")));
-    refused("I1 a b 1m m=3 m=2", Dialect::Ngspice, "the parameter \"m\" of a source");
+    refused("I1 a b 1m m=3 M=2", Dialect::Ngspice, "a second m");
     refused("I1 a b 1m w=3", Dialect::Ngspice, "the parameter \"w\" of a source");
     refused("I1 a b PWL(0 0 1 1) r=0", Dialect::Ngspice, "r= after a PWL exists only for a voltage source in ngspice");
     Ok(())

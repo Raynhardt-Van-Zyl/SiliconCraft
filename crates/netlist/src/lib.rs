@@ -149,7 +149,8 @@
 //!
 //! A subcircuit does not see the parameters of the circuits that contain it. Some simulators show them,
 //! so a name that could mean one of those or one outside every subcircuit is refused. If only a
-//! containing circuit has the name, it is undefined in an expression, and by itself it is a word.
+//! containing circuit has the name, it is undefined in an expression, and by itself it is a word. On a model,
+//! [`flatten`](fn@flatten) refuses such a word.
 //!
 //! `m` on an instance is not a parameter but the number of parallel copies, a whole number above zero.
 //! It multiplies the `m` of every device inside, or gives one to a device without. Some simulators show

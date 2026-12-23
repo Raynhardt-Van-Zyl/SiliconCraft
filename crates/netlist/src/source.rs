@@ -271,9 +271,12 @@ impl Reader {
                 let function = self.function(&key, arguments)?;
                 once(&mut self.stimulus.function, function, "time function")
             }
-            "m" if is_field && self.element == 'I' && self.parameters.is_empty() => {
+            "m" if is_field && self.element == 'I' => {
                 self.tokens.eat(&Token::Equals);
                 let value = self.required_value("m")?;
+                if !self.parameters.is_empty() {
+                    return Err(Refusal::invalid(WHAT, "a second m"));
+                }
                 self.parameters.push((word, value));
                 Ok(())
             }

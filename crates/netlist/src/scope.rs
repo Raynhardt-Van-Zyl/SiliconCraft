@@ -472,27 +472,67 @@ pub(crate) fn refuse_captured(main: &Circuit<'_>, circuits: &[&Circuit<'_>], use
         return Err(Refusal::unsupported(WHAT, format!("subcircuit {circuit} uses \"m\" {reason}")));
     }
     let hides: Vec<Vec<usize>> = circuits.iter().map(|circuit| circuit.positions.keys().filter_map(position).collect()).collect();
-    let hidden: HashSet<usize> = hides.iter().flatten().copied().collect();
-    let mut contested: Vec<usize> = reads.iter().flatten().copied().filter(|at| hidden.contains(at)).collect();
+    let Some((at, name)) = first_captured(reads, hides, uses, users_first) else { return Ok(()) };
+    let (circuit, name) = (brief(circuits[at].name.unwrap_or_default()), brief(main.parameters[name].0));
+    let reason = format!("subcircuit {circuit} uses {name} from outside the subcircuits, but one that contains it has its own {name}");
+    let advice = format!("simulators differ on which one {circuit} sees; give it a parameter");
+    Err(Refusal::unsupported(WHAT, format!("{reason}, and {advice}")))
+}
+
+/// Refuse a word on a model that names a parameter of a subcircuit above, or `m`. ngspice 42 takes the value there,
+/// and others keep the word. A flat circuit has neither the parameter nor the instance. `uses` and `users_first` are
+/// those of [`refuse_captured`].
+pub(crate) fn refuse_outer_words(circuits: &[&Circuit<'_>], uses: &[Vec<usize>], users_first: &[usize]) -> Result<()> {
+    let word = |value: &Value<'_>| match value.form {
+        Form::Plain(Meaning::Word(word)) if is_identifier(word) => Some(folded(word)),
+        _ => None,
+    };
+    let mut numbers: HashMap<String, usize> = HashMap::new();
+    let mut number = |word| {
+        let next = numbers.len();
+        *numbers.entry(word).or_insert(next)
+    };
+    let reads: Vec<Vec<usize>> = circuits.iter().map(|circuit| circuit.models.iter().flatten().filter_map(word).map(&mut number).collect()).collect();
+    let defines = circuits.iter().map(|circuit| circuit.positions.keys().filter_map(|name| numbers.get(name).copied()).collect()).collect();
+
+    let multiplier = numbers.get("m").and_then(|&m| Some((reads.iter().position(|reads| reads.contains(&m))?, m)));
+    let reason = match multiplier {
+        Some(_) => "some simulators give it the multiplier of the instance; write the value",
+        None => "a circuit that contains this one has a parameter of that name, and simulators differ on whether it is meant; pass it as a parameter",
+    };
+    let Some((at, name)) = multiplier.or_else(|| first_captured(reads, defines, uses, users_first)) else { return Ok(()) };
+    let is_it = |value: &&Value<'_>| word(value).and_then(|word| numbers.get(&word).copied()) == Some(name);
+    let refuse = |value: &Value<'_>| Err(blame(value.place, value.text, Refusal::unsupported(WHAT, reason)));
+    circuits[at].models.iter().flatten().find(is_it).map_or(Ok(()), refuse)
+}
+
+/// A circuit and a name it reads that a circuit above it defines, if there is one. Names are numbers here, and each
+/// circuit has a list of those it reads and one of those it defines.
+fn first_captured(mut reads: Vec<Vec<usize>>, mut defines: Vec<Vec<usize>>, uses: &[Vec<usize>], users_first: &[usize]) -> Option<(usize, usize)> {
+    reads.iter_mut().chain(&mut defines).for_each(|names| names.sort_unstable());
+    let defined: HashSet<usize> = defines.iter().flatten().copied().collect();
+    let mut contested: Vec<usize> = reads.iter().flatten().copied().filter(|name| defined.contains(name)).collect();
     contested.sort_unstable();
     contested.dedup();
     // One bit for each name keeps the memory in proportion to the netlist.
     for names in contested.chunks(64) {
-        let bits = |globals: &[usize]| globals.iter().filter_map(|at| names.binary_search(at).ok()).fold(0_u64, |bits, bit| bits | 1 << bit);
-        let mut above = vec![0_u64; circuits.len()];
+        // The rest of a list is for other chunks. Looking at all of it for each would take minutes for a long one.
+        let bits = |list: &[usize]| {
+            let start = list.partition_point(|name| Some(name) < names.first());
+            let part = list[start..].iter().take_while(|name| Some(*name) <= names.last());
+            part.filter_map(|name| names.binary_search(name).ok()).fold(0_u64, |bits, bit| bits | 1 << bit)
+        };
+        let mut above = vec![0_u64; reads.len()];
         for &at in users_first {
             let captured = above[at] & bits(&reads[at]);
             if let Some(&name) = names.get(captured.trailing_zeros() as usize) {
-                let (circuit, name) = (brief(circuits[at].name.unwrap_or_default()), brief(main.parameters[name].0));
-                let reason = format!("subcircuit {circuit} uses {name} from outside the subcircuits, but one that contains it has its own {name}");
-                let advice = format!("simulators differ on which one {circuit} sees; give it a parameter");
-                return Err(Refusal::unsupported(WHAT, format!("{reason}, and {advice}")));
+                return Some((at, name));
             }
-            let below = above[at] | bits(&hides[at]);
+            let below = above[at] | bits(&defines[at]);
             uses[at].iter().for_each(|&child| above[child] |= below);
         }
     }
-    Ok(())
+    None
 }
 
 /// Every node after the nodes it uses, without recursing. `cycle` gets each path of nodes in which

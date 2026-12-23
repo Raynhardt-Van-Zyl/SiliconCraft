@@ -6,7 +6,9 @@ use std::rc::Rc;
 use crate::directive::refuse_options;
 use crate::model::bin_of;
 use crate::rational::Rational;
-use crate::scope::{Circuit, Found, Meaning, Source, Symbol, Target, Value, dependencies_first, find, refuse_captured, texts_mut};
+use crate::scope::{
+    Circuit, Found, Meaning, Source, Symbol, Target, Value, dependencies_first, find, refuse_captured, refuse_outer_words, texts_mut,
+};
 use crate::{DeviceInstance, Model, Netlist, Refusal, Result, Stimulus, Subcircuit, brief, folded, locate};
 
 const WHAT: &str = "netlist::flatten";
@@ -28,6 +30,9 @@ const ITEM_BYTES: usize = 64;
 /// `includes`. Take the models and directives from [`resolve_parameters`](crate::resolve_parameters), which works out
 /// the parameters in them.
 ///
+/// To flatten the main circuit itself, add a subcircuit to the netlist that has its `devices` and `instances`, and
+/// flatten that one.
+///
 /// # Names
 ///
 /// The separator is `.`. A net or device of `top` keeps its name. Below `top`:
@@ -40,6 +45,11 @@ const ITEM_BYTES: usize = 64;
 /// - a model `nch` that the subcircuit of `X2` defines is `X1.X2.nch`, and so it is on the devices there that use it.
 ///   Every instance gets its own, because the parameters of a model can depend on those of the instance. The bins
 ///   `nch.1` and `nch.2` of a model become `X1.X2.nch.1` and `X1.X2.nch.2`, and devices use them as `X1.X2.nch`.
+///
+/// Nets keep the names that ngspice gives them in the hierarchy, wherever the result is placed. Devices do so only in
+/// the main circuit: in an instance `X0`, ngspice 42 calls the device above `m.x0.m.x1.x2.m1` and no longer
+/// `m.x0.x1.x2.m1`. **A `.save` or `.dc` card that names a device below `top` then has to be changed.** ngspice 42
+/// writes zeros for the current of one that it does not find.
 ///
 /// Each net has one spelling in the result: that of the port, or else of its first use,
 /// looking at devices before instances. A global net that `top` does not use has the spelling of its `.global` card.
@@ -65,6 +75,8 @@ const ITEM_BYTES: usize = 64;
 /// - Two flattened names that are equal, which needs a `.` in one of the original names.
 /// - A device below `top` that uses a model from outside the subcircuits, if a model that `top` defines has that name.
 ///   In the result it would get the one of `top`.
+/// - A word on a model that is the name of a parameter in a circuit above it, or `m`. Some simulators take the value
+///   from there, and the result has no such parameter.
 /// - A port with the name of a global net, unless the instance connects it to that net. ngspice 42 takes the global
 ///   net and ignores the connection.
 /// - An option of the netlist that could change what the values on a device card mean, such as `scale`, because
@@ -99,11 +111,11 @@ fn flatten_within(netlist: &Netlist, top: &str, budget: usize) -> Result<Subcirc
 
     let mut names = FlatNames { budget, nets: HashSet::new(), devices: HashSet::new(), models: HashMap::new() };
     // All of them, so that no other net gets the name of one that is not used.
-    let mut global_nets: Vec<Rc<str>> = Vec::new();
-    for (at, net) in distinct(&netlist.globals).names.into_iter().enumerate() {
-        let spelling = root.nets.iter().find(|found| found.global == Some(at)).map_or(net, |found| found.name);
-        global_nets.push(names.net(spelling.to_owned())?);
+    let mut spellings = distinct(&netlist.globals).names;
+    for net in &root.nets {
+        net.global.into_iter().for_each(|at| spellings[at] = net.name);
     }
+    let global_nets: Vec<Rc<str>> = spellings.into_iter().map(|net| names.net(net.to_owned())).collect::<Result<_>>()?;
     let (mut models, mut devices) = (Vec::new(), Vec::new());
     let place_net = |net: &Net<'_>| net.global.map_or_else(|| names.net(net.name.to_owned()), |at| Ok(Rc::clone(&global_nets[at])));
     let nets = root.nets.iter().map(place_net).collect::<Result<_>>()?;
@@ -407,7 +419,8 @@ fn reachable<'a>(netlist: &'a Netlist, top: &str, main: &Circuit<'a>) -> Result<
     }
     order.reverse();
     let circuits: Vec<_> = definitions.iter().map(|definition| &definition.values).collect();
-    refuse_captured(main, &circuits, &uses, &order).map_err(|refusal| locate(refusal, WHAT, ""))?;
+    let is_certain = refuse_captured(main, &circuits, &uses, &order).and_then(|()| refuse_outer_words(&circuits, &uses, &order));
+    is_certain.map_err(|refusal| locate(refusal, WHAT, ""))?;
     Ok(definitions)
 }
 

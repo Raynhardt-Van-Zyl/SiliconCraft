@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 use proptest::prelude::*;
 
@@ -499,6 +500,80 @@ X2 n vdd low
     // Ground is ground.
     let ground = ".global 0\n.subckt low p\nR1 p 0 1\n.ends\n.subckt top\nX1 0 low\n.ends";
     assert_eq!(cards(flatten(&netlist(ground), "top")?)[1], "R.X1.R1 0 0 1");
+    Ok(())
+}
+
+/// The nets of a circuit are matched with the global ones. With a search through all of them for each, 40,000 took
+/// 0.8 s, and twice as many take four times as long.
+#[test]
+fn many_global_nets_take_time_in_proportion() {
+    const COUNT: usize = 50_000;
+    let take = |globals: usize, nets: usize| {
+        let mut source = netlist(".subckt top\nR1 a b 1\n.ends");
+        source.globals = (0..globals).map(|number| format!("g{number}")).collect();
+        source.subcircuits[0].devices[0].terminals = (0..nets).map(|number| format!("n{number}")).collect();
+        let start = Instant::now();
+        assert_eq!(flatten(&source, "top").map(|flat| flat.devices.len()), Ok(1));
+        start.elapsed()
+    };
+    // Something else on the computer can slow one attempt down.
+    let is_proportional = || take(COUNT, COUNT) < 8 * (take(COUNT, 1) + take(1, COUNT));
+    assert!((0..3).any(|_| is_proportional()));
+}
+
+/// The main circuit has no name to flatten it by, so its caller gives it one. Then every name is that of ngspice.
+#[test]
+fn the_main_circuit_is_flattened_as_a_subcircuit() -> Result<()> {
+    let mut source = netlist(
+        "\
+.param v=2
+.global vdd
+.model rm r rsh={v}
+.subckt cell p r=1k
+.model own r rsh={r}
+R1 p n own
+R2 n vdd rm m=v
+I1 n gnd 1u
+.ends
+Vdd vdd 0 {v}
+V1 a gnd AC 1
+X1 a cell r={v*1k}
+.save @r.x1.r1[i] v(x1.n)",
+    );
+    refused(".subckt cell p\nR1 p gnd 1\n.ends\n.subckt top\nX1 a cell\n.ends", "net \"gnd\" in \"cell\" may be global or local");
+    source.globals.push("gnd".into());
+    let main = Subcircuit { name: "main".into(), devices: source.devices.clone(), instances: source.instances.clone(), ..Subcircuit::default() };
+    source.subcircuits.push(main);
+    let expected = [
+        ".subckt main",
+        ".model X1.own r rsh=2000",
+        "Vdd vdd 0 DC 2",
+        "V1 a gnd AC 1 0",
+        "R.X1.R1 a X1.n X1.own",
+        "R.X1.R2 X1.n vdd rm m=2",
+        "I.X1.I1 X1.n gnd DC 1u",
+    ];
+    assert_eq!(cards(flatten(&source, "main")?), expected);
+    Ok(())
+}
+
+/// ngspice 42 gives `rs` the value it has in `top`, and `m` that of the instance. The flat circuit has neither.
+#[test]
+fn a_model_may_not_use_a_name_from_a_circuit_above() -> Result<()> {
+    let text = |model: &str, between: &str| {
+        format!(
+            ".subckt low p\n.model rl r {model}\nR1 p 0 rl\n.ends\n.subckt mid p {between}\nX1 p low\n.ends\n.subckt top p rs=100\n.param vt=1\nX1 p mid m=2\n.ends"
+        )
+    };
+    let place =
+        |field: &str, word: &str| format!("{field:?} of \"rl\" in subcircuit \"low\": {word:?}: a circuit that contains this one has a parameter");
+    refused(&text("rsh=RS", ""), &place("rsh", "RS"));
+    refused(&text("tnom=27 vto=vt", ""), &place("vto", "vt"));
+    refused(&text("rsh=w", "w=1"), &place("rsh", "w"));
+    refused(&text("rsh=m", ""), "\"rsh\" of \"rl\" in subcircuit \"low\": \"m\": some simulators give it the multiplier of the instance");
+    // Other words stay, and so does one that only a circuit elsewhere defines.
+    let other = text("version=4.8.2 mfg=abc file=w", "") + "\n.subckt other w=1\n.ends\n.subckt beside\nX1 other\n.ends";
+    assert_eq!(cards(flatten(&netlist(&other), "top")?)[1], ".model X1.X1.rl r version=4.8.2 mfg=abc file=w");
     Ok(())
 }
 
