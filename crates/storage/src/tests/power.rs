@@ -1,0 +1,403 @@
+//! What a power loss leaves of a save, at every moment and in every combination that the flushes allow.
+//!
+//! A save records its file operations, and a model of a disk replays them up to some moment. What was
+//! flushed by then is certain. Of the rest, any part may have reached the disk. Every such state is written to
+//! a fresh folder and opened, which must give the old or the new design.
+
+use std::collections::BTreeSet;
+
+use super::*;
+use crate::disk::record::{Operation, operations};
+use crate::folder::STAGE_PREFIX;
+
+/// Which changes to names a power loss can undo.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Rules {
+    /// Any of those made since their folder was flushed, in any combination. This is all that POSIX promises.
+    Unordered,
+    /// The latest ones: they last in the order they were made. NTFS and its log work like this, and folders
+    /// cannot be flushed there.
+    Ordered,
+}
+
+type Id = usize;
+
+enum Node {
+    /// What was last flushed. The contents of a file that never was are lost.
+    File(Option<Vec<u8>>),
+    Folder {
+        now: BTreeMap<String, Id>,
+        durable: BTreeMap<String, Id>,
+    },
+}
+
+/// One change to names, which happens as a whole. It names what an entry of a folder refers to afterwards.
+struct Renaming {
+    entries: Vec<(Id, String, Option<Id>)>,
+    /// The folders that have not been flushed since.
+    unflushed: BTreeSet<Id>,
+}
+
+struct Disk {
+    rules: Rules,
+    root: PathBuf,
+    nodes: Vec<Node>,
+    renamings: Vec<Renaming>,
+}
+
+/// The files of a folder by their path, and its folders, which have no contents.
+type Tree = BTreeMap<String, Option<Vec<u8>>>;
+
+fn tree(root: &Path) -> Tree {
+    let mut found = Tree::new();
+    let mut folders = vec![(root.to_path_buf(), String::new())];
+    while let Some((folder, name)) = folders.pop() {
+        for entry in fs::read_dir(&folder).unwrap().flatten() {
+            let name = format!("{name}{}", entry.file_name().to_string_lossy());
+            if entry.path().is_dir() {
+                folders.push((entry.path(), format!("{name}/")));
+                found.insert(name, None);
+            } else {
+                found.insert(name, Some(fs::read(entry.path()).unwrap()));
+            }
+        }
+    }
+    found
+}
+
+fn write_tree(root: &Path, tree: &Tree) {
+    fs::create_dir_all(root).unwrap();
+    for (path, contents) in tree {
+        match contents {
+            Some(contents) => fs::write(root.join(path), contents).unwrap(),
+            None => fs::create_dir(root.join(path)).unwrap(),
+        }
+    }
+}
+
+impl Disk {
+    /// A disk on which everything in the folder is safe.
+    fn new(root: &Path, tree: &Tree, rules: Rules) -> Self {
+        let empty = || Node::Folder { now: BTreeMap::new(), durable: BTreeMap::new() };
+        let mut disk = Self { rules, root: root.to_path_buf(), nodes: vec![empty()], renamings: Vec::new() };
+        for (path, contents) in tree {
+            let (folder, name) = disk.entry(&root.join(path));
+            let id = disk.nodes.len();
+            disk.nodes.push(contents.clone().map_or_else(empty, |contents| Node::File(Some(contents))));
+            if let Node::Folder { now, durable } = &mut disk.nodes[folder] {
+                now.insert(name.clone(), id);
+                durable.insert(name, id);
+            }
+        }
+        disk
+    }
+
+    fn find(&self, path: &Path) -> Id {
+        path.strip_prefix(&self.root).unwrap().iter().fold(0, |folder, name| match &self.nodes[folder] {
+            Node::Folder { now, .. } => now[name.to_str().unwrap()],
+            Node::File(_) => panic!("{} is in a file", path.display()),
+        })
+    }
+
+    fn entry(&self, path: &Path) -> (Id, String) {
+        (self.find(path.parent().unwrap()), path.file_name().unwrap().to_str().unwrap().to_string())
+    }
+
+    fn change(&mut self, entries: Vec<((Id, String), Option<Id>)>) {
+        let entries: Vec<_> = entries.into_iter().map(|((folder, name), id)| (folder, name, id)).collect();
+        for (folder, name, id) in &entries {
+            if let Node::Folder { now, .. } = &mut self.nodes[*folder] {
+                match id {
+                    Some(id) => drop(now.insert(name.clone(), *id)),
+                    None => drop(now.remove(name)),
+                }
+            }
+        }
+        let unflushed = entries.iter().map(|(folder, ..)| *folder).collect();
+        self.renamings.push(Renaming { entries, unflushed });
+    }
+
+    fn create(&mut self, path: &Path, node: Node) {
+        self.nodes.push(node);
+        self.change(vec![(self.entry(path), Some(self.nodes.len() - 1))]);
+    }
+
+    fn apply(&mut self, operation: &Operation) {
+        match operation {
+            Operation::CreateFile(path) => self.create(path, Node::File(None)),
+            Operation::CreateFolder(path) => self.create(path, Node::Folder { now: BTreeMap::new(), durable: BTreeMap::new() }),
+            Operation::Flush(path, contents) => {
+                let id = self.find(path);
+                self.nodes[id] = Node::File(Some(contents.clone()));
+            }
+            Operation::Rename(from, to) => self.change(vec![(self.entry(from), None), (self.entry(to), Some(self.find(from)))]),
+            Operation::Remove(path) => self.change(vec![(self.entry(path), None)]),
+            Operation::SyncFolder(path) if self.rules == Rules::Unordered => {
+                let flushed = self.find(path);
+                let (nodes, renamings) = (&mut self.nodes, &mut self.renamings);
+                renamings.iter_mut().for_each(|renaming| renaming.unflushed.retain(|folder| *folder != flushed));
+                for renaming in renamings.extract_if(.., |renaming| renaming.unflushed.is_empty()) {
+                    for (folder, name, id) in renaming.entries {
+                        if let Node::Folder { durable, .. } = &mut nodes[folder] {
+                            match id {
+                                Some(id) => drop(durable.insert(name, id)),
+                                None => drop(durable.remove(&name)),
+                            }
+                        }
+                    }
+                }
+            }
+            Operation::SyncFolder(_) => {}
+        }
+    }
+
+    /// The disk after a power loss that keeps the renamings for which `kept` holds.
+    fn after_power_loss(&self, kept: impl Fn(usize) -> bool) -> Tree {
+        let mut found = Tree::new();
+        let mut folders = vec![(0, String::new())];
+        while let Some((folder, path)) = folders.pop() {
+            let Node::Folder { durable, .. } = &self.nodes[folder] else { panic!("not a folder") };
+            let mut names = durable.clone();
+            for (_, renaming) in self.renamings.iter().enumerate().filter(|(index, _)| kept(*index)) {
+                for (_, name, id) in renaming.entries.iter().filter(|(changed, ..)| *changed == folder) {
+                    match id {
+                        Some(id) => drop(names.insert(name.clone(), *id)),
+                        None => drop(names.remove(name)),
+                    }
+                }
+            }
+            for (name, id) in names {
+                let path = format!("{path}{name}");
+                match &self.nodes[id] {
+                    // Garbage of any kind can stand for contents that were never flushed.
+                    Node::File(contents) => drop(found.insert(path, Some(contents.clone().unwrap_or_else(|| b"\0\0\0".to_vec())))),
+                    Node::Folder { .. } => {
+                        folders.push((id, format!("{path}/")));
+                        found.insert(path, None);
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// States that a power loss can leave now: all combinations of a few renamings, and of many those that
+    /// keep or lose one of them, or keep the ones up to some moment.
+    fn after_any_power_loss(&self) -> Vec<Tree> {
+        let count = self.renamings.len();
+        let up_to = (0..=count).map(|end| self.after_power_loss(|index| index < end));
+        if self.rules == Rules::Ordered {
+            return up_to.collect();
+        }
+        if count <= 6 {
+            return (0..1_u32 << count).map(|kept| self.after_power_loss(|index| kept >> index & 1 == 1)).collect();
+        }
+        let one = (0..count).flat_map(|one| [self.after_power_loss(|index| index == one), self.after_power_loss(|index| index != one)]);
+        up_to.chain(one).collect()
+    }
+}
+
+/// Two designs: the second one changes a layout, adds a schematic, the first in the project, and has another
+/// library.
+fn versions() -> Result<(Database, Database)> {
+    let mut old = Database::new()?;
+    let library = old.create_library("kept")?;
+    let cell = old.create_cell(library, "cell")?;
+    let layout = old.add_view(cell, ViewKind::Layout)?;
+    old.create_library("removed")?;
+    let mut parts = old.to_parts();
+    parts.libraries.retain(|library| library.name != "removed");
+    let mut new = Database::from_parts(parts)?;
+    new.insert_shape(layout, LayerId(1), rect(5, 5))?;
+    new.add_view(cell, ViewKind::Schematic)?;
+    new.create_library("added")?;
+    Ok((old, new))
+}
+
+/// The staging folders and retired journals of a disk with numbers from 0, so that two states that differ
+/// only in those names are the same.
+fn with_plain_names(tree: Tree) -> Tree {
+    let reserved = |path: &str| [STAGE_PREFIX, RETIRED_PREFIX].into_iter().find(|prefix| path.starts_with(prefix));
+    let mut folders = Vec::new();
+    let mut plain = Tree::new();
+    for (path, contents) in tree {
+        let Some(prefix) = reserved(&path) else {
+            plain.insert(path, contents);
+            continue;
+        };
+        let (folder, rest) = path.split_once('/').map_or((&*path, None), |(folder, rest)| (folder, Some(rest)));
+        let number = folders.iter().position(|known| known == folder).unwrap_or_else(|| {
+            folders.push(folder.to_string());
+            folders.len() - 1
+        });
+        plain.insert(rest.map_or(format!("{prefix}{number}"), |rest| format!("{prefix}{number}/{rest}")), contents);
+    }
+    plain
+}
+
+/// Two designs, and for every state of a disk that was opened whether it gave the second one.
+struct Openings {
+    versions: (Database, Database),
+    known: BTreeMap<Tree, bool>,
+}
+
+impl Openings {
+    fn new() -> Result<Self> {
+        Ok(Self { versions: versions()?, known: BTreeMap::new() })
+    }
+
+    /// Open a disk in a fresh folder. It must give one of the two designs, and this returns whether it is the
+    /// second.
+    fn open(&mut self, left: Tree, context: &str) -> bool {
+        let left = with_plain_names(left);
+        if let Some(&known) = self.known.get(&left) {
+            return known;
+        }
+        let context = || format!("{context}, which leaves {:?}", left.keys());
+        let scratch = Scratch::new();
+        write_tree(scratch.path(), &left);
+        let opened = load(scratch.path()).unwrap_or_else(|refusal| panic!("{refusal}\n{}", context())).1;
+        assert!(opened == self.versions.0 || opened == self.versions.1, "a mixed design\n{}", context());
+        assert!(!scratch.path().join(JOURNAL_DIR).exists());
+        let new = opened == self.versions.1;
+        self.known.insert(left, new);
+        new
+    }
+
+    /// Lose power at every moment of `work`, which leaves the second design in `dir`, and open what is left.
+    /// Returns the number of states.
+    fn lose_power_during(&mut self, dir: &Path, rules: Rules, work: impl FnOnce()) -> usize {
+        let before = tree(dir);
+        let done = operations(work);
+        assert_eq!(load(dir).unwrap().1, self.versions.1);
+        let mut disk = Disk::new(dir, &before, rules);
+        let mut states = 0;
+        for moment in 0..=done.len() {
+            for left in disk.after_any_power_loss() {
+                states += 1;
+                let context = format!("{rules:?}, power lost after {:?}", &done[..moment]);
+                let new = self.open(left, &context);
+                // Where folders can be flushed, a finished save is also there to stay.
+                assert!(moment < done.len() || rules == Rules::Ordered || new, "a lost save\n{context}");
+            }
+            if let Some(operation) = done.get(moment) {
+                disk.apply(operation);
+            }
+        }
+        states
+    }
+}
+
+/// Patience that works on one file after the other, in the thread whose operations are recorded.
+pub(super) fn one_thread() -> Patience {
+    let mut patience = Patience::new();
+    patience.threads = 1;
+    patience
+}
+
+fn project(database: &Database) -> Result<Scratch> {
+    let dir = Scratch::new();
+    create(dir.path(), &manifest())?;
+    save(dir.path(), database)?;
+    Ok(dir)
+}
+
+#[test]
+fn a_power_loss_during_a_save_leaves_the_old_or_the_new_design() -> Result<()> {
+    let mut openings = Openings::new()?;
+    let (old, new) = openings.versions.clone();
+    for rules in [Rules::Unordered, Rules::Ordered] {
+        let dir = project(&old)?;
+        openings.lose_power_during(dir.path(), rules, || {
+            save_with(dir.path(), None, &new, &mut one_thread(), &|_| Ok(())).unwrap();
+        });
+    }
+    let saved = openings.known.values().filter(|new| **new).count();
+    let undone = openings.known.len() - saved;
+    assert!(saved > 10 && undone > 30, "{saved} and {undone}");
+    Ok(())
+}
+
+#[test]
+fn a_power_loss_while_an_interrupted_save_is_finished_leaves_the_old_or_the_new_design() -> Result<()> {
+    let mut openings = Openings::new()?;
+    let (old, new) = openings.versions.clone();
+    for rules in [Rules::Unordered, Rules::Ordered] {
+        for first_version in [false, true] {
+            let dir = project(&old)?;
+            if first_version {
+                journals::write_first_version(dir.path(), &texts(&old)?, &texts(&new)?);
+            } else {
+                assert!(save_with(dir.path(), None, &new, &mut Patience::new(), &crash_at("committed")).is_err());
+            }
+            let states = openings.lose_power_during(dir.path(), rules, || drop(load_project(dir.path(), &mut one_thread()).unwrap()));
+            assert!(states > 10, "{rules:?} left only {states} states");
+        }
+    }
+    // The save was committed before the power failed.
+    assert!(openings.known.len() > 20 && openings.known.values().all(|new| *new));
+    Ok(())
+}
+
+/// The program can stop first, and the power can fail while the next one deals with what it left. Nothing of
+/// that is flushed yet unless the first program did it.
+#[test]
+fn a_power_loss_after_a_crash_leaves_the_old_or_the_new_design() -> Result<()> {
+    let mut openings = Openings::new()?;
+    let (old, new) = openings.versions.clone();
+    for step in ["renamed", "committed", "published", "durable", "retirement-renamed", "retirement-synced"] {
+        for saves_again in [false, true] {
+            let dir = project(&old)?;
+            let states = openings.lose_power_during(dir.path(), Rules::Unordered, || {
+                let save = |crash: journal::Checkpoint<'_>| save_with(dir.path(), None, &new, &mut one_thread(), crash);
+                assert!(save(&crash_at(step)).is_err());
+                if saves_again {
+                    save(&|_| Ok(())).unwrap();
+                } else {
+                    load_project(dir.path(), &mut one_thread()).map(drop).unwrap();
+                }
+            });
+            assert!(states > 20, "{step} left only {states} states");
+        }
+    }
+    Ok(())
+}
+
+/// A save must stay possible to finish when the disk is full, so nothing after its commit takes space.
+#[test]
+fn a_save_needs_no_space_after_its_commit_and_flushes_each_document_once() -> Result<()> {
+    let (old, new) = versions()?;
+    let dir = project(&old)?;
+    let done = operations(|| assert!(save_with(dir.path(), None, &new, &mut one_thread(), &|_| Ok(())).is_ok()));
+    let journal = dir.path().join(JOURNAL_DIR);
+    let commit = done.iter().position(|operation| matches!(operation, Operation::Rename(_, to) if *to == journal)).unwrap();
+    let takes_space = |operation: &&Operation| matches!(operation, Operation::CreateFile(_) | Operation::CreateFolder(_) | Operation::Flush(..));
+    assert_eq!(done[commit..].iter().filter(takes_space).collect::<Vec<_>>(), Vec::<&Operation>::new());
+
+    let mut flushed: Vec<_> =
+        done.iter().filter_map(|operation| if let Operation::Flush(path, _) = operation { path.file_name() } else { None }).collect();
+    flushed.sort();
+    let expected = [
+        "L1.json.siliconcraft-tmp",
+        "L4.json.siliconcraft-tmp",
+        "L7.json.siliconcraft-tmp",
+        "V3.json.siliconcraft-tmp",
+        "V6.json.siliconcraft-tmp",
+        "changes.json",
+        "design.json.siliconcraft-tmp",
+        "journal.json",
+    ];
+    assert_eq!(flushed, expected);
+
+    // A later change to one view costs the same however many documents there are.
+    let mut next = new.clone();
+    next.insert_shape(ViewId(3), LayerId(2), rect(6, 6))?;
+    let (identity, base, _) = load_with_technology(dir.path())?;
+    let done = operations(|| assert!(save_with(dir.path(), Some((&identity, &base)), &next, &mut one_thread(), &|_| Ok(())).is_ok()));
+    let mut renamed: Vec<_> =
+        done.iter().filter_map(|operation| if let Operation::Rename(_, to) = operation { to.file_name() } else { None }).collect();
+    renamed.retain(|name| !name.to_string_lossy().starts_with(".siliconcraft"));
+    assert_eq!(renamed, ["design.json", "V3.json"]);
+    assert_eq!(done.iter().filter(|operation| matches!(operation, Operation::Flush(..))).count(), 4);
+    Ok(())
+}
