@@ -61,7 +61,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `lvs` | §4.4 | M3 | 3 | database, netlist, pdk, connectivity | Layout versus schematic |
 | `pex` | §4.4 | M3-M5 | 4 | database, netlist, pdk, connectivity | Parasitic extraction, SPEF |
 | `spice` | §10 | M3-M5 | 7 | netlist, waveform | Analyses and the native simulator |
-| `optimisation` | §4.3 | M5 | 4 | | Sweeps, Monte Carlo, optimisation |
+| `optimisation` | §4.3, §11.2 | M5 | done | | Full-factorial sweeps, seeded search against objectives and constraints, Monte Carlo seeds and Pareto fronts over a caller's evaluation |
 | `synthesis` | §4.5 | M6 | 7 | | Verilog, synthesis, Liberty, mapping |
 | `floorplan` | §11.1 | M6 | 3 | geometry, pdk, synthesis, database | Die, rows, IO, power grid |
 | `placement` | §11.1 | M6 | 5 | geometry, floorplan, synthesis | Global, legal and detailed placement, clock trees |
@@ -73,7 +73,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `apps/desktop` | §13 | M1 | 1 | engine, rendering | `siliconcraft` |
 | `apps/web` | §13.3 | M1 | 1 | engine, rendering | Browser build |
 
-100 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
+98 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
 dependency graph above is declared before code uses it; set it back to `warn` once the crates are
 implemented.
 
