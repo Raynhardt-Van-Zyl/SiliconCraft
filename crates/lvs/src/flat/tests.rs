@@ -618,3 +618,80 @@ proptest! {
         }
     }
 }
+
+/// Two inverters whose transistors are subcircuits of a model library.
+const LIBRARY: &str = "\
+.subckt inv a y vdd vss w=300n k=1
+XP y a vdd vdd pfet_lib w={2*w} l=150n m={3*k}
+XN y a vss vss nfet_lib w=w l=150n m={k}
+.ends
+.subckt top in out vdd vss
+X1 in mid vdd vss inv
+X2 mid out vdd vss inv w=0.4u k=2
+.ends";
+
+fn library(names: &[&str]) -> CompareOptions {
+    CompareOptions { device_subcircuits: names.iter().map(|name| (*name).to_owned()).collect(), ..CompareOptions::default() }
+}
+
+#[test]
+fn library_transistors_are_compared_as_transistors() {
+    let options = library(&["PFET_LIB", "nfet_lib"]);
+    // The same circuit without a hierarchy, with other spellings and with exchanged ends.
+    let flat = "\
+.subckt top in out vdd vss
+XPA vdd in n1 vdd pfet_lib w=600n l=0.15u m=3
+XNA n1 in vss vss NFET_LIB w=300n l=150n
+XPB out n1 vdd vdd Pfet_Lib w=800n l=150n m=6
+XNB out n1 vss vss nfet_lib w=400n l=150n m=2
+.ends";
+    let result = with(LIBRARY, flat, &options).unwrap();
+    assert!(result.matched(), "{:?}", result.verdict);
+    assert_eq!(result.options, options);
+    for (from, to) in
+        [("m=6", "m=5"), ("w=400n", "w=401n"), ("vss vss NFET_LIB", "vss vdd NFET_LIB"), ("XPA vdd in n1", "XPA in vdd n1"), ("NFET_LIB", "pfet_lib")]
+    {
+        assert!(!with(LIBRARY, &flat.replace(from, to), &options).unwrap().matched(), "{from} {to}");
+    }
+    // An `m` on the instance is that of a transistor without one. With another on the transistor it has two readings.
+    let on_instance = LIBRARY.replace("inv w=0.4u k=2", "inv w=0.4u m=2");
+    let refusal = with(&on_instance, flat, &options).unwrap_err().to_string();
+    assert!(refusal.contains("\"M.X1.XP\"") && refusal.contains("\"X2\" of \"inv\" has an m, so its m is 3 or 1"), "{refusal}");
+    let plain = on_instance.replace(" m={3*k}", "").replace(" m={k}", "");
+    assert!(with(&plain, &flat.replace(" m=3", "").replace("m=6", "m=2"), &options).unwrap().matched());
+    // They merge as transistors do.
+    let split = flat.replace("XNA", "XNC n1 in vss vss nfet_lib w=300n l=150n\nXNA");
+    let joined = flat.replace("w=300n l=150n", "w=300n l=150n m=2");
+    let reduction = Reduction { parallel_transistors: ParallelTransistors::AddMultipliers, ..Reduction::default() };
+    assert!(!with(&split, &joined, &options).unwrap().matched());
+    assert!(with(&split, &joined, &CompareOptions { reduction, ..options.clone() }).unwrap().matched());
+    // Rules for an M hold for them.
+    let parameters = vec![ParameterRule { element: 'M', parameter: "w".into(), check: Check::Ignored }];
+    assert!(with(LIBRARY, &flat.replace("w=400n", "w=wrong"), &CompareOptions { parameters, ..options }).unwrap().matched());
+}
+
+#[test]
+fn a_library_transistor_that_a_netlist_contradicts_is_refused() {
+    let options = library(&["nfet_lib"]);
+    let circuit = |cards: &str| format!(".subckt top d g s b\n{cards}\n.ends");
+    let good = circuit("X1 d g s b nfet_lib w=1u");
+    assert!(with(&good, &good, &options).unwrap().matched());
+    let refused_with = |text: &str, reason: &str| {
+        for (result, side) in [(with(text, &good, &options), "layout: "), (with(&good, text, &options), "schematic: ")] {
+            let refusal = result.map(|report| report.verdict).expect_err(text).to_string();
+            assert!(refusal.starts_with("lvs::compare ") && refusal.contains(&format!("{side}{reason}")), "{reason:?} is not in {refusal}");
+        }
+    };
+    refused_with(
+        &format!(".subckt NFET_LIB d g s b\nM1 d g s b nch\n.ends\n{good}"),
+        "the netlist defines subcircuit \"NFET_LIB\", which the options list as one transistor of a model library",
+    );
+    refused_with(&circuit("M1 d g s b Nfet_Lib w=1u"), "\"M1\" in \"top\" uses \"Nfet_Lib\" as a model, but it is a subcircuit and needs an X line");
+    refused_with(&circuit("X1 d g s nfet_lib w=1u"), "\"X1\" in \"top\" connects 3 nets to the transistor \"nfet_lib\", which has 4");
+    refused_with(&circuit("X1 d g s b b nfet_lib w=1u"), "\"X1\" in \"top\" connects 5 nets to the transistor \"nfet_lib\", which has 4");
+    // Without the option, or for any other name, nothing has changed.
+    let refusal = with(&good, &good, &CompareOptions::default()).unwrap_err().to_string();
+    assert!(refusal.contains("layout: instance \"X1\" in \"top\": subcircuit \"nfet_lib\" is not defined"), "{refusal}");
+    let unknown = circuit("X1 d g s b nfet_lib w=1u\nX2 d g s b other_lib w=1u");
+    refused_with(&unknown, "instance \"X2\" in \"top\": subcircuit \"other_lib\" is not defined");
+}

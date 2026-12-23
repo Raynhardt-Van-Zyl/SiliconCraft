@@ -16,7 +16,7 @@ fn origin() -> Origin {
 }
 
 /// A saved project with the empty library `work`, and the folder of its package.
-fn project(scratch: &Scratch) -> std::result::Result<(Session, PathBuf), Box<dyn std::error::Error>> {
+pub(super) fn project(scratch: &Scratch) -> std::result::Result<(Session, PathBuf), Box<dyn std::error::Error>> {
     let package = scratch.0.join("package");
     write_documented_pdk(&package)?;
     let mut session = Session::create(&scratch.0.join("chip"), "Chip", Some(&package))?;
@@ -50,7 +50,7 @@ fn placement(name: &str, x: i64, y: i64) -> Placement {
     Placement { name: name.to_owned(), transform: at(x, y), touch: PinTouch::Refuse }
 }
 
-fn reason_of<T: std::fmt::Debug>(result: Result<T>) -> String {
+pub(super) fn reason_of<T: std::fmt::Debug>(result: Result<T>) -> String {
     match result {
         Err(Refusal::Invalid { reason, .. } | Refusal::Unsupported { reason, .. }) => reason,
         other => panic!("expected a refusal, got {other:?}"),
@@ -58,7 +58,7 @@ fn reason_of<T: std::fmt::Debug>(result: Result<T>) -> String {
 }
 
 /// Shorthand for one schematic of a session. Each edit is made at the current revision.
-struct Sheet<'a> {
+pub(super) struct Sheet<'a> {
     session: &'a mut Session,
     view: ViewId,
 }
@@ -156,7 +156,7 @@ fn sheet<'a>(session: &'a mut Session, cell: &str) -> Result<Sheet<'a>> {
 }
 
 /// The inverter of the README.
-fn inverter(session: &mut Session) -> Result<Sheet<'_>> {
+pub(super) fn inverter(session: &mut Session) -> Result<Sheet<'_>> {
     use PortDirection::{Ground, Input, Output, Supply};
     let mut sheet = sheet(session, "INV")?;
     sheet.device("MN", "nmos_core", 0, 0, "w=1u l=130n")?;

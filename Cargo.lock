@@ -313,6 +313,7 @@ dependencies = [
  "siliconcraft-geometry",
  "siliconcraft-lvs",
  "siliconcraft-netlist",
+ "siliconcraft-pdk",
  "siliconcraft-refusal",
  "siliconcraft-storage",
 ]
@@ -452,9 +453,14 @@ dependencies = [
  "proptest",
  "siliconcraft-connectivity",
  "siliconcraft-database",
+ "siliconcraft-geometry",
+ "siliconcraft-layout",
  "siliconcraft-netlist",
+ "siliconcraft-pcell",
  "siliconcraft-pdk",
  "siliconcraft-refusal",
+ "siliconcraft-schematic",
+ "siliconcraft-spatial",
 ]
 
 [[package]]
@@ -602,7 +608,6 @@ dependencies = [
 name = "siliconcraft-spice"
 version = "0.0.1"
 dependencies = [
- "proptest",
  "siliconcraft-netlist",
  "siliconcraft-refusal",
  "siliconcraft-waveform",
@@ -615,6 +620,7 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+ "sha2",
  "siliconcraft-database",
  "siliconcraft-geometry",
  "siliconcraft-pdk",

@@ -262,7 +262,7 @@ fn a_simulation_comes_back_with_a_full_record() -> Result<()> {
     let bench = Bench::ngspice("describe seen.txt\nsay Note: Starting source stepping\ncomplain Doing analysis at TEMP = 27.0\ncopy result.raw");
     let corners = bench.beside("corners é.lib", ".lib tt\n.model d1 d\n.endl\n");
     let netlist = divider();
-    let models = [ModelFile { path: corners.clone(), section: Some("tt".into()) }];
+    let models = [ModelFile { path: corners.clone(), sha256: None, section: Some("tt".into()) }];
     let job = NgspiceJob { netlist: &netlist, testbench: "V1 in 0 1", models: &models, analysis: &transient() };
     let mut options = seconds(60);
     options.environment.push(("SPICE_LIB_DIR".into(), "/opt/ngspice".into()));
@@ -302,6 +302,25 @@ fn a_simulation_comes_back_with_a_full_record() -> Result<()> {
     // macOS adds one that says how the program reads text.
     assert!(unknown.iter().all(|variable| variable.starts_with("__CF_USER_TEXT_ENCODING=")), "{unknown:?}");
     assert!(run.environment.contains(&("SPICE_LIB_DIR".into(), "/opt/ngspice".into())));
+    Ok(())
+}
+
+#[test]
+fn models_that_changed_since_they_were_checked_are_not_used() -> Result<()> {
+    let bench = Bench::ngspice("copy result.raw");
+    let (tool, netlist) = (bench.detect(Tool::Ngspice)?, divider());
+    // As another program calculates it.
+    let sha256 = "de8f2ef0125d48461e4760be056eec61c1b2bdf2ade8483b86cddd2cf51f187e";
+    let model = ModelFile { path: bench.beside("core.lib", "* no models yet\n"), sha256: Some(sha256.to_uppercase()), section: None };
+    let models = [model.clone()];
+    let job = NgspiceJob { netlist: &netlist, testbench: "V1 in 0 1", models: &models, analysis: &transient() };
+    let (_, run) = run_ngspice(&tool, &job, &bench.workdir(), &seconds(60))?;
+    assert_eq!(run.inputs[1].sha256, sha256);
+    fs::remove_dir_all(bench.workdir()).expect("the run's folder");
+    fs::write(&model.path, "* no models yet!\n").expect("a changed file");
+    let refused = run_ngspice(&tool, &job, &bench.workdir(), &seconds(60));
+    assert!(matches!(&refused, Err(Refusal::Conflict { reason, .. }) if reason.contains("core.lib has changed since it was checked")), "{refused:?}");
+    assert!(!bench.workdir().exists(), "nothing ran");
     Ok(())
 }
 

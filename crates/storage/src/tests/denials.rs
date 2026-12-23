@@ -39,28 +39,31 @@ fn operation(step: Step, path: &Path) -> Operation {
 }
 
 /// Patience under the rules of Windows. `fault` decides about each try. `on_wait` replaces the waits that
-/// follow a fault; a denial that is not the test's own gets a real wait.
+/// follow a fault; a denial that is not the test's own gets a real wait. One wait follows all the denials of
+/// a step with many files.
 fn rehearse(
     mut fault: impl FnMut(&Operation, &Path) -> Fault + 'static,
     mut on_wait: impl FnMut(Duration) + 'static,
 ) -> (Patience, Rc<RefCell<Log>>) {
     let log = Rc::new(RefCell::new(Log::default()));
     let shared = Rc::clone(&log);
-    let mut faulted = false;
+    let (mut faulted, mut waited) = (false, false);
     let patience = Patience::rehearsed(true, move |event| match event {
         Event::Try(step, path) => {
             let operation = operation(step, path);
             let fault = fault(&operation, path);
-            faulted = fault != Fault::None;
+            faulted = fault != Fault::None || (faulted && !waited);
+            waited = false;
             let mut log = shared.borrow_mut();
             log.tried.push(operation);
-            if faulted {
+            if fault != Fault::None {
                 log.faulted.push(path.to_path_buf());
             }
             fault
         }
         Event::Wait(wait) => {
             shared.borrow_mut().waited += wait;
+            waited = true;
             if faulted {
                 on_wait(wait);
             } else {
@@ -104,14 +107,14 @@ fn project(database: &Database) -> Result<Scratch> {
     let toml = |text: std::result::Result<String, toml::ser::Error>| text.map_err(|e| Refusal::invalid("test", e.to_string()));
     write(&dir.path().join(PROJECT_FILE), &toml(toml::to_string(&manifest()))?)?;
     write(&dir.path().join(TECHNOLOGY_LOCK), &toml(toml::to_string(&technology()))?)?;
-    for (path, bytes) in documents::to_documents(database)? {
+    for (path, bytes) in texts(database)? {
         fs::write(dir.path().join(&path), bytes).map_err(|e| folder::io_error("test", Path::new(&path), e))?;
     }
     Ok(dir)
 }
 
 fn save_through(dir: &Scratch, database: &Database, patience: &mut Patience) -> Result<Revision> {
-    save_with(dir.path(), None, database, patience, &mut |_| Ok(()))
+    save_with(dir.path(), None, database, patience, &|_| Ok(()))
 }
 
 /// Everything in the project folder whose name is reserved for a save or a creation.
@@ -174,16 +177,16 @@ fn every_file_operation_of_a_call_can_be_repeated() -> Result<()> {
     assert_eq!(
         handed_over(|patience| save_through(&dir, &new, patience).map(drop))?,
         [
-            "CreateFolders: . libraries",
-            "Discard: .siliconcraft-save-retired design.json.siliconcraft-tmp libraries/L3.json.siliconcraft-tmp",
-            "Read: .siliconcraft-save .siliconcraft-save .siliconcraft-save/0.new .siliconcraft-save/0.old .siliconcraft-save/1.old \
-             .siliconcraft-save/2.new .siliconcraft-save/journal.json design.json design.json layouts libraries libraries \
-             libraries/L1.json libraries/L2.json libraries/L2.json libraries/L3.json project.toml project.toml schematics views",
+            "CreateFolders: libraries",
+            "Discard: .siliconcraft-save-retired libraries/L2.json.siliconcraft-tmp",
+            "Read: .siliconcraft-save .siliconcraft-save-retired design.json design.json design.json.siliconcraft-tmp layouts libraries \
+             libraries libraries/L1.json libraries/L2.json libraries/L2.json libraries/L3.json libraries/L3.json.siliconcraft-tmp \
+             project.toml project.toml schematics views",
             "Remove: libraries/L2.json",
-            "Rename: .siliconcraft-save .siliconcraft-save-retired/.siliconcraft-save design.json libraries/L3.json",
-            "Reserve: .siliconcraft-save-retired .siliconcraft-stage",
-            "Write: .siliconcraft-stage/0.new .siliconcraft-stage/0.old .siliconcraft-stage/1.old .siliconcraft-stage/2.new \
-             .siliconcraft-stage/journal.json design.json.siliconcraft-tmp libraries/L3.json.siliconcraft-tmp",
+            "Rename: .siliconcraft-save .siliconcraft-save-retired design.json libraries/L3.json",
+            "Reserve: .siliconcraft-stage",
+            "Write: .siliconcraft-stage/changes.json .siliconcraft-stage/journal.json design.json.siliconcraft-tmp \
+             libraries/L2.json.siliconcraft-tmp libraries/L3.json.siliconcraft-tmp",
         ]
     );
     let load = |patience: &mut Patience| load_project(dir.path(), patience).and_then(|_| read_technology_lock("test", dir.path(), patience));
@@ -196,13 +199,13 @@ fn every_file_operation_of_a_call_can_be_repeated() -> Result<()> {
     assert_eq!(
         handed_over(|patience| create_project("test", created.path(), &manifest(), Some(&technology()), patience))?,
         [
-            "CreateFolders: . .",
-            "Discard: .siliconcraft-save-retired design.json.siliconcraft-tmp technology.lock.siliconcraft-tmp",
-            "Read: . .siliconcraft-save .siliconcraft-save/0.new .siliconcraft-save/journal.json design.json",
-            "Rename: .siliconcraft-save .siliconcraft-save-retired/.siliconcraft-save design.json project.toml technology.lock",
-            "Reserve: .siliconcraft-create .siliconcraft-save-retired .siliconcraft-stage",
-            "Write: .siliconcraft-create .siliconcraft-stage/0.new .siliconcraft-stage/journal.json design.json.siliconcraft-tmp \
-             technology.lock.siliconcraft-tmp",
+            "CreateFolders: .",
+            "Discard: .siliconcraft-save-retired technology.lock.siliconcraft-tmp",
+            "Read: . .siliconcraft-save-retired design.json design.json.siliconcraft-tmp",
+            "Rename: .siliconcraft-save .siliconcraft-save-retired design.json project.toml technology.lock",
+            "Reserve: .siliconcraft-create .siliconcraft-stage",
+            "Write: .siliconcraft-create .siliconcraft-stage/changes.json .siliconcraft-stage/journal.json \
+             design.json.siliconcraft-tmp technology.lock.siliconcraft-tmp",
         ]
     );
     let destination = created.path().join("chip.gds");
@@ -225,10 +228,10 @@ fn a_failed_call_repeats_its_cleanup() -> Result<()> {
     // The removal of a failed save's staging folder and of a failed creation's reservation is denied once.
     let cleanup = |operation: &Operation| operation.0 == Step::Discard;
     let dir = project(&old)?;
-    let mut crash = |at: &str| if at == "staged" { Err(Refusal::io("test", "simulated write error")) } else { Ok(()) };
     let (mut patience, log) = fault_first_tries(Fault::Denied, cleanup);
-    assert!(save_with(dir.path(), None, &new, &mut patience, &mut crash).is_err());
-    assert_eq!((leftovers(dir.path()), log.borrow().faulted.len()), (Vec::new(), 1));
+    assert!(save_with(dir.path(), None, &new, &mut patience, &crash_at("prepared")).is_err());
+    // Three siblings, one of them for the removed document, and the staging folder.
+    assert_eq!((leftovers(dir.path()), log.borrow().faulted.len()), (Vec::new(), 4));
 
     let dir = Scratch::new();
     fs::create_dir(dir.path()).map_err(|e| folder::io_error("test", dir.path(), e))?;
@@ -278,7 +281,7 @@ fn one_operation_that_took_effect_is_not_done_twice() -> Result<()> {
         (Step::Rename, "design.json"),
         (Step::Remove, "libraries/L2.json"),
         (Step::Rename, "libraries/L3.json"),
-        (Step::Rename, ".siliconcraft-save-retired/.siliconcraft-save"),
+        (Step::Rename, ".siliconcraft-save-retired"),
         (Step::Discard, ".siliconcraft-save-retired"),
     ];
     for (step, path) in operations {
@@ -299,21 +302,22 @@ fn one_operation_that_took_effect_is_not_done_twice() -> Result<()> {
 fn a_lasting_denial_fails_within_the_limit_with_the_first_error() -> Result<()> {
     let (old, new) = versions()?;
     let expected = snapshot(project(&new)?.path());
+    // Whether the save has been committed before the operation.
     let operations = [
-        (Step::Read, "project.toml"),
-        (Step::Read, "design.json"),
-        (Step::Reserve, ".siliconcraft-stage"),
-        (Step::Write, ".siliconcraft-stage/journal.json"),
-        (Step::Rename, ".siliconcraft-save"),
-        (Step::Read, ".siliconcraft-save/0.new"),
-        (Step::Write, "design.json.siliconcraft-tmp"),
-        (Step::Rename, "design.json"),
-        (Step::Remove, "libraries/L2.json"),
-        (Step::CreateFolders, "libraries"),
-        (Step::Reserve, ".siliconcraft-save-retired"),
-        (Step::Rename, ".siliconcraft-save-retired/.siliconcraft-save"),
+        (Step::Read, "project.toml", false),
+        (Step::Read, "design.json", false),
+        (Step::Reserve, ".siliconcraft-stage", false),
+        (Step::Write, "design.json.siliconcraft-tmp", false),
+        (Step::Read, "design.json.siliconcraft-tmp", false),
+        (Step::Write, ".siliconcraft-stage/changes.json", false),
+        (Step::Write, ".siliconcraft-stage/journal.json", false),
+        (Step::Rename, ".siliconcraft-save", false),
+        (Step::Rename, "design.json", true),
+        (Step::Remove, "libraries/L2.json", true),
+        (Step::CreateFolders, "libraries", false),
+        (Step::Rename, ".siliconcraft-save-retired", true),
     ];
-    for (step, path) in operations {
+    for (step, path, committed) in operations {
         let dir = project(&old)?;
         let mut tries = 0;
         let (mut patience, log) = rehearse(
@@ -326,14 +330,19 @@ fn a_lasting_denial_fails_within_the_limit_with_the_first_error() -> Result<()> 
             },
             |_| {},
         );
-        let failed = reason(save_through(&dir, &new, &mut patience));
+        let failed = save_through(&dir, &new, &mut patience);
         let log = log.borrow();
-        // The message of a single try: the path and the error of the system.
-        assert_eq!(failed, format!("{}: {}", log.faulted[0].display(), std::io::Error::from_raw_os_error(5)));
+        // The message of a single try: the path and the error of the system. A file error means that nothing
+        // was done, so a save that can no longer be undone has to say so.
+        let mut expected_reason = format!("{}: {}", log.faulted[0].display(), std::io::Error::from_raw_os_error(5));
+        if committed {
+            expected_reason += "; the new design is committed. To finish the save, save again before the next change, or open the project.";
+        }
+        assert_eq!(failed, Err(Refusal::io("storage::save", expected_reason)));
         assert_eq!(log.waited, LIMIT, "{step:?} {path}");
 
         let (_, loaded) = load(dir.path())?;
-        assert!(loaded == old || loaded == new, "{step:?} {path} left a mixed design");
+        assert_eq!(&loaded, if committed { &new } else { &old }, "{step:?} {path}");
         save(dir.path(), &new)?;
         assert_eq!(snapshot(dir.path()), expected);
     }
@@ -380,36 +389,38 @@ fn cleanup_that_stays_denied_leaves_waiting_time_for_the_steps_after_it() -> Res
 #[test]
 fn a_document_changed_during_a_wait_is_not_overwritten() -> Result<()> {
     let (old, new) = versions()?;
-    // The denied operation, and the document that another program writes meanwhile. A later document was
-    // checked before the wait, and a removal must not take a foreign document away either.
-    let cases = [
-        (Step::Rename, "design.json", "design.json"),
-        (Step::Write, "design.json.siliconcraft-tmp", "design.json"),
-        (Step::Rename, "design.json", "libraries/L2.json"),
-        (Step::Rename, "design.json", "libraries/L3.json"),
-        (Step::Remove, "libraries/L2.json", "libraries/L2.json"),
-        (Step::Read, ".siliconcraft-save/2.new", "design.json"),
-    ];
-    for (step, denied, changed) in cases {
-        let dir = project(&old)?;
-        let target = dir.path().join(changed);
-        let foreign = target.clone();
-        let mut left = 1;
-        let (mut patience, _) = rehearse(
-            move |operation, _| {
-                if left == 0 || *operation != (step, denied.to_string()) {
-                    return Fault::None;
-                }
-                left -= 1;
-                Fault::Denied(32)
-            },
-            move |_| write(&foreign, "written by another program").unwrap(),
-        );
-        let result = save_through(&dir, &new, &mut patience);
-        assert!(matches!(&result, Err(Refusal::Conflict { reason, .. }) if reason.contains(changed)), "{step:?} {denied} {changed}: {result:?}");
-        assert_eq!(fs::read_to_string(&target).ok().as_deref(), Some("written by another program"));
-        assert!(dir.path().join(JOURNAL_DIR).exists(), "the journal is kept for a person to look at");
-        assert!(matches!(load(dir.path()), Err(Refusal::Conflict { .. })));
+    // The document whose publication is denied once, and which another program writes meanwhile. A removal must
+    // not take a foreign document away either.
+    let cases = [(Step::Rename, "design.json"), (Step::Remove, "libraries/L2.json"), (Step::Rename, "libraries/L3.json")];
+    // The save publishes its documents, or the next load does so after a crash. The load also waits while it
+    // finds out what is left to do.
+    let phases = [(false, None), (true, None), (true, Some((Step::Read, "libraries/L3.json.siliconcraft-tmp")))];
+    for (step, changed) in cases {
+        for (recovers, denied) in phases {
+            let dir = project(&old)?;
+            if recovers {
+                assert!(save_with(dir.path(), None, &new, &mut Patience::new(), &crash_at("committed")).is_err());
+            }
+            let target = dir.path().join(changed);
+            let foreign = target.clone();
+            let (denied_step, denied) = denied.unwrap_or((step, changed));
+            let mut left = 1;
+            let (mut patience, _) = rehearse(
+                move |operation, _| {
+                    if left == 0 || *operation != (denied_step, denied.to_string()) {
+                        return Fault::None;
+                    }
+                    left -= 1;
+                    Fault::Denied(32)
+                },
+                move |_| write(&foreign, "written by another program").unwrap(),
+            );
+            let result = if recovers { load_project(dir.path(), &mut patience).map(drop) } else { save_through(&dir, &new, &mut patience).map(drop) };
+            assert!(matches!(&result, Err(Refusal::Conflict { reason, .. }) if reason.contains(changed)), "{denied} {changed}: {result:?}");
+            assert_eq!(fs::read_to_string(&target).ok().as_deref(), Some("written by another program"));
+            assert!(dir.path().join(JOURNAL_DIR).exists(), "the journal is kept for a person to look at");
+            assert!(matches!(load(dir.path()), Err(Refusal::Conflict { .. })));
+        }
     }
     Ok(())
 }
@@ -421,11 +432,17 @@ fn a_design_replaced_before_the_journal_is_published_stays_usable() -> Result<()
     foreign.create_library("foreign")?;
     // The denied operation, during which a sync client replaces the design. Nothing is published yet, so
     // no journal may stay behind that recovery can never finish.
-    let operations = [(Step::Reserve, ".siliconcraft-stage"), (Step::Write, ".siliconcraft-stage/journal.json"), (Step::Rename, JOURNAL_DIR)];
+    let operations = [
+        (Step::Reserve, ".siliconcraft-stage"),
+        (Step::Write, "design.json.siliconcraft-tmp"),
+        (Step::Write, ".siliconcraft-stage/journal.json"),
+        (Step::Read, "libraries/L3.json.siliconcraft-tmp"),
+        (Step::Rename, JOURNAL_DIR),
+    ];
     for (step, denied) in operations {
         let dir = project(&old)?;
         let root = dir.path().to_path_buf();
-        let replacement = documents::to_documents(&foreign)?;
+        let replacement = texts(&foreign)?;
         let mut left = 1;
         let (mut patience, _) = rehearse(
             move |operation, _| {
@@ -468,6 +485,51 @@ fn a_design_replaced_before_the_journal_is_published_stays_usable() -> Result<()
     Ok(())
 }
 
+/// One document or the commit has to wait, and another program changes a document that has been checked by then.
+#[test]
+fn a_wait_for_one_file_makes_the_save_look_at_the_others_again() -> Result<()> {
+    let (old, new) = versions()?;
+    // Whether the denied try took effect, and so whether the save is committed.
+    for (step, denied, took_effect) in
+        [(Step::Read, "libraries/L3.json", false), (Step::Rename, JOURNAL_DIR, false), (Step::Rename, JOURNAL_DIR, true)]
+    {
+        let dir = project(&old)?;
+        let target = dir.path().join("design.json");
+        let foreign = target.clone();
+        let mut left = 1;
+        let (mut patience, _) = rehearse(
+            move |operation, _| {
+                if left == 0 || *operation != (step, denied.to_string()) {
+                    return Fault::None;
+                }
+                left -= 1;
+                if took_effect { Fault::TookEffect(32) } else { Fault::Denied(32) }
+            },
+            move |_| write(&foreign, "written by another program").unwrap(),
+        );
+        let result = save_through(&dir, &new, &mut patience);
+        assert!(matches!(&result, Err(Refusal::Conflict { reason, .. }) if reason.contains("design.json")), "{step:?} {denied}: {result:?}");
+        assert_eq!(fs::read_to_string(&target).ok().as_deref(), Some("written by another program"));
+        assert_eq!(dir.path().join(JOURNAL_DIR).exists(), took_effect);
+    }
+    Ok(())
+}
+
+/// Reading the design a second time would double the time and hold a copy of it in memory.
+#[test]
+fn a_checked_save_reads_a_document_that_did_not_change_once() -> Result<()> {
+    let dir = project(&versions()?.0)?;
+    let (identity, base, _) = load_with_technology(dir.path())?;
+    let mut next = base.clone();
+    next.create_cell(base.libraries().next().unwrap().id, "cell")?;
+    let (mut patience, log) = rehearse(|_, _| Fault::None, |_| {});
+    save_with(dir.path(), Some((&identity, &base)), &next, &mut patience, &|_| Ok(()))?;
+    let reads = |path: &str| log.borrow().tried.iter().filter(|(step, tried)| *step == Step::Read && tried == path).count();
+    // The two that change are read again just before the commit.
+    assert_eq!([reads("libraries/L2.json"), reads("libraries/L1.json"), reads("design.json")], [1, 2, 2]);
+    Ok(())
+}
+
 #[test]
 fn an_abandoned_temporary_file_that_stays_in_use_is_named_with_the_denial() -> Result<()> {
     let dir = project(&versions()?.0)?;
@@ -485,7 +547,7 @@ fn a_document_that_already_holds_the_new_bytes_needs_no_rename() -> Result<()> {
     let dir = project(&old)?;
     // A sync client puts the same new bytes in place while the rename waits.
     let target = dir.path().join("design.json");
-    let bytes = documents::to_documents(&new)?.remove("design.json").unwrap();
+    let bytes = texts(&new)?.remove("design.json").unwrap();
     let (mut patience, log) = rehearse(
         |operation, _| if *operation == (Step::Rename, "design.json".to_string()) { Fault::Denied(5) } else { Fault::None },
         move |_| fs::write(&target, &bytes).unwrap(),
@@ -505,7 +567,7 @@ fn a_foreign_journal_is_not_taken_for_the_staged_one() -> Result<()> {
     // A cleaner moves the staging folder away and another journal appears, with other new bytes.
     let (mut patience, log) = rehearse(
         |operation, _| if *operation == (Step::Rename, JOURNAL_DIR.to_string()) { Fault::TookEffect(5) } else { Fault::None },
-        move |_| write(&root.join(JOURNAL_DIR).join("0.new"), "{}").unwrap(),
+        move |_| write(&root.join(JOURNAL_DIR).join("changes.json"), "{}").unwrap(),
     );
     let failed = reason(save_through(&dir, &new, &mut patience));
     assert!(failed.starts_with(&dir.path().join(JOURNAL_DIR).display().to_string()), "{failed}");
@@ -518,8 +580,7 @@ fn an_interrupted_save_is_recovered_through_brief_denials() -> Result<()> {
     let (old, new) = versions()?;
     for fault in [Fault::Denied, Fault::TookEffect] {
         let dir = project(&old)?;
-        let mut crash = |at: &str| if at == "journal" { Err(Refusal::io("test", "simulated crash")) } else { Ok(()) };
-        assert!(save_with(dir.path(), None, &new, &mut Patience::new(), &mut crash).is_err());
+        assert!(save_with(dir.path(), None, &new, &mut Patience::new(), &crash_at("committed")).is_err());
         let (mut patience, log) = fault_first_tries(fault, |operation| operation.0 != Step::Reserve);
         assert_eq!(load_project(dir.path(), &mut patience)?.2, new);
         assert_eq!(leftovers(dir.path()), Vec::<String>::new());
@@ -535,7 +596,7 @@ fn a_design_replaced_while_a_load_waits_is_loaded_whole() -> Result<()> {
     for denied in ["design.json", "libraries", "libraries/L1.json", "libraries/L2.json", "layouts"] {
         let dir = project(&old)?;
         let root = dir.path().to_path_buf();
-        let (before, after) = (documents::to_documents(&old)?, documents::to_documents(&new)?);
+        let (before, after) = (texts(&old)?, texts(&new)?);
         let mut left = 1;
         let (mut patience, _) = rehearse(
             move |operation, _| {
@@ -597,6 +658,28 @@ fn creating_a_project_and_writing_its_lock_survive_brief_denials() -> Result<()>
     Ok(())
 }
 
+/// The rename that commits a save takes effect and reports an error, and the journal cannot be compared with
+/// the one staged. The save reports the error, so the next program must not finish it.
+#[test]
+fn a_save_that_does_not_know_of_its_commit_is_undone() -> Result<()> {
+    let (old, new) = versions()?;
+    let dir = project(&old)?;
+    let before = snapshot(dir.path());
+    let changes = dir.path().join(JOURNAL_DIR).join("changes.json");
+    let hidden = dir.path().join("hidden");
+    let (from, to) = (changes.clone(), hidden.clone());
+    let (mut patience, _) = rehearse(
+        |operation, _| if *operation == (Step::Rename, JOURNAL_DIR.to_string()) { Fault::TookEffect(5) } else { Fault::None },
+        move |_| fs::rename(&from, &to).unwrap(),
+    );
+    assert!(reason(save_through(&dir, &new, &mut patience)).contains(JOURNAL_DIR));
+    fs::rename(&hidden, &changes).map_err(|e| folder::io_error("test", &changes, e))?;
+    assert_eq!(leftovers(dir.path()), [JOURNAL_DIR]);
+    assert_eq!(load(dir.path())?.1, old);
+    assert_eq!(snapshot(dir.path()), before);
+    Ok(())
+}
+
 #[test]
 fn a_new_project_never_takes_over_foreign_files() -> Result<()> {
     // A denied try created the reservation. It could as well be another program's, so it is refused.
@@ -626,6 +709,13 @@ fn a_new_project_never_takes_over_foreign_files() -> Result<()> {
         assert!(matches!(&result, Err(Refusal::Invalid { reason, .. }) if reason.contains("is not empty")), "{denied}: {result:?}");
         assert_eq!(fs::read_to_string(&foreign).ok().as_deref(), Some("foreign"), "{denied}");
     }
+
+    // A creation that fails after its design is committed leaves no project, so it does not say that it does.
+    let dir = Scratch::new();
+    let (mut patience, _) =
+        rehearse(|operation, _| if *operation == (Step::Rename, "design.json".to_string()) { Fault::Denied(5) } else { Fault::None }, |_| {});
+    let failed = reason(create_project("test", dir.path(), &manifest(), None, &mut patience));
+    assert_eq!(failed, format!("{}: {}", dir.path().join("design.json").display(), std::io::Error::from_raw_os_error(5)));
 
     // Another program writes a design while the reservation waits to be filled in.
     let dir = Scratch::new();
@@ -777,7 +867,7 @@ mod handles {
 
     /// A file in the journal that is about to be moved to `retired`.
     fn journalled(retired: &Path) -> PathBuf {
-        retired.ancestors().nth(2).unwrap().join(JOURNAL_DIR).join("journal.json")
+        retired.parent().unwrap().join(JOURNAL_DIR).join("journal.json")
     }
 
     #[test]
@@ -789,8 +879,8 @@ mod handles {
             ((Step::Rename, JOURNAL_DIR), staged),
             ((Step::Rename, "design.json"), Path::to_path_buf),
             ((Step::Remove, "libraries/L2.json"), Path::to_path_buf),
-            ((Step::Rename, ".siliconcraft-save-retired/.siliconcraft-save"), journalled),
-            ((Step::Discard, ".siliconcraft-save-retired"), |retired| retired.join(JOURNAL_DIR).join("journal.json")),
+            ((Step::Rename, ".siliconcraft-save-retired"), journalled),
+            ((Step::Discard, ".siliconcraft-save-retired"), |retired| retired.join("journal.json")),
         ];
         for (operation, held) in cases {
             let dir = project(&old)?;

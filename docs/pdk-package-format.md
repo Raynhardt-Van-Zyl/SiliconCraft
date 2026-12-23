@@ -822,7 +822,8 @@ end in a dot or start or end with a space are refused. A section name uses ASCII
 underscores.
 
 The loader doesn't read the model library. It doesn't check that the section or a device's model
-exists, or follow the library's own includes.
+exists, or follow the library's own includes. `simulate` reads the library when it runs a corner. It then refuses a
+library that includes further files, holds a control block or loads code, and ngspice reports a missing model.
 
 ## Package identity
 
