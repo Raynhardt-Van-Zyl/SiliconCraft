@@ -11,18 +11,19 @@
 //! revision it was written against, and a transaction written against an older revision is refused as
 //! a [`Refusal::Conflict`]. One that changes nothing, such as moving an instance to where it already is,
 //! leaves the revision, the history and the audit log as they were. [`History`] keeps undo and redo as
-//! snapshots of the whole database, which is simple and exact. Snapshots share the cells and views that
-//! did not change between them, and an edited view is copied whole. So many edits of a very large view can
-//! undo fewer transactions than [`UNDO_LIMIT`]. A [`Draft`] tries commands on a copy as a transaction
-//! grows, so that a later command can name what an earlier one created.
+//! snapshots of the whole database, which is simple and exact. Snapshots share everything that did not
+//! change between them, down to small groups of shapes, so one takes memory for what its transaction changed and
+//! not for the whole design. The last [`UNDO_LIMIT`] transactions can be undone, or fewer if they changed more than
+//! [`UNDO_BYTES`]: [`History::reach`] tells which. A [`Draft`] tries commands on a copy as a transaction grows,
+//! so that a later command can name what an earlier one created.
 
 use std::collections::BTreeSet;
 
 use siliconcraft_database::{
-    AbstractDefinition, AbstractPin, ArraySpec, Cell, CellId, CellView, Database, Geometry, Instance, InstanceId, LaterPort, LibraryId, Net, NetId,
-    Port, PortDirection, PortId, Revision, Shape, ShapeId, ViewId, ViewKind,
+    AbstractDefinition, ArraySpec, CellId, Database, Geometry, InstanceId, LibraryId, NetId, PortDirection, PortId, Revision, ShapeId, ViewId,
+    ViewKind,
 };
-use siliconcraft_geometry::{Point, Transform};
+use siliconcraft_geometry::Transform;
 use siliconcraft_pdk::LayerId;
 pub use siliconcraft_refusal::{Refusal, Result};
 
@@ -35,10 +36,16 @@ pub use draft::Draft;
 /// How many transactions [`History`] can undo. Older ones are dropped.
 pub const UNDO_LIMIT: usize = 200;
 
-/// About how many bytes the snapshots for undo may take. Older ones are dropped beyond it, but never
-/// the last, so the last transaction can always be undone. Editing a view of a million rectangles takes
-/// about 200 MB for each step, because an edited view is copied whole.
-const UNDO_BYTES: usize = 1 << 30;
+/// About how many bytes the undo steps may hold together beside the current design: 1 GiB. Older steps are
+/// dropped beyond it, but never the last, so the last transaction can always be undone, whatever it changed.
+/// The undo steps therefore never hold more than this or than the last of them, whichever is more.
+///
+/// Moving one of a million rectangles in a view takes about 6 KB, and moving all of them about 100 MB.
+///
+/// Undone steps, which wait to be redone, are not counted. They hold what the design and the undo steps held
+/// before the undo, so undoing takes no more memory, but it frees none either until the next transaction. The
+/// audit log is not counted either.
+pub const UNDO_BYTES: usize = 1 << 30;
 
 /// Every change to a design. Each variant's [`Command::name`] is its MCP tool name (DESIGN_SPEC.md §14.1).
 ///
@@ -171,10 +178,62 @@ pub struct AuditEntry {
 struct Step {
     label: String,
     state: Database,
-    /// What `state` takes, from [`snapshot_bytes`].
-    bytes: usize,
     cells: Vec<CellId>,
     views: Vec<ViewId>,
+    /// What the state before the transaction holds beside the state after it, and the step itself. Undo and redo
+    /// carry it along, because neither state changes.
+    bytes: usize,
+}
+
+impl Step {
+    /// About how many bytes a step from `before` to `after` takes to keep.
+    ///
+    /// The states of a history are in one line, and an edit never brings a node back that it replaced. So each
+    /// node belongs to an unbroken run of states, and the bytes of the undo steps add up to what all of them
+    /// hold beside the current design.
+    fn bytes(before: &Database, after: &Database, label: &str, changes: &ChangeSet) -> usize {
+        /// What allocators may add to the three lists of a step.
+        const LISTS: usize = 3 * 32;
+        let lists = label.len() + size_of_val(&changes.cells[..]) + size_of_val(&changes.views[..]);
+        before.bytes_beside(after).saturating_add(size_of::<Self>() + LISTS + lists)
+    }
+}
+
+/// How far undo and redo reach, from [`History::reach`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UndoReach {
+    /// How many transactions can be undone.
+    pub undo_steps: usize,
+    /// How many undone transactions can be made again.
+    pub redo_steps: usize,
+    /// About how many bytes the undo steps hold beside the current design. The steps to redo are not in it.
+    pub undo_bytes: usize,
+    /// Steps dropped since this history began because there were more than [`UNDO_LIMIT`].
+    pub dropped_by_count: usize,
+    /// Steps dropped since then because all of them together held more than [`UNDO_BYTES`].
+    pub dropped_by_size: usize,
+    /// Steps dropped since then because the design was changed outside this history, so that a return to one of
+    /// them would have undone that change too.
+    pub dropped_by_outside_change: usize,
+}
+
+impl UndoReach {
+    /// What to tell a person who cannot undo any further. `None` if no step was ever dropped, so that undo
+    /// reaches back to the first edit of the history.
+    pub fn explanation(&self) -> Option<String> {
+        let by_limits = self.dropped_by_count.saturating_add(self.dropped_by_size);
+        let dropped = by_limits.saturating_add(self.dropped_by_outside_change);
+        let edits = match dropped {
+            0 => return None,
+            1 => "1 earlier edit".to_string(),
+            _ => format!("{dropped} earlier edits"),
+        };
+        let size = if self.dropped_by_size > 0 { format!(" and about {} GiB of earlier states", UNDO_BYTES >> 30) } else { String::new() };
+        let limits = (by_limits > 0).then(|| format!("undo keeps at most {UNDO_LIMIT} edits{size}"));
+        let outside = (self.dropped_by_outside_change > 0).then(|| "the design was changed outside the undo history".to_string());
+        let reasons: Vec<_> = limits.into_iter().chain(outside).collect();
+        Some(format!("{edits} can no longer be undone: {}", reasons.join(", and ")))
+    }
 }
 
 /// Undo and redo stacks and the audit log for one session. Every change to the database should go
@@ -186,55 +245,26 @@ pub struct History {
     audit: Vec<AuditEntry>,
     /// The revision this history last left the database at.
     current: Option<Revision>,
-    /// About how many bytes `undo` may take after a commit.
-    undo_bytes: usize,
+    dropped_by_count: usize,
+    dropped_by_size: usize,
+    dropped_by_outside_change: usize,
+    /// About how many bytes `undo` may hold after a commit: [`UNDO_BYTES`], except in tests.
+    most_bytes: usize,
 }
 
 impl Default for History {
     fn default() -> Self {
-        Self { undo: Vec::new(), redo: Vec::new(), audit: Vec::new(), current: None, undo_bytes: UNDO_BYTES }
-    }
-}
-
-/// About how many bytes a snapshot takes that differs from the next one in these cells and views. The two
-/// share everything else, for which each has a pointer.
-fn snapshot_bytes(database: &Database, cells: &[CellId], views: &[ViewId]) -> usize {
-    // The nodes of a map are about half full when its keys were added in order.
-    const fn entry<T>() -> usize {
-        2 * size_of::<T>()
-    }
-    let shared = |count: usize| count * entry::<(u64, usize)>();
-    let mut bytes = 0;
-    for library in database.libraries() {
-        // A library is copied when it gets a cell: its list of cells, and the index of their names.
-        bytes += shared(1) + library.cells.len() * (size_of::<CellId>() + entry::<(u64, CellId)>());
-        let placed = library.cells.iter().filter_map(|&cell| database.cell(cell).ok());
-        bytes += placed.map(|cell| shared(1 + cell.views.len())).sum::<usize>();
-    }
-    bytes += cells.iter().filter_map(|&cell| database.cell(cell).ok()).map(|cell| entry::<Cell>() + cell.name.len()).sum::<usize>();
-    for view in views.iter().filter_map(|&view| database.view(view).ok()) {
-        bytes += entry::<CellView>();
-        bytes += view.shapes.len() * entry::<Shape>() + view.instances.len() * entry::<Instance>();
-        bytes += view.nets.len() * entry::<Net>() + view.ports.len() * entry::<Port>();
-        for shape in view.shapes.values() {
-            bytes += match &shape.geometry {
-                Geometry::Rect(_) => 0,
-                Geometry::Polygon(polygon) => polygon.points.len() * size_of::<Point>(),
-                Geometry::Path(path) => path.points.len() * size_of::<Point>(),
-                Geometry::Label { text, .. } => text.len(),
-            };
-        }
-        for instance in view.instances.values() {
-            let parameters = instance.parameters.iter().map(|(name, value)| size_of::<(String, String)>() + name.len() + value.len());
-            bytes += instance.name.len() + parameters.sum::<usize>();
-        }
-        bytes += view.nets.values().map(|net| net.name.len()).chain(view.ports.values().map(|port| port.name.len())).sum::<usize>();
-        if let Some(info) = &view.abstract_info {
-            bytes += info.pins.len() * size_of::<AbstractPin>() + info.later_ports.len() * size_of::<LaterPort>();
-            bytes += info.foreign.as_ref().map_or(0, String::len) + info.sites.iter().map(|site| size_of::<String>() + site.len()).sum::<usize>();
+        Self {
+            undo: Vec::new(),
+            redo: Vec::new(),
+            audit: Vec::new(),
+            current: None,
+            dropped_by_count: 0,
+            dropped_by_size: 0,
+            dropped_by_outside_change: 0,
+            most_bytes: UNDO_BYTES,
         }
     }
-    bytes
 }
 
 /// Say which of several commands was refused. An overflow has no reason to add it to.
@@ -462,6 +492,43 @@ impl History {
         !self.redo.is_empty()
     }
 
+    /// How many steps undo and redo can take, what they hold, and how many were dropped.
+    ///
+    /// It cannot see a change that was made outside this history. After one, undo and redo refuse, and the next commit
+    /// drops the steps before it.
+    pub fn reach(&self) -> UndoReach {
+        UndoReach {
+            undo_steps: self.undo.len(),
+            redo_steps: self.redo.len(),
+            undo_bytes: self.undo_bytes(),
+            dropped_by_count: self.dropped_by_count,
+            dropped_by_size: self.dropped_by_size,
+            dropped_by_outside_change: self.dropped_by_outside_change,
+        }
+    }
+
+    fn undo_bytes(&self) -> usize {
+        self.undo.iter().fold(0, |bytes, step| bytes.saturating_add(step.bytes))
+    }
+
+    /// Forget the oldest steps beyond the limits, but never the last one.
+    fn drop_old_steps(&mut self) {
+        let by_count = self.undo.len().saturating_sub(UNDO_LIMIT);
+        self.undo.drain(..by_count);
+        self.dropped_by_count += by_count;
+        let mut bytes = self.undo_bytes();
+        let mut by_size = 0;
+        for step in &self.undo[..self.undo.len().saturating_sub(1)] {
+            if bytes <= self.most_bytes {
+                break;
+            }
+            bytes -= step.bytes;
+            by_size += 1;
+        }
+        self.undo.drain(..by_size);
+        self.dropped_by_size += by_size;
+    }
+
     /// Apply a transaction to a copy of the database: the copy and what changed, or the first refusal.
     fn plan(database: &Database, transaction: &Transaction) -> Result<(Database, ChangeSet)> {
         const WHAT: &str = "commands::History::commit";
@@ -513,16 +580,14 @@ impl History {
         }
         // Changes made outside this history make its older steps unsafe to return to.
         if self.current.is_some_and(|expected| Some(expected) != database.revision().ok()) {
+            self.dropped_by_outside_change += self.undo.len();
             self.undo.clear();
             self.redo.clear();
         }
         let before = std::mem::replace(database, next);
-        let bytes = snapshot_bytes(&before, &changes.cells, &changes.views);
-        self.undo.push(Step { label: transaction.label.clone(), state: before, bytes, cells: changes.cells.clone(), views: changes.views.clone() });
-        let mut kept: usize = self.undo.iter().map(|step| step.bytes).sum();
-        while self.undo.len() > UNDO_LIMIT || (self.undo.len() > 1 && kept > self.undo_bytes) {
-            kept -= self.undo.remove(0).bytes;
-        }
+        let bytes = Step::bytes(&before, database, &transaction.label, &changes);
+        self.undo.push(Step { label: transaction.label.clone(), state: before, cells: changes.cells.clone(), views: changes.views.clone(), bytes });
+        self.drop_old_steps();
         self.redo.clear();
         self.current = Some(changes.revision);
         self.audit.push(AuditEntry { revision: changes.revision, action: AuditAction::Commit, label: transaction.label, origin: transaction.origin });
@@ -562,8 +627,7 @@ impl History {
         let now = database.clone();
         database.restore(step.state)?;
         let revision = database.revision()?;
-        let bytes = snapshot_bytes(&now, &step.cells, &step.views);
-        to.push(Step { label: step.label.clone(), state: now, bytes, cells: step.cells.clone(), views: step.views.clone() });
+        to.push(Step { label: step.label.clone(), state: now, cells: step.cells.clone(), views: step.views.clone(), bytes: step.bytes });
         self.current = Some(revision);
         self.audit.push(AuditEntry { revision, action, label: step.label, origin });
         Ok(Some(ChangeSet { revision, cells: step.cells, views: step.views, created: Vec::new() }))

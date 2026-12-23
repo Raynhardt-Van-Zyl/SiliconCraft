@@ -16,7 +16,7 @@ use siliconcraft_engine::{Command, GdsLayer, GdsLimits, Geometry, LayerId, LefLa
 use siliconcraft_formats::{read_gds, read_lef};
 use siliconcraft_geometry::{Point, Rect};
 use siliconcraft_layout::{merged_layer, shapes_on_layer};
-use siliconcraft_pdk::{DesignRule, LayerDef, LayerPurpose, PdkLock, Qualification, Rule, Technology};
+use siliconcraft_pdk::{DesignRule, LayerDef, LayerPurpose, PdkLock, Permission, Qualification, Rule, Technology};
 
 const METAL: LayerId = LayerId(1);
 const GDS_METAL: GdsLayer = GdsLayer { layer: 1, datatype: 0 };
@@ -118,6 +118,23 @@ fn edit(session: &mut Session, commands: Vec<Command>) -> Result<Revision> {
     Ok(session.execute(Transaction { label: "edit".into(), origin: Origin::Person, base, commands })?.revision)
 }
 
+/// A technology with one metal layer and these rules.
+fn metal_technology(rules: Vec<Rule>) -> Technology {
+    let metal = LayerDef { id: METAL, name: "metal".into(), gds: GDS_METAL, purpose: LayerPurpose::Drawing, conducting: true, conductor: None };
+    Technology {
+        name: "synthetic".into(),
+        process: "synthetic".into(),
+        lock: PdkLock { name: "synthetic".into(), version: "1".into(), sha256: "0".repeat(64) },
+        qualification: Qualification::Experimental,
+        grid: 1,
+        layers: vec![metal],
+        vias: Vec::new(),
+        rules,
+        devices: Vec::new(),
+        corners: Vec::new(),
+    }
+}
+
 type Outcome = std::result::Result<(), Box<dyn std::error::Error>>;
 
 /// Import a stream, edit its first cell, undo the edits and export the cell named `top`.
@@ -152,6 +169,31 @@ fn work_on(name: &str, bytes: &[u8], top: &str) -> Outcome {
 #[ignore = "prints times"]
 fn one_cell_full_of_squares() -> Outcome {
     work_on("one_cell_full_of_squares", &stream([(0, scale(), vec![])].into_iter()), "cell_0")
+}
+
+/// The checks of width, spacing and area on one cell of squares.
+#[test]
+#[ignore = "prints times"]
+fn checking_one_cell_full_of_squares() -> Outcome {
+    let count = scale();
+    println!("DRC of {count} squares");
+    let mut database = Database::new()?;
+    let library = database.create_library("lib")?;
+    let bytes = stream([(0, count, vec![])].into_iter());
+    read_gds(bytes.as_slice(), &mut database, library, &BTreeMap::from([(GDS_METAL, METAL)]))?;
+    let (_, view) = first_layout(&database)?;
+    let rules = [
+        DesignRule::MinWidth { layer: METAL, width: 10 },
+        DesignRule::MinSpacing { layer: METAL, other: None, overlap: Permission::Allowed, spacing: 10 },
+        DesignRule::MinArea { layer: METAL, area_nm2: 100 },
+    ];
+    let rules = rules.into_iter().enumerate().map(|(index, rule)| Rule { id: format!("rule {index}"), rule }).collect();
+    let technology = metal_technology(rules);
+    for _ in 0..3 {
+        let report = timed("DRC", || siliconcraft_drc::run(&database, view, &technology, siliconcraft_drc::Engine::Native))?;
+        assert!(report.violations.is_empty());
+    }
+    Ok(())
 }
 
 #[test]
@@ -269,19 +311,7 @@ fn a_layout_nested_30_000_deep_is_queried_checked_and_exported() -> Outcome {
     let hits = session.layout_hierarchy_spatial_index(view)?.query(&square)?;
     assert_eq!(hits.iter().map(|hit| hit.path.len()).collect::<Vec<_>>(), [DEPTH - 1]);
 
-    let metal = LayerDef { id: METAL, name: "metal".into(), gds: GDS_METAL, purpose: LayerPurpose::Drawing, conducting: true, conductor: None };
-    let technology = Technology {
-        name: "synthetic".into(),
-        process: "synthetic".into(),
-        lock: PdkLock { name: "synthetic".into(), version: "1".into(), sha256: "0".repeat(64) },
-        qualification: Qualification::Experimental,
-        grid: 1,
-        layers: vec![metal],
-        vias: Vec::new(),
-        rules: vec![Rule { id: "area".into(), rule: DesignRule::MinArea { layer: METAL, area_nm2: 101 } }],
-        devices: Vec::new(),
-        corners: Vec::new(),
-    };
+    let technology = metal_technology(vec![Rule { id: "area".into(), rule: DesignRule::MinArea { layer: METAL, area_nm2: 101 } }]);
     assert_eq!(siliconcraft_connectivity::extract(database, view, &technology)?.nets().len(), 1);
     assert_eq!(siliconcraft_drc::run(database, view, &technology, siliconcraft_drc::Engine::Native)?.violations.len(), 1);
 

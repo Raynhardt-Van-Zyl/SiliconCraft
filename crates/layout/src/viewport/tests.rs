@@ -38,7 +38,7 @@ fn authored_geometry_and_clipped_candidate_bounds_remain_distinct() -> Result<()
             PlacedShapeBounds { view, shape: label, layer: LayerId(8), path: vec![], clipped_bounds: rect(10, 10, 10, 10) },
         ]
     );
-    assert_eq!(database.view(view)?.shapes[&shape].geometry, triangle);
+    assert_eq!(database.view(view)?.shapes.get(&shape).unwrap().geometry, triangle);
     assert!(snapshot.query(&rect(10, 10, 10, 10))?.iter().all(|hit| hit.clipped_bounds == rect(10, 10, 10, 10)));
     assert!(matches!(snapshot.query(&rect(10, 9, 9, 12)), Err(Refusal::Invalid { .. })));
     Ok(())

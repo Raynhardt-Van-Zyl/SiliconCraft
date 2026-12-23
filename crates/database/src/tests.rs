@@ -185,8 +185,8 @@ fn a_shape_changes_in_place_under_the_same_id_and_net() -> Result<()> {
     assert_eq!(db.set_shape_layer(view, shape, LayerId(7))?, METAL1);
     assert_eq!(db.revision()?, Revision(before.revision()?.0 + 2));
     let expected = Shape { id: shape, layer: LayerId(7), geometry: Geometry::Path(wire), net: Some(net) };
-    assert_eq!(db.view(view)?.shapes[&shape], expected);
-    assert_eq!(db.view(view)?.shapes[&neighbour], before.view(view)?.shapes[&neighbour]);
+    assert_eq!(db.view(view)?.shapes.get(&shape), Some(&expected));
+    assert_eq!(db.view(view)?.shapes.get(&neighbour), before.view(view)?.shapes.get(&neighbour));
 
     let changed = db.clone();
     for (geometry, reason) in invalid_geometry() {
@@ -251,7 +251,8 @@ fn ports_name_a_net_of_their_own_view_and_leave_it_when_removed() -> Result<()> 
     // Two pins may reach the same net, and another view has its own names.
     let second = db.create_port(schematic, "inn", net, PortDirection::InOut)?;
     db.create_port(layout, "inp", elsewhere, PortDirection::Input)?;
-    assert_eq!(db.view(schematic)?.ports[&port], Port { id: port, name: "inp".into(), net, direction: PortDirection::Input });
+    let expected = Port { id: port, name: "inp".into(), net, direction: PortDirection::Input };
+    assert_eq!(db.view(schematic)?.ports.get(&port), Some(&expected));
 
     let before = db.clone();
     for (view, name, net) in

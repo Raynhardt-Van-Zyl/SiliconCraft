@@ -12,8 +12,8 @@ use std::ptr;
 
 use serde::{Deserialize, Serialize, Serializer, de::DeserializeOwned};
 use siliconcraft_database::{
-    AbstractInfo, Cell, CellId, CellView, Database, DatabaseParts, Instance, Library, LibraryId, Net, Port, Refusal, Result, Revision, Shape, ViewId,
-    ViewKind,
+    AbstractInfo, Cell, CellId, CellView, Database, DatabaseParts, Instance, Library, LibraryId, Net, Port, Refusal, Result, Revision, Shape,
+    SharedMap, ViewId, ViewKind,
 };
 
 /// The format tag of `design.json`. A new tag means a new schema version and a migration.
@@ -55,7 +55,7 @@ struct ViewFile<S, I, N, P, A> {
 }
 
 /// The values of a map as a list, in the order of their keys.
-struct Values<'a, K, V>(&'a BTreeMap<K, V>);
+struct Values<'a, K, V>(&'a SharedMap<K, V>);
 
 impl<K, V: Serialize> Serialize for Values<'_, K, V> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
@@ -157,8 +157,8 @@ fn parse<T: DeserializeOwned>(path: &str, bytes: &[u8]) -> Result<T> {
 }
 
 /// A list keyed by id, refusing an id that appears twice instead of keeping only one of them.
-fn keyed<K: Ord + Copy + std::fmt::Debug, V>(path: &str, items: Vec<V>, id: impl Fn(&V) -> K) -> Result<BTreeMap<K, V>> {
-    let mut map = BTreeMap::new();
+fn keyed<K: Ord + Copy + std::fmt::Debug, V: Clone>(path: &str, items: Vec<V>, id: impl Fn(&V) -> K) -> Result<SharedMap<K, V>> {
+    let mut map = SharedMap::new();
     for item in items {
         let key = id(&item);
         if map.insert(key, item).is_some() {

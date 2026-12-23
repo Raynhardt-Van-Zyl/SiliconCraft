@@ -138,7 +138,7 @@ fn a_shape_that_cannot_snap_keeps_the_whole_selection_in_place_and_is_named() ->
 
     // The nearest grid point at this end of the coordinate range still fits.
     session.snap_shapes(view, &[ids[4]], base, Origin::Person)?;
-    assert_eq!(session.database()?.view(view)?.shapes[&ids[4]].geometry, Geometry::Rect(rect(0, 0, i64::MAX - 2, 40)));
+    assert_eq!(session.database()?.view(view)?.shapes.get(&ids[4]).unwrap().geometry, Geometry::Rect(rect(0, 0, i64::MAX - 2, 40)));
     Ok(())
 }
 

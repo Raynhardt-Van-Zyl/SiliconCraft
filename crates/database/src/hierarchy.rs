@@ -8,12 +8,12 @@
 //! Every walk keeps its place in a list and not on the call stack, so a design can be nested as deep as
 //! memory allows.
 
-use std::collections::btree_map::Values;
 use std::collections::{BTreeMap, BTreeSet};
 use std::iter::Peekable;
 
 use siliconcraft_geometry::{Point, Rect, Transform};
 
+use crate::shared_map::Values;
 use crate::{CellId, CellView, Database, Geometry, Instance, InstanceId, Refusal, Result, Shape, ViewId, ViewKind};
 
 /// The most memory [`Database::flatten`] fills: 1 GiB, or about eight million rectangles one level down.

@@ -73,7 +73,7 @@ fn an_abstract_is_stored_as_shapes_nets_ports_and_a_record() -> Result<()> {
     assert_eq!(ports, [(1, "A", 0, PortDirection::Input), (4, "VDD", 3, PortDirection::Supply), (9, "CK", 8, PortDirection::Input)]);
     let shapes: Vec<_> = view.shapes.values().map(|shape| (shape.id.0 - first, shape.layer, shape.net.map(|net| net.0 - first))).collect();
     assert_eq!(shapes, [(2, M1, Some(0)), (5, M1, Some(3)), (6, M1, Some(3)), (7, M2, Some(3)), (10, M1, None)]);
-    assert_eq!(view.shapes[&ShapeId(first + 2)].geometry, Geometry::Rect(rect(100, 100, 200, 300)));
+    assert_eq!(view.shapes.get(&ShapeId(first + 2)).map(|shape| &shape.geometry), Some(&Geometry::Rect(rect(100, 100, 200, 300))));
 
     let info = view.abstract_info.as_ref().ok_or(Refusal::overflow("test"))?;
     assert_eq!(info.outline, rect(0, 0, 1000, 2000));

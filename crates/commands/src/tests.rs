@@ -4,6 +4,8 @@ use super::*;
 
 mod abstracts;
 mod edits;
+mod history;
+mod plain;
 
 const METAL1: LayerId = LayerId(1);
 
@@ -67,7 +69,7 @@ fn append_layouts_resolves_batch_local_masters_and_refuses_bad_indices_atomicall
         return Err(Refusal::invalid("test", "unexpected layout batch creations"));
     };
     assert_eq!(changes.cells, [parent, child]);
-    assert_eq!(database.view(view)?.instances[&instance].master, child);
+    assert_eq!(database.view(view)?.instances.get(&instance).unwrap().master, child);
     assert_eq!(database.flatten(view)?.len(), 1);
     Ok(())
 }
@@ -248,6 +250,10 @@ fn undo_refuses_to_discard_changes_made_elsewhere() -> Result<()> {
     // A new commit through the history accepts the outside change and drops the unsafe older steps.
     let next = transaction(&database, "net", vec![Command::CreateNet { view, name: "n".into() }])?;
     history.commit(&mut database, next)?;
+    let reach = history.reach();
+    assert_eq!((reach.undo_steps, reach.dropped_by_count, reach.dropped_by_size, reach.dropped_by_outside_change), (1, 0, 0, 3));
+    let told = "3 earlier edits can no longer be undone: the design was changed outside the undo history";
+    assert_eq!(reach.explanation().as_deref(), Some(told));
     history.undo(&mut database, Origin::Person)?;
     assert!(!history.can_undo());
     assert_eq!(database.view(view)?.nets.len(), 1, "the outside change survives");
@@ -284,131 +290,6 @@ fn commands_have_stable_names_and_validate_on_a_copy() -> Result<()> {
     Ok(())
 }
 
-/// Undo keeps whole copies of the design, so a large design can take back fewer transactions, and always
-/// the last one.
-#[test]
-fn undo_keeps_fewer_steps_of_a_large_design() -> Result<()> {
-    let (mut history, mut database) = (History::new()?, Database::new()?);
-    let (_, view) = setup(&mut history, &mut database)?;
-    let draw = |history: &mut History, database: &mut Database, count: usize| -> Result<()> {
-        let commands = vec![Command::AddShape { view, layer: METAL1, geometry: rect(1, 1) }; count];
-        history.commit(database, transaction(database, "draw", commands)?).map(|_| ())
-    };
-    let undo_all = |history: &mut History, database: &mut Database| -> Result<usize> {
-        let mut undone = 0;
-        while history.undo(database, Origin::Person)?.is_some() {
-            undone += 1;
-        }
-        Ok(undone)
-    };
-    draw(&mut history, &mut database, 1000)?;
-    // Room for copies of 1000, 1001 and 1002 shapes. The small steps before them do not fit too.
-    let step = snapshot_bytes(&database, &[database.view(view)?.cell], &[view]);
-    history.undo_bytes = 3 * step + (1 + 2) * 2 * size_of::<Shape>();
-    for _ in 0..3 {
-        draw(&mut history, &mut database, 1)?;
-    }
-    assert_eq!(undo_all(&mut history, &mut database)?, 3);
-    assert_eq!(database.view(view)?.shapes.len(), 1000, "the first step left is after the large one");
-    // The steps take as much room when they are made again: with one more, only the last two fit.
-    while history.redo(&mut database, Origin::Person)?.is_some() {}
-    draw(&mut history, &mut database, 1)?;
-    assert_eq!(undo_all(&mut history, &mut database)?, 2);
-    assert_eq!(database.view(view)?.shapes.len(), 1002);
-    history.undo_bytes = 0;
-    draw(&mut history, &mut database, 1)?;
-    assert_eq!(undo_all(&mut history, &mut database)?, 1, "the last transaction can always be undone");
-    Ok(())
-}
-
-/// Snapshots share the views that a step leaves alone, so a large view costs nothing while another is edited.
-#[test]
-fn edits_beside_a_large_view_keep_their_steps() -> Result<()> {
-    let (mut history, mut database) = (History::new()?, Database::new()?);
-    let (_, large) = setup(&mut history, &mut database)?;
-    let library = database.create_library("beside")?;
-    let cell = database.create_cell(library, "small")?;
-    let small = database.add_view(cell, ViewKind::Layout)?;
-    for _ in 0..1000 {
-        database.insert_shape(large, METAL1, rect(1, 1))?;
-    }
-    let of_large = snapshot_bytes(&database, &[database.view(large)?.cell], &[large]);
-    history.undo_bytes = of_large;
-    for _ in 0..40 {
-        let commands = vec![Command::AddShape { view: small, layer: METAL1, geometry: rect(1, 1) }];
-        let transaction = transaction(&database, "draw", commands)?;
-        history.commit(&mut database, transaction)?;
-    }
-    let mut undone = 0;
-    while history.undo(&mut database, Origin::Person)?.is_some() {
-        undone += 1;
-    }
-    assert_eq!(undone, 40);
-    assert!(database.view(small)?.shapes.is_empty());
-    Ok(())
-}
-
-/// The estimate counts what a design is made of. Its limit is far above the designs of the other tests.
-#[test]
-fn the_size_of_a_copy_counts_every_kind_of_content() -> Result<()> {
-    let (mut history, mut database) = (History::new()?, Database::new()?);
-    let copy_bytes = |database: &Database| {
-        let cells: Vec<_> = database.libraries().flat_map(|library| library.cells.clone()).collect();
-        let views: Vec<_> = cells.iter().filter_map(|&cell| database.cell(cell).ok()).flat_map(|cell| cell.views.clone()).collect();
-        snapshot_bytes(database, &cells, &views)
-    };
-    assert_eq!((history.undo_bytes, copy_bytes(&database)), (1 << 30, 0));
-    let (_, view) = setup(&mut history, &mut database)?;
-    let library = database.create_library("a")?;
-    let long = "x".repeat(1000);
-    let mut last = copy_bytes(&database);
-    let mut grew = |database: &Database, least: usize| {
-        let bytes = copy_bytes(database);
-        let grown = bytes - last;
-        last = bytes;
-        assert!((least..least + 1000).contains(&grown), "{grown} for {least}");
-    };
-    let master = database.create_cell(library, &long)?;
-    grew(&database, 1000);
-    let outline = vec![Point { x: 0, y: 0 }; 1000];
-    let path = siliconcraft_geometry::Path { points: outline.clone(), width: 2, end: siliconcraft_geometry::PathEnd::Flush };
-    for (geometry, bytes) in [
-        (Geometry::Polygon(siliconcraft_geometry::Polygon { points: outline }), 16_000),
-        (Geometry::Path(path), 16_000),
-        (Geometry::Label { at: Point { x: 0, y: 0 }, text: long.clone() }, 1000),
-        (rect(1, 1), 2 * size_of::<Shape>()),
-    ] {
-        database.insert_shape(view, METAL1, geometry)?;
-        grew(&database, bytes);
-    }
-    let instance = database.place_instance(view, master, &long, Transform::default())?;
-    grew(&database, 1000);
-    database.set_parameter(view, instance, &long, &long)?;
-    grew(&database, 2000);
-    let net = database.create_net(view, &long)?;
-    grew(&database, 1000);
-    database.create_port(view, &long, net, PortDirection::Input)?;
-    grew(&database, 1000);
-
-    // The record of an abstract: its structure, its sites, and the shapes outside the first PORT block.
-    let mut abstract_bytes = |change: &dyn Fn(&mut AbstractDefinition)| -> Result<usize> {
-        let mut definition = abstracts::definition("a");
-        change(&mut definition);
-        let library = database.create_library(&format!("library {}", database.revision()?.0))?;
-        let before = copy_bytes(&database);
-        database.append_abstract(library, &definition)?;
-        Ok(copy_bytes(&database) - before)
-    };
-    let plain = abstract_bytes(&|_| ())?;
-    assert_eq!(abstract_bytes(&|definition| definition.foreign = Some(long.clone()))?, plain + 999);
-    assert_eq!(abstract_bytes(&|definition| definition.sites = vec![long.clone(); 2])?, plain + 2 * (size_of::<String>() + 1000));
-    let blocks = 100 * (2 * size_of::<Shape>() + size_of::<LaterPort>());
-    assert_eq!(abstract_bytes(&|definition| definition.pins[0].ports = vec![vec![(METAL1, rect(1, 1))]; 101])?, plain + blocks);
-    let clock = |definition: &mut AbstractDefinition| definition.pins[0].attributes.usage = siliconcraft_database::PinUse::Clock;
-    assert_eq!(abstract_bytes(&clock)?, plain + size_of::<AbstractPin>());
-    Ok(())
-}
-
 /// A long transaction says which of its commands was refused.
 #[test]
 fn a_refused_command_is_named_by_its_position() -> Result<()> {
@@ -427,21 +308,5 @@ fn a_refused_command_is_named_by_its_position() -> Result<()> {
     assert!(several.ends_with("refused invalid input: command 3 of 4 (layout.create_shape): an inverted rectangle"), "{several}");
     let alone = reason(vec![draw(-1)])?;
     assert!(alone.ends_with("refused invalid input: an inverted rectangle"), "{alone}");
-    Ok(())
-}
-
-#[test]
-fn undo_is_bounded() -> Result<()> {
-    let (mut history, mut database) = (History::new()?, Database::new()?);
-    let (_, view) = setup(&mut history, &mut database)?;
-    for i in 0..UNDO_LIMIT + 5 {
-        let t = transaction(&database, "net", vec![Command::CreateNet { view, name: format!("n{i}") }])?;
-        history.commit(&mut database, t)?;
-    }
-    let mut undone = 0;
-    while history.undo(&mut database, Origin::Person)?.is_some() {
-        undone += 1;
-    }
-    assert_eq!(undone, UNDO_LIMIT);
     Ok(())
 }

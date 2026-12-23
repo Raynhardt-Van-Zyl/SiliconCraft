@@ -4,8 +4,12 @@
 //! nested. Only this module can change the tables, and every change it offers updates the derived data
 //! with them. The derived data is never saved, and it takes no part in comparing or printing a design.
 //!
-//! Copies of a database share their records. An edit first copies the records it changes, if they are
-//! shared, so a snapshot for undo costs one pointer for each cell and view that stays as it was.
+//! Copies of a database share their tables, records and what is in them, and an edit first copies what it
+//! changes, if it is shared. The tables and the lists in the records are [`SharedMap`]s, so that is a record
+//! and a few small nodes for each list that changes. A snapshot for undo costs no more than that.
+//!
+//! The records also stay behind pointers of their own, so that a save can tell by the address of a view
+//! that it did not change.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -14,8 +18,9 @@ use std::sync::Arc;
 
 use siliconcraft_geometry::Transform;
 
-use crate::{Cell, CellId, CellView, Instance, InstanceId, Library, LibraryId, Net, NetId, Port, PortId, Shape, ShapeId, ViewId};
+use crate::{Cell, CellId, CellView, Instance, InstanceId, Library, LibraryId, Net, NetId, Port, PortId, Shape, ShapeId, SharedMap, ViewId};
 
+mod bytes;
 mod names;
 mod nesting;
 
@@ -80,7 +85,7 @@ impl ViewRecord {
     }
 
     /// The shapes, to edit freely: nothing is derived from them.
-    pub(crate) fn shapes_mut(&mut self) -> &mut BTreeMap<ShapeId, Shape> {
+    pub(crate) fn shapes_mut(&mut self) -> &mut SharedMap<ShapeId, Shape> {
         &mut self.object.shapes
     }
 
@@ -133,9 +138,9 @@ impl ViewRecord {
 /// Every object of a design by its identifier.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct Tables {
-    libraries: BTreeMap<LibraryId, Arc<LibraryRecord>>,
-    cells: BTreeMap<CellId, Arc<CellRecord>>,
-    views: BTreeMap<ViewId, Arc<ViewRecord>>,
+    libraries: SharedMap<LibraryId, Arc<LibraryRecord>>,
+    cells: SharedMap<CellId, Arc<CellRecord>>,
+    views: SharedMap<ViewId, Arc<ViewRecord>>,
 }
 
 impl Tables {
@@ -155,15 +160,15 @@ impl Tables {
         tables
     }
 
-    pub(crate) fn libraries(&self) -> &BTreeMap<LibraryId, Arc<LibraryRecord>> {
+    pub(crate) fn libraries(&self) -> &SharedMap<LibraryId, Arc<LibraryRecord>> {
         &self.libraries
     }
 
-    pub(crate) fn cells(&self) -> &BTreeMap<CellId, Arc<CellRecord>> {
+    pub(crate) fn cells(&self) -> &SharedMap<CellId, Arc<CellRecord>> {
         &self.cells
     }
 
-    pub(crate) fn views(&self) -> &BTreeMap<ViewId, Arc<ViewRecord>> {
+    pub(crate) fn views(&self) -> &SharedMap<ViewId, Arc<ViewRecord>> {
         &self.views
     }
 
@@ -187,7 +192,13 @@ impl Tables {
         if let Some(entry) = self.libraries.get_mut(&library) {
             let entry = Arc::make_mut(entry);
             entry.derived.insert(&name, id.0);
-            entry.object.cells.push(id);
+            let cells = &mut entry.object.cells;
+            if cells.len() == cells.capacity() {
+                // A list that was just copied is full. The usual growth would double it for one cell, and undo
+                // keeps the list with the room it does not use.
+                cells.reserve_exact(cells.len() / 8 + 4);
+            }
+            cells.push(id);
         }
         let cell = Cell { id, library, name, views: Vec::new() };
         self.cells.insert(id, Arc::new(Record { object: cell, derived: Nesting::default() }));
