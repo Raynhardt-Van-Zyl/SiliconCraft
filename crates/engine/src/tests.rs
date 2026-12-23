@@ -13,6 +13,7 @@ mod lvs;
 mod nets;
 mod schematics;
 mod shapes;
+mod simulation;
 
 struct Scratch(PathBuf);
 

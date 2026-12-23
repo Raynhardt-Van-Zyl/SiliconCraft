@@ -30,10 +30,13 @@ siliconcraft-lvs = { workspace = true }
 siliconcraft-pex = { workspace = true }
 siliconcraft-spice = { workspace = true }
 siliconcraft-waveform = { workspace = true }
-siliconcraft-adapters = { workspace = true }
 siliconcraft-synthesis = { workspace = true }
 siliconcraft-floorplan = { workspace = true }
 siliconcraft-placement = { workspace = true }
 siliconcraft-routing = { workspace = true }
 siliconcraft-timing = { workspace = true }
 siliconcraft-optimisation = { workspace = true }
+
+# A browser cannot start another program, so its build has neither the adapters nor what uses them.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+siliconcraft-adapters = { workspace = true }

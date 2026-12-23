@@ -147,6 +147,52 @@ fn lists_the_signals_that_a_circuit_saves() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn collects_what_a_text_defines_at_its_top_level() -> Result<()> {
+    let library = "\
+.LIB tt
+.param dvt=0 Mc_sw = 'a==b ? 1 : 2', w={x=3} l=(1)
++ late=2
+.param f(x)='x*2' chosen=a>=b?1:2 last=1
+.func g(a,b) {a+b}
+.model Nch.1 nmos(level=1 vto=0.5)
+.model nch.12 nmos
+.model d.x d
+.model .7 d
+.if (dvt > 0)
+.model either d
+.else
+.model or d
+.endif
+.subckt cell a b w=1u
+.param inner=1
+.model own r
+.options gmin=1e-15
+.ends cell
+.temp 85
+.options reltol=1e-4, METHOD=gear savecurrents
+.global vpb! VSUBS
+.endl tt
+.lib ss
+.model slow d
+.endl
+.model outside d
+";
+    check(library.as_bytes(), Role::Models, "the text")?;
+    let found = definitions(library.as_bytes(), Some("TT"), &BTreeSet::new())?;
+    let names = |kind: Kind| found.names.iter().filter(|(of, _)| *of == kind).map(|(_, name)| name.as_str()).collect::<Vec<_>>();
+    assert_eq!(names(Kind::Parameter), ["chosen", "dvt", "f", "g", "l", "last", "late", "mc_sw", "w"]);
+    assert_eq!(names(Kind::Model), [".7", "d.x", "either", "nch", "or"]);
+    assert_eq!(names(Kind::Subcircuit), ["cell"]);
+    assert_eq!(names(Kind::Option), ["method", "reltol", "savecurrents", "temp"]);
+    assert_eq!(found.globals, ["vpb!".to_owned(), "vsubs".to_owned()].into());
+    let slow = definitions(library.as_bytes(), Some("ss"), &BTreeSet::new())?;
+    assert_eq!(slow.names, [(Kind::Model, "slow".to_owned())].into());
+    let whole = definitions(b".model d1 d\n.subckt a b\n.ends\n.param x=1", None, &BTreeSet::new())?;
+    assert_eq!(whole.names.len(), 3);
+    Ok(())
+}
+
 /// Whether a line would do more than describe a circuit. This is written without the code under
 /// test, and knows only what is dangerous.
 fn dangerous(line: &str) -> bool {
