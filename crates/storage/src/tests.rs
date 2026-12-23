@@ -13,6 +13,7 @@ use crate::folder::{JOURNAL_DIR, RETIRED_PREFIX};
 mod denials;
 mod journals;
 mod power;
+mod resaves;
 
 /// A fresh, empty scratch folder, removed when dropped.
 struct Scratch(PathBuf);
@@ -70,6 +71,16 @@ fn design() -> Result<Database> {
         shape.net = Some(out);
     }
     Database::from_parts(parts)
+}
+
+/// What a session knows that has just opened a project with this design.
+fn knows(design: &Database) -> SavedDesign {
+    SavedDesign::new(design.clone())
+}
+
+/// The message of a save that failed before its commit: the path and the error of the system, and what is left.
+fn nothing_saved(path: &Path, error: impl std::fmt::Display) -> String {
+    format!("{}: {error}; nothing was saved, and the project has the design from before. Save again once this is solved.", path.display())
 }
 
 /// A crash, or before the commit an error, at one step of a save.
@@ -140,7 +151,7 @@ fn a_new_bound_project_opens_and_saves_with_its_lock() -> Result<()> {
     assert_eq!(read_lock(dir.path())?, technology);
 
     let next = design()?;
-    assert_eq!(save_checked(dir.path(), &identity, &base, &next)?, next.revision()?);
+    assert_eq!(save_checked(dir.path(), &identity, &mut knows(&base), &next)?, next.revision()?);
     assert_eq!(load(dir.path())?.1, next);
     assert_eq!(read_lock(dir.path())?, technology);
 
@@ -174,7 +185,7 @@ fn a_checked_save_refuses_a_changed_added_or_removed_lock() -> Result<()> {
         let next = design()?;
         let snapshot_after_lock_change = snapshot(dir.path());
         for requested in [&next, &base] {
-            let result = save_checked(dir.path(), &identity, &base, requested);
+            let result = save_checked(dir.path(), &identity, &mut knows(&base), requested);
             assert!(matches!(result, Err(Refusal::Conflict { reason, .. }) if reason.contains(TECHNOLOGY_LOCK)));
         }
         assert_eq!(snapshot(dir.path()), snapshot_after_lock_change);
@@ -191,7 +202,7 @@ fn a_checked_save_refuses_a_malformed_lock_while_direct_save_preserves_it() -> R
     let invalid = "{ not TOML";
     write(&path, invalid)?;
     let next = design()?;
-    let result = save_checked(dir.path(), &identity, &base, &next);
+    let result = save_checked(dir.path(), &identity, &mut knows(&base), &next);
     assert!(matches!(result, Err(Refusal::Invalid { what: "storage::save_checked", reason }) if reason.contains(TECHNOLOGY_LOCK)));
     assert_eq!(load(dir.path())?.1, base);
 
@@ -225,11 +236,11 @@ fn competing_checked_saves_preserve_the_winning_design() -> Result<()> {
     let (first_save, second_save) = thread::scope(|scope| {
         let first_save = scope.spawn(|| {
             both_ready.wait();
-            save_checked(dir.path(), &identity, &base, &first)
+            save_checked(dir.path(), &identity, &mut knows(&base), &first)
         });
         let second_save = scope.spawn(|| {
             both_ready.wait();
-            save_checked(dir.path(), &identity, &base, &second)
+            save_checked(dir.path(), &identity, &mut knows(&base), &second)
         });
         (first_save.join(), second_save.join())
     });
@@ -246,7 +257,7 @@ fn competing_checked_saves_preserve_the_winning_design() -> Result<()> {
     assert_eq!(load(dir.path())?.1, winner);
     assert_eq!(winner.revision()?, loser.revision()?);
     assert!(
-        matches!(save_checked(dir.path(), &identity, &loser, &base), Err(Refusal::Conflict { .. })),
+        matches!(save_checked(dir.path(), &identity, &mut knows(&loser), &base), Err(Refusal::Conflict { .. })),
         "equal revisions can hold different designs"
     );
     assert_eq!(load(dir.path())?.1, winner);
@@ -261,7 +272,7 @@ fn a_checked_save_can_retry_an_interrupted_commit() -> Result<()> {
         let (identity, base, _) = load_with_technology(dir.path())?;
         let mut next = base.clone();
         next.create_library("extra")?;
-        assert!(save_with(dir.path(), Some((&identity, &base)), &next, &mut Patience::new(), &crash_at(step)).is_err());
+        assert!(save_with(dir.path(), Some((&identity, &mut knows(&base))), &next, &mut Patience::new(), &crash_at(step)).is_err());
         let entries = fs::read_dir(dir.path()).map_err(|e| folder::io_error("test", dir.path(), e))?;
         let retired = entries.flatten().find(|entry| entry.file_name().to_string_lossy().starts_with(RETIRED_PREFIX));
         if step == "retirement-synced" {
@@ -270,7 +281,7 @@ fn a_checked_save_can_retry_an_interrupted_commit() -> Result<()> {
             // Simulate an interruption halfway through deleting the durable retired journal.
             fs::remove_file(&index).map_err(|e| folder::io_error("test", &index, e))?;
         }
-        assert_eq!(save_checked(dir.path(), &identity, &base, &next)?, next.revision()?);
+        assert_eq!(save_checked(dir.path(), &identity, &mut knows(&base), &next)?, next.revision()?);
         assert_eq!(load(dir.path())?.1, next);
         assert!(!dir.path().join(JOURNAL_DIR).exists());
         if step == "retirement-renamed" {
@@ -291,10 +302,10 @@ fn saving_keeps_user_files_at_preexisting_retirement_paths() -> Result<()> {
     let notes = user_folder.join("notes.txt");
     write(&notes, "keep this folder")?;
 
-    save_checked(dir.path(), &identity, &base, &base)?;
+    save_checked(dir.path(), &identity, &mut knows(&base), &base)?;
     let mut next = base.clone();
     next.create_library("extra")?;
-    save_checked(dir.path(), &identity, &base, &next)?;
+    save_checked(dir.path(), &identity, &mut knows(&base), &next)?;
     assert_eq!(load(dir.path())?.1, next);
     assert_eq!(fs::read(&notes).map_err(|e| folder::io_error("test", &notes, e))?, b"keep this folder");
     Ok(())

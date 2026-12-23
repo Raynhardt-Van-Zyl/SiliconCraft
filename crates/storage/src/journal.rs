@@ -121,10 +121,13 @@ impl Prepared {
     }
 }
 
-/// A save that can no longer be undone. If it is not finished, the next save or load does that.
+/// A committed save. If it is not finished, the next save or load does that. It can only be undone while none of
+/// the documents is in place, and only if their new contents are lost.
 #[must_use]
 pub(crate) struct Committed {
     changes: Vec<Change>,
+    /// The list of the changes, which tells this journal from others.
+    pub(crate) journal: Fingerprint,
     /// The wait count from before the documents were last checked.
     since: u32,
 }
@@ -143,12 +146,21 @@ pub(crate) fn commit(root: &Path, edits: &[Edit<'_>], patience: &mut Patience, c
 
 impl Committed {
     /// Put the new contents in place. The edits stay committed if this fails.
-    pub(crate) fn finish(self, root: &Path, patience: &mut Patience, checkpoint: Checkpoint<'_>) -> Result<()> {
+    pub(crate) fn finish(&self, root: &Path, patience: &mut Patience, checkpoint: Checkpoint<'_>) -> Result<()> {
         checkpoint("renamed")?;
         sync_folder(root)?;
         checkpoint("committed")?;
         publish(root, &self.changes.iter().collect::<Vec<_>>(), self.since, patience, checkpoint)?;
         retire(root, &self.changes, patience, checkpoint)
+    }
+
+    /// Whether a document already has its new contents, so that no recovery can undo the save any more. One that
+    /// cannot be read counts as one that does not.
+    pub(crate) fn is_final(&self, root: &Path, patience: &mut Patience) -> bool {
+        self.changes.iter().any(|change| {
+            let target = document_path(root, &change.path);
+            patience.retry(Step::Read, &target, || Fingerprint::of_file(&target)).is_ok_and(|now| now == change.after)
+        })
     }
 }
 
@@ -213,7 +225,7 @@ fn prepare_and_commit(
     };
     let commit = || disk::rename(&stage, &journal_dir);
     patience.repeat(Step::Rename, &journal_dir, checked, commit, look, |e| io_error(SAVE, &journal_dir, e))?;
-    Ok(Committed { changes, since: checked })
+    Ok(Committed { changes, journal: written, since: checked })
 }
 
 /// The folders of some documents, each once.
@@ -308,7 +320,11 @@ fn publish(root: &Path, changes: &[&Change], since: u32, patience: &mut Patience
 }
 
 fn changed_during_recovery(path: &str) -> Refusal {
-    Refusal::conflict(RECOVER, format!("{path} changed outside the interrupted save; recovery stopped"))
+    let reason = format!(
+        "another program changed {path} before an interrupted save had put its files in place. The project can be opened and saved \
+         again once this file holds what it held before that save or what the save was to write"
+    );
+    Refusal::conflict(RECOVER, reason)
 }
 
 /// Step 5: make the published documents durable and take the journal away.
@@ -402,6 +418,12 @@ pub(crate) fn recover(root: &Path, patience: &mut Patience, checkpoint: Checkpoi
 pub(crate) fn has_journal(root: &Path, patience: &mut Patience) -> Result<bool> {
     let path = root.join(JOURNAL_DIR);
     patience.retry(Step::Read, &path, || path.try_exists()).map_err(|e| io_error(RECOVER, &path, e))
+}
+
+/// Whether this is the journal in the folder. It is not if that cannot be read.
+pub(crate) fn is_current(root: &Path, journal: Fingerprint, patience: &mut Patience) -> bool {
+    let path = root.join(JOURNAL_DIR).join(CHANGES_FILE);
+    patience.retry(Step::Read, &path, || Fingerprint::of_file(&path)).is_ok_and(|current| current == Some(journal))
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path, patience: &mut Patience) -> Result<T> {

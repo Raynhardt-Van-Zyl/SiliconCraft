@@ -13,10 +13,10 @@ const CODES: [i32; 3] = [5, 32, 33];
 
 /// One kind of operation on one path. Reserved folders are named after the process and a counter, which
 /// are left out.
-type Operation = (Step, String);
+pub(super) type Operation = (Step, String);
 
 #[derive(Default)]
-struct Log {
+pub(super) struct Log {
     /// The operations tried, in order.
     tried: Vec<Operation>,
     /// The paths of the tries that a fault hit.
@@ -41,7 +41,7 @@ fn operation(step: Step, path: &Path) -> Operation {
 /// Patience under the rules of Windows. `fault` decides about each try. `on_wait` replaces the waits that
 /// follow a fault; a denial that is not the test's own gets a real wait. One wait follows all the denials of
 /// a step with many files.
-fn rehearse(
+pub(super) fn rehearse(
     mut fault: impl FnMut(&Operation, &Path) -> Fault + 'static,
     mut on_wait: impl FnMut(Duration) + 'static,
 ) -> (Patience, Rc<RefCell<Log>>) {
@@ -88,7 +88,7 @@ fn fault_first_tries(fault: impl Fn(i32) -> Fault + 'static, applies: impl Fn(&O
 }
 
 /// A design and a later version of it that changes, adds and removes documents.
-fn versions() -> Result<(Database, Database)> {
+pub(super) fn versions() -> Result<(Database, Database)> {
     let mut old = Database::new()?;
     old.create_library("kept")?;
     old.create_library("removed")?;
@@ -101,7 +101,7 @@ fn versions() -> Result<(Database, Database)> {
 
 /// A project folder holding the design and a technology lock, written directly because flushing every
 /// file would take most of the time of these tests.
-fn project(database: &Database) -> Result<Scratch> {
+pub(super) fn project(database: &Database) -> Result<Scratch> {
     let dir = Scratch::new();
     fs::create_dir_all(dir.path().join("libraries")).map_err(|e| folder::io_error("test", dir.path(), e))?;
     let toml = |text: std::result::Result<String, toml::ser::Error>| text.map_err(|e| Refusal::invalid("test", e.to_string()));
@@ -118,7 +118,7 @@ fn save_through(dir: &Scratch, database: &Database, patience: &mut Patience) -> 
 }
 
 /// Everything in the project folder whose name is reserved for a save or a creation.
-fn leftovers(dir: &Path) -> Vec<String> {
+pub(super) fn leftovers(dir: &Path) -> Vec<String> {
     let reserved = |name: &str| name.starts_with(".siliconcraft-") || name.ends_with(folder::TEMP_SUFFIX);
     let mut found = Vec::new();
     for dir in [dir.to_path_buf(), dir.join("libraries")] {
@@ -128,7 +128,7 @@ fn leftovers(dir: &Path) -> Vec<String> {
     found
 }
 
-fn reason(result: Result<impl std::fmt::Debug>) -> String {
+pub(super) fn reason(result: Result<impl std::fmt::Debug>) -> String {
     match result {
         Err(Refusal::Io { reason, .. }) => reason,
         other => panic!("not a file error: {other:?}"),
@@ -179,7 +179,7 @@ fn every_file_operation_of_a_call_can_be_repeated() -> Result<()> {
         [
             "CreateFolders: libraries",
             "Discard: .siliconcraft-save-retired libraries/L2.json.siliconcraft-tmp",
-            "Read: .siliconcraft-save .siliconcraft-save-retired design.json design.json design.json.siliconcraft-tmp layouts libraries \
+            "Read: . .siliconcraft-save .siliconcraft-save-retired design.json design.json design.json.siliconcraft-tmp layouts libraries \
              libraries libraries/L1.json libraries/L2.json libraries/L2.json libraries/L3.json libraries/L3.json.siliconcraft-tmp \
              project.toml project.toml schematics views",
             "Remove: libraries/L2.json",
@@ -332,12 +332,14 @@ fn a_lasting_denial_fails_within_the_limit_with_the_first_error() -> Result<()> 
         );
         let failed = save_through(&dir, &new, &mut patience);
         let log = log.borrow();
-        // The message of a single try: the path and the error of the system. A file error means that nothing
-        // was done, so a save that can no longer be undone has to say so.
-        let mut expected_reason = format!("{}: {}", log.faulted[0].display(), std::io::Error::from_raw_os_error(5));
-        if committed {
-            expected_reason += "; the new design is committed. To finish the save, save again before the next change, or open the project.";
-        }
+        // The message of a single try, and what the project folder then holds.
+        let (blocked, denied) = (&log.faulted[0], std::io::Error::from_raw_os_error(5));
+        let expected_reason = if committed {
+            let outcome = "the design is saved all the same, but the save is not finished. To finish it, save again or open the project.";
+            format!("{}: {denied}; {outcome}", blocked.display())
+        } else {
+            nothing_saved(blocked, denied)
+        };
         assert_eq!(failed, Err(Refusal::io("storage::save", expected_reason)));
         assert_eq!(log.waited, LIMIT, "{step:?} {path}");
 
@@ -523,7 +525,7 @@ fn a_checked_save_reads_a_document_that_did_not_change_once() -> Result<()> {
     let mut next = base.clone();
     next.create_cell(base.libraries().next().unwrap().id, "cell")?;
     let (mut patience, log) = rehearse(|_, _| Fault::None, |_| {});
-    save_with(dir.path(), Some((&identity, &base)), &next, &mut patience, &|_| Ok(()))?;
+    save_with(dir.path(), Some((&identity, &mut knows(&base))), &next, &mut patience, &|_| Ok(()))?;
     let reads = |path: &str| log.borrow().tried.iter().filter(|(step, tried)| *step == Step::Read && tried == path).count();
     // The two that change are read again just before the commit.
     assert_eq!([reads("libraries/L2.json"), reads("libraries/L1.json"), reads("design.json")], [1, 2, 2]);
@@ -900,7 +902,7 @@ mod handles {
         let (mut patience, waits) = blocked((Step::Rename, JOURNAL_DIR), staged, false);
         let failed = reason(save_through(&dir, &new, &mut patience));
         let denied = std::io::Error::from_raw_os_error(5);
-        assert_eq!(failed, format!("{}: {denied}", dir.path().join(JOURNAL_DIR).display()));
+        assert_eq!(failed, nothing_saved(&dir.path().join(JOURNAL_DIR), denied));
         assert_eq!(waits.borrow().iter().sum::<Duration>(), LIMIT);
         assert_eq!(load(dir.path())?.1, old);
 

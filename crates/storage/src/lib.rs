@@ -29,6 +29,10 @@
 //! folder, so there a power loss can undo the last save, and the rest relies on NTFS to keep changes to names
 //! in order.
 //!
+//! A save can fail after its commit too, for example when another program keeps a file open. The error then says
+//! that the design is saved, and the next save or load finishes the work. The session that failed can edit on and
+//! save again after any failure, because [`SavedDesign`] keeps which designs the folder can hold (`saved.rs`).
+//!
 //! A checked save reads every design file to see whether another program has changed one, and compares it
 //! with the design that was opened by length and SHA-256. It writes and flushes the files that changed on
 //! eight threads. In memory it holds these fingerprints, the paths and a small buffer for each thread, but
@@ -53,19 +57,26 @@ pub use siliconcraft_refusal::{Refusal, Result};
 mod disk;
 mod documents;
 mod export;
+#[cfg(feature = "fault-injection")]
+pub mod faults;
 mod fingerprint;
 mod folder;
 mod journal;
 mod retry;
+mod saved;
 #[cfg(test)]
 mod tests;
 
 pub use documents::DESIGN_FORMAT;
 use documents::Document;
 pub use export::publish_export;
+#[cfg(feature = "fault-injection")]
+use faults::at_step;
 use fingerprint::Fingerprint;
 use journal::Edit;
 use retry::{Look, Patience, Step};
+use saved::Outcome;
+pub use saved::SavedDesign;
 
 /// The project manifest file.
 pub const PROJECT_FILE: &str = "project.toml";
@@ -317,7 +328,12 @@ fn load_project(dir: &Path, patience: &mut Patience) -> Result<(File, ProjectMan
     let (lock, manifest) = if journal::has_journal(dir, patience)? {
         drop(lock);
         let locked = lock_project(WHAT, dir, ProjectLock::Exclusive, patience)?;
-        journal::recover(dir, patience, &|_| Ok(()))?;
+        journal::recover(dir, patience, &|_| Ok(())).map_err(|refusal| match refusal {
+            Refusal::Io { reason, .. } => {
+                Refusal::io(WHAT, format!("{reason}; an interrupted save has to be finished first. Open the project again once this is solved."))
+            }
+            other => other,
+        })?;
         locked
     } else {
         (lock, manifest)
@@ -347,31 +363,100 @@ fn read_design(dir: &Path, patience: &mut Patience) -> Result<(Database, Fingerp
 /// Save the design, crash-safely, with byte-identical output for identical designs (DB-009). Returns
 /// the revision saved.
 ///
-/// A refusal leaves the earlier design, with two exceptions. A file error after the commit says that the new
-/// design is committed. And if another program changes a document while a committed save waits, the save stops
-/// half-way with a conflict that names the document. The project then opens only once that document holds its
-/// earlier or its new contents again.
+/// The message of a file error says what the project folder holds. After an error before the commit that is the
+/// earlier design. After one that comes later it is the new design, and the next save or load finishes the save.
+///
+/// If another program changes a document while a committed save waits, the save stops half-way with a conflict
+/// that names the document. The project then opens only once that document holds its earlier or its new contents
+/// again.
 pub fn save(dir: &Path, database: &Database) -> Result<Revision> {
-    save_with(dir, None, database, &mut Patience::new(), &|_| Ok(()))
+    save_with(dir, None, database, &mut Patience::new(), &at_step())
 }
 
-/// Save only if the manifest's identity and contents and the technology lock match the opened project
-/// and the design matches `base`. A retry succeeds if the project still matches and the requested
-/// design is already on disk. Refusals leave the project as those of [`save`] do.
-pub fn save_checked(dir: &Path, project: &ProjectIdentity, base: &Database, database: &Database) -> Result<Revision> {
-    save_with(dir, Some((project, base)), database, &mut Patience::new(), &|_| Ok(()))
+/// Save as [`save`] does, but only if the project is as this session knows it: the manifest's identity and
+/// contents and the technology lock are those of the opened project, and the folder holds the design in `saved`
+/// or already the requested one.
+///
+/// `saved` is up to date afterwards, whether the save succeeds or not. So a session can edit on after any
+/// failure and save again with the same `saved`, any number of times. If the failed save was committed, the next
+/// one finishes it and goes on from there, also if another program has finished it meanwhile. If that program
+/// then saved something else, the save is refused as a conflict.
+pub fn save_checked(dir: &Path, project: &ProjectIdentity, saved: &mut SavedDesign, database: &Database) -> Result<Revision> {
+    save_with(dir, Some((project, saved)), database, &mut Patience::new(), &at_step())
 }
 
+/// What a save does at each of its steps: nothing, unless a test wants to stop it there.
+#[cfg(not(feature = "fault-injection"))]
+fn at_step() -> impl Fn(&str) -> Result<()> + Sync {
+    |_: &str| Ok(())
+}
 fn save_with(
     dir: &Path,
-    base: Option<(&ProjectIdentity, &Database)>,
+    known: Option<(&ProjectIdentity, &mut SavedDesign)>,
     database: &Database,
     patience: &mut Patience,
     checkpoint: journal::Checkpoint<'_>,
 ) -> Result<Revision> {
-    let what = if base.is_some() { "storage::save_checked" } else { "storage::save" };
+    let what = if known.is_some() { "storage::save_checked" } else { "storage::save" };
+    let (project, mut saved) = known.unzip();
+    let early = |outcome, refusal, saved: Option<&SavedDesign>, patience: &mut Patience| match refusal {
+        Refusal::Io { .. } => before_commit(dir, saved, database, outcome, patience).explain(what, refusal),
+        other => other,
+    };
+
+    let _lock = lock_opened(what, dir, project, patience).map_err(|e| early(Outcome::NothingSaved, e, saved.as_deref(), patience))?;
+    journal::recover(dir, patience, checkpoint).map_err(|e| early(Outcome::EarlierSaveFirst, e, saved.as_deref(), patience))?;
+    // The save that settles what a failed one left open also takes away what that one could not.
+    let settles = saved.as_deref().is_some_and(|saved| !saved.is_settled());
+    let Plan { edits, mut siblings, folders } =
+        plan(what, dir, saved.as_deref_mut(), database, patience).map_err(|e| early(Outcome::NothingSaved, e, saved.as_deref(), patience))?;
+
+    if !edits.is_empty() {
+        let committed = match journal::commit(dir, &edits, patience, checkpoint) {
+            Ok(committed) => committed,
+            Err(refusal) => {
+                // There was no journal when the save began. If there is one now, the rename that commits the save may
+                // have taken effect although an error came back.
+                if !journal::has_journal(dir, patience).unwrap_or(true) {
+                    return Err(Outcome::NothingSaved.explain(what, refusal));
+                }
+                if let Some(saved) = saved {
+                    saved.leave_open(database);
+                }
+                return Err(Outcome::Unknown.explain(what, refusal));
+            }
+        };
+        if let Err(refusal) = committed.finish(dir, patience, checkpoint) {
+            if let Some(saved) = saved {
+                match refusal {
+                    Refusal::Io { .. } => saved.commit(database, committed.journal, committed.is_final(dir, patience)),
+                    // The project does not open until a person has dealt with what another program changed.
+                    _ => saved.leave_open(database),
+                }
+            }
+            return Err(Outcome::Committed.explain(what, refusal));
+        }
+    }
+    if let Some(saved) = saved {
+        saved.settle(database);
+    }
+    if settles {
+        siblings.push(folder::temporary_path(&dir.join(documents::DESIGN_FILE)));
+    }
+    if !edits.is_empty() || settles {
+        patience.discard_each(&siblings, disk::remove_file);
+        // The journal could come back with its files deleted if its retirement did not last.
+        if !folders.is_empty() && disk::sync_folder(dir).is_ok() {
+            patience.discard_each(&folders, disk::remove_folder);
+        }
+    }
+    database.revision()
+}
+
+/// Lock the project for a save, which only the one that was opened may be used for.
+fn lock_opened(what: &'static str, dir: &Path, project: Option<&ProjectIdentity>, patience: &mut Patience) -> Result<File> {
     let (lock, manifest) = lock_project(what, dir, ProjectLock::Exclusive, patience)?;
-    if let Some((project, _)) = base {
+    if let Some(project) = project {
         let path = dir.join(PROJECT_FILE);
         let same_file = project.matches_file(&lock).map_err(|e| folder::io_error(what, &path, e))?;
         if !same_file || manifest != *project.manifest() {
@@ -382,55 +467,69 @@ fn save_with(
             return Err(Refusal::conflict(what, format!("the technology lock at {} changed since opening", path.display())));
         }
     }
-    journal::recover(dir, patience, &|_| Ok(()))?;
+    Ok(lock)
+}
+
+/// What a file error before the commit means. That is `otherwise`, unless an earlier save of the same design
+/// failed after its commit or did not find out whether it was committed.
+fn before_commit(dir: &Path, saved: Option<&SavedDesign>, database: &Database, otherwise: Outcome, patience: &mut Patience) -> Outcome {
+    match saved {
+        Some(saved) if saved.is_open(database) => Outcome::Unknown,
+        Some(saved) => match saved.journal_of(database) {
+            Some(journal) if journal::is_current(dir, journal, patience) => Outcome::Committed,
+            Some(_) => Outcome::Unknown,
+            None => otherwise,
+        },
+        None => otherwise,
+    }
+}
+
+/// What a save does to the folder, and what earlier saves have left there to take away.
+struct Plan<'a> {
+    edits: Vec<Edit<'a>>,
+    siblings: Vec<PathBuf>,
+    folders: Vec<PathBuf>,
+}
+
+/// Compare the folder with the requested design. In a checked save, find out which design it holds.
+fn plan<'a>(what: &'static str, dir: &Path, saved: Option<&mut SavedDesign>, database: &'a Database, patience: &mut Patience) -> Result<Plan<'a>> {
     let requested = documents::documents(database)?;
     let found = folder::read_documents(dir, patience, |_, path| Ok(Fingerprint::of_file(path)?.map(|fingerprint| (fingerprint, ()))))?;
     let mut on_disk: Fingerprints = found.documents.into_iter().map(|(path, (fingerprint, ()))| (path, fingerprint)).collect();
-    let mut abandoned = found.abandoned;
-    let edits = match base {
+    let mut siblings = found.abandoned;
+    let edits = match saved {
         None => edits_to(requested, on_disk, patience)?,
-        Some((_, base)) => {
-            let opened = documents::documents(base)?;
-            if on_disk == fingerprints(&opened, patience)? {
-                edits_between(&opened, requested, &on_disk)
-            } else {
-                // The design can still be the same one, written in another way, or already the requested one.
-                let current;
-                (current, on_disk, abandoned) = read_design(dir, patience)?;
-                if current == *database {
-                    return database.revision();
+        Some(saved) => {
+            let mut as_written = None;
+            for known in saved.known() {
+                if on_disk == fingerprints(&documents::documents(known)?, patience)? {
+                    as_written = Some(known.clone());
+                    break;
                 }
-                if current != *base {
+            }
+            if let Some(opened) = as_written {
+                saved.settle(&opened);
+                edits_between(&documents::documents(&opened)?, requested, &on_disk)
+            } else {
+                // The design can still be one of them, written in another way, or already the requested one.
+                let current;
+                (current, on_disk, siblings) = read_design(dir, patience)?;
+                let Some(opened) = [database].into_iter().chain(saved.known()).find(|known| **known == current).cloned() else {
                     return Err(Refusal::conflict(
                         what,
                         format!(
-                            "the saved design differs from the one opened (revision {} on disk, revision {} when opened)",
+                            "the saved design differs from the one opened or last saved here (revision {} on disk, revision {} here)",
                             current.revision()?.0,
-                            base.revision()?.0
+                            saved.revision()?.0
                         ),
                     ));
-                }
-                edits_to(requested, on_disk, patience)?
+                };
+                saved.settle(&opened);
+                if opened == *database { Vec::new() } else { edits_to(requested, on_disk, patience)? }
             }
         }
     };
-    if !edits.is_empty() {
-        let committed = journal::commit(dir, &edits, patience, checkpoint)?;
-        committed.finish(dir, patience, checkpoint).map_err(|refusal| unfinished(what, refusal))?;
-        patience.discard_each(&abandoned, disk::remove_file);
-    }
-    database.revision()
-}
-
-/// What a save reports that failed after its commit. A file error otherwise means that nothing was done.
-fn unfinished(what: &'static str, refusal: Refusal) -> Refusal {
-    match refusal {
-        Refusal::Io { reason, .. } => Refusal::io(
-            what,
-            format!("{reason}; the new design is committed. To finish the save, save again before the next change, or open the project."),
-        ),
-        other => other,
-    }
+    Ok(Plan { edits, siblings, folders: folder::abandoned_folders(dir, patience) })
 }
 
 /// The fingerprints of the text of some documents.

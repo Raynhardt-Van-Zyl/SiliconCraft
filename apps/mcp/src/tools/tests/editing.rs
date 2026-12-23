@@ -517,6 +517,30 @@ fn edits_are_in_memory_until_they_are_saved() {
     assert_eq!(scratch.saved(), *other.database().unwrap());
 }
 
+/// A save can fail when the design is already saved, and when it is not. The agent is told which, and can edit on.
+#[test]
+fn a_save_that_fails_says_whether_the_design_is_saved() {
+    for (failing, saved) in [("checked", false), ("committed", true)] {
+        let (scratch, sample, client) = sample_client(Permission::Edit);
+        let earlier = sample.database.revision().unwrap().0;
+        client.edit("library.create", json!({"name": "digital"}));
+        let revision = client.revision();
+        let fail = move |step: &str| if step == failing { Err(siliconcraft_engine::Refusal::io("test", "disk removed")) } else { Ok(()) };
+        let (kind, message) = storage::faults::during_saves(fail, || client.refused_edit("project.save", json!({})));
+        let says = if saved { "the design is saved all the same" } else { "nothing was saved" };
+        assert!(kind == "io" && message.contains(says), "{message}");
+        let state = client.call("project.inspect", json!({}));
+        assert_eq!(
+            (&state["revision"], &state["saved_revision"], &state["unsaved_changes"]),
+            (&json!(revision), &json!(if saved { revision } else { earlier }), &json!(!saved))
+        );
+
+        client.edit("library.create", json!({"name": "later"}));
+        assert_eq!(client.edit("project.save", json!({}))["unsaved_changes"], false);
+        assert_eq!(scratch.saved(), client.design(Clone::clone));
+    }
+}
+
 /// Library settings hold for agents as they do for people.
 #[test]
 fn a_read_only_library_cannot_be_edited() {

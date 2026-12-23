@@ -106,7 +106,9 @@ pub(super) static TOOLS: [Tool; 8] = [
     },
     Tool {
         name: "project.save",
-        description: "Save the design to the project folder. Refused as a conflict if another program saved the project since this server opened it.",
+        description: "Save the design to the project folder. Refused as a conflict if another program saved something else since this server opened or \
+                      last saved the project. After a file error the message says whether the design is saved all the same, and so does \
+                      project.inspect. Call it again to finish: later edits are saved too.",
         effect: Effect::Changes,
         arguments: || json!({}),
         required: &[],

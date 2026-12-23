@@ -40,3 +40,6 @@ siliconcraft-optimisation = { workspace = true }
 # A browser cannot start another program, so its build has neither the adapters nor what uses them.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 siliconcraft-adapters = { workspace = true }
+
+[dev-dependencies]
+siliconcraft-storage = { workspace = true, features = ["fault-injection"] }

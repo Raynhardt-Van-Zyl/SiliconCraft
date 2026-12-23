@@ -47,7 +47,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `pdk` | §8 | M2 | 1 | geometry, units | Installed package locks, layer maps, and native rule, via, device and corner declarations, with the parameters a device needs. Installation is planned. |
 | `database` | §6 | M0 | done | geometry, pdk | Libraries, cells, views, instances, shapes, nets, ports, revisions, with indexes that keep edits fast in large designs |
 | `commands` | §14.2 | M0 | done | database, geometry, pdk | Commands that create, change and remove design objects, transactions, undo, redo, audit, and drafts of transactions that refer to their own new objects |
-| `storage` | §12.3 | M0 | 4 | database, pdk | Project folders, deterministic saves, recovery, archives |
+| `storage` | §12.3 | M0 | 4 | database, pdk | Project folders, deterministic saves that can be repeated after a failure, recovery, archives |
 | `engine` | §5 | M0-M2 | done | everything below the apps | Project sessions, commands, events, transactional layer Boolean, alignment and grid snapping edits, layout snapshots, verified PDK binding, native DRC, net and transistor extraction, comparison of a layout with a netlist, schematic edits, ERC and netlists, and simulation of a drawn cell with ngspice, which the browser build leaves out |
 | `formats` | §12.1 | M1 | 6 | database, geometry, pdk | GDSII import and export of boundaries, wires, labels and hierarchy, with import of padded files and of boundaries that touch themselves. OASIS, LEF and DEF are planned. |
 | `layout` | §4.2, §7.3 | M1 | 3 | database, geometry, pdk, spatial | Hierarchical layer queries and booleans, authored and placed spatial snapshots, alignment, grid snapping, off-grid checks and measuring. Via stacks and matching are planned. |

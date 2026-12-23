@@ -11,6 +11,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Lets the tests of other crates stop a save at one of its steps.
+fault-injection = []
+
 [dependencies]
 siliconcraft-refusal = { workspace = true }
 siliconcraft-database = { workspace = true }

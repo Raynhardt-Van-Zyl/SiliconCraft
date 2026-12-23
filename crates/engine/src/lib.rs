@@ -47,7 +47,7 @@ pub use siliconcraft_refusal::{Refusal, Result};
 pub use siliconcraft_schematic::{
     Anchor, Device, ErcHierarchy, ErcObject, ErcReport, ErcStatus, ErcViolation, Item, Loose, NetName, Nets, PinRef, PlacedPin, SchematicNet, Symbol,
 };
-use siliconcraft_storage::{self as storage, ProjectIdentity, ProjectManifest};
+use siliconcraft_storage::{self as storage, ProjectIdentity, ProjectManifest, SavedDesign};
 pub use siliconcraft_waveform::{Crossing, Edge, Measurement, Quantity, Signal, Sweep, Values, WaveformSet, measure};
 
 /// The most shapes one layer boolean adds. Each takes some hundreds of bytes in the design and again in
@@ -71,6 +71,8 @@ pub use simulation::{PreparedSimulation, Simulation, SimulationJob};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     Changed(ChangeSet),
+    /// The project folder now holds the design of this revision, which [`Session::saved_revision`] gives too. A
+    /// save that fails after its commit also sends this, because its design is saved all the same.
     Saved {
         revision: Revision,
     },
@@ -121,7 +123,8 @@ pub struct Session {
     #[cfg_attr(target_family = "wasm", allow(dead_code))]
     package: Option<PathBuf>,
     database: Database,
-    saved_database: Database,
+    /// What the project folder holds, as far as this session knows.
+    saved: SavedDesign,
     history: History,
     subscribers: Vec<Sender<Event>>,
 }
@@ -184,7 +187,7 @@ impl Session {
             technology_lock,
             technology: None,
             package: None,
-            saved_database: database.clone(),
+            saved: SavedDesign::new(database.clone()),
             database,
             history: History::default(),
             subscribers: Vec::new(),
@@ -412,17 +415,29 @@ impl Session {
         Ok(bytes.len())
     }
 
-    /// Save the current design. Refuses if the saved project differs from the one opened.
+    /// Save the current design. Refuses if another program has saved something else since this session opened the
+    /// project or last saved it.
+    ///
+    /// A file error can come before or after the design is committed. Its message and [`Self::saved_revision`] tell
+    /// which. In both cases the session can go on editing, undo and redo, and save again: the next save first
+    /// finishes what this one left undone.
     pub fn save(&mut self) -> Result<Revision> {
-        let revision = storage::save_checked(&self.dir, &self.project, &self.saved_database, &self.database)?;
-        self.saved_database.clone_from(&self.database);
-        self.publish(Event::Saved { revision });
-        Ok(revision)
+        let earlier = self.saved.revision()?;
+        let result = storage::save_checked(&self.dir, &self.project, &mut self.saved, &self.database);
+        let revision = self.saved.revision()?;
+        if result.is_ok() || revision != earlier {
+            self.publish(Event::Saved { revision });
+        }
+        result
     }
 
-    /// The revision last loaded or saved. The design has unsaved changes when it is at another one.
+    /// The revision that the project folder holds, as far as this session knows: the one last loaded or saved. The
+    /// design has unsaved changes when it is at another one.
+    ///
+    /// After a save that failed this is the new revision if the design is saved all the same. If the save could not
+    /// find that out, this is the earlier revision until the next save, which does.
     pub fn saved_revision(&self) -> Result<Revision> {
-        self.saved_database.revision()
+        self.saved.revision()
     }
 
     /// Receive subsequent successful changes and saves in order.

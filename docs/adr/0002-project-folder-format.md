@@ -64,14 +64,39 @@ amplifier/
 - **Failures before the commit leave the old design:** a full or read-only disk, a missing right, a
   read-only file, and a file that another program keeps open are refused with the path. Everything that
   takes space on the disk happens before the commit.
+- **Failures after the commit leave the new design:** for example, another program opens a file after the
+  check and keeps it open for longer than the save waits. The error says that the design is saved. The next
+  save or load, of any program, finishes the save.
+- **Saving again after a failed save:** a session can edit on and save again, whichever step failed and however
+  often. Then the folder holds exactly the session's design and nothing of the failed save. A checked save goes
+  on only from a design that its session has read from the folder or left there. After a failure this can be one
+  of two designs, which the session keeps:
+
+  | The save failed | The session goes on from |
+  | --- | --- |
+  | Before the commit | The earlier design |
+  | At the commit, and the system may have done it although it reported an error | Whichever of the two the folder then gives |
+  | After the commit, before any new file was in place | The new design, or the earlier one: the save is undone if its new contents are lost before it is finished |
+  | After the commit, with a new file in place | The new design |
+
+  The next save first finishes an interrupted one, its own or another program's, then finds out which design is
+  there, and only then writes. The order in which programs do this makes no difference: whoever comes first
+  leaves the same design. If another program saved something else meanwhile, the folder holds neither design,
+  and the save is refused as a conflict. A program that still has the design from before the failed save open is
+  refused too, because the failed save came first.
+- **What a failed save says:** a file error says that nothing was saved, that the design is saved all the same, or
+  in the case of the second row above that this is not known. The last saved revision of the session and what the
+  MCP server says about unsaved changes agree with it. If it is not known, they count the design as unsaved until
+  the next save.
 - **Journal versions:** this is version 2. Version 1 kept the old and the new contents of every changed
   file in the journal, and so wrote and flushed up to three files for each. A save of version 1 that was
   cut off is finished by this version. A program that knows only version 1 refuses to open or save a
   project with a journal of version 2 and names that version. It can open the project again once this
   version has.
-- **Leftovers:** a crash can leave `*.siliconcraft-tmp` files, which the next save that changes something
-  removes, and an unused `.siliconcraft-stage-*` or `.siliconcraft-save-retired-*` folder, which a person
-  can delete. None of them affects the design.
+- **Leftovers:** a crash, or a file that another program keeps open, can leave `*.siliconcraft-tmp` files and an
+  unused `.siliconcraft-stage-*` or `.siliconcraft-save-retired-*` folder. None of them affects the design. The
+  next save that changes something removes them, and so does the first save of a session after one that failed
+  after its commit.
 - **Brief denials on Windows:** a virus scanner, an indexer, a backup or a sync client that has a file
   open makes Windows deny renaming, replacing, removing or reading it, usually for milliseconds.
   Storage repeats an operation that fails with access denied (5), sharing violation (32) or lock
@@ -106,9 +131,9 @@ amplifier/
     listing; and flushing a directory, which happens only on Unix.
 - **Concurrent sessions:** storage uses an advisory lock on `project.toml` to serialise project
   loads, journal recovery and saves. The engine reads the manifest, design and technology lock
-  together. A session checks the opened manifest's file identity and contents and compares its saved
-  design to the current files under the same lock as publication. With a matching manifest, a retry
-  after an interrupted save succeeds when the requested design is already on disk.
+  together. A session checks the opened manifest's file identity and contents and compares the design that
+  it last read or saved with the current files under the same lock as publication. With a matching manifest, a
+  save also succeeds when the requested design is already on disk.
 - **Other files are left alone.** Only `design.json` and the numbered files in the four design
   folders belong to SiliconCraft; a README, notes or scripts in the folder survive every save.
 
@@ -132,11 +157,17 @@ amplifier/
   in the table below for many. A wait adds at most 2 seconds. The same holds for the technology lock after a
   checked save has compared it, and for the time between reading the documents and the technology lock in a
   load.
-- The 2 seconds are for the whole call. If they run out after the commit, for example because another
-  program opened a file after the check and keeps it open, the save reports an error that says that the new
-  design is committed, and the next save or load continues where it stopped. An open session has to save the
-  same design again first: it still takes the earlier design for the saved one, so after another change its
-  next save is refused as a conflict. If the 2 seconds run out before the commit, the project is unchanged.
+- The 2 seconds are for the whole call. While another program keeps a file of an interrupted save open, every
+  save and load fails after them, and says that the interrupted save has to be finished first. Edits then stay
+  in the memory of their session.
+- If another program changes a document while a committed save waits, no save and no load finishes that save,
+  because this would overwrite the change. They are refused as a conflict that names the document, until it
+  holds what it held before the save or what the save was to write. The new contents may still be beside it, in
+  its `*.siliconcraft-tmp` file. The session can save again after that.
+- One change by another program is not noticed: putting back exactly the design from before a failed save,
+  when this looks the same as a save that was undone. That is so if none of the new files was in place when
+  the save failed or if another program's change had stopped it, and if the session has not seen the new design
+  in the folder since. The session then saves over the design that it started from, so nobody's work is lost.
 - Times on a Windows 11 laptop with a virus scanner and other work running, for cells with one layout of
   four rectangles each (`crates/storage/tests/scale.rs`):
 

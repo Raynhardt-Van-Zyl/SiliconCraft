@@ -19,7 +19,7 @@ use siliconcraft_database::{
 pub const DESIGN_FORMAT: &str = "siliconcraft-design/1";
 
 const LOAD: &str = "storage::load";
-const DESIGN_FILE: &str = "design.json";
+pub(crate) const DESIGN_FILE: &str = "design.json";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
