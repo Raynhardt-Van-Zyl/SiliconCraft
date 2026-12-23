@@ -162,7 +162,9 @@ fn the_circuit_file_starts_with_a_fixed_title_and_ends_with_the_analysis() -> Re
     let netlist = parse("*ng_script\n.subckt cell a b\nR1 a b 1k\n.ends cell\nX1 in 0 cell\n", Dialect::Ngspice)?;
     let job = NgspiceJob { netlist: &netlist, testbench: "V1 in 0 1", models: &[], analysis: &Analysis::OperatingPoint };
     let expected = "SiliconCraft\n.lib models-1.spice tt\n.subckt cell a b\nR1 a b 1k\n.ends cell\nX1 in 0 cell\nV1 in 0 1\n.op\n.end\n";
-    assert_eq!(circuit(&job, ".lib models-1.spice tt\n", ".op")?, (expected.to_owned(), Vec::new()));
+    let (text, saved, defined) = circuit(&job, ".lib models-1.spice tt\n", ".op")?;
+    assert_eq!((text.as_str(), saved.as_slice()), (expected, &[][..]));
+    assert_eq!(defined.names, [(cards::Kind::Subcircuit, "cell".to_owned())].into());
     let saving = NgspiceJob { testbench: "V1 in 0 1\n.save v(in)", ..job };
     assert_eq!(circuit(&saving, "", ".op")?.1, ["v(in)"]);
     // The netlist can ask for signals too.
@@ -173,6 +175,10 @@ fn the_circuit_file_starts_with_a_fixed_title_and_ends_with_the_analysis() -> Re
     assert!(refused.to_string().contains("line 2 of the testbench"), "{refused}");
     let refused = circuit(&NgspiceJob { testbench: "+ .control", ..job }, "", ".op").expect_err("a loose continuation");
     assert!(refused.to_string().contains("line 1 of the testbench"), "{refused}");
+    // Nobody has seen the text of a netlist, so a line number alone would not help.
+    let listing = parse("title\nR1 a 0 1k\n.options list\n", Dialect::Ngspice)?;
+    let refused = circuit(&NgspiceJob { netlist: &listing, ..job }, "", ".op").expect_err("an option that is not passed on").to_string();
+    assert!(refused.contains("line 2 of the netlist: \".options list\": the option \"list\" is not one"), "{refused}");
     let including = Netlist { includes: vec!["/etc/passwd".into()], ..netlist.clone() };
     let refused = circuit(&NgspiceJob { netlist: &including, ..job }, "", ".op").expect_err("an include");
     assert!(refused.to_string().contains("\"/etc/passwd\""), "{refused}");
@@ -181,7 +187,7 @@ fn the_circuit_file_starts_with_a_fixed_title_and_ends_with_the_analysis() -> Re
 
 #[test]
 fn models_with_sections_need_one_of_them() -> Result<()> {
-    let model = |section: Option<&str>| ModelFile { path: "corners.lib".into(), section: section.map(str::to_owned) };
+    let model = |section: Option<&str>| ModelFile { path: "corners.lib".into(), sha256: None, section: section.map(str::to_owned) };
     let sections = b".lib tt\n.endl\n.lib ss\n.endl\n";
     assert_eq!(include(&model(Some("TT")), sections, "models-1.spice")?, ".lib models-1.spice TT\n");
     assert_eq!(include(&model(None), b".model d1 d", "models-1.spice")?, ".include models-1.spice\n");
@@ -195,6 +201,51 @@ fn models_with_sections_need_one_of_them() -> Result<()> {
     }
     let refused = include(&model(None), b"* models\n.include more.spice", "m").expect_err("a nested file").to_string();
     assert!(refused.contains("line 2 of corners.lib"), "{refused}");
+    Ok(())
+}
+
+#[test]
+fn a_name_has_one_meaning_in_a_circuit_and_its_models() -> Result<()> {
+    let library = b".lib tt\n.model nch.1 nmos level=1\n.model d1 d\n.param dvt=0\n.options scale=1u\n.global vpb!\n.subckt res a b\n.model own r\n\
+        .param inner=1\n.ends\n.endl\n.lib ss\n.model only_ss d\n.param dvt=1\n.endl\n";
+    let corner = |section: &str| ModelFile { path: "corners.lib".into(), sha256: None, section: Some(section.to_owned()) };
+    let run = |netlist: &str, testbench: &str, sections: &[&str]| {
+        let netlist = parse(&format!("title\n{netlist}\n"), Dialect::Ngspice)?;
+        let job = NgspiceJob { netlist: &netlist, testbench, models: &[], analysis: &Analysis::OperatingPoint };
+        let (_, _, defined) = circuit(&job, "", ".op")?;
+        let models: Vec<_> = sections.iter().map(|section| corner(section)).collect();
+        refuse_second_meanings(&defined, &netlist, models.iter().map(|model| (model, &library[..])))
+    };
+    for (netlist, testbench) in [
+        ("M1 d g s b nch w=1u l=1u", ".param other=1\n.options reltol=1e-4"),
+        // The first is a model in a subcircuit of the library, and the second is in another section.
+        (".model own r", ".model only_ss d"),
+        (".model res r\n.param d1=1", ""),
+        // The net is the same one for both.
+        (".global VPB!\n.subckt cell a\nR1 a vpb! 1k\n.ends", ""),
+        (".subckt cell a\nR1 a 0 1k\n.ends\nR2 vpb! 0 1k", ""),
+    ] {
+        assert_eq!(run(netlist, testbench, &["tt"]), Ok(()), "{netlist} {testbench}");
+    }
+    let circuit = "the circuit and corners.lib both define";
+    for (netlist, testbench, expected) in [
+        (".model NCH nmos", "", "the model \"nch\""),
+        (".model nch.2 nmos", "", "the model \"nch\""),
+        ("", ".model D1 d", "the model \"d1\""),
+        (".param DVT=1", "", "the parameter or function \"dvt\""),
+        ("", ".func dvt(x) {x}", "the parameter or function \"dvt\""),
+        (".options scale=1", "", "the option \"scale\""),
+        (".subckt RES a b\nR1 a b 1\n.ends", "", "the subcircuit \"res\""),
+    ] {
+        let refused = run(netlist, testbench, &["tt"]).expect_err("two meanings").to_string();
+        assert!(refused.contains(&format!("{circuit} {expected}")), "{refused}");
+    }
+    let refused = run("", "", &["tt", "ss"]).expect_err("two values").to_string();
+    assert!(refused.contains("corners.lib and corners.lib both define the parameter or function \"dvt\""), "{refused}");
+    for netlist in [".subckt cell a vpb!\nR1 a vpb! 1k\n.ends", ".subckt cell a\nR1 a VPB! 1k\n.ends", ".subckt cell a\nX1 a vpb! other\n.ends"] {
+        let refused = run(netlist, "", &["tt"]).expect_err("a net that is not its own any more").to_string();
+        assert!(refused.contains("\"vpb!\" one net in every subcircuit, but \"cell\" has a net of its own"), "{refused}");
+    }
     Ok(())
 }
 

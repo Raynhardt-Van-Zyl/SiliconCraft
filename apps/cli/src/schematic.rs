@@ -15,7 +15,7 @@ use siliconcraft_engine::{
 use crate::nets::{listing, quoted};
 use crate::{option_value, shapes};
 
-mod report;
+pub(crate) mod report;
 
 const WHAT: &str = "cli::schematic";
 

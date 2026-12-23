@@ -1,12 +1,12 @@
 //! Simulation with ngspice in batch mode.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use siliconcraft_netlist::{Dialect, Netlist, parse_spice_number, write};
+use siliconcraft_netlist::{Dialect, Netlist, Subcircuit, parse_spice_number, write};
 use siliconcraft_waveform::{Quantity, Values, WaveformSet, read_ngspice_raw};
 
-use crate::cards::{self, Role};
+use crate::cards::{self, Definitions, Role};
 use crate::files::{self, FileRecord, Workdir};
 use crate::log::{Notice, quoted, shown};
 use crate::record::{self, Job};
@@ -53,6 +53,9 @@ pub enum Analysis {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelFile {
     pub path: PathBuf,
+    /// The SHA-256 that the content must have, if somebody has checked the file already. Another content is
+    /// refused, so that a file that has changed since then is not used.
+    pub sha256: Option<String>,
     /// The `.lib` section to use, such as `tt`. A file that has sections needs one.
     pub section: Option<String>,
 }
@@ -90,6 +93,11 @@ pub struct NgspiceJob<'a> {
 /// A few lines can still ask for more time, memory and disk space than there is. The limits in
 /// [`RunOptions`] end such a run.
 ///
+/// A name can have one meaning. Refused are a model, a subcircuit, a parameter and an option that a file of
+/// models gives a value and the circuit or another of these files does too: ngspice would use one of them
+/// without saying which. So is a net that a file of models makes global and a subcircuit of the netlist has as a
+/// net of its own, unless the netlist makes it global as well.
+///
 /// This is not a sandbox. ngspice itself, the start-up file of its installation, `tool` and
 /// [`RunOptions::environment`] are trusted, and so is the caller's choice of `models`.
 ///
@@ -121,11 +129,17 @@ pub fn run_ngspice(tool: &ToolVersion, job: &NgspiceJob, workdir: &Path, options
     for (number, model) in (1..).zip(job.models) {
         let bytes = files::read(WHAT, &model.path, room)?;
         room -= bytes.len() as u64;
+        let sha256 = files::sha256(&bytes);
+        if model.sha256.as_ref().is_some_and(|expected| !expected.eq_ignore_ascii_case(&sha256)) {
+            return Err(Refusal::conflict(WHAT, format!("{} has changed since it was checked", model.path.display())));
+        }
         let name = format!("models-{number}.spice");
         lines.push_str(&include(model, &bytes, &name)?);
-        models.push((name, FileRecord { path: files::absolute(WHAT, &model.path)?.0, sha256: files::sha256(&bytes) }, bytes));
+        models.push((name, FileRecord { path: files::absolute(WHAT, &model.path)?.0, sha256 }, bytes));
     }
-    let (circuit, saved) = circuit(job, &lines, &plan.card)?;
+    let (circuit, saved, defined) = circuit(job, &lines, &plan.card)?;
+    let texts = job.models.iter().zip(&models).map(|(model, (_, _, bytes))| (model, bytes.as_slice()));
+    refuse_second_meanings(&defined, job.netlist, texts)?;
     let title = &job.netlist.title;
 
     let workdir = Workdir::claim(WHAT, workdir)?;
@@ -174,8 +188,41 @@ fn include(model: &ModelFile, bytes: &[u8], name: &str) -> Result<String> {
     }
 }
 
-/// The text of the circuit file, and the signals that it asks for by name.
-fn circuit(job: &NgspiceJob, models: &str, analysis: &str) -> Result<(String, Vec<String>)> {
+/// Refuse a name that means one thing in a file of models and another in the circuit or in a second file.
+fn refuse_second_meanings<'a>(own: &Definitions, netlist: &Netlist, models: impl Iterator<Item = (&'a ModelFile, &'a [u8])>) -> Result<()> {
+    let mut known: BTreeMap<(cards::Kind, String), &Path> = BTreeMap::new();
+    for (model, bytes) in models {
+        let place = model.path.display();
+        let found = cards::definitions(bytes, model.section.as_deref())?;
+        for name in found.names {
+            let other =
+                if own.names.contains(&name) { Some("the circuit".to_owned()) } else { known.get(&name).map(|path| path.display().to_string()) };
+            if let Some(other) = other {
+                let (kind, name) = (name.0.name(), quoted(&name.1));
+                let reason = format!("{other} and {place} both define {kind} {name}, and ngspice would use one of them without saying which");
+                return Err(Refusal::invalid(WHAT, reason));
+            }
+            known.insert(name, &model.path);
+        }
+        for global in found.globals.difference(&own.globals) {
+            if let Some(circuit) = netlist.subcircuits.iter().find(|circuit| nets(circuit).any(|net| net.eq_ignore_ascii_case(global))) {
+                let (net, circuit) = (quoted(global), quoted(&circuit.name));
+                let reason = format!("{place} makes {net} one net in every subcircuit, but {circuit} has a net of its own with that name; rename it");
+                return Err(Refusal::invalid(WHAT, reason));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Every net that a subcircuit names, some of them more than once.
+fn nets(circuit: &Subcircuit) -> impl Iterator<Item = &String> {
+    let devices = circuit.devices.iter().flat_map(|device| &device.terminals);
+    circuit.ports.iter().chain(devices).chain(circuit.instances.iter().flat_map(|instance| &instance.connections))
+}
+
+/// The text of the circuit file, the signals that it asks for by name, and what the circuit defines itself.
+fn circuit(job: &NgspiceJob, models: &str, analysis: &str) -> Result<(String, Vec<String>, Definitions)> {
     if let Some(path) = job.netlist.includes.first() {
         let reason = format!("the netlist includes {}; pass the file in `models` instead, once you know that the design may read it", quoted(path));
         return Err(Refusal::unsupported(WHAT, reason));
@@ -184,9 +231,13 @@ fn circuit(job: &NgspiceJob, models: &str, analysis: &str) -> Result<(String, Ve
     // The first line is the title, and the last is `.end`.
     let netlist = netlist.split_once('\n').map_or("", |(_, cards)| cards);
     let netlist = netlist.strip_suffix(".end\n").unwrap_or(netlist);
-    let mut saved = cards::check(netlist.as_bytes(), Role::Circuit, "the netlist")?;
+    let mut saved = cards::check_written(netlist, "the netlist")?;
     saved.extend(cards::check(job.testbench.as_bytes(), Role::Circuit, "the testbench")?);
-    Ok((format!("{TITLE}\n{models}{netlist}{}\n{analysis}\n.end\n", job.testbench), saved))
+    let mut defined = cards::definitions(netlist.as_bytes(), None)?;
+    let testbench = cards::definitions(job.testbench.as_bytes(), None)?;
+    defined.names.extend(testbench.names);
+    defined.globals.extend(testbench.globals);
+    Ok((format!("{TITLE}\n{models}{netlist}{}\n{analysis}\n.end\n", job.testbench), saved, defined))
 }
 
 /// The first of the saved signals that a plot does not have. A name without a function, such as

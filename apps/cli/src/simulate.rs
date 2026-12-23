@@ -1,0 +1,300 @@
+//! Simulating a drawn cell with ngspice.
+//!
+//! The arguments and measurements are read here, ngspice is found, and the folder of the run is made and cleared
+//! away. The engine joins the testbench with the drawn cell and checks both.
+
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use siliconcraft_adapters::{RunOptions, TemporaryFolder, Tool, ToolVersion, detect};
+use siliconcraft_engine::{Refusal, Result, Session, SimulationJob};
+
+use crate::nets::{listing, quoted};
+use crate::option_value;
+use crate::schematic::report::bounded_refusal;
+
+mod measurement;
+mod report;
+#[cfg(test)]
+mod tests;
+
+pub use measurement::AskedMeasurement;
+
+const WHAT: &str = "cli::simulate";
+
+/// How long ngspice may take to print its version. A program that waits for something else is not ngspice.
+const DETECTION: Duration = Duration::from_secs(60);
+const DEFAULT_TIMEOUT: u64 = 600;
+/// The most bytes of a result. That is 2^24 values, which is also the most that a file of waveforms holds.
+const MOST_RESULT_BYTES: u64 = 128 << 20;
+
+const USAGE: &str = "\
+Usage
+  siliconcraft-cli simulate <dir> <cell> --library <name> --pdk <dir> --testbench <file>
+      [--corner <name>] [--measure \"<measurement>\"]... [--waveforms <new file>]
+      [--ngspice <program>] [--timeout <seconds>] [--run-folder <new folder>] [--json]
+  siliconcraft-cli simulate --help
+
+Simulates the schematic of a cell with ngspice, which you install yourself. The design does not change.
+
+The testbench is a SPICE file with a title in its first line. It places the cell by name in an X line, with a
+net for each port in the order that schematic netlist prints, and has the sources and one analysis: .op, .dc,
+.ac dec or .tran. It can have .save, .ic, .param, .options and models of its own. The netlist of the cell and
+the models of the corner are added, so it needs no .include and may have none: it cannot start a program or
+read a file.
+--corner names a process corner of the PDK package. It can be left out if the package has one.
+
+--measure takes a measurement from the result and can be repeated. Signals have the names of ngspice, such as
+v(out), i(vdd) or v(x1.n1), and numbers are SPICE numbers, such as 0.9, 900m or 1n:
+";
+
+const USAGE_END: &str = "\
+Each is printed with every digit and its unit. Between two samples a signal is a straight line. In .ac the
+signals are complex numbers, so only bandwidth can be measured.
+
+--waveforms writes the result to a new file as comma-separated values, one line for each point and every number
+as exact as ngspice wrote it. It never replaces a file. A result can have up to 128 MiB.
+
+ngspice is the program given with --ngspice, or in the environment variable SILICONCRAFT_NGSPICE, or the first
+one in PATH. On Windows it must be the console program, ngspice_con.exe. It is stopped after 600 seconds unless
+--timeout says otherwise.
+The files of the run go to a new folder in the system's temporary folder. It is removed when the simulation
+went well, and kept with its log when ngspice failed. --run-folder names a new or empty folder instead, which
+is always kept.
+
+simulate exits with 0 when the cell was simulated, the check of the electrical rules passed and every
+measurement could be taken. It exits with 2 when one of the last two is not so. It prints the result all the
+same and says which. It exits with 1 when there is no result.
+";
+
+/// A command of `simulate`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SimulateCommand {
+    Help,
+    Run(Box<SimulateRequest>),
+}
+
+/// What to simulate, and what to do with the result.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SimulateRequest {
+    pub dir: PathBuf,
+    pub cell: String,
+    pub library: String,
+    pub pdk: PathBuf,
+    pub testbench: PathBuf,
+    pub corner: Option<String>,
+    pub measurements: Vec<AskedMeasurement>,
+    /// A new file for the waveforms.
+    pub waveforms: Option<PathBuf>,
+    /// The program to run, or nothing to look for it.
+    pub ngspice: Option<PathBuf>,
+    pub timeout: Duration,
+    /// A new or empty folder for the files of the run, or nothing for a temporary one.
+    pub run_folder: Option<PathBuf>,
+    pub json: bool,
+}
+
+fn invalid(reason: impl Into<String>) -> Refusal {
+    Refusal::invalid(WHAT, reason)
+}
+
+/// The reason of a refusal without its origin.
+fn reason_of(refusal: Refusal) -> String {
+    match refusal {
+        Refusal::Unsupported { reason, .. }
+        | Refusal::Invalid { reason, .. }
+        | Refusal::Conflict { reason, .. }
+        | Refusal::Io { reason, .. }
+        | Refusal::Tool { reason, .. } => reason,
+        other => other.to_string(),
+    }
+}
+
+/// Add what to do about it to a refusal.
+fn advised(mut refusal: Refusal, advice: &str) -> Refusal {
+    if let Refusal::Unsupported { reason, .. }
+    | Refusal::Invalid { reason, .. }
+    | Refusal::Conflict { reason, .. }
+    | Refusal::Io { reason, .. }
+    | Refusal::Tool { reason, .. } = &mut refusal
+    {
+        reason.push('\n');
+        reason.push_str(advice);
+    }
+    refusal
+}
+
+/// Parse the arguments after `simulate`.
+pub(crate) fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<SimulateCommand> {
+    const OPTIONS: [&str; 9] =
+        ["--library", "--pdk", "--testbench", "--corner", "--measure", "--waveforms", "--ngspice", "--timeout", "--run-folder"];
+    let mut options: BTreeMap<&str, Vec<&OsStr>> = BTreeMap::new();
+    let mut positional: Vec<&OsStr> = Vec::new();
+    let (mut json, mut positional_only) = (false, false);
+    while let Some(arg) = args.next() {
+        let text = if positional_only { None } else { arg.to_str() };
+        match text {
+            Some("--") => positional_only = true,
+            Some("--help" | "-h") => return Ok(SimulateCommand::Help),
+            Some("--json") => json = true,
+            Some(text) if text.starts_with("--library=") => {
+                options.entry("--library").or_default().push(OsStr::new(&text["--library=".len()..]));
+            }
+            Some(text) if text.starts_with('-') => {
+                let option = OPTIONS.into_iter().find(|option| *option == text);
+                let option = option.ok_or_else(|| invalid(format!("unexpected option {} of simulate. Use --help for usage.", quoted(text))))?;
+                options.entry(option).or_default().push(option_value(&mut args, option)?);
+            }
+            _ => positional.push(arg),
+        }
+    }
+    if positional.first().is_some_and(|word| *word == "help") {
+        return Ok(SimulateCommand::Help);
+    }
+    if let Some((option, _)) = options.iter().find(|(option, values)| values.len() > 1 && **option != "--measure") {
+        return Err(invalid(format!("{option} is given more than once")));
+    }
+    let [dir, cell] = positional[..] else { return Err(invalid("simulate takes <dir> <cell>. Use --help for usage.")) };
+
+    let one = |option: &str| options.get(option).and_then(|values| values.first().copied());
+    let text_of = |value: &OsStr, what: &str| value.to_str().map(str::to_owned).ok_or_else(|| invalid(format!("{what} must be valid UTF-8")));
+    let text = |option: &str| one(option).map(|value| text_of(value, option)).transpose();
+    let required = |option: &str, why: &str| invalid(format!("{option} is required {why}"));
+    let timeout = match text("--timeout")? {
+        None => DEFAULT_TIMEOUT,
+        Some(seconds) => {
+            let parsed = seconds.parse().ok().filter(|seconds| *seconds > 0);
+            parsed.ok_or_else(|| invalid(format!("--timeout {} must be a whole number of seconds above 0", quoted(&seconds))))?
+        }
+    };
+    let measurements = options.get("--measure").into_iter().flatten().map(|value| AskedMeasurement::parse(&text_of(value, "--measure")?));
+    Ok(SimulateCommand::Run(Box::new(SimulateRequest {
+        dir: PathBuf::from(dir),
+        cell: text_of(cell, "the cell name")?,
+        library: text("--library")?.ok_or_else(|| required("--library", "to select the cell's library"))?,
+        pdk: one("--pdk").map(PathBuf::from).ok_or_else(|| required("--pdk", "for the devices and models of the project's PDK"))?,
+        testbench: one("--testbench").map(PathBuf::from).ok_or_else(|| required("--testbench", "for the sources and the analysis"))?,
+        corner: text("--corner")?,
+        measurements: measurements.collect::<Result<_>>()?,
+        waveforms: one("--waveforms").map(PathBuf::from),
+        ngspice: one("--ngspice").map(PathBuf::from),
+        timeout: Duration::from_secs(timeout),
+        run_folder: one("--run-folder").map(PathBuf::from),
+        json,
+    })))
+}
+
+/// Run a command. The report, and whether the check passed and every measurement could be taken.
+pub(crate) fn run(command: &SimulateCommand) -> Result<(String, bool)> {
+    match command {
+        SimulateCommand::Help => Ok((format!("{USAGE}{}{USAGE_END}", measurement::FORMS).trim_end().to_owned(), true)),
+        SimulateCommand::Run(request) => simulate(request),
+    }
+}
+
+/// Where the files of a run go.
+enum Folder {
+    Temporary(TemporaryFolder),
+    Given(PathBuf),
+}
+
+impl Folder {
+    fn new(given: Option<&Path>) -> Result<Self> {
+        match given {
+            Some(path) => std::path::absolute(path).map(Self::Given).map_err(|error| Refusal::io(WHAT, format!("{}: {error}", path.display()))),
+            None => TemporaryFolder::new().map(Self::Temporary),
+        }
+    }
+
+    fn path(&self) -> &Path {
+        match self {
+            Self::Temporary(folder) => folder.path(),
+            Self::Given(path) => path,
+        }
+    }
+
+    /// Leave a temporary folder where it is too.
+    fn keep(self) -> PathBuf {
+        match self {
+            Self::Temporary(folder) => folder.keep(),
+            Self::Given(path) => path,
+        }
+    }
+}
+
+fn simulate(request: &SimulateRequest) -> Result<(String, bool)> {
+    let session = Session::open_with_pdk(&request.dir, &request.pdk)?;
+    // What is wrong with the request is said before anything runs, and before ngspice has to be installed.
+    if let Some(file) = &request.waveforms {
+        check_new_file(file)?;
+    }
+    let corners = &session.technology()?.corners;
+    if request.corner.is_none() && corners.len() > 1 {
+        let names = listing(corners.iter().map(|corner| quoted(&corner.name)));
+        return Err(invalid(format!("the PDK package has several process corners. Name one with --corner: {names}")));
+    }
+    let view = session.find_schematic(&request.library, &request.cell).map_err(bounded_refusal)?;
+    let job = SimulationJob { view, testbench: &request.testbench, corner: request.corner.as_deref() };
+    let prepared = session.prepare_simulation(&job).map_err(bounded_refusal)?;
+
+    let tool = find_ngspice(request.ngspice.as_deref())?;
+    let options = RunOptions { timeout: request.timeout, max_output_bytes: MOST_RESULT_BYTES, ..RunOptions::default() };
+    let folder = Folder::new(request.run_folder.as_deref())?;
+    let result = match prepared.run(&tool, folder.path(), &options) {
+        Ok(result) => result,
+        Err(refusal) => return Err(failed(bounded_refusal(refusal), folder, request.timeout)),
+    };
+    let measured: Vec<_> = request.measurements.iter().map(|asked| (asked, asked.take(&result.waveforms))).collect();
+    if let Some(file) = &request.waveforms
+        && let Err(refusal) = session.export_waveforms_file(&result.waveforms, file)
+    {
+        let advice = format!("The simulation went well, but its waveforms are not written. Its files are kept in {}", folder.keep().display());
+        return Err(advised(bounded_refusal(refusal), &advice));
+    }
+    let kept = request.run_folder.is_some().then(|| folder.path());
+    report::simulation(session.database()?, request, &result, &measured, kept)
+}
+
+/// Refuse a file that cannot be written later on. Writing it checks this again.
+fn check_new_file(file: &Path) -> Result<()> {
+    if file.symlink_metadata().is_ok() {
+        return Err(invalid(format!("{} already exists. Choose a new file for --waveforms.", file.display())));
+    }
+    let folder = file.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    if folder.is_dir() { Ok(()) } else { Err(invalid(format!("{} is not a folder. --waveforms needs one that exists.", folder.display()))) }
+}
+
+/// What to say on Windows whenever ngspice is not there or is not what was given.
+const ON_WINDOWS: &str = "On Windows give the console program, ngspice_con.exe: ngspice.exe opens a window. \
+                          An ngspice inside WSL cannot be given here. Build siliconcraft-cli inside WSL and run it there.";
+
+fn find_ngspice(given: Option<&Path>) -> Result<ToolVersion> {
+    let given = given.map(|path| std::path::absolute(path).map_err(|error| Refusal::io(WHAT, format!("{}: {error}", path.display())))).transpose()?;
+    let options = RunOptions { timeout: DETECTION, ..RunOptions::default() };
+    detect(Tool::Ngspice, given.as_deref(), &options).map_err(|refusal| {
+        let advice = "Install ngspice (https://ngspice.sourceforge.io), and give its program with --ngspice if it is not in PATH.";
+        let advice = if cfg!(windows) { format!("{advice}\n{ON_WINDOWS}") } else { advice.to_owned() };
+        advised(bounded_refusal(refusal), &advice)
+    })
+}
+
+/// A run without a result. Its folder is kept if ngspice ran, because the log is in it.
+fn failed(refusal: Refusal, folder: Folder, timeout: Duration) -> Refusal {
+    let Refusal::Tool { reason, .. } = &refusal else {
+        return refusal;
+    };
+    let mut advice = String::new();
+    if reason.contains("timed out: it did not finish") {
+        advice = format!("Raise --timeout, which is {} seconds, or simulate less: a larger step or a shorter time.\n", timeout.as_secs());
+    } else if reason.contains("grew beyond") || reason.contains("wrote more than") {
+        advice = "Name the signals that you need in a .save card, or simulate less: a larger step or a shorter time.\n".to_owned();
+    }
+    if matches!(folder, Folder::Temporary(_)) {
+        advice.push_str("The folder of this run is kept so that you can look at it. Remove it when you are done.\n");
+    }
+    // A folder that was given is never removed.
+    folder.keep();
+    if advice.is_empty() { refusal } else { advised(refusal, advice.trim_end()) }
+}

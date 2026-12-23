@@ -53,7 +53,7 @@ mod process;
 mod record;
 
 pub use detect::detect;
-pub use files::FileRecord;
+pub use files::{FileRecord, TemporaryFolder, read_input};
 pub use klayout::{DrcJob, run_klayout_drc};
 pub use ngspice::{Analysis, ModelFile, NgspiceJob, run_ngspice};
 pub use process::{Cancel, Exit, RunOptions};

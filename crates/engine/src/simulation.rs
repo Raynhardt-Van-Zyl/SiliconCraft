@@ -1,0 +1,494 @@
+//! Simulating a drawn cell with ngspice (DESIGN_SPEC.md §10.2 and §15).
+//!
+//! This is in the engine because it needs four things that no crate below it has together: the design at its
+//! current revision, the verified package, a testbench and an external tool. Every interface gets the same
+//! checks this way. The browser build leaves this file out: it cannot start another program.
+//!
+//! The testbench is read into a netlist and joined with the netlist of the schematic, and what ngspice gets is
+//! written from the joined one. So the text that runs is the text that was checked, and every name in it is known
+//! here. What two readers could understand in different ways is refused instead of passed on.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use siliconcraft_adapters::{self as adapters, Analysis, FileRecord, ModelFile, NgspiceJob, RunOptions, ToolRun, ToolVersion};
+use siliconcraft_database::Provenance;
+use siliconcraft_netlist::{self as netlist, Dialect, Directive, FrequencySpacing, Netlist, Subcircuit, SubcircuitInstance, parse_spice_number};
+use siliconcraft_pdk::{self as pdk, Corner};
+use siliconcraft_storage as storage;
+use siliconcraft_waveform::{WaveformSet, write_csv};
+
+use crate::{Refusal, Result, SchematicErc, Session, ViewId};
+
+const WHAT: &str = "engine::Session::simulate";
+/// The longest testbench that is read, in bytes. Its cards take many times that in memory.
+const MOST_TESTBENCH_BYTES: u64 = 4 << 20;
+/// The most names that a refusal lists.
+const LISTED: usize = 20;
+
+/// What to simulate.
+#[derive(Debug, Clone, Copy)]
+pub struct SimulationJob<'a> {
+    /// The schematic of the cell.
+    pub view: ViewId,
+    /// A file with the circuit around the cell, as [`Session::prepare_simulation`] describes it.
+    pub testbench: &'a Path,
+    /// A process corner of the verified package, by its name in any case. It can be left out if there is one.
+    pub corner: Option<&'a str>,
+}
+
+/// The result of a simulation, with what it came from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Simulation {
+    /// ngspice names signals in lower case, such as `v(out)` and `i(vdd)`. The title is that of the testbench.
+    pub waveforms: WaveformSet,
+    /// The record of the run. Its inputs are the circuit as ngspice read it, its copy of the model library, and the
+    /// library itself.
+    pub run: ToolRun,
+    pub corner: Corner,
+    /// The analysis, with numbers in the place of the testbench's parameters.
+    pub analysis: Analysis,
+    pub testbench: FileRecord,
+    /// The electrical rule check of the schematic. A violation does not stop a simulation, so look at the status.
+    pub erc: SchematicErc,
+    /// The revision of the design, the PDK lock, and ngspice with its version.
+    pub provenance: Provenance,
+}
+
+/// A simulation that has passed every check that needs no ngspice.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreparedSimulation {
+    circuit: Netlist,
+    analysis: Analysis,
+    corner: Corner,
+    model: ModelFile,
+    testbench: FileRecord,
+    erc: SchematicErc,
+}
+
+fn invalid(reason: impl Into<String>) -> Refusal {
+    Refusal::invalid(WHAT, reason)
+}
+
+fn unsupported(reason: impl Into<String>) -> Refusal {
+    Refusal::unsupported(WHAT, reason)
+}
+
+fn folded(name: &str) -> String {
+    name.to_ascii_lowercase()
+}
+
+/// Text from a design or a testbench, cut if it is long.
+fn quoted(text: &str) -> String {
+    match text.char_indices().nth(60) {
+        Some((end, _)) => format!("{:?}...", &text[..end]),
+        None => format!("{text:?}"),
+    }
+}
+
+fn listing<'a>(names: impl ExactSizeIterator<Item = &'a str>) -> String {
+    let more = names.len().saturating_sub(LISTED);
+    let shown = names.take(LISTED).map(quoted).collect::<Vec<_>>().join(", ");
+    if more > 0 { format!("{shown} and {more} more") } else { shown }
+}
+
+/// Simulating the drawn circuit.
+impl Session {
+    /// Simulate a schematic cell in a testbench with ngspice, including unsaved edits, and return the waveforms with
+    /// what they came from. The design does not change.
+    ///
+    /// [`Self::prepare_simulation`] says what the testbench may hold. `workdir` is created, or must be empty, and keeps
+    /// the files of the run. [`siliconcraft_adapters::run_ngspice`] says when a run counts as a result, and which
+    /// programs and folders are trusted. This starts another program, so an agent needs permission for it.
+    pub fn simulate(&self, job: &SimulationJob, tool: &ToolVersion, workdir: &Path, options: &RunOptions) -> Result<Simulation> {
+        self.prepare_simulation(job)?.run(tool, workdir, options)
+    }
+
+    /// Check a simulation without running it: the schematic, the corner, the installed package and the testbench.
+    ///
+    /// # The testbench
+    ///
+    /// It is a whole ngspice netlist, title line included, of at most 4 MiB. It places the drawn cell by name with an
+    /// `X` line, with a net for each port in the order of the ports, and has the sources and exactly one analysis:
+    /// `.op`, `.dc` over a source, `.ac dec` or `.tran` from 0. It can also have `.save`, `.ic`, `.nodeset`,
+    /// `.param`, `.options`, `.temp`, models and subcircuits of its own. The values of the analysis can be parameters.
+    ///
+    /// The drawn cell and the models of the corner are added to it, so it reads no other file. The adapter
+    /// refuses whatever could start a program or touch a file.
+    ///
+    /// # What is refused because the result would not be that of the drawn circuit
+    ///
+    /// - No `X` line in the main circuit leads to the cell, or one has another number of nets than the cell has ports.
+    /// - The testbench defines a subcircuit of the design, or a model or subcircuit that a device of the package is.
+    ///   ngspice would use one of the two. The adapter refuses the other names that the testbench and the corner share.
+    /// - An `X` line gives a drawn cell a parameter, which it does not have, or gives `m` to a circuit with a drawn
+    ///   cell in it. ngspice 42 would use that `m` in the place of the `m` of a drawn device, and not multiply the two.
+    /// - `.options` has `scale`, `defl` or another option that changes the size of a device, or `.param` has the name
+    ///   of the model of a drawn one, which some element cards read as a value.
+    /// - `.global` names a net of a drawn cell, which would connect it to every other net of that name.
+    /// - The first line is a card with a value. SPICE takes the first line for the title, so the element would be lost.
+    /// - An AC analysis has no source with an AC magnitude, so that every signal would be zero.
+    ///
+    /// # The corner
+    ///
+    /// Its model library must be the file that the PDK lock of the project covers. The package is hashed again for
+    /// this, and the run refuses a library that changed after that.
+    pub fn prepare_simulation(&self, job: &SimulationJob) -> Result<PreparedSimulation> {
+        let technology = self.technology()?;
+        let corner = pick_corner(&technology.corners, job.corner)?.clone();
+        let (bytes, testbench) = adapters::read_input(job.testbench, MOST_TESTBENCH_BYTES)?;
+        let drawn = self.schematic_netlist(job.view)?;
+        let (circuit, analysis) = join(&bytes, drawn.netlist).map_err(|refusal| about_testbench(&testbench.path, refusal))?;
+        let package = self.package.as_deref().ok_or_else(|| unsupported("the project is not open with its installed PDK"))?;
+        let library = pdk::locked_file(&technology.lock, package, &corner.model_library)?;
+        let model = ModelFile { path: library.path, sha256: Some(library.sha256), section: Some(corner.section.clone()) };
+        Ok(PreparedSimulation { circuit, analysis, corner, model, testbench, erc: drawn.erc })
+    }
+
+    /// Write waveforms to a new file as comma-separated values, with every value as exact as ngspice gave it.
+    /// [`write_csv`] describes the text. An existing file is refused and left as it is. Returns the number of bytes.
+    pub fn export_waveforms_file(&self, waveforms: &WaveformSet, destination: &Path) -> Result<usize> {
+        let text = write_csv(waveforms)?;
+        storage::publish_export(&self.dir, destination, text.as_bytes())?;
+        Ok(text.len())
+    }
+}
+
+impl PreparedSimulation {
+    pub fn corner(&self) -> &Corner {
+        &self.corner
+    }
+
+    pub fn analysis(&self) -> &Analysis {
+        &self.analysis
+    }
+
+    /// The testbench with the drawn cell in it, without the analysis and the models.
+    pub fn circuit(&self) -> &Netlist {
+        &self.circuit
+    }
+
+    /// Run ngspice, as [`Session::simulate`] does. The result is that of the design as it was when it was checked.
+    pub fn run(self, tool: &ToolVersion, workdir: &Path, options: &RunOptions) -> Result<Simulation> {
+        let Self { circuit, analysis, corner, model, testbench, erc } = self;
+        let job = NgspiceJob { netlist: &circuit, testbench: "", models: &[model], analysis: &analysis };
+        let (waveforms, run) = adapters::run_ngspice(tool, &job, workdir, options)?;
+        let provenance = Provenance {
+            revision: erc.provenance.revision,
+            pdk: erc.provenance.pdk.clone(),
+            tool: run.tool.tool.name().to_owned(),
+            tool_version: run.tool.version.clone(),
+        };
+        Ok(Simulation { waveforms, run, corner, analysis, testbench, erc, provenance })
+    }
+}
+
+/// The corner with a name, or the only one.
+fn pick_corner<'a>(corners: &'a [Corner], name: Option<&str>) -> Result<&'a Corner> {
+    let names = || listing(corners.iter().map(|corner| corner.name.as_str()));
+    match (name, corners) {
+        (_, []) => Err(unsupported("the PDK package declares no process corner, so there are no models to simulate with")),
+        (None, [only]) => Ok(only),
+        (None, _) => Err(invalid(format!("the PDK package has the corners {}; choose one", names()))),
+        // A package does not have two names that differ only in case.
+        (Some(name), _) => corners
+            .iter()
+            .find(|corner| corner.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| invalid(format!("the PDK package has no corner {}, only {}", quoted(name), names()))),
+    }
+}
+
+/// Say that a refusal is about the testbench, and which file that is.
+fn about_testbench(path: &Path, refusal: Refusal) -> Refusal {
+    let place = |reason: String| format!("the testbench {}: {reason}", path.display());
+    match refusal {
+        Refusal::Unsupported { reason, .. } => unsupported(place(reason)),
+        Refusal::Invalid { reason, .. } => invalid(place(reason)),
+        other => other,
+    }
+}
+
+/// Read a testbench and put the drawn subcircuits, of which the last is the cell, into it. Returns the whole circuit
+/// without the analysis, and the analysis.
+fn join(testbench: &[u8], drawn: Netlist) -> Result<(Netlist, Analysis)> {
+    let text = std::str::from_utf8(testbench).map_err(|error| {
+        let line = testbench[..error.valid_up_to()].iter().filter(|&&byte| byte == b'\n').count() + 1;
+        invalid(format!("line {line} is not valid UTF-8"))
+    })?;
+    refuse_cards_with_advice(text)?;
+    let mut circuit = netlist::parse(text, Dialect::Ngspice)?;
+    check_title(&circuit, &drawn)?;
+    check_names(&circuit, &drawn)?;
+    check_instances(&circuit, &drawn)?;
+    let analysis = take_analysis(&mut circuit)?;
+    circuit.subcircuits.splice(0..0, drawn.subcircuits);
+    Ok((circuit, analysis))
+}
+
+/// Refuse the cards that people put into testbenches out of habit, and say what to do instead. The other cards that
+/// have no place in one are refused where they are read.
+fn refuse_cards_with_advice(text: &str) -> Result<()> {
+    for (number, line) in (1..).zip(text.lines()).skip(1) {
+        let card = folded(line.split_ascii_whitespace().next().unwrap_or_default());
+        let advice = match card.as_str() {
+            ".include" | ".inc" | ".lib" => {
+                "it reads another file. Take it out: the drawn cell comes from the design, and the models from the corner of the PDK"
+            }
+            ".meas" | ".measure" | ".print" | ".plot" | ".four" => "take it out, and measure on the waveforms instead",
+            _ => continue,
+        };
+        return Err(unsupported(format!("line {number} has the card {card:?}: {advice}")));
+    }
+    Ok(())
+}
+
+/// SPICE takes the first line for the title, even if it is a card. An element there would be missing from the circuit
+/// without a word. Most titles that read as an element have no value, such as `Inverter transfer curve`.
+fn check_title(circuit: &Netlist, drawn: &Netlist) -> Result<()> {
+    let title = circuit.title.trim();
+    let Ok(card) = netlist::parse(&format!("title\n{title}\n"), Dialect::Ngspice) else {
+        return Ok(());
+    };
+    let is_value = |word: &str| word.starts_with(['{', '\'']) || parse_spice_number(word).is_ok();
+    // An element has a name and at least two nets before its value.
+    let has_value = title.split(|c: char| c.is_ascii_whitespace() || "=(,".contains(c)).filter(|word| !word.is_empty()).skip(3).any(is_value);
+    let known = |instance: &SubcircuitInstance| {
+        circuit.subcircuits.iter().chain(&drawn.subcircuits).any(|defined| defined.name.eq_ignore_ascii_case(&instance.subcircuit))
+    };
+    if !card.devices.is_empty() && has_value || card.instances.iter().any(known) {
+        let reason = format!(
+            "the first line, {}, looks like an element, but SPICE takes the first line for the title and leaves it out of the circuit. \
+             Put a title above it, or a * in front of it if it is the title",
+            quoted(title)
+        );
+        return Err(invalid(reason));
+    }
+    Ok(())
+}
+
+/// Options that change the size of a device whose card says nothing about them. The size that is drawn is the size
+/// that has to be simulated.
+const SIZES: [&str; 7] = ["scale", "defl", "defw", "defad", "defas", "defnrd", "defnrs"];
+
+/// The name of a model without the number of its bin: `nch.1` is one of the cards that `nch` stands for.
+fn without_bin(name: &str) -> &str {
+    match name.rsplit_once('.') {
+        Some((base, bin)) if !base.is_empty() && !bin.is_empty() && bin.bytes().all(|byte| byte.is_ascii_digit()) => base,
+        _ => name,
+    }
+}
+
+/// Refuse names of the testbench that would change what a drawn cell means.
+fn check_names(circuit: &Netlist, drawn: &Netlist) -> Result<()> {
+    let cells: BTreeSet<String> = drawn.subcircuits.iter().map(|cell| folded(&cell.name)).collect();
+    if let Some(both) = circuit.subcircuits.iter().find(|own| cells.contains(&folded(&own.name))) {
+        let reason = format!("it defines the subcircuit {}, which is a drawn cell. Take the definition out: the cell is added", quoted(&both.name));
+        return Err(invalid(reason));
+    }
+    // What the drawn cells use without defining it comes from the package.
+    let models: BTreeSet<String> = drawn
+        .subcircuits
+        .iter()
+        .flat_map(|cell| &cell.devices)
+        .filter_map(|device| device.model.as_deref())
+        .map(|name| folded(without_bin(name)))
+        .collect();
+    let used = drawn.subcircuits.iter().flat_map(|cell| &cell.instances).map(|instance| folded(&instance.subcircuit));
+    let subcircuits: BTreeSet<String> = used.filter(|name| !cells.contains(name)).collect();
+    let model = circuit.models.iter().find(|own| models.contains(&folded(without_bin(&own.name)))).map(|own| ("model", &own.name));
+    let subcircuit = circuit.subcircuits.iter().find(|own| subcircuits.contains(&folded(&own.name))).map(|own| ("subcircuit", &own.name));
+    if let Some((kind, name)) = model.or(subcircuit) {
+        let reason =
+            format!("it defines the {kind} {}, which the drawn devices take from the corner of the PDK. Give yours another name", quoted(name));
+        return Err(invalid(reason));
+    }
+    if let Some((name, _)) = circuit.parameters.iter().find(|(name, _)| models.contains(&folded(name))) {
+        let reason = format!("it defines the parameter {}, which is also the model of a drawn device. Give it another name", quoted(name));
+        return Err(invalid(reason));
+    }
+    let options = circuit.directives.iter().filter_map(|card| if let Directive::Options(options) = card { Some(options) } else { None }).flatten();
+    if let Some((option, _)) = options.into_iter().find(|(option, _)| SIZES.contains(&folded(option).as_str())) {
+        let reason = format!("the option {option} would change the size of the drawn devices. If the models need it, it belongs in their library");
+        return Err(unsupported(reason));
+    }
+    for global in &circuit.globals {
+        if let Some(cell) = drawn.subcircuits.iter().find(|cell| nets(cell).any(|net| net.eq_ignore_ascii_case(global))) {
+            let reason = format!(
+                ".global makes {} one net in every subcircuit, but the drawn cell {} has a net of its own with that name. \
+                 Leave it out of .global, and connect the port of the cell",
+                quoted(global),
+                quoted(&cell.name)
+            );
+            return Err(invalid(reason));
+        }
+    }
+    Ok(())
+}
+
+/// Every net that a subcircuit names, some of them more than once.
+fn nets(circuit: &Subcircuit) -> impl Iterator<Item = &String> {
+    let devices = circuit.devices.iter().flat_map(|device| &device.terminals);
+    circuit.ports.iter().chain(devices).chain(circuit.instances.iter().flat_map(|instance| &instance.connections))
+}
+
+/// Check how the testbench places the drawn cells, and that its main circuit leads to the last of them.
+fn check_instances(circuit: &Netlist, drawn: &Netlist) -> Result<()> {
+    let cells: BTreeMap<String, &Subcircuit> = drawn.subcircuits.iter().map(|cell| (folded(&cell.name), cell)).collect();
+    let top = drawn.subcircuits.last().ok_or_else(|| invalid("the schematic gives no circuit"))?;
+    let circuits = || std::iter::once((None, &circuit.instances)).chain(circuit.subcircuits.iter().map(|own| (Some(&own.name), &own.instances)));
+
+    // The subcircuits of the testbench that have a drawn cell in them, at any depth: those that place one, then those
+    // that place these, and so on.
+    let mut users: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (own, instances) in circuits() {
+        for (own, instance) in own.iter().flat_map(|own| instances.iter().map(move |instance| (own, instance))) {
+            users.entry(folded(&instance.subcircuit)).or_default().push(folded(own));
+        }
+    }
+    let mut leading: BTreeSet<String> = BTreeSet::new();
+    let mut next: Vec<String> = cells.keys().cloned().collect();
+    while let Some(name) = next.pop() {
+        next.extend(users.get(&name).into_iter().flatten().filter(|user| leading.insert((*user).clone())).cloned());
+    }
+
+    for (own, instances) in circuits() {
+        for instance in instances {
+            let place = own.map(|own| format!(" in the subcircuit {}", quoted(own))).unwrap_or_default();
+            let name = format!("{}{place}", quoted(&instance.name));
+            let master = folded(&instance.subcircuit);
+            if let Some((parameter, _)) = instance.parameters.iter().find(|(parameter, _)| parameter.eq_ignore_ascii_case("m"))
+                && (cells.contains_key(&master) || leading.contains(&master))
+            {
+                let reason = format!(
+                    "{name} has {parameter}= for a circuit with a drawn cell in it. ngspice would use it in the place of the m of a \
+                     drawn device, so place the circuit several times instead"
+                );
+                return Err(unsupported(reason));
+            }
+            let Some(cell) = cells.get(&master) else { continue };
+            if let Some((parameter, _)) = instance.parameters.first() {
+                return Err(invalid(format!("{name} sets {}, but a drawn cell has no parameters", quoted(parameter))));
+            }
+            if instance.connections.len() != cell.ports.len() {
+                let reason = format!(
+                    "{name} has {} net(s) for the drawn cell {}, which has {} port(s), in this order: {}",
+                    instance.connections.len(),
+                    quoted(&cell.name),
+                    cell.ports.len(),
+                    listing(cell.ports.iter().map(String::as_str))
+                );
+                return Err(invalid(reason));
+            }
+        }
+    }
+
+    // From the main circuit down.
+    let own: BTreeMap<String, &Subcircuit> = circuit.subcircuits.iter().map(|own| (folded(&own.name), own)).collect();
+    let mut seen: BTreeSet<String> = circuit.instances.iter().map(|instance| folded(&instance.subcircuit)).collect();
+    let mut next: Vec<String> = seen.iter().cloned().collect();
+    while let Some(name) = next.pop() {
+        let inside = own.get(&name).into_iter().flat_map(|own| &own.instances).map(|instance| folded(&instance.subcircuit));
+        next.extend(inside.filter(|name| seen.insert(name.clone())));
+    }
+    if !seen.contains(&folded(&top.name)) {
+        let ports = top.ports.iter().map(|port| format!("<{port}>")).take(LISTED).collect::<Vec<_>>().join(" ");
+        let more = if top.ports.len() > LISTED { " ..." } else { "" };
+        let reason = format!(
+            "its main circuit does not place the drawn cell {}. Add a line such as X1 {ports}{more} {}, with a net for each port",
+            quoted(&top.name),
+            top.name
+        );
+        return Err(invalid(reason));
+    }
+    Ok(())
+}
+
+fn card_name(directive: &Directive) -> Option<&'static str> {
+    match directive {
+        Directive::OperatingPoint => Some(".op"),
+        Directive::DcSweep { .. } => Some(".dc"),
+        Directive::Ac { .. } => Some(".ac"),
+        Directive::Transient { .. } => Some(".tran"),
+        Directive::Save(_) | Directive::InitialConditions(_) | Directive::NodeSet(_) | Directive::Temperature(_) | Directive::Options(_) => None,
+    }
+}
+
+/// Take the one analysis out of a testbench. The adapter writes its card, so that it can tell a whole result from one
+/// that ended early.
+fn take_analysis(circuit: &mut Netlist) -> Result<Analysis> {
+    let (mut analyses, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut circuit.directives).into_iter().partition(|card| card_name(card).is_some());
+    circuit.directives = rest;
+    let analysis = match (analyses.pop(), analyses.len()) {
+        (Some(analysis), 0) => analysis,
+        (None, _) => return Err(invalid("it has no analysis. Add one card: .op, .dc, .ac or .tran")),
+        (Some(last), others) => {
+            let cards = analyses.iter().chain([&last]).filter_map(card_name).take(LISTED).collect::<Vec<_>>().join(", ");
+            let reason =
+                format!("it has {} analyses ({cards}), and a run has one. Keep one, and put each other one into a testbench of its own", others + 1);
+            return Err(unsupported(reason));
+        }
+    };
+    let head = card_name(&analysis).unwrap_or_default();
+    let analysis = resolved(circuit, analysis).map_err(|refusal| match refusal {
+        Refusal::Unsupported { reason, .. } => unsupported(format!("the values of {head}: {reason}")),
+        Refusal::Invalid { reason, .. } => invalid(format!("the values of {head}: {reason}")),
+        other => other,
+    })?;
+    match analysis {
+        Directive::OperatingPoint => Ok(Analysis::OperatingPoint),
+        Directive::DcSweep { outer: Some(_), .. } => {
+            Err(unsupported(".dc sweeps two sources. A run has one sweep, so take the second one out and give its source a fixed value"))
+        }
+        Directive::DcSweep { inner: netlist::Sweep { source, start, stop, step }, outer: None } => {
+            let known = |name: &str| circuit.devices.iter().any(|device| device.stimulus.is_some() && device.name.eq_ignore_ascii_case(name));
+            if !known(&source) {
+                let sources = circuit.devices.iter().filter(|device| device.stimulus.is_some()).map(|device| device.name.as_str());
+                let sources = sources.collect::<Vec<_>>();
+                let known = if sources.is_empty() { "it has none".to_owned() } else { format!("only {}", listing(sources.into_iter())) };
+                return Err(invalid(format!(".dc sweeps {}, which is not a source of the main circuit, {known}", quoted(&source))));
+            }
+            Ok(Analysis::DcSweep { source, start, stop, step })
+        }
+        Directive::Ac { spacing: FrequencySpacing::Decade, points, start, stop } => {
+            let points_per_decade = parse_spice_number(&points).ok().and_then(|points| points.parse().ok());
+            let points_per_decade =
+                points_per_decade.ok_or_else(|| invalid(format!(".ac has {} points per decade, which is not a whole number", quoted(&points))))?;
+            let all = circuit.subcircuits.iter().flat_map(|own| &own.devices).chain(&circuit.devices);
+            if !all.filter_map(|device| device.stimulus.as_ref()).any(|stimulus| stimulus.ac.is_some()) {
+                return Err(invalid(".ac needs a source with an AC magnitude, such as VIN in 0 0.9 AC 1. Without one every signal is zero"));
+            }
+            Ok(Analysis::Ac { points_per_decade, start_hz: start, stop_hz: stop })
+        }
+        Directive::Ac { .. } => Err(unsupported(".ac is only run with points per decade: write .ac dec")),
+        Directive::Transient { use_initial_conditions: true, .. } => Err(unsupported(
+            ".tran has uic. A transient is only run from its operating point, so take uic out; .ic still sets the voltages it starts from",
+        )),
+        Directive::Transient { step, stop, start, max_step, .. } => {
+            let from_zero = |start: &String| parse_spice_number(start).is_ok_and(|start| start.parse() == Ok(0.0));
+            if start.as_ref().is_some_and(|start| !from_zero(start)) {
+                return Err(unsupported(".tran starts its output after 0. Only a whole transient is run, so write 0 there or nothing"));
+            }
+            Ok(Analysis::Transient { step, stop, max_step })
+        }
+        Directive::Save(_) | Directive::InitialConditions(_) | Directive::NodeSet(_) | Directive::Temperature(_) | Directive::Options(_) => {
+            Err(invalid("it has no analysis"))
+        }
+    }
+}
+
+/// The analysis with a number for each parameter and expression in it. Only then does this need the parameters of
+/// the testbench, some of which ngspice may understand and this program not.
+fn resolved(circuit: &Netlist, analysis: Directive) -> Result<Directive> {
+    let values: Vec<&String> = match &analysis {
+        Directive::DcSweep { inner, .. } => vec![&inner.start, &inner.stop, &inner.step],
+        Directive::Ac { points, start, stop, .. } => vec![points, start, stop],
+        Directive::Transient { step, stop, start, max_step, .. } => [step, stop].into_iter().chain(start).chain(max_step).collect(),
+        _ => Vec::new(),
+    };
+    if values.into_iter().all(|value| parse_spice_number(value).is_ok()) {
+        return Ok(analysis);
+    }
+    let cards =
+        Netlist { title: "parameters".to_owned(), parameters: circuit.parameters.clone(), directives: vec![analysis.clone()], ..Netlist::default() };
+    Ok(netlist::resolve_parameters(&cards)?.directives.pop().unwrap_or(analysis))
+}

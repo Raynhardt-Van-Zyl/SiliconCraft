@@ -4,7 +4,7 @@
 //! - Milestone: M0
 //!
 //! Create, inspect, edit or check a native project folder using the shared engine. Draw a schematic, check it
-//! and write its netlist, one edit for each command.
+//! and write its netlist, one edit for each command, and simulate it with ngspice.
 
 use siliconcraft_engine::{Command, DrcReport, DrcStatus, GdsImport, GdsLayer, GdsLimits, LayerId, Origin, ProjectSummary, Session, Transaction};
 pub use siliconcraft_refusal::{Refusal, Result};
@@ -18,8 +18,10 @@ use std::process::ExitCode;
 mod nets;
 mod schematic;
 mod shapes;
+mod simulate;
 
 pub use schematic::{NamedAnchor, SchematicAction, SchematicCommand, SchematicRequest};
+pub use simulate::{AskedMeasurement, SimulateCommand, SimulateRequest};
 
 const HELP: &str = "\
 Usage
@@ -37,6 +39,7 @@ Usage
   siliconcraft-cli off-grid <dir> <cell> --library <name> --pdk <dir> [--json]
   siliconcraft-cli snap <dir> <cell> --library <name> --pdk <dir> [--shape <id>]... [--json]
   siliconcraft-cli schematic --help
+  siliconcraft-cli simulate --help
   siliconcraft-cli --help
 
 The directory name is used as the project name unless --name is supplied.
@@ -70,10 +73,11 @@ check could not run. It does not check labels.
 snap moves the given shapes, or every shape off the grid, to the grid and saves the project.
 It changes nothing when one of the shapes cannot be snapped.
 schematic draws, checks and netlists the schematic of a cell. Its own help lists the actions.
+simulate runs the schematic of a cell in ngspice with a testbench of yours. Its own help says how.
 ";
 
 /// A CLI command.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum CliCommand {
     New {
         dir: PathBuf,
@@ -155,10 +159,7 @@ pub enum CliCommand {
         dir: PathBuf,
         cell: String,
     },
-    Simulate {
-        dir: PathBuf,
-        testbench: String,
-    },
+    Simulate(SimulateCommand),
     Tools,
 }
 
@@ -200,7 +201,8 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
         Some("snap") => Subcommand::Snap,
         Some("schematic") => return schematic::parse(args).map(CliCommand::Schematic),
         Some("help" | "--help" | "-h") => return Ok(CliCommand::Help),
-        Some("lvs" | "simulate" | "tools") => {
+        Some("simulate") => return simulate::parse(args).map(CliCommand::Simulate),
+        Some("lvs" | "tools") => {
             return Err(Refusal::unsupported(WHAT, format!("{command:?} is planned")));
         }
         _ => return Err(Refusal::invalid(WHAT, format!("unknown command {command:?}. Use --help for usage."))),
@@ -587,6 +589,13 @@ pub fn execute(command: &CliCommand) -> Result<ExitCode> {
         CliCommand::Snap { dir, cell, library, pdk, selected, json } => shapes::snap(dir, library, cell, pdk, selected, *json)?,
         CliCommand::Schematic(command) => {
             let (report, passed) = schematic::run(command)?;
+            if !passed {
+                exit = ExitCode::from(2);
+            }
+            report
+        }
+        CliCommand::Simulate(command) => {
+            let (report, passed) = simulate::run(command)?;
             if !passed {
                 exit = ExitCode::from(2);
             }

@@ -12,6 +12,9 @@
 //! It draws schematics too: devices of the PDK, wires, labels, ports and symbols, each edit as one undoable
 //! transaction that connects only what was asked for. It checks the electrical rules of a schematic
 //! hierarchy and writes its netlist for ngspice.
+//!
+//! `Session::simulate` runs a drawn cell in a testbench with an installed ngspice and a corner of the verified PDK.
+//! It is not part of a build for the browser, which cannot start another program.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -35,6 +38,7 @@ use siliconcraft_formats::{GdsOptions, ImportReport, encode_gds, read_gds};
 pub use siliconcraft_geometry::{Point, Rotation, Transform};
 use siliconcraft_layout::boolean_layers;
 pub use siliconcraft_layout::{AlignEdge, BooleanOp, HierarchySpatialIndex, PlacedShapeBounds, ViewSpatialIndex};
+pub use siliconcraft_netlist::parse_spice_number;
 use siliconcraft_pdk::{self as pdk, PdkLock, Technology};
 pub use siliconcraft_pdk::{GdsLayer, LayerId};
 pub use siliconcraft_refusal::{Refusal, Result};
@@ -42,6 +46,7 @@ pub use siliconcraft_schematic::{
     Anchor, Device, ErcHierarchy, ErcObject, ErcReport, ErcStatus, ErcViolation, Item, Loose, NetName, Nets, PinRef, PlacedPin, SchematicNet, Symbol,
 };
 use siliconcraft_storage::{self as storage, ProjectIdentity, ProjectManifest};
+pub use siliconcraft_waveform::{Crossing, Edge, Measurement, Quantity, Signal, Sweep, Values, WaveformSet, measure};
 
 /// The most shapes one layer boolean adds. Each takes some hundreds of bytes in the design and again in
 /// every undo step, so this is far below the limit on the rectangles of a region.
@@ -50,10 +55,14 @@ const MAX_BOOLEAN_SHAPES: usize = 1 << 20;
 mod nets;
 mod schematics;
 mod shapes;
+#[cfg(not(target_family = "wasm"))]
+mod simulation;
 #[cfg(test)]
 mod tests;
 
 pub use schematics::{PinTouch, Placement, SchematicErc, SchematicNetlist, SchematicObject};
+#[cfg(not(target_family = "wasm"))]
+pub use simulation::{PreparedSimulation, Simulation, SimulationJob};
 
 /// Something that happened in a session, for the UI, the MCP server and result invalidation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,6 +114,9 @@ pub struct Session {
     project: ProjectIdentity,
     technology_lock: Option<PdkLock>,
     technology: Option<Technology>,
+    /// The folder of the package that `technology` was loaded from.
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    package: Option<PathBuf>,
     database: Database,
     saved_database: Database,
     history: History,
@@ -121,12 +133,12 @@ impl Session {
             schema_version: SCHEMA_VERSION,
             created_with: format!("SiliconCraft {}", env!("CARGO_PKG_VERSION")),
         };
-        match technology {
-            Some(technology) => {
+        match (technology, package) {
+            (Some(technology), Some(package)) => {
                 storage::create_with_technology(&dir, &manifest, &technology.lock)?;
-                Self::open_project(dir)?.with_technology(technology)
+                Self::open_project(dir)?.with_technology(technology, package)
             }
-            None => {
+            _ => {
                 storage::create(&dir, &manifest)?;
                 Self::open_project(dir)
             }
@@ -140,10 +152,10 @@ impl Session {
 
     /// Open the project and load the supplied package if it matches the recorded lock.
     pub fn open_with_pdk(dir: &Path, package: &Path) -> Result<Session> {
-        Self::open(dir)?.with_technology(pdk::load(package)?)
+        Self::open(dir)?.with_technology(pdk::load(package)?, package)
     }
 
-    fn with_technology(mut self, technology: Technology) -> Result<Self> {
+    fn with_technology(mut self, technology: Technology, package: &Path) -> Result<Self> {
         const WHAT: &str = "engine::Session::with_technology";
         let expected = self.technology_lock.as_ref().ok_or_else(|| Refusal::unsupported(WHAT, "the project has no technology lock"))?;
         let actual = &technology.lock;
@@ -156,6 +168,7 @@ impl Session {
                 ),
             ));
         }
+        self.package = Some(absolute_dir(WHAT, package)?);
         self.technology = Some(technology);
         Ok(self)
     }
@@ -167,6 +180,7 @@ impl Session {
             project,
             technology_lock,
             technology: None,
+            package: None,
             saved_database: database.clone(),
             database,
             history: History::default(),

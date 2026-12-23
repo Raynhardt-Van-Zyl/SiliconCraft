@@ -13,6 +13,8 @@ const REFERENCE_MARGIN: f64 = 10.0;
 /// A measurement on one or two signals. Each is defined on the straight lines between samples.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Measurement {
+    /// The value in a result without a sweep, such as an operating point.
+    Value { signal: String },
     /// The value at a point of the sweep: the sample itself, or a linear interpolation between its
     /// two neighbours.
     ValueAt { signal: String, at: f64 },
@@ -23,6 +25,10 @@ pub enum Measurement {
     /// The mean over the sweep: the trapezoidal integral divided by the sweep's extent. Samples
     /// that lie further apart weigh more. Needs two points.
     Average { signal: String },
+    /// The point of the sweep at which a signal passes a level, such as the input voltage at which an inverter
+    /// switches: its first crossing at or after `after`, or in the whole sweep when that is `None`. Needs a
+    /// sweep that increases, over any quantity.
+    Crossing { crossing: Crossing, after: Option<f64> },
     /// The duration of the first rising transition of a transient result.
     ///
     /// The fractions are positions between the signal's smallest sample (0) and its largest (1),
@@ -66,47 +72,71 @@ pub enum Edge {
     Falling,
 }
 
+impl Measurement {
+    /// The SI unit of the result, when the quantities of the measured signals settle it.
+    pub fn unit(&self, set: &WaveformSet) -> Option<&'static str> {
+        match self {
+            Self::Value { signal } | Self::ValueAt { signal, .. } | Self::Min { signal } | Self::Max { signal } | Self::Average { signal } => {
+                set.signals.iter().find(|found| found.name == *signal)?.quantity.unit()
+            }
+            Self::Crossing { .. } => set.sweep.as_ref()?.quantity.unit(),
+            Self::RiseTime { .. } | Self::Delay { .. } => Some("s"),
+            Self::Bandwidth3Db { .. } => Some("Hz"),
+        }
+    }
+}
+
 /// Evaluate a measurement.
 ///
-/// The set needs a finite, strictly monotonic sweep, and the measured signal needs a finite
-/// sample at every point. [`Measurement::RiseTime`], [`Measurement::Delay`] and
-/// [`Measurement::Bandwidth3Db`] also need a sweep that increases, over time or frequency. Except
-/// for the bandwidth, complex signals are refused. A value outside the sweep, a missing crossing
+/// [`Measurement::Value`] needs a set without a sweep. For all others the set needs a finite, strictly
+/// monotonic sweep, and the measured signal needs a finite sample at every point. [`Measurement::Crossing`], [`Measurement::RiseTime`], [`Measurement::Delay`]
+/// and [`Measurement::Bandwidth3Db`] also need a sweep that increases, the last three over time or
+/// frequency. Except for the bandwidth, complex signals are refused. A value outside the sweep, a missing crossing
 /// and a constant signal's rise time are refused too: nothing is extrapolated or guessed. So is a
 /// duration beyond the finite range.
 ///
 /// Results carry `f64` rounding. For an average of `n` samples it stays near `n * 2^-53` of the
 /// largest magnitude.
 pub fn measure(set: &WaveformSet, measurement: &Measurement) -> Result<f64> {
+    if let Measurement::Value { signal } = measurement {
+        if let Some(sweep) = &set.sweep {
+            let reason = format!("the result has a value of {signal:?} for each point of {:?}, so the measurement has to name a point", sweep.name);
+            return Err(Refusal::invalid(WHAT, reason));
+        }
+        // One finite sample, by the check of its length.
+        return Ok(extremes(real_values(set, signal, &[0.0])?).0);
+    }
     let sweep = set.sweep.as_ref().ok_or_else(|| Refusal::invalid(WHAT, "the result has no sweep to measure over"))?;
     let direction = check_sweep(WHAT, &sweep.values)?;
     let points = sweep.values.as_slice();
+    let increasing = || match direction {
+        Direction::Ascending => Ok(()),
+        Direction::Descending => Err(Refusal::invalid(WHAT, "this measurement needs an increasing sweep")),
+    };
     let ascending = |quantity: Quantity| {
         if sweep.quantity != quantity {
             let reason = format!("this measurement needs a sweep over {}, not {}", describe(&quantity), describe(&sweep.quantity));
             return Err(Refusal::invalid(WHAT, reason));
         }
-        if direction != Direction::Ascending {
-            return Err(Refusal::invalid(WHAT, "this measurement needs an increasing sweep"));
-        }
-        Ok(())
+        increasing()
     };
     match measurement {
+        Measurement::Value { .. } => Err(Refusal::invalid(WHAT, "the result has a sweep")),
         Measurement::ValueAt { signal, at } => value_at(points, direction, real_values(set, signal, points)?, *at),
         Measurement::Min { signal } => Ok(extremes(real_values(set, signal, points)?).0),
         Measurement::Max { signal } => Ok(extremes(real_values(set, signal, points)?).1),
         Measurement::Average { signal } => average(points, real_values(set, signal, points)?),
+        Measurement::Crossing { crossing, after } => {
+            increasing()?;
+            find_crossing(set, points, crossing, starting_at(points, *after)?)
+        }
         Measurement::RiseTime { signal, low_fraction, high_fraction } => {
             ascending(Quantity::Time)?;
             rise_time(points, real_values(set, signal, points)?, *low_fraction, *high_fraction)
         }
         Measurement::Delay { from, to, after } => {
             ascending(Quantity::Time)?;
-            let (first, last) = ends(points)?;
-            let after = after.unwrap_or(first);
-            if !(first..=last).contains(&after) {
-                return Err(Refusal::invalid(WHAT, format!("{after} is outside the sweep, {first} to {last}")));
-            }
+            let after = starting_at(points, *after)?;
             let start = find_crossing(set, points, from, after)?;
             let end = find_crossing(set, points, to, after)?;
             if end < start {
@@ -125,7 +155,7 @@ pub fn measure(set: &WaveformSet, measurement: &Measurement) -> Result<f64> {
 fn real_values<'a>(set: &'a WaveformSet, name: &str, sweep: &[f64]) -> Result<&'a [f64]> {
     match &find_signal(WHAT, set, name, sweep.len())?.values {
         Values::Real(values) => Ok(values),
-        Values::Complex(_) => Err(Refusal::unsupported(WHAT, format!("this measurement on the complex signal {name:?}"))),
+        Values::Complex(_) => Err(Refusal::unsupported(WHAT, format!("the signal {name:?} is complex, and only its bandwidth can be measured"))),
     }
 }
 
@@ -134,6 +164,16 @@ fn ends(sweep: &[f64]) -> Result<(f64, f64)> {
         return Err(Refusal::invalid(WHAT, "the sweep has no points"));
     };
     Ok((first, last))
+}
+
+/// Where to start looking for a crossing in an increasing sweep.
+fn starting_at(sweep: &[f64], after: Option<f64>) -> Result<f64> {
+    let (first, last) = ends(sweep)?;
+    let after = after.unwrap_or(first);
+    if !(first..=last).contains(&after) {
+        return Err(Refusal::invalid(WHAT, format!("{after} is outside the sweep, {first} to {last}")));
+    }
+    Ok(after)
 }
 
 fn duration(start: f64, end: f64) -> Result<f64> {
@@ -201,12 +241,12 @@ fn rise_time(times: &[f64], values: &[f64], low_fraction: f64, high_fraction: f6
     Err(Refusal::invalid(WHAT, format!("the signal does not rise from {low} to {high}")))
 }
 
-fn find_crossing(set: &WaveformSet, times: &[f64], crossing: &Crossing, after: f64) -> Result<f64> {
+fn find_crossing(set: &WaveformSet, sweep: &[f64], crossing: &Crossing, after: f64) -> Result<f64> {
     let Crossing { signal, level, edge } = crossing;
     if !level.is_finite() {
         return Err(Refusal::invalid(WHAT, format!("the level {level} is not finite")));
     }
-    first_crossing(times, real_values(set, signal, times)?, *level, *edge, after).ok_or_else(|| {
+    first_crossing(sweep, real_values(set, signal, sweep)?, *level, *edge, after).ok_or_else(|| {
         let direction = match edge {
             Edge::Rising => "rise",
             Edge::Falling => "fall",
