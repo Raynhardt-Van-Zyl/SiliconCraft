@@ -64,7 +64,6 @@ const MAX_MISMATCHES: usize = 100;
 ///   parameter.
 /// - An independent source in either circuit. Those of a testbench, outside every subcircuit, do no harm.
 /// - A model that is defined inside a subcircuit.
-/// - A number beyond 1.7e20 either way, unless it has more than 36 digits and is compared as text.
 /// - Two circuits without devices, because a match would say nothing.
 /// - Contradicting parameter rules, or a tolerance of 1,000,000 ppm or more.
 pub fn compare(layout: Source<'_>, schematic: Source<'_>, options: &CompareOptions) -> Result<LvsReport> {

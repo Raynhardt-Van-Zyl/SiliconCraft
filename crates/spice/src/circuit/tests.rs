@@ -137,6 +137,22 @@ fn parameters_give_the_values_of_the_elements() {
     refused(build(".subckt load a\nR1 a 0 1\n.ends\nX1 a load m=2", &[]), "Unsupported", &["\"R.X1.R1\"", "\"m\""]);
 }
 
+/// Values that ngspice 42 reads differently do not reach the solver. The refusals are those of `flatten`.
+#[test]
+fn a_value_with_two_readings_is_refused() {
+    let refuse = |text: &str, parts: &[&str]| refused(build(text, &[]), "Unsupported", parts);
+    let load = ".param r=1k\n.subckt load a r=2k s=1\nR1 a 0 {r}\nR2 a 0 {s}\n.ends\n";
+    refuse(
+        &format!("{load}X1 a load s={{2*r}}"),
+        &["\"s\" of \"X1\"", "{2*r}", "subcircuit \"load\" has \"r\" too", "2000 or 4000", ".param r_outer={r}"],
+    );
+    refuse("R1 a 0 {5mil}", &["\"R1\"", "{5mil}", "MIL", "0.000127 or 0.005"]);
+    refuse(".subckt load a\nR1 a 0 1 m=2\n.ends\nX1 a load m=3", &["\"X1\"", "\"R.X1.R1\"", "its m is 6 or 3"]);
+    let accepted = accepted(&format!("{load}.param r_outer={{r}}\nX1 a load r={{r}} s={{2*r_outer}}\nR9 a 0 5mil"), None, &[]);
+    let kinds: Vec<_> = accepted.elements.iter().map(|element| element.kind).collect();
+    assert_eq!(kinds, [Kind::Resistor(0.000127), Kind::Resistor(1000.0), Kind::Resistor(2000.0)]);
+}
+
 /// SPICE3 has no `.global` and no `.temp`.
 fn ngspice(text: &str) -> Netlist {
     parse(&format!("a test\n{text}\n"), Dialect::Ngspice).expect("the test netlist must parse")

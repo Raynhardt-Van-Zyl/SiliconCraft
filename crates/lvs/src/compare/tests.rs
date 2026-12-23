@@ -173,21 +173,24 @@ fn numbers_words_and_defaults() {
     assert!(!report(&top(ports, "D1 a b dio 2"), &top(ports, "D1 a b dio")).matched());
     assert!(!report(&top(ports, "R1 a b 1k rpoly"), &top(ports, "R1 a b 1k")).matched());
 
-    // Words compare as text, and so do numbers with too many decimal places. The report lists them.
-    let words = report(&device("region=SAT w=1.2345F"), &device("region=sat w=1.2345f"));
+    // Words compare as text, and so do numbers with more than 36 digits or places. The report lists them.
+    let words = report(&device("region=SAT w=1.2345F ad=1E-40"), &device("region=sat w=1.2345f ad=1e-40"));
     assert!(words.matched());
     let text = |parameter: &str| TextParameter { element: 'M', parameter: parameter.into(), devices: 2 };
-    assert_eq!(words.text_parameters, [text("region"), text("w")]);
+    assert_eq!(words.text_parameters, [text("ad"), text("region")]);
     // The count is of devices, and the name is that of the end.
-    let two = top(ports, "M1 a b c d nch as=1e-19\nM2 a b c d nch as=1e-19");
+    let two = top(ports, "M1 a b c d nch as=1e-40\nM2 a b c d nch as=1e-40");
     assert_eq!(report(&two, &two).text_parameters, [TextParameter { element: 'M', parameter: "as".into(), devices: 4 }]);
-    // Such a number equals only itself, in any spelling or as the result of an expression. With more than 36 places
-    // only the spelling counts.
-    let text = "in the schematic (compared as text): M1 = M1";
-    matches(&device("w=1e-19"), &device("w=0.1e-18"));
+    // A number equals itself in any spelling and as the result of an expression, and no other number, however small or
+    // large they are. With more than 36 places only the spelling counts.
+    matches(&device("w=1e-36"), &device("w=0.01e-34"));
     matches(&device("w=1.2345f"), &device("w={0.5*2.469f}"));
+    matches(&device("w=1e35"), &device("w={1e20*1e15}"));
+    assert_eq!(differs(&device("w=1e-36"), &device("w=0")), ["w is 1e-36 in the layout, 0 in the schematic: M1 = M1"]);
+    assert_eq!(differs(&device("w=1e-36"), &device("w=1e35")), ["w is 1e-36 in the layout, 1e35 in the schematic: M1 = M1"]);
+    let text = "in the schematic (compared as text): M1 = M1";
     assert_eq!(differs(&device("w=1e-40"), &device("w=0.1e-39")), [format!("w is 1e-40 in the layout, 0.1e-39 {text}")]);
-    assert_eq!(differs(&device("w=0"), &device("w=1e-19")), [format!("w is 0 in the layout, 1e-19 {text}")]);
+    assert_eq!(differs(&device("w=0"), &device("w=1e-40")), [format!("w is 0 in the layout, 1e-40 {text}")]);
     // `10A` is ten ampere or ten atto, and `1e-12F` a picofarad or a millionth of a femto.
     let options = CompareOptions::default();
     refused(with(&device("w=10A"), &device("w=10A"), &options), "layout: \"w\" of \"M1\" in subcircuit \"top\": \"10A\": \"10A\" is ambiguous");
@@ -251,8 +254,6 @@ fn what_cannot_be_compared_is_refused() {
         refused(with(&undefined, &undefined, &options), &format!("layout: \"w\" of \"R1\" in subcircuit \"top\": {text:?}: "));
         refused(with(&plain, &undefined, &options), &format!("schematic: \"w\" of \"R1\" in subcircuit \"top\": {text:?}: "));
     }
-    refused(with(&top("a", "R1 a 0 1e21"), &plain, &options), "layout: \"R1\": r: 1e21 is beyond 1.7e20");
-    refused(with(&plain, &top("a", "R1 a 0 1 w=-1e21"), &options), "schematic: \"R1\": w: -1e21 is beyond 1.7e20");
     // A name is only a word as long as nothing gives it a value.
     let named = |parameters: &str| top(&format!("a {parameters}"), "R1 a 0 1 note=wide");
     assert_eq!(report(&named(""), &named("")).text_parameters.len(), 1);
@@ -303,6 +304,15 @@ fn tolerances_are_a_part_of_the_schematic_value() {
         ("0", "0", true),
         ("1p", "0", false),
         ("-1050", "-1k", true),
+        // As small and as large as they come.
+        ("1.2345f", "1.25f", true),
+        ("1.1874999999999999999999f", "1.25f", false),
+        ("1.05e-34", "1e-34", true),
+        ("1.06e-34", "1e-34", false),
+        ("105e33", "1e35", true),
+        ("105000000000000000000000000000000001", "1e35", false),
+        ("1e-36", "1e35", false),
+        ("1e35", "1e-36", false),
     ] {
         let report = with(&resistor(layout), &resistor(schematic), &five_percent).unwrap();
         assert_eq!(report.matched(), same, "{layout} and {schematic}");
@@ -828,4 +838,37 @@ fn terminals_are_named_by_role() {
     let terminal = |device: &str| Terminal { device: device.into(), terminal: "emitter" };
     let net = |net: &str| crate::NetRef { net: net.into(), counterpart: Some(net.into()) };
     assert_eq!(mismatches, [Mismatch::Connection { layout: net("c"), schematic: net("d"), terminals: vec![(terminal("Q1"), terminal("Q7"))] }]);
+}
+
+/// 105,000 devices, most of them with values of their own: fingers, capacitors in parallel and resistors in series. To
+/// see how long each comparison takes, run it with `--ignored --nocapture`.
+#[test]
+#[ignore = "takes a minute"]
+fn a_hundred_thousand_devices() {
+    let stage = |at: usize| {
+        let (gate, next) = (format!("n{at}"), format!("n{}", at + 1));
+        [
+            format!("MA{at} {next} {gate} vss vss nch w={at}.5n l=0.1u ad=1.{at}p"),
+            format!("MB{at} {next} {gate} vss vss nch w=1u l=0.1u ad=1p"),
+            format!("MP{at} {next} {gate} vdd vdd pch w=2.{at}u l=0.1u"),
+            format!("CA{at} {next} vss 1.{at}f"),
+            format!("CB{at} vss {next} 2f"),
+            format!("RA{at} {next} x{at} 1.{at}k"),
+            format!("RB{at} x{at} vdd 3{at}"),
+        ]
+    };
+    let cards: Vec<String> = (0..15_000).flat_map(stage).collect();
+    let (schematic, layout) = (top("n0 vdd vss", &cards.join("\n")), top("n0 vdd vss", &cards.iter().rev().cloned().collect::<Vec<_>>().join("\n")));
+    let reduction = Reduction { parallel_transistors: ParallelTransistors::AddWidths, parallel_capacitors: true, series_resistors: true };
+    let tolerance = [('M', "w"), ('C', "c"), ('R', "r")].map(|(element, parameter)| rule(element, parameter, Check::Within { ppm: 1 }));
+    for (name, options) in [
+        ("exact", CompareOptions::default()),
+        ("with a tolerance", rules(tolerance.to_vec())),
+        ("reduced", CompareOptions { reduction, ..CompareOptions::default() }),
+        ("reduced, with a tolerance", CompareOptions { reduction, ..rules(tolerance.to_vec()) }),
+    ] {
+        let start = std::time::Instant::now();
+        let report = with(&layout, &schematic, &options).unwrap();
+        println!("{name}: {:?}, matched: {}, merged: {}", start.elapsed(), report.matched(), report.layout_merges.len());
+    }
 }

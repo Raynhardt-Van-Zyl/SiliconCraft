@@ -105,19 +105,19 @@ fn a_parameterised_inverter_chain_has_the_widths_of_each_instance() -> Result<()
     let text = "\
 .param wu=0.5u ratio=2.5
 .param lmin = 0.13u
-.subckt inv a y vdd wn=wu wp={ratio * wn} l={lmin}
-MN y a 0 0 nch w={wn} l=l ad='wn * 0.3u'
-MP y a vdd vdd pch w={wp} l={l} m=2
+.subckt inv a y vdd wn=wu wp={ratio * wn} l={lmin} k=1
+MN y a 0 0 nch w={wn} l=l ad='wn * 0.3u' m={k}
+MP y a vdd vdd pch w={wp} l={l} m={2*k}
 .ends
-.subckt chain in out vdd wn=1u
-X1 in n1 vdd inv wn={wn}
-X2 n1 n2 vdd inv wn={taper*wn} m=4
-X3 n2 out vdd inv wn='taper * wn' wp={wn} m=taper
-.param taper=3
+.subckt chain in out vdd wn=1u k=1
+X1 in n1 vdd inv wn={wn} k={k}
+X2 n1 n2 vdd inv wn={taper*wn} k={4*k}
+X3 n2 out vdd inv wn='taper * wn' wp={first} k='taper * k'
+.param taper=3 first={wn}
 .ends
 .subckt top in out vdd
 Xa in mid vdd chain
-Xb mid out vdd chain wn={2*wu/1.6} m=2
+Xb mid out vdd chain wn={2*wu/1.6} k=2
 Xc in out vdd inv l=1.50u
 .ends";
     let flat = flatten(&netlist(text), "top")?;
@@ -126,7 +126,7 @@ Xc in out vdd inv l=1.50u
         [
             ".subckt top in out vdd",
             // wn = 1u
-            "M.Xa.X1.MN Xa.n1 in 0 0 nch w=0.000001 l=0.00000013 ad=0.0000000000003",
+            "M.Xa.X1.MN Xa.n1 in 0 0 nch w=0.000001 l=0.00000013 ad=0.0000000000003 m=1",
             "M.Xa.X1.MP Xa.n1 in vdd vdd pch w=0.0000025 l=0.00000013 m=2",
             "M.Xa.X2.MN Xa.n2 Xa.n1 0 0 nch w=0.000003 l=0.00000013 ad=0.0000000000009 m=4",
             "M.Xa.X2.MP Xa.n2 Xa.n1 vdd vdd pch w=0.0000075 l=0.00000013 m=8",
@@ -140,7 +140,7 @@ Xc in out vdd inv l=1.50u
             "M.Xb.X3.MN out Xb.n2 0 0 nch w=0.000001875 l=0.00000013 ad=0.0000000000005625 m=6",
             "M.Xb.X3.MP out Xb.n2 vdd vdd pch w=0.000000625 l=0.00000013 m=12",
             // wn = wu, with another length.
-            "M.Xc.MN out in 0 0 nch w=0.0000005 l=0.0000015 ad=0.00000000000015",
+            "M.Xc.MN out in 0 0 nch w=0.0000005 l=0.0000015 ad=0.00000000000015 m=1",
             "M.Xc.MP out in vdd vdd pch w=0.00000125 l=0.0000015 m=2",
         ]
     );
@@ -151,14 +151,14 @@ Xc in out vdd inv l=1.50u
 #[test]
 fn each_circuit_has_its_own_parameters() -> Result<()> {
     let text = "\
-.param w=5 x=7
+.param w=5 x=7 z=7
 .subckt low p w={2} v={w+x}
 C1 p 0 {w}
 C2 p 0 {v}
 .param x={10*w}
 .ends
 .subckt top p w=1
-X1 p low w={w} v={x}
+X1 p low w={w} v={z}
 X2 p low w={w+3}
 X3 p low
 C1 p 0 {w}
@@ -186,33 +186,39 @@ fn a_multiplier_reaches_every_device_below() -> Result<()> {
     let text = "\
 .subckt low p n=2
 M1 p p p p nch
-Q1 p p p npn M={n/4}
-D1 p 0 dio 1.5 m=2
+Q1 p p p npn M={n/2}
+D1 p 0 dio 1.5
 R1 p 0 1k
 C1 p 0 1p m=1
 L1 p 0 1n
+I1 p 0 1m
+V1 p 0 1
 .ends
 .subckt mid p
-X1 p low m=3
-X2 p low M=1
+X1 p low
 .ends
 .subckt top p k=2
 X1 p mid m={k*2.5}
+X2 p low m=3
 .ends";
     let expected = [
         ".subckt top p",
-        "M.X1.X1.M1 p p p p nch m=15",
-        "Q.X1.X1.Q1 p p p npn M=7.5",
-        "D.X1.X1.D1 p 0 dio 1.5 m=30",
-        "R.X1.X1.R1 p 0 1k m=15",
-        "C.X1.X1.C1 p 0 1p m=15",
-        "L.X1.X1.L1 p 0 1n m=15",
-        "M.X1.X2.M1 p p p p nch m=5",
-        "Q.X1.X2.Q1 p p p npn M=2.5",
-        "D.X1.X2.D1 p 0 dio 1.5 m=10",
-        "R.X1.X2.R1 p 0 1k m=5",
-        "C.X1.X2.C1 p 0 1p m=5",
-        "L.X1.X2.L1 p 0 1n m=5",
+        "M.X1.X1.M1 p p p p nch m=5",
+        "Q.X1.X1.Q1 p p p npn M=5",
+        "D.X1.X1.D1 p 0 dio 1.5 m=5",
+        "R.X1.X1.R1 p 0 1k m=5",
+        "C.X1.X1.C1 p 0 1p m=5",
+        "L.X1.X1.L1 p 0 1n m=5",
+        "I.X1.X1.I1 p 0 DC 1m m=5",
+        "V.X1.X1.V1 p 0 DC 1",
+        "M.X2.M1 p p p p nch m=3",
+        "Q.X2.Q1 p p p npn M=3",
+        "D.X2.D1 p 0 dio 1.5 m=3",
+        "R.X2.R1 p 0 1k m=3",
+        "C.X2.C1 p 0 1p m=3",
+        "L.X2.L1 p 0 1n m=3",
+        "I.X2.I1 p 0 DC 1m m=3",
+        "V.X2.V1 p 0 DC 1",
     ];
     assert_eq!(cards(flatten(&netlist(text), "top")?), expected);
 
@@ -285,13 +291,205 @@ fn a_word_with_a_sign_is_refused() {
 }
 
 /// In some simulators `m` inside a subcircuit is the multiplier of the instance, and hides an outer `m`.
+/// What ngspice 42 gives each of these was measured. `None` is for those where it agrees with the product of all
+/// multipliers. For the others there are the two values.
+#[test]
+fn a_multiplier_that_another_one_would_replace_is_refused() {
+    let cell = |device: &str| format!(".subckt c p k=1\n{device}\n.ends\n");
+    let [plain, two, one, count] = ["R1 p 0 1", "R1 p 0 1 m=2", "R1 p 0 1 m=1", "R1 p 0 1 m={2*k}"].map(cell);
+    let around = |instance: &str| format!(".subckt o p\n{instance}\n.ends\n");
+    let top = |cards: &str| format!(".subckt top p\n{cards}\n.ends\n");
+    let own = |card: &str| format!(".subckt c p{card}\nX3 p d\n.ends\n.subckt d p\nR1 p 0 1\n.ends\n");
+    let cases = [
+        (format!("{plain}{}", top("X1 p c m=3")), None),
+        (format!("{one}{}", top("X1 p c m=3")), None),
+        (format!("{two}{}", top("X1 p c")), None),
+        (format!("{two}{}", top("X1 p c m=3")), Some(("6", "3"))),
+        // An `m` of 1 replaces the other one too, and so does the one of another instance.
+        (format!("{two}{}", top("X1 p c m=1")), Some(("2", "1"))),
+        (format!("{two}{}", top("X1 p c M={3-2}")), Some(("2", "1"))),
+        (format!("{two}{}{}", around("X2 p c m=1"), top("X1 p c\nX2 p o")), Some(("2", "1"))),
+        (format!("{two}{}X9 p c m=5\n", top("X1 p c")), Some(("2", "1"))),
+        (format!("{two}{}{}X9 p o\n", around("X2 p c m=5"), top("X1 p c")), Some(("2", "1"))),
+        // An instance that nothing places does not count.
+        (format!("{two}{}{}", around("X2 p c m=5"), top("X1 p c")), None),
+        (format!("{plain}{}", top("X1 p c\nX2 p c m=5")), None),
+        // Outer multipliers replace inner ones.
+        (format!("{plain}{}{}", around("X2 p c"), top("X1 p o m=3")), None),
+        (format!("{plain}{}{}", around("X2 p c m=2"), top("X1 p o m=3")), Some(("6", "3"))),
+        (format!("{plain}{}{}", around("X2 p c m=2"), top("X1 p o m=1")), Some(("2", "1"))),
+        (format!("{plain}{}{}", around("X2 p c m=1"), top("X1 p o m=3")), None),
+        (format!("{plain}{}{}", around("X2 p c m=2"), top("X1 p o\nX2 p o m=2")), Some(("2", "1"))),
+        // Copies that are passed as a parameter mean the same everywhere.
+        (format!("{count}{}", top("X1 p c k=3")), None),
+        // The multiplier becomes the value of a parameter `m`, and nothing below that is multiplied.
+        (own(" m=1") + &top("X1 p c"), None),
+        (own(" m=2") + &around("X2 p c") + &top("X1 p o m=3"), Some(("2", "3"))),
+        (own("\n.param m=2") + &around("X2 p c") + &top("X1 p o m=3"), Some(("2", "3"))),
+        (own(" m=3") + &around("X2 p c") + &top("X1 p o m=3"), Some(("3", "1"))),
+        (own(" m=2").replace("p d", "p d m=2") + &around("X2 p c") + &top("X1 p o\nX2 p c"), None),
+        (own(" m=2").replace("p d", "p d m={m}") + &top("X1 p c") + "X9 p c m=5\n", None),
+    ];
+    for (text, values) in cases {
+        let flat = flatten(&netlist(&text), "top").map(drop).map_err(|refusal| refusal.to_string());
+        match values {
+            None => assert_eq!(flat, Ok(()), "{text}"),
+            Some((here, there)) if text.contains(" m=2\nX3") || text.contains(".param m=2") => {
+                let reason = format!("subcircuit \"c\" has a parameter \"m\", and ngspice 42 sets it to {there}");
+                assert!(flat.is_err_and(|refusal| refusal.contains("instance \"X1.X2\"") && refusal.contains(&reason)), "{text}{here}");
+            }
+            Some((here, there)) => {
+                let reason = format!("the m of an instance replaces every m below it, so its m is {here} or {there}; give the instances a parameter");
+                assert!(flat.is_err_and(|refusal| refusal.contains(".R1\": multipliers multiply here") && refusal.contains(&reason)), "{text}");
+            }
+        }
+    }
+    // The advice names the device, the instance it is in, and what to write.
+    refused(&format!("{two}{}", top("X1 p c m=3")), "instance \"X1\": \"R.X1.R1\": multipliers");
+    refused(&format!("{two}{}", top("X1 p c m=3")), "a parameter in place of m, such as k with k=1 on the .subckt card, and the device m={2*k}");
+    refused(&format!("{plain}{}{}", around("X2 p c m=2"), top("X1 p o m=3")), "and the device m={k}");
+    // A voltage source has no multiplier, so nothing can replace it.
+    let source = format!("{}{}{}", cell("V1 p 0 1"), around("X2 p c m=2"), top("X1 p o m=3"));
+    assert!(flatten(&netlist(&source), "top").is_ok());
+}
+
+/// The circuit `inv` has the parameters `wn`, `wp` and `kind`, and `.param` definitions of `low` and `own`. The
+/// instance is in a circuit with other values for the same names.
+#[test]
+fn a_name_that_the_subcircuit_has_too_is_refused_where_it_matters() -> Result<()> {
+    let flat = |values: &str| {
+        let text = format!(
+            "\
+.param vdd=5
+.subckt inv p wn=1 wp=1 kind=slow
+.param low=3 own={{2*wn}} vdd=2
+R1 p 0 {{wn}}
+R2 p 0 {{wp}}
+.ends
+.subckt top p wn=5 low=4 own=10 b=1
+X1 p inv {values}
+.ends"
+        );
+        flatten(&netlist(&text), "top").map(|flat| [0, 1].map(|at| flat.devices[at].value.clone().unwrap()))
+    };
+    for (values, expected) in [
+        // The names that the instance sets are its own.
+        ("wn={wn}", ["5", "1"]),
+        ("wn=wn", ["5", "1"]),
+        ("wn={2*wn}", ["10", "1"]),
+        ("wn={wn} wp={wn}", ["5", "5"]),
+        ("wp='2*wn' wn=5", ["5", "10"]),
+        // Only this circuit has `b`.
+        ("wp={b+1}", ["1", "2"]),
+        // Both mean the same, or it does not matter.
+        ("wp={wn-wn}", ["1", "0"]),
+        ("wp={0*low+7}", ["1", "7"]),
+        ("wn=5 wp={own}", ["5", "10"]),
+    ] {
+        assert_eq!(flat(values)?, expected, "{values}");
+    }
+    for (values, name, here, there) in [
+        ("wp={2*wn}", "wn", "10", "2"),
+        ("wp=wn", "wn", "5", "1"),
+        ("WP='2*WN'", "wn", "10", "2"),
+        ("wn={2*wn} wp={2*wn}", "wn", "10", "20"),
+        ("wp={wn} wn={2*wn}", "wn", "5", "10"),
+        ("wp={low*2}", "low", "8", "6"),
+        ("wp={own}", "own", "10", "2"),
+        ("wp={vdd}", "vdd", "5", "2"),
+        ("wp={1/(wn-1)}", "wn", "0.25", "none"),
+        ("wp={1/(wn+2)}", "wn", "1/7", "1/3"),
+        ("kind=wp", "wp", "\"wp\"", "1"),
+    ] {
+        let refusal = flat(values).expect_err(values).to_string();
+        let start = format!("netlist::flatten does not support this: \"{}\" of \"X1\" in subcircuit \"top\": ", values_field(values, name));
+        let reason = format!("subcircuit \"inv\" has \"{name}\" too and ngspice 42 may take that, so the value is {here} or {there}; ");
+        assert!(refusal.starts_with(&start) && refusal.contains(&reason), "{values}: {refusal}");
+    }
+    let advice = "use a name that the subcircuit does not have, such as wn_outer after .param wn_outer={wn}";
+    assert!(flat("wp={2*wn}").is_err_and(|refusal| refusal.to_string().ends_with(advice)));
+    assert!(flat("kind=wp").is_err_and(|refusal| refusal.to_string().ends_with("rename the parameter of the subcircuit")));
+    Ok(())
+}
+
+/// The name of the first value that uses `name`, other than its own.
+fn values_field<'v>(values: &'v str, name: &str) -> &'v str {
+    let uses = |(field, text): &(&str, &str)| !field.eq_ignore_ascii_case(name) && text.to_ascii_lowercase().contains(name);
+    values.split(' ').filter_map(|value| value.split_once('=')).find(uses).unwrap().0
+}
+
+/// Two names can each make no difference and do so together, and either of them can be the one that matters.
+#[test]
+fn every_choice_of_circuit_for_each_name_counts() {
+    let text = |value: &str| format!(".subckt s p x=0 a=1 b=1\nR1 p 0 {{x}}\n.ends\n.subckt top p a=0 b=0\nX1 p s x={{{value}}}\n.ends");
+    refused(&text("a*b"), "subcircuit \"s\" has \"a\" and \"b\" too and ngspice 42 may take that, so the value is 0 or 1;");
+    refused(&text("a+2*b"), "has \"a\" too and ngspice 42 may take that, so the value is 0 or 1;");
+    refused(&text("a*b+2*b"), "has \"b\" too and ngspice 42 may take that, so the value is 0 or 2;");
+    assert!(flatten(&netlist(&text("(a-a)*b")), "top").is_ok());
+
+    // Eight names give 255 other readings. More are not compared.
+    let names = |count: usize, value: usize| (0..count).map(|at| format!(" n{at}={value}")).collect::<String>();
+    let product = |count: usize| (0..count).map(|at| format!("n{at}*")).collect::<String>() + "0";
+    let many = |count| format!(".subckt s p x=0{}\n.ends\n.subckt top p{}\nX1 p s x={{{}}}\n.ends", names(count, 1), names(count, 2), product(count));
+    assert!(flatten(&netlist(&many(8)), "top").is_ok());
+    refused(&many(9), "and \"n7\" too and ngspice 42 may take that, and more than 8 such names are too many to compare");
+}
+
+/// In ngspice 42 a subcircuit has an `m` if some instance of it does, and it is 1 for the instances that have none.
+#[test]
+fn the_multiplier_of_an_instance_is_a_name_there_too() -> Result<()> {
+    let text = |cards: &str| format!(".subckt s p n=1\nR1 p 0 {{n}}\n.ends\n.subckt top p m=2\n{cards}\n.ends");
+    let value = |cards: &str| Ok::<_, Refusal>(flatten(&netlist(&text(cards)), "top")?.devices[0].value.clone().unwrap());
+    assert_eq!(value("X1 p s n={m}")?, "2");
+    assert_eq!(value("X1 p s n={m} m={m}")?, "2");
+    assert_eq!(value("X1 p s n={m} m={2*m-2}")?, "2");
+    let given = "has \"m\" too, as the multiplier of its instance, and ngspice 42 may take that, so the value is 2 or ";
+    refused(&text("X1 p s n={m} m=3"), &format!("{given}3; use a name that the subcircuit does not have, such as m_outer"));
+    refused(&text("X1 p s n={m}\nX2 p s m=5"), &format!("{given}1;"));
+    Ok(())
+}
+
+/// ngspice 42 looks a word on an instance up in all the circuits above it.
+#[test]
+fn a_word_on_an_instance_may_not_be_a_parameter_further_out() {
+    let text = |word: &str| {
+        let inner = format!(".subckt mid p\nX2 p low kind={word}\n.ends\n.subckt low p kind=slow\n.model r r ({word}=1 kind=kind)\n.ends");
+        format!("{inner}\n.subckt top p fast=3\nX1 p mid\n.ends")
+    };
+    refused(&text("fast"), "\"kind\" of \"X2\" in subcircuit \"mid\": \"fast\": a circuit that contains this one has a parameter of that name");
+    refused(&text("m"), "\"kind\" of \"X2\" in subcircuit \"mid\": \"m\": some simulators give it the multiplier of the instance");
+    assert!(flatten(&netlist(&text("typical")), "top").is_ok());
+}
+
+/// A plain number keeps its meaning on a device and on a model. In a parameter it has two.
+#[test]
+fn mil_is_refused_in_parameters_and_expressions() -> Result<()> {
+    let text = |default: &str, given: &str, cards: &str| {
+        format!(".subckt s p w={default}\n.param l={default}\n{cards}\n.ends\n.subckt top p\nX1 p s w={given}\n.ends")
+    };
+    let devices = "M1 p p p p nch w=5mil\nR1 p 0 5MIL\nV1 p 0 PULSE(0 5mil)\n.model nch nmos tox=5mil";
+    assert_eq!(cards(flatten(&netlist(&text("5mil", "1", devices)), "top")?).len(), 5);
+    let both = "MIL is 25.4e-6 to some simulators, and a thousandth to ngspice 42 in a parameter or an expression, so the value is 0.000127 or 0.005; \
+        write the number without MIL";
+    refused(&text("1", "5mil", ""), &format!("\"w\" of \"X1\" in subcircuit \"top\": \"5mil\": {both}"));
+    refused(&text("1", "{5mils}", ""), both);
+    refused(&text("1", "1", "R1 p 0 {5mil}"), &format!("instance \"X1\": \"R1\" in subcircuit \"s\": \"{{5mil}}\": {both}"));
+    refused(&text("1", "1", ".model nch nmos tox='5mil'"), both);
+    // A definition counts only where it is used.
+    refused(&text("5mil", "1", "R1 p 0 {l}"), &format!("the parameter \"l\" in subcircuit \"s\": \"5mil\": {both}"));
+    assert!(flatten(&netlist(&text("5mil", "1", "R1 p 0 {w}")), "top").is_ok());
+    // The same value either way.
+    assert!(flatten(&netlist(&text("0mil", "{5mil/1mil}", "R1 p 0 {w + l}")), "top").is_ok());
+    Ok(())
+}
+
 #[test]
 fn an_outer_m_inside_a_subcircuit_is_refused() -> Result<()> {
     let text = |cards: &str| format!(".param m=5\n.subckt s p\n{cards}\n.ends\n.subckt top\nX1 a s m=2\n.ends");
     for card in ["R1 p 0 {1k*m}", "R1 p 0 1 m=M", ".param k={m}\nR1 p 0 {k}"] {
         refused(&text(card), "subcircuit \"s\" uses \"m\" from outside the subcircuits, but some simulators give it the multiplier of its instance");
     }
-    assert_eq!(cards(flatten(&netlist(&text("R1 p 0 1k m=3")), "top")?)[1], "R.X1.R1 a 0 1k m=6");
+    assert_eq!(cards(flatten(&netlist(&text("R1 p 0 1k")), "top")?)[1], "R.X1.R1 a 0 1k m=2");
     // Its own `m` can only mean one thing.
     let own = ".param m=5\n.subckt s p m=3\nR1 p 0 {m} m=m\n.ends\n.subckt top\nX1 a s\n.ends";
     assert_eq!(cards(flatten(&netlist(own), "top")?)[1], "R.X1.R1 a 0 3 m=3");
@@ -387,22 +585,22 @@ fn sources_and_models_are_flattened_with_the_devices() -> Result<()> {
 .param vdd=1.8
 .global vdd! GND
 .model nch nmos vto=0.3
-.subckt cell a y w=1u
+.subckt cell a y w=1u k=1
 .model nch nmos version=4.8.2 (vto={0.4 + w*1e5} kind=w)
 .model pch.1 pmos lmin=0
 .model pch.2 pmos lmin=1u
 M1 y a gnd gnd NCH w=w
-M2 y a vdd! vdd! pch m=2
+M2 y a vdd! vdd! pch m={2*k}
 M3 y a 0 0 other
 V1 y a {w*1e6} AC {w} PULSE(0 vdd 0 {1n})
 I1 a y 1m SIN(0 {w} 1.0k)
-I2 a y PWL(0 0 1n {w}) m=4
+I2 a y PWL(0 0 1n {w}) m={4*k}
 .ends
 .subckt top in
 .model nch.1 nmos
 M1 in in 0 0 nch
 X1 in n1 cell
-X2 n1 n2 cell w=2u m=3
+X2 n1 n2 cell w=2u k=3
 V9 VDD! 0 'vdd'
 .ends
 .tran 1n 1u";
@@ -427,11 +625,11 @@ V9 VDD! 0 'vdd'
             "V.X1.V1 n1 in DC 1 AC 0.000001 0 PULSE(0 1.8 0 0.000000001)",
             "I.X1.I1 in n1 DC 1m SIN(0 0.000001 1.0k)",
             "I.X1.I2 in n1 PWL(0 0 1n 0.000001) m=4",
-            "M.X2.M1 n2 n1 GND GND X2.NCH w=0.000002 m=3",
+            "M.X2.M1 n2 n1 GND GND X2.NCH w=0.000002",
             "M.X2.M2 n2 n1 VDD! VDD! X2.pch m=6",
-            "M.X2.M3 n2 n1 0 0 other m=3",
+            "M.X2.M3 n2 n1 0 0 other",
             "V.X2.V1 n2 n1 DC 2 AC 0.000002 0 PULSE(0 1.8 0 0.000000001)",
-            "I.X2.I1 n1 n2 DC 1m SIN(0 0.000002 1.0k) m=3",
+            "I.X2.I1 n1 n2 DC 1m SIN(0 0.000002 1.0k)",
             "I.X2.I2 n1 n2 PWL(0 0 1n 0.000002) m=12",
         ]
     );
