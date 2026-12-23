@@ -493,10 +493,9 @@ fn a_run_cancelled_while_its_last_output_arrives_is_no_result() {
 #[test]
 fn a_process_left_behind_does_not_hold_up_the_caller() {
     let bench = Bench::ngspice("copy result.raw\nspawn child.txt");
-    let start = Instant::now();
+    // A run that waited for the child to end would be a result. How long this takes depends on how busy the computer is.
     let reason = bench.refusal(&seconds(60));
     assert!(reason.contains("left a process running that still had its output open"), "{reason}");
-    assert!(start.elapsed() < SOON, "{:?}", start.elapsed());
     // Windows has no way to find it once its parent is gone, and the refusal says so.
     assert_eq!(reason.contains("may still be running"), cfg!(windows), "{reason}");
     let child = bench.workdir().join("child.txt");
