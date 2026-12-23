@@ -8,14 +8,18 @@
 
 use std::time::Instant;
 
-use siliconcraft_database::{CellId, Database, Geometry, LibraryId, PortDirection, Result, ViewId, ViewKind};
+use siliconcraft_database::{CellId, Database, Geometry, LibraryId, PortDirection, Result, Shape, ViewId, ViewKind};
 use siliconcraft_geometry::{Point, Rect, Transform};
 use siliconcraft_pdk::LayerId;
 
 const METAL: LayerId = LayerId(1);
 
 fn scale() -> usize {
-    std::env::var("SCALE").ok().and_then(|text| text.parse().ok()).unwrap_or(100_000)
+    scale_or(100_000)
+}
+
+fn scale_or(usual: usize) -> usize {
+    std::env::var("SCALE").ok().and_then(|text| text.parse().ok()).unwrap_or(usual)
 }
 
 /// Run a step and print how long it took.
@@ -23,6 +27,21 @@ fn timed<T>(what: &str, step: impl FnOnce() -> Result<T>) -> Result<T> {
     let start = Instant::now();
     let result = step()?;
     println!("{:>9.1} ms  {what}", start.elapsed().as_secs_f64() * 1e3);
+    Ok(result)
+}
+
+/// Run a step three times, each on a fresh input, and print the shortest time.
+fn fastest<S, T>(what: &str, mut input: impl FnMut() -> Result<S>, mut step: impl FnMut(S) -> Result<T>) -> Result<T> {
+    let mut run = || -> Result<(f64, T)> {
+        let input = input()?;
+        let start = Instant::now();
+        let result = step(input)?;
+        Ok((start.elapsed().as_secs_f64(), result))
+    };
+    let mut shortest = run()?.0.min(run()?.0);
+    let (last, result) = run()?;
+    shortest = shortest.min(last);
+    println!("{:>9.3} ms  {what}", shortest * 1e3);
     Ok(result)
 }
 
@@ -107,6 +126,62 @@ fn building_one_object_at_a_time() -> Result<()> {
     timed("flatten", || database.flatten(top))?;
     timed("drop", || {
         drop(database);
+        Ok(())
+    })
+}
+
+/// A layout with this many separate squares, a thousand in a row.
+fn squares(count: usize) -> Result<(Database, ViewId)> {
+    let mut database = Database::new()?;
+    let library = database.create_library("lib")?;
+    let cell = database.create_cell(library, "squares")?;
+    let view = database.add_view(cell, ViewKind::Layout)?;
+    for index in 0..count {
+        let min = Point { x: (index % 1000) as i64 * 20, y: (index / 1000) as i64 * 20 };
+        database.insert_shape(view, METAL, Geometry::Rect(Rect { min, max: Point { x: min.x + 10, y: min.y + 10 } }))?;
+    }
+    Ok((database, view))
+}
+
+/// The shortest of three times for each step, on one view of a million rectangles unless `SCALE` says
+/// otherwise.
+#[test]
+#[ignore = "prints times"]
+fn one_view_full_of_rectangles() -> Result<()> {
+    let count = scale_or(1_000_000);
+    println!("{count} rectangles in one view, {} bytes each", size_of::<Shape>());
+    let nothing = || Ok(());
+    let (database, view) = fastest("insert", nothing, |()| squares(count))?;
+    let (again, _) = squares(count)?;
+    let ids: Vec<_> = database.view(view)?.shapes.keys().copied().collect();
+    let order: Vec<_> = shuffled(count).into_iter().map(|index| ids[index]).collect();
+    let left = |shape: &Shape| if let Geometry::Rect(rect) = &shape.geometry { rect.min.x } else { 0 };
+    let total: i64 = (0..count).map(|index| (index % 1000) as i64 * 20).sum();
+    let found = fastest("look up every shape in no order", nothing, |()| {
+        let shapes = &database.view(view)?.shapes;
+        Ok(order.iter().filter_map(|id| shapes.get(id)).map(left).sum::<i64>())
+    })?;
+    let read = fastest("read every shape", nothing, |()| Ok(database.view(view)?.shapes.values().map(left).sum::<i64>()))?;
+    assert_eq!((found, read), (total, total));
+    let copy = fastest("clone", nothing, |()| Ok(database.clone()))?;
+    let moved = Geometry::Rect(Rect { min: Point { x: 0, y: 0 }, max: Point { x: 5, y: 5 } });
+    fastest(
+        "move one shape after a clone",
+        || Ok(copy.clone()),
+        |mut copy| {
+            copy.set_shape_geometry(view, ids[count / 2], moved.clone())?;
+            Ok(copy)
+        },
+    )?;
+    fastest("flatten", nothing, |()| database.flatten(view))?;
+    fastest("bounding box", nothing, |()| database.bounding_box(view))?;
+    fastest("to_parts", nothing, |()| Ok(database.to_parts()))?;
+    fastest("from_parts", || Ok(database.to_parts()), Database::from_parts)?;
+    let equal = fastest("compare with a design made in the same way", nothing, |()| Ok(again == database))?;
+    assert!(equal);
+    drop((copy, database));
+    timed("drop", || {
+        drop(again);
         Ok(())
     })
 }

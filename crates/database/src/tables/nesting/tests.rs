@@ -6,6 +6,14 @@ use siliconcraft_geometry::Transform;
 use super::*;
 use crate::{Cell, CellView, LibraryId, ViewKind};
 
+impl Nesting {
+    pub(crate) fn allocations(&self) -> Vec<(usize, usize)> {
+        self.masters.assert_rules();
+        self.parents.assert_rules();
+        [self.masters.allocations(), self.parents.allocations()].concat()
+    }
+}
+
 impl Tables {
     /// Check the derived data of the hierarchy against the instances in the tables.
     pub(crate) fn assert_nesting(&self) {
@@ -18,9 +26,9 @@ impl Tables {
         let count = |of: fn(&Nesting) -> usize| -> usize { self.cells.values().map(|cell| of(&cell.derived)).sum() };
         assert_eq!((count(|nesting| nesting.masters.len()), count(|nesting| nesting.parents.len())), (placed.len(), placed.len()));
         for (&(parent, master), count) in &placed {
-            let (above, below) = (&self.cells[&parent].derived, &self.cells[&master].derived);
+            let (above, below) = (self.nesting(parent).unwrap(), self.nesting(master).unwrap());
             assert_eq!(above.masters.get(&master), Some(count), "{parent:?} places {master:?}");
-            assert!(below.parents.contains(&parent), "{master:?} is placed by {parent:?}");
+            assert!(below.parents.contains_key(&parent), "{master:?} is placed by {parent:?}");
             assert!(above.level <= below.level, "{parent:?} is above {master:?} that it places");
         }
     }

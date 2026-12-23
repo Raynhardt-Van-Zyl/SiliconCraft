@@ -74,6 +74,13 @@ impl Database {
         Ok(self.revision)
     }
 
+    /// About how many bytes this design holds that `other` does not share. It is 0 for a copy that has not been
+    /// edited. The two counters are not in it.
+    pub fn bytes_beside(&self, other: &Database) -> usize {
+        let Self { tables, next_id: _, revision: _ } = self;
+        tables.bytes_beside(&other.tables)
+    }
+
     /// Every library, in creation order.
     pub fn libraries(&self) -> impl Iterator<Item = &Library> {
         self.tables.libraries().values().map(|library| &***library)

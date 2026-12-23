@@ -3,9 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use proptest::prelude::*;
-use siliconcraft_database::{CellView, DatabaseParts, Instance, Port, Shape};
+use siliconcraft_database::{CellView, Instance, Port, Shape};
 use siliconcraft_geometry::Rotation;
 
+use super::plain::{Plain, PlainView};
 use super::*;
 
 const MISSING: u64 = u64::MAX;
@@ -43,9 +44,9 @@ fn array(columns: u32, rows: u32) -> ArraySpec {
     ArraySpec { columns, rows, column_pitch: Point { x: 10, y: 0 }, row_pitch: Point { x: 0, y: -20 } }
 }
 
-/// The design without the two counters that undo never rewinds.
-fn content(database: &Database) -> DatabaseParts {
-    DatabaseParts { next_id: 0, revision: Revision(0), ..database.to_parts() }
+/// The design without the two counters that undo never rewinds, in memory of its own.
+fn content(database: &Database) -> Plain {
+    Plain::of(database).at(0, Revision(0))
 }
 
 /// Every new command as a real change of `design`, with its tool name.
@@ -131,9 +132,9 @@ fn edits_report_what_they_created_and_keep_ids_and_nets() -> Result<()> {
     };
     let view = database.view(design.view)?;
     let shape = Shape { id: design.shapes[0], layer: LayerId(2), geometry: rect(9, 9), net: Some(design.nets[0]) };
-    assert_eq!(view.shapes[&design.shapes[0]], shape);
+    assert_eq!(view.shapes.get(&design.shapes[0]), Some(&shape));
     assert_eq!(view.instances.keys().collect::<Vec<_>>(), [&placed]);
-    assert_eq!(view.instances[&placed].array, Some(array(3, 2)));
+    assert_eq!(view.instances.get(&placed).unwrap().array, Some(array(3, 2)));
     assert_eq!(view.ports.values().map(|port| (port.id, port.net)).collect::<Vec<_>>(), [(port, design.nets[1])]);
     assert_eq!(view.nets.len(), 2, "removing a port keeps its net");
     assert!(history.undo(&mut database, Origin::Person)?.is_some());
@@ -232,15 +233,8 @@ struct Model {
 
 impl Model {
     fn of(view: &CellView, next_id: u64) -> Model {
-        Model {
-            next_id,
-            changes: 0,
-            created: Vec::new(),
-            shapes: view.shapes.clone(),
-            instances: view.instances.clone(),
-            ports: view.ports.clone(),
-            nets: view.nets.keys().copied().collect(),
-        }
+        let PlainView { shapes, instances, ports, nets, .. } = PlainView::of(view);
+        Model { next_id, changes: 0, created: Vec::new(), shapes, instances, ports, nets: nets.into_keys().collect() }
     }
 
     fn new_id(&mut self) -> u64 {
@@ -370,7 +364,7 @@ proptest! {
                 created: next.created.clone(),
             };
             prop_assert_eq!(result?, expected);
-            let here = database.view(view)?;
+            let here = PlainView::of(database.view(view)?);
             prop_assert_eq!((&here.shapes, &here.instances, &here.ports), (&next.shapes, &next.instances, &next.ports));
             prop_assert_eq!(database.to_parts().next_id, next.next_id);
             prop_assert!(database.dangling_references()?.is_empty());

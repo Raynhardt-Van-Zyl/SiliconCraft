@@ -4,8 +4,12 @@
 //! nested. Only this module can change the tables, and every change it offers updates the derived data
 //! with them. The derived data is never saved, and it takes no part in comparing or printing a design.
 //!
-//! Copies of a database share their records. An edit first copies the records it changes, if they are
-//! shared, so a snapshot for undo costs one pointer for each cell and view that stays as it was.
+//! Copies of a database share their tables, records and what is in them, and an edit first copies what it
+//! changes, if it is shared. The tables and the lists in the records are [`SharedMap`]s, so that is a record
+//! and a few small nodes for each list that changes. A snapshot for undo costs no more than that.
+//!
+//! The records also stay behind pointers of their own, so that a save can tell by the address of a view
+//! that it did not change.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -14,8 +18,11 @@ use std::sync::Arc;
 
 use siliconcraft_geometry::Transform;
 
-use crate::{Cell, CellId, CellView, Instance, InstanceId, Library, LibraryId, Net, NetId, Port, PortId, Shape, ShapeId, ViewId, ViewKind};
+use crate::{
+    Cell, CellId, CellView, Instance, InstanceId, Library, LibraryId, Net, NetId, Port, PortId, Shape, ShapeId, SharedMap, ViewId, ViewKind,
+};
 
+mod bytes;
 mod names;
 mod nesting;
 
@@ -80,7 +87,7 @@ impl ViewRecord {
     }
 
     /// The shapes, to edit freely: nothing is derived from them.
-    pub(crate) fn shapes_mut(&mut self) -> &mut BTreeMap<ShapeId, Shape> {
+    pub(crate) fn shapes_mut(&mut self) -> &mut SharedMap<ShapeId, Shape> {
         &mut self.object.shapes
     }
 
@@ -123,9 +130,9 @@ impl ViewRecord {
 /// Every object of a design by its identifier.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct Tables {
-    libraries: BTreeMap<LibraryId, Arc<LibraryRecord>>,
-    cells: BTreeMap<CellId, Arc<CellRecord>>,
-    views: BTreeMap<ViewId, Arc<ViewRecord>>,
+    libraries: SharedMap<LibraryId, Arc<LibraryRecord>>,
+    cells: SharedMap<CellId, Arc<CellRecord>>,
+    views: SharedMap<ViewId, Arc<ViewRecord>>,
 }
 
 impl Tables {
@@ -145,15 +152,15 @@ impl Tables {
         tables
     }
 
-    pub(crate) fn libraries(&self) -> &BTreeMap<LibraryId, Arc<LibraryRecord>> {
+    pub(crate) fn libraries(&self) -> &SharedMap<LibraryId, Arc<LibraryRecord>> {
         &self.libraries
     }
 
-    pub(crate) fn cells(&self) -> &BTreeMap<CellId, Arc<CellRecord>> {
+    pub(crate) fn cells(&self) -> &SharedMap<CellId, Arc<CellRecord>> {
         &self.cells
     }
 
-    pub(crate) fn views(&self) -> &BTreeMap<ViewId, Arc<ViewRecord>> {
+    pub(crate) fn views(&self) -> &SharedMap<ViewId, Arc<ViewRecord>> {
         &self.views
     }
 
@@ -185,7 +192,8 @@ impl Tables {
 
     /// Add a view with nothing in it to its cell.
     pub(crate) fn add_view(&mut self, id: ViewId, cell: CellId, kind: ViewKind) {
-        let view = CellView { id, cell, kind, shapes: BTreeMap::new(), instances: BTreeMap::new(), nets: BTreeMap::new(), ports: BTreeMap::new() };
+        let view =
+            CellView { id, cell, kind, shapes: SharedMap::new(), instances: SharedMap::new(), nets: SharedMap::new(), ports: SharedMap::new() };
         self.views.insert(id, Arc::new(ViewRecord::new(view)));
         if let Some(entry) = self.cells.get_mut(&cell) {
             Arc::make_mut(entry).object.views.push(id);

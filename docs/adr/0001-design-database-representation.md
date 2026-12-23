@@ -45,8 +45,23 @@ instances, nets and ports, also as `BTreeMap`s keyed by id.
   Loading works it out again. It is not in `DatabaseParts`, so it is never saved, and it takes no part
   in comparing or printing a design.
 - **Copies:** copies of a database share their records, and an edit copies the ones it changes first.
-  An edit that is refused, or that sets a value that is there already, copies nothing. An undo snapshot
-  therefore takes a pointer for each cell and view, and a copy of what was changed.
+  An edit that is refused, or that sets a value that is there already, copies nothing.
+  Amended on 2026-12-23: the maps that the text above calls `BTreeMap` are now `SharedMap`s, in the tables, in
+  the views and in the derived data. A `SharedMap` reads the same way, in the order of its keys, but copies of
+  it share their nodes. It is a B+ tree with up to 32 entries in a node, and every node is behind an `Arc`. An
+  edit copies the nodes from the root to one leaf that a copy still uses, four of them in a view of a
+  million shapes, and changes nodes that no copy uses in place. Equality, printing and saving follow the
+  entries, never the shape of the tree, so files on disk are the same bytes as before.
+- **Undo:** each step of undo is a copy of the whole design before a transaction, so undo needs no inverse of
+  any command. A step takes the memory of what the older state holds and the newer one does not. That is counted
+  once, at the commit, by walking only the nodes that the two states do not share. Undo keeps the last
+  200 steps, or fewer when they hold more than 1 GiB together, but always the last one. 1 GiB is about ten times
+  a design of a million rectangles, and leaves room on a machine with 8 GB. `History::reach` says how many
+  steps are left and how many were dropped, and for which reason. The count is an estimate from what the design
+  asks of the allocator. For 200 steps it was within 6% of what an allocator counted. The limit does not include
+  the steps to redo, whose memory the design itself held before the undo; the audit log; the copy that a session
+  keeps of what it last saved; copies that a viewer or an open draft holds; and the design that a commit is
+  building.
 
 ## Alternatives considered
 
@@ -55,6 +70,14 @@ instances, nets and ports, also as `BTreeMap`s keyed by id.
 - **Generational arenas** (`slotmap` and similar): fast, but slot reuse makes ids unstable across save
   and load unless a second, persistent id is kept, and it adds a dependency.
 - **Per-kind counters:** shorter numbers, but an id would no longer identify an object on its own.
+- **An undo log of inverse commands** (2026-12-23) instead of copies: small steps without a new map, but each command
+  would need an inverse that restores ids, names and derived data exactly, and a mistake in one would show only
+  when somebody undoes it.
+- **A crate with persistent maps** (2026-12-23), such as `im`: it adds a dependency, and the count of what a
+  step holds needs to see the nodes.
+- **Other node sizes** (2026-12-23): for one moved rectangle of a million, nodes of 16 entries keep 3 KB, of 32
+  5 KB, and of 64 8.6 KB. Looking up all of them in no order took 1.7 times as long with nodes of 16 as with 32, and
+  no less with 64.
 
 ## Consequences
 
@@ -66,8 +89,16 @@ instances, nets and ports, also as `BTreeMap`s keyed by id.
   in any order, and a few steps each in the usual orders. Removing placements and making them again has
   no such bound: at worst each takes a walk over everything below its master, as before. The ignored
   tests in `crates/database/tests/scale.rs` and `crates/engine/tests/scale.rs` measure imports.
-- A view is the unit of sharing. A transaction that changes one shape in a view of a million rectangles
-  copies the whole view, which takes about 0.1 s and 180 MB. Undo keeps each copy for up to 200
-  transactions, so many edits of such a view can use up memory.
+- A leaf of a view is the unit of sharing. Moving one rectangle in a view of a million takes about 0.1 ms and
+  keeps less than 6 KB for undo, so 200 such steps take about 1 MB beside a design of 100 MB. Before the
+  amendment of 2026-12-23 each step copied the whole view, 180 MB in about 0.15 s, and undo kept 6 of them.
+- A step grows with the points of the shapes beside the changed one, because a copied leaf copies up to 32
+  shapes with all their points. In a view of polygons with 2,000 points each, a step takes about 1 MB.
+- The new maps read faster than the `BTreeMap`s did: over a million shapes, a full iteration and look-ups in
+  no order took about half the time, and `flatten` less than before. A map that is built in order has full leaves
+  and takes about half the memory. DRC, saves and imports take about as many processor cycles as before, or
+  fewer. Adding keys in no order, such as the names of 100,000 ports, can take a third more time.
+- The list of cells in a library is still one list, which is copied whole when the library gets a cell: 8 bytes for
+  each cell.
 - `siliconcraft-commands` needs methods that restore an object under its old id, for undo. They are
   added with the commands, not before.

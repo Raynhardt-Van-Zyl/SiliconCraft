@@ -45,7 +45,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `geometry` | §7 | M0-M1 | done | | Exact polygons, paths, transforms, Manhattan region booleans and sizing, trapezoid decomposition, triangulation, and splitting of contours that touch themselves |
 | `spatial` | §7.3 | M1 | done | geometry | Balanced incremental bounds index with exact range and nearest queries |
 | `pdk` | §8 | M2 | 1 | geometry, units | Installed package locks, layer maps, and native rule, via, device and corner declarations, with the parameters a device needs. Installation is planned. |
-| `database` | §6 | M0 | done | geometry, pdk | Libraries, cells, views, instances, shapes, nets, ports, revisions, with indexes that keep edits fast in large designs |
+| `database` | §6 | M0 | done | geometry, pdk | Libraries, cells, views, instances, shapes, nets, ports, revisions, with indexes that keep edits fast in large designs, and copies that share what was not changed |
 | `commands` | §14.2 | M0 | done | database, geometry, pdk | Commands that create, change and remove design objects, transactions, undo, redo, audit, and drafts of transactions that refer to their own new objects |
 | `storage` | §12.3 | M0 | 4 | database, pdk | Project folders, deterministic saves, recovery, archives |
 | `engine` | §5 | M0-M2 | done | everything below the apps | Project sessions, commands, events, transactional layer Boolean, alignment and grid snapping edits, layout snapshots, verified PDK binding, native DRC, net and transistor extraction, comparison of a layout with a netlist, and schematic edits, ERC and netlists |

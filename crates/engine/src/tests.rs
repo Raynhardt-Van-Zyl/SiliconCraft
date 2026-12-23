@@ -126,6 +126,8 @@ fn undo_and_redo_record_who_asked_and_the_saved_revision_follows_saves() -> std:
     assert_eq!(session.saved_revision()?, Revision(0));
     let saved = session.save()?;
     assert_eq!((session.saved_revision()?, saved), (saved, session.database()?.revision()?));
+    let reach = session.undo_reach();
+    assert_eq!((reach.undo_steps, reach.redo_steps, reach.undo_bytes, reach.explanation()), (0, 1, 0, None));
     Ok(())
 }
 
@@ -748,7 +750,7 @@ fn generated_transistors_become_cells_that_can_be_placed_saved_and_exported() ->
     let view = session.find_layout("analog", "NMOS")?;
     for island in first.pins.iter().flat_map(|pin| &pin.islands) {
         let Created::Shape(shape) = alone.created[2 + island.shape] else { return Err("expected a shape".into()) };
-        let shape = &session.database()?.view(view)?.shapes[&shape];
+        let shape = &session.database()?.view(view)?.shapes.get(&shape).unwrap();
         assert_eq!((shape.layer, &shape.geometry), (island.layer, &Geometry::Rect(island.area)));
     }
     let undone = session.undo()?.ok_or("nothing to undo")?;

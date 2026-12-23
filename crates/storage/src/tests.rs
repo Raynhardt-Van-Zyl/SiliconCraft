@@ -346,6 +346,48 @@ fn identical_designs_save_to_identical_bytes() -> Result<()> {
     Ok(())
 }
 
+/// The files hold what a design is, not how it became so.
+#[test]
+fn a_design_saves_to_the_same_bytes_however_it_was_reached() -> Result<()> {
+    let start = || -> Result<(Database, ViewId)> {
+        let mut db = Database::new()?;
+        let library = db.create_library("analog")?;
+        let cell = db.create_cell(library, "amp")?;
+        let view = db.add_view(cell, ViewKind::Layout)?;
+        Ok((db, view))
+    };
+    let (mut straight, view) = start()?;
+    for index in 0..1000 {
+        straight.insert_shape(view, LayerId(3), rect(index + 1, 5))?;
+    }
+    let (mut detour, _) = start()?;
+    let mut ids = Vec::new();
+    for index in 0..3000 {
+        ids.push(detour.insert_shape(view, LayerId(3), rect(index + 1, 5))?);
+    }
+    // Take shapes away from the end, and others that go away and come back with an earlier state.
+    for &id in ids[1000..].iter().rev() {
+        detour.remove_shape(view, id)?;
+    }
+    let earlier = detour.clone();
+    for &id in ids[..1000].iter().step_by(3) {
+        detour.remove_shape(view, id)?;
+    }
+    drop(std::mem::replace(&mut detour, earlier));
+    // The two are the same design at other counters.
+    let counters = |db: &Database| DatabaseParts { next_id: straight.next_id(), revision: Revision(0), ..db.to_parts() };
+    let (straight, detour) = (Database::from_parts(counters(&straight))?, Database::from_parts(counters(&detour))?);
+    assert_eq!(straight, detour);
+    assert_eq!(format!("{straight:?}"), format!("{detour:?}"));
+    let (a, b) = (Scratch::new(), Scratch::new());
+    for (dir, db) in [(&a, &straight), (&b, &detour)] {
+        create(dir.path(), &manifest())?;
+        save(dir.path(), db)?;
+    }
+    assert_eq!(snapshot(a.path()), snapshot(b.path()));
+    Ok(())
+}
+
 /// The files of a one-cell design as the first version of the format wrote them.
 const EARLIER_FILES: [(&str, &str); 3] = [
     ("design.json", "{\n  \"format\": \"siliconcraft-design/1\",\n  \"next_id\": 6,\n  \"revision\": 6\n}\n"),
@@ -424,7 +466,7 @@ fn earlier_files_load_and_save_to_the_same_bytes_and_then_take_edits() -> Result
     let earlier = snapshot(dir.path());
     let mut db = load(dir.path())?.1;
     let (view, shape, net) = (ViewId(3), ShapeId(4), NetId(5));
-    assert_eq!(db.view(view)?.shapes[&shape].net, Some(net));
+    assert_eq!(db.view(view)?.shapes.get(&shape).unwrap().net, Some(net));
     save(dir.path(), &db)?;
     assert_eq!(snapshot(dir.path()), earlier);
 

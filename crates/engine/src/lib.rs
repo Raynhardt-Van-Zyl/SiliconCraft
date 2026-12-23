@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use siliconcraft_commands::{AuditEntry, ChangeSet, History, LayoutDefinition, LayoutPlacement, Preview};
-pub use siliconcraft_commands::{Command, Origin, Transaction};
+pub use siliconcraft_commands::{Command, Origin, Transaction, UndoReach};
 pub use siliconcraft_connectivity::{
     Connectivity, DanglingCut, ExtractedNet, NameCoverage, Open, PlacedLabel, PlacedShape, Short, Status as NetStatus, UnattachedLabel,
     UnattachedReason,
@@ -45,8 +45,8 @@ pub use siliconcraft_schematic::{
 };
 use siliconcraft_storage::{self as storage, ProjectIdentity, ProjectManifest};
 
-/// The most shapes one layer boolean adds. Each takes some hundreds of bytes in the design and again in
-/// every undo step, so this is far below the limit on the rectangles of a region.
+/// The most shapes one layer boolean adds. Each takes about a hundred bytes in the design and more on its way
+/// there, as a command, so this is far below the limit on the rectangles of a region.
 const MAX_BOOLEAN_SHAPES: usize = 1 << 20;
 
 mod lvs;
@@ -259,6 +259,11 @@ impl Session {
             self.publish_changes(changes);
         }
         Ok(changes)
+    }
+
+    /// How many edits can be undone and made again, and how many were dropped to limit the memory of undo.
+    pub fn undo_reach(&self) -> UndoReach {
+        self.history.reach()
     }
 
     /// Every commit, undo and redo since opening the project, oldest first.

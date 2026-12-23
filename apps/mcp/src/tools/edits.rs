@@ -81,20 +81,26 @@ pub(super) static TOOLS: [Tool; 8] = [
     },
     Tool {
         name: "history.undo",
-        description: "Take back the last edit. Up to 200 edits since this server opened the project can be undone, and fewer when the design is very \
-                      large: `changed` is false when none is left. The revision goes up.",
+        description: "Take back the last edit. Up to 200 edits since this server opened the project can be undone, and fewer when they changed \
+                      very much. `undo_steps` is how many are left, and `changed` is false when there was none. `note` says when older ones \
+                      were dropped. The revision goes up.",
         effect: Effect::Changes,
         arguments: || json!({}),
         required: &[],
         run: Run::Edit(|project, _, base| {
             let origin = project.origin();
             let changes = project.session.undo_as(origin)?;
-            travelled(project, base, changes)
+            let mut reply = travelled(project, base, changes)?;
+            let reach = project.session.undo_reach();
+            if let Some(note) = reach.explanation().filter(|_| reach.undo_steps == 0) {
+                reply.set("note", json!(note));
+            }
+            Ok(reply)
         }),
     },
     Tool {
         name: "history.redo",
-        description: "Make the last undone edit again, if nothing was edited since. The revision goes up.",
+        description: "Make the last undone edit again, if nothing was edited since. `redo_steps` is how many are left. The revision goes up.",
         effect: Effect::Changes,
         arguments: || json!({}),
         required: &[],
@@ -194,9 +200,13 @@ fn combine(project: &mut Project, args: Args, base: Revision) -> Result<Reply> {
     project.edited(base, &changes)
 }
 
-/// The answer to an undo or redo. Without a step to take, nothing changes.
+/// The answer to an undo or redo, with how many steps are left. Without a step to take, nothing changes.
 fn travelled(project: &Project, base: Revision, changes: Option<ChangeSet>) -> Result<Reply> {
-    project.edited(base, &changes.unwrap_or(ChangeSet { revision: base, ..ChangeSet::default() }))
+    let mut reply = project.edited(base, &changes.unwrap_or(ChangeSet { revision: base, ..ChangeSet::default() }))?;
+    let reach = project.session.undo_reach();
+    reply.set("undo_steps", json!(reach.undo_steps));
+    reply.set("redo_steps", json!(reach.redo_steps));
+    Ok(reply)
 }
 
 fn save(project: &mut Project, _: Args, _: Revision) -> Result<Reply> {
