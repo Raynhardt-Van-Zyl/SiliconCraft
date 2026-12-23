@@ -302,21 +302,22 @@ fn one_operation_that_took_effect_is_not_done_twice() -> Result<()> {
 fn a_lasting_denial_fails_within_the_limit_with_the_first_error() -> Result<()> {
     let (old, new) = versions()?;
     let expected = snapshot(project(&new)?.path());
+    // Whether the save has been committed before the operation.
     let operations = [
-        (Step::Read, "project.toml"),
-        (Step::Read, "design.json"),
-        (Step::Reserve, ".siliconcraft-stage"),
-        (Step::Write, "design.json.siliconcraft-tmp"),
-        (Step::Read, "design.json.siliconcraft-tmp"),
-        (Step::Write, ".siliconcraft-stage/changes.json"),
-        (Step::Write, ".siliconcraft-stage/journal.json"),
-        (Step::Rename, ".siliconcraft-save"),
-        (Step::Rename, "design.json"),
-        (Step::Remove, "libraries/L2.json"),
-        (Step::CreateFolders, "libraries"),
-        (Step::Rename, ".siliconcraft-save-retired"),
+        (Step::Read, "project.toml", false),
+        (Step::Read, "design.json", false),
+        (Step::Reserve, ".siliconcraft-stage", false),
+        (Step::Write, "design.json.siliconcraft-tmp", false),
+        (Step::Read, "design.json.siliconcraft-tmp", false),
+        (Step::Write, ".siliconcraft-stage/changes.json", false),
+        (Step::Write, ".siliconcraft-stage/journal.json", false),
+        (Step::Rename, ".siliconcraft-save", false),
+        (Step::Rename, "design.json", true),
+        (Step::Remove, "libraries/L2.json", true),
+        (Step::CreateFolders, "libraries", false),
+        (Step::Rename, ".siliconcraft-save-retired", true),
     ];
-    for (step, path) in operations {
+    for (step, path, committed) in operations {
         let dir = project(&old)?;
         let mut tries = 0;
         let (mut patience, log) = rehearse(
@@ -329,14 +330,19 @@ fn a_lasting_denial_fails_within_the_limit_with_the_first_error() -> Result<()> 
             },
             |_| {},
         );
-        let failed = reason(save_through(&dir, &new, &mut patience));
+        let failed = save_through(&dir, &new, &mut patience);
         let log = log.borrow();
-        // The message of a single try: the path and the error of the system.
-        assert_eq!(failed, format!("{}: {}", log.faulted[0].display(), std::io::Error::from_raw_os_error(5)));
+        // The message of a single try: the path and the error of the system. A file error means that nothing
+        // was done, so a save that can no longer be undone has to say so.
+        let mut expected_reason = format!("{}: {}", log.faulted[0].display(), std::io::Error::from_raw_os_error(5));
+        if committed {
+            expected_reason += "; the new design is committed. To finish the save, save again before the next change, or open the project.";
+        }
+        assert_eq!(failed, Err(Refusal::io("storage::save", expected_reason)));
         assert_eq!(log.waited, LIMIT, "{step:?} {path}");
 
         let (_, loaded) = load(dir.path())?;
-        assert!(loaded == old || loaded == new, "{step:?} {path} left a mixed design");
+        assert_eq!(&loaded, if committed { &new } else { &old }, "{step:?} {path}");
         save(dir.path(), &new)?;
         assert_eq!(snapshot(dir.path()), expected);
     }
@@ -476,6 +482,51 @@ fn a_design_replaced_before_the_journal_is_published_stays_usable() -> Result<()
     let result = save_through(&dir, &new, &mut patience);
     assert!(matches!(&result, Err(Refusal::Conflict { reason, .. }) if reason.contains("design.json")), "{result:?}");
     assert_eq!(leftovers(dir.path()), Vec::<String>::new());
+    Ok(())
+}
+
+/// One document or the commit has to wait, and another program changes a document that has been checked by then.
+#[test]
+fn a_wait_for_one_file_makes_the_save_look_at_the_others_again() -> Result<()> {
+    let (old, new) = versions()?;
+    // Whether the denied try took effect, and so whether the save is committed.
+    for (step, denied, took_effect) in
+        [(Step::Read, "libraries/L3.json", false), (Step::Rename, JOURNAL_DIR, false), (Step::Rename, JOURNAL_DIR, true)]
+    {
+        let dir = project(&old)?;
+        let target = dir.path().join("design.json");
+        let foreign = target.clone();
+        let mut left = 1;
+        let (mut patience, _) = rehearse(
+            move |operation, _| {
+                if left == 0 || *operation != (step, denied.to_string()) {
+                    return Fault::None;
+                }
+                left -= 1;
+                if took_effect { Fault::TookEffect(32) } else { Fault::Denied(32) }
+            },
+            move |_| write(&foreign, "written by another program").unwrap(),
+        );
+        let result = save_through(&dir, &new, &mut patience);
+        assert!(matches!(&result, Err(Refusal::Conflict { reason, .. }) if reason.contains("design.json")), "{step:?} {denied}: {result:?}");
+        assert_eq!(fs::read_to_string(&target).ok().as_deref(), Some("written by another program"));
+        assert_eq!(dir.path().join(JOURNAL_DIR).exists(), took_effect);
+    }
+    Ok(())
+}
+
+/// Reading the design a second time would double the time and hold a copy of it in memory.
+#[test]
+fn a_checked_save_reads_a_document_that_did_not_change_once() -> Result<()> {
+    let dir = project(&versions()?.0)?;
+    let (identity, base, _) = load_with_technology(dir.path())?;
+    let mut next = base.clone();
+    next.create_cell(base.libraries().next().unwrap().id, "cell")?;
+    let (mut patience, log) = rehearse(|_, _| Fault::None, |_| {});
+    save_with(dir.path(), Some((&identity, &base)), &next, &mut patience, &|_| Ok(()))?;
+    let reads = |path: &str| log.borrow().tried.iter().filter(|(step, tried)| *step == Step::Read && tried == path).count();
+    // The two that change are read again just before the commit.
+    assert_eq!([reads("libraries/L2.json"), reads("libraries/L1.json"), reads("design.json")], [1, 2, 2]);
     Ok(())
 }
 
@@ -658,6 +709,13 @@ fn a_new_project_never_takes_over_foreign_files() -> Result<()> {
         assert!(matches!(&result, Err(Refusal::Invalid { reason, .. }) if reason.contains("is not empty")), "{denied}: {result:?}");
         assert_eq!(fs::read_to_string(&foreign).ok().as_deref(), Some("foreign"), "{denied}");
     }
+
+    // A creation that fails after its design is committed leaves no project, so it does not say that it does.
+    let dir = Scratch::new();
+    let (mut patience, _) =
+        rehearse(|operation, _| if *operation == (Step::Rename, "design.json".to_string()) { Fault::Denied(5) } else { Fault::None }, |_| {});
+    let failed = reason(create_project("test", dir.path(), &manifest(), None, &mut patience));
+    assert_eq!(failed, format!("{}: {}", dir.path().join("design.json").display(), std::io::Error::from_raw_os_error(5)));
 
     // Another program writes a design while the reservation waits to be filled in.
     let dir = Scratch::new();

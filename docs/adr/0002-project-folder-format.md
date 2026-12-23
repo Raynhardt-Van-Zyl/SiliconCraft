@@ -133,8 +133,10 @@ amplifier/
   checked save has compared it, and for the time between reading the documents and the technology lock in a
   load.
 - The 2 seconds are for the whole call. If they run out after the commit, for example because another
-  program opened a file after the check and keeps it open, the save reports an error and the next save or
-  load continues where it stopped. If they run out before, the project is unchanged.
+  program opened a file after the check and keeps it open, the save reports an error that says that the new
+  design is committed, and the next save or load continues where it stopped. An open session has to save the
+  same design again first: it still takes the earlier design for the saved one, so after another change its
+  next save is refused as a conflict. If the 2 seconds run out before the commit, the project is unchanged.
 - Times on a Windows 11 laptop with a virus scanner and other work running, for cells with one layout of
   four rectangles each (`crates/storage/tests/scale.rs`):
 

@@ -375,6 +375,18 @@ fn a_change_by_another_program_is_noticed_even_if_size_and_time_stay_the_same() 
     Ok(())
 }
 
+/// The cells of the library stay the same.
+#[test]
+fn a_change_to_a_library_alone_is_saved() -> Result<()> {
+    let dir = project(&design()?)?;
+    let (identity, base, _) = load_with_technology(dir.path())?;
+    let mut new = base.clone();
+    new.set_read_only(LibraryId(1), true)?;
+    save_checked(dir.path(), &identity, &base, &new)?;
+    assert_eq!(load(dir.path())?.1, new);
+    Ok(())
+}
+
 #[test]
 fn the_same_design_in_another_notation_is_no_foreign_change() -> Result<()> {
     let dir = project(&design()?)?;
@@ -536,7 +548,14 @@ fn a_file_that_cannot_be_replaced_refuses_the_save_and_leaves_the_old_design() -
     assert_eq!(patience.waits(), 0, "waiting does not help");
     assert_eq!(snapshot(dir.path()), before);
     set_read_only(false);
+
+    // A document that the new design does not have can be removed all the same.
+    let path = folder::document_path(dir.path(), "libraries/L8.json");
+    let mut permissions = fs::metadata(&path).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&path, permissions).unwrap();
     save(dir.path(), &new)?;
+    assert!(!path.exists());
     assert_eq!(load(dir.path())?.1, new);
     Ok(())
 }

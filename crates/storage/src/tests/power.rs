@@ -345,12 +345,29 @@ fn a_power_loss_while_an_interrupted_save_is_finished_leaves_the_old_or_the_new_
 fn a_power_loss_after_a_crash_leaves_the_old_or_the_new_design() -> Result<()> {
     let mut openings = Openings::new()?;
     let (old, new) = openings.versions.clone();
-    for step in ["renamed", "committed", "published", "durable", "retirement-renamed", "retirement-synced"] {
+    // A crash after every step from the commit on, so also after each of the documents. An earlier error is no
+    // crash, because the save then takes its files away.
+    let steps = {
+        let steps = std::sync::Mutex::new(Vec::new());
+        let note = |at: &str| {
+            steps.lock().unwrap().push(at.to_string());
+            Ok(())
+        };
+        save_with(project(&old)?.path(), None, &new, &mut one_thread(), &note)?;
+        steps.into_inner().unwrap()
+    };
+    let commit = steps.iter().position(|step| step == "renamed").unwrap();
+    assert_eq!(steps.iter().filter(|step| *step == "published").count(), 6, "{steps:?}");
+    for (crash_after, step) in steps.iter().enumerate().skip(commit).filter(|(_, step)| *step != "completed") {
         for saves_again in [false, true] {
             let dir = project(&old)?;
             let states = openings.lose_power_during(dir.path(), Rules::Unordered, || {
                 let save = |crash: journal::Checkpoint<'_>| save_with(dir.path(), None, &new, &mut one_thread(), crash);
-                assert!(save(&crash_at(step)).is_err());
+                let calls = AtomicUsize::new(0);
+                let crash = |_: &str| {
+                    if calls.fetch_add(1, Ordering::Relaxed) == crash_after { Err(Refusal::io("test", "simulated crash")) } else { Ok(()) }
+                };
+                assert!(save(&crash).is_err());
                 if saves_again {
                     save(&|_| Ok(())).unwrap();
                 } else {

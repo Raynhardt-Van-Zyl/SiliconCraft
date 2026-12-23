@@ -121,39 +121,45 @@ impl Prepared {
     }
 }
 
-/// Publish the edits, which are in the order of their paths, so that the folder holds all of them or none.
-pub(crate) fn save(root: &Path, edits: &[Edit<'_>], patience: &mut Patience, checkpoint: Checkpoint<'_>) -> Result<()> {
+/// A save that can no longer be undone. If it is not finished, the next save or load does that.
+#[must_use]
+pub(crate) struct Committed {
+    changes: Vec<Change>,
+    /// The wait count from before the documents were last checked.
+    since: u32,
+}
+
+/// Commit the edits, which are in the order of their paths, so that the folder will hold all of them. An error
+/// means that it holds none of them.
+pub(crate) fn commit(root: &Path, edits: &[Edit<'_>], patience: &mut Patience, checkpoint: Checkpoint<'_>) -> Result<Committed> {
     if let Some(edit) = edits.iter().find(|edit| !is_document_path(&edit.path)) {
         return Err(Refusal::invalid(SAVE, format!("{:?} is not a project document path", edit.path)));
     }
-    if edits.is_empty() {
-        return Ok(());
-    }
     let mut prepared = Prepared::default();
-    let (changes, since) = match prepare_and_commit(root, edits, &mut prepared, patience, checkpoint) {
-        Ok(committed) => committed,
-        Err(error) => {
-            // A rename of the staging folder that reports an error can have taken effect all the same. The
-            // journal then finds no siblings, and the next save or load undoes the save.
-            prepared.discard(patience);
-            return Err(error);
-        }
-    };
-    checkpoint("renamed")?;
-    sync_folder(root)?;
-    checkpoint("committed")?;
-    publish(root, &changes.iter().collect::<Vec<_>>(), since, patience, checkpoint)?;
-    retire(root, &changes, patience, checkpoint)
+    // A rename of the staging folder that reports an error can have taken effect all the same. The journal then
+    // finds no siblings, and the next save or load undoes the save.
+    prepare_and_commit(root, edits, &mut prepared, patience, checkpoint).inspect_err(|_| prepared.discard(patience))
 }
 
-/// Steps 1 to 3. Returns the changes and the wait count from before the documents were last checked.
+impl Committed {
+    /// Put the new contents in place. The edits stay committed if this fails.
+    pub(crate) fn finish(self, root: &Path, patience: &mut Patience, checkpoint: Checkpoint<'_>) -> Result<()> {
+        checkpoint("renamed")?;
+        sync_folder(root)?;
+        checkpoint("committed")?;
+        publish(root, &self.changes.iter().collect::<Vec<_>>(), self.since, patience, checkpoint)?;
+        retire(root, &self.changes, patience, checkpoint)
+    }
+}
+
+/// Steps 1 to 3.
 fn prepare_and_commit(
     root: &Path,
     edits: &[Edit<'_>],
     prepared: &mut Prepared,
     patience: &mut Patience,
     checkpoint: Checkpoint<'_>,
-) -> Result<(Vec<Change>, u32)> {
+) -> Result<Committed> {
     let stage = reserve_dir(SAVE, root, STAGE_PREFIX, patience)?;
     prepared.stage = Some(stage.clone());
     let folders = folders(root, edits.iter().map(|edit| edit.path.as_str()));
@@ -207,7 +213,7 @@ fn prepare_and_commit(
     };
     let commit = || disk::rename(&stage, &journal_dir);
     patience.repeat(Step::Rename, &journal_dir, checked, commit, look, |e| io_error(SAVE, &journal_dir, e))?;
-    Ok((changes, checked))
+    Ok(Committed { changes, since: checked })
 }
 
 /// The folders of some documents, each once.

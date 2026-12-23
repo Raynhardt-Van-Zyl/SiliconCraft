@@ -268,7 +268,7 @@ fn create_project(what: &'static str, dir: &Path, manifest: &ProjectManifest, te
         let empty = Database::new()?;
         let edits: Vec<_> =
             documents::documents(&empty)?.into_iter().map(|(path, document)| Edit { path, before: None, after: Some(document) }).collect();
-        journal::save(dir, &edits, patience, &|_| Ok(()))?;
+        journal::commit(dir, &edits, patience, &|_| Ok(()))?.finish(dir, patience, &|_| Ok(()))?;
         if let Some(technology) = technology {
             write_technology_lock(what, dir, technology, patience)?;
         }
@@ -292,8 +292,9 @@ fn create_project(what: &'static str, dir: &Path, manifest: &ProjectManifest, te
     folder::publish_file(what, &pending, &published, patience, checked, look)
 }
 
-/// Load a project, first completing any save that was interrupted. Refuses a newer schema, an older
-/// one (until migrations exist) and any design that is inconsistent.
+/// Load a project, first completing any save that was interrupted, or undoing it if its new contents are lost
+/// and no document has changed yet. Refuses a newer schema, an older one (until migrations exist) and any
+/// design that is inconsistent.
 pub fn load(dir: &Path) -> Result<(ProjectManifest, Database)> {
     let (_lock, manifest, database) = load_project(dir, &mut Patience::new())?;
     Ok((manifest, database))
@@ -345,13 +346,18 @@ fn read_design(dir: &Path, patience: &mut Patience) -> Result<(Database, Fingerp
 
 /// Save the design, crash-safely, with byte-identical output for identical designs (DB-009). Returns
 /// the revision saved.
+///
+/// A refusal leaves the earlier design, with two exceptions. A file error after the commit says that the new
+/// design is committed. And if another program changes a document while a committed save waits, the save stops
+/// half-way with a conflict that names the document. The project then opens only once that document holds its
+/// earlier or its new contents again.
 pub fn save(dir: &Path, database: &Database) -> Result<Revision> {
     save_with(dir, None, database, &mut Patience::new(), &|_| Ok(()))
 }
 
 /// Save only if the manifest's identity and contents and the technology lock match the opened project
 /// and the design matches `base`. A retry succeeds if the project still matches and the requested
-/// design is already on disk.
+/// design is already on disk. Refusals leave the project as those of [`save`] do.
 pub fn save_checked(dir: &Path, project: &ProjectIdentity, base: &Database, database: &Database) -> Result<Revision> {
     save_with(dir, Some((project, base)), database, &mut Patience::new(), &|_| Ok(()))
 }
@@ -409,10 +415,22 @@ fn save_with(
         }
     };
     if !edits.is_empty() {
-        journal::save(dir, &edits, patience, checkpoint)?;
+        let committed = journal::commit(dir, &edits, patience, checkpoint)?;
+        committed.finish(dir, patience, checkpoint).map_err(|refusal| unfinished(what, refusal))?;
         patience.discard_each(&abandoned, disk::remove_file);
     }
     database.revision()
+}
+
+/// What a save reports that failed after its commit. A file error otherwise means that nothing was done.
+fn unfinished(what: &'static str, refusal: Refusal) -> Refusal {
+    match refusal {
+        Refusal::Io { reason, .. } => Refusal::io(
+            what,
+            format!("{reason}; the new design is committed. To finish the save, save again before the next change, or open the project."),
+        ),
+        other => other,
+    }
 }
 
 /// The fingerprints of the text of some documents.
