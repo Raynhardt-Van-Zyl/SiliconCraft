@@ -79,8 +79,9 @@ The cells of the devices are in a library that has the name of the PDK in the te
 use of a device makes its cell and a default symbol, and the library if there is none, in the transaction
 that places the instance. A device cell that is there already is used if it has no schematic and its pins
 have exactly the names of the terminals. It is never rewritten, so its symbol can be redrawn. A cell with
-a schematic cannot get the name of a device or of a subcircuit of the model library, in any case, because
-both would be in the netlist.
+a schematic cannot get the name of a device, or of a subcircuit that a device uses from the model library,
+in any case, because both would be in the netlist. The model library itself is not read, so another name
+in it is not noticed.
 
 No command changes a technology lock. If one is changed by hand, the device cells stay as they are and the
 model, the terminal order and the parameters come from the new package. A device that the new package does
@@ -102,8 +103,9 @@ cannot read, and removing it is always possible.
   only in case, a net named as ground, or a label or dot that does nothing. A fault that was there before
   does not block other edits.
 - **Names of parts.** An instance or a cell cannot be renamed. So an instance is not placed if its netlist
-  line would have the name of another one, as `1` and `M1` do on transistors, or if two cells under the
-  schematic would be subcircuits with one name.
+  line would have the name of another one, as `1` and `M1` do on transistors, if two cells under the
+  schematic would be subcircuits with one name, or if a cell that it brings has a name that no netlist
+  takes.
 - **Dots.** A dot is stored wherever a new wire makes a joint that needs one to be seen. These are nodes
   already, so the dots change no net. A dot that a move or a removal leaves without effect goes in the
   same step. A label that would lose its net refuses the edit.

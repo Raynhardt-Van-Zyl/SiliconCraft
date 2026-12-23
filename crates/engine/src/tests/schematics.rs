@@ -3,6 +3,7 @@
 
 use siliconcraft_database::{DatabaseParts, NetId};
 use siliconcraft_netlist::{self as netlist, Netlist};
+use siliconcraft_pdk::DeviceDef;
 
 use super::*;
 
@@ -382,10 +383,13 @@ fn the_inverter_of_the_readme_is_drawn_checked_and_netlisted() -> TestResult {
     assert_eq!(result.netlist.title, title);
     assert!(result.text.starts_with(&title) && result.text.contains(cards), "{}", result.text);
     assert_eq!(netlist::parse(&result.text, netlist::Dialect::Ngspice)?, result.netlist);
-    // A test bench that includes the file has a title of its own, and then every line of the file is a card.
-    // Without the asterisk the first one would be a current source.
-    let bench = netlist::parse(&format!("test bench\n{}", result.text), netlist::Dialect::Ngspice)?;
-    assert_eq!(bench, Netlist { title: "test bench".into(), ..result.netlist.clone() });
+    // A test bench that includes the file has a title of its own, and cards before and after it. Without the
+    // asterisk the first line would be a current source, and an `.end` would cut off what follows.
+    let bench = format!("test bench\nR1 Y 0 1k\n{}X1 A Y VDD 0 INV\n.end\n", result.text);
+    let bench = netlist::parse(&bench, netlist::Dialect::Ngspice)?;
+    assert_eq!((bench.devices.len(), bench.instances.len()), (1, 1));
+    let used = Netlist { title: title.clone(), devices: Vec::new(), instances: Vec::new(), ..bench };
+    assert_eq!(used, result.netlist);
     let provenance = &result.provenance;
     assert_eq!((provenance.revision, &provenance.pdk, provenance.tool.as_str()), (revision, &lock, "siliconcraft-schematic"));
     assert_eq!(result.erc, session.run_erc(view)?);
@@ -555,9 +559,61 @@ fn a_cell_that_is_not_the_device_is_never_placed_for_it() -> TestResult {
     sheet.raw(vec![Command::CreatePort { view, name: "a".into(), net, direction: PortDirection::InOut }])?;
     let base = sheet.base();
     sheet.session.generate_symbol(drawn, false, base, origin())?;
+    // Under its name the netlist could mean the device or the cell, so it is not placed as a cell either.
     let base = sheet.base();
-    sheet.session.add_instance(sheet.view, drawn, placement("X1", 0, 0), base, origin())?;
+    let reason = reason_of(sheet.session.add_instance(sheet.view, drawn, placement("X1", 0, 0), base, origin()));
+    assert!(reason.contains("cell \"nmos_core\" has a schematic, so it is not the PDK device of that name"), "{reason}");
+    sheet.raw(vec![Command::PlaceInstance { view: sheet.view, master: drawn, name: "X1".into(), transform: at(0, 0) }])?;
     assert!(reason_of(sheet.set("X1", "w=1u")).contains("has a schematic, and such cells have no parameters"));
+    Ok(())
+}
+
+/// The cells of the devices stay as they are when a project is bound to another version of its package.
+#[test]
+fn a_new_package_version_gives_the_lines_and_refuses_devices_that_changed() -> TestResult {
+    let scratch = Scratch::new()?;
+    let (mut session, _) = project(&scratch)?;
+    let view = inverter(&mut session)?.view;
+    let find = |session: &Session, name: &str| -> Result<CellId> {
+        let library = session.database.libraries().find(|library| library.name == "example").unwrap().id;
+        session.database.find_cell(library, name)
+    };
+    let (nmos, pmos) = (find(&session, "nmos_core")?, find(&session, "pmos_core")?);
+    fn declared(session: &mut Session) -> &mut DeviceDef {
+        session.technology.as_mut().unwrap().devices.iter_mut().find(|device| device.name == "nmos_core").unwrap()
+    }
+    for lock in [&mut session.technology.as_mut().unwrap().lock, session.technology_lock.as_mut().unwrap()] {
+        lock.version = "2.0.0".into();
+    }
+
+    // Another model, another order of the same terminals, and a parameter that instances do not set yet.
+    declared(&mut session).spice_model = "nmos_v2".into();
+    declared(&mut session).terminals.reverse();
+    let result = session.schematic_netlist(view)?;
+    assert!(result.text.contains("PDK example 2.0.0 ") && result.text.contains("\nMN VSS VSS A Y nmos_v2 w=1u l=130n\n"), "{}", result.text);
+    declared(&mut session).parameters.push("nf".into());
+    let reason = reason_of(session.schematic_netlist(view));
+    assert!(reason.contains("instance \"MN\": parameter \"nf\" is not set"), "{reason}");
+
+    // Another name of a terminal: the cell is not that device any more, whichever way it is placed.
+    declared(&mut session).terminals = ["drain", "gate", "source", "bulk"].map(String::from).to_vec();
+    let mut sheet = Sheet { session: &mut session, view };
+    let before = sheet.session.database.clone();
+    let base = sheet.base();
+    let refusals = [
+        sheet.device("M3", "nmos_core", 5000, 0, "").map(drop),
+        sheet.session.add_instance(view, nmos, placement("M3", 5000, 0), base, origin()).map(drop),
+        sheet.session.schematic_netlist(view).map(drop),
+    ];
+    for refused in refusals {
+        let reason = reason_of(refused);
+        assert!(
+            reason.contains("the symbol of cell \"nmos_core\" does not have the terminals of the device: pins too many [\"b\", \"d\""),
+            "{reason}"
+        );
+    }
+    assert_eq!(sheet.session.database, before);
+    sheet.session.add_instance(view, pmos, placement("M3", 5000, 0), base, origin())?;
     Ok(())
 }
 
@@ -821,6 +877,22 @@ fn a_symbol_is_replaced_only_on_request_and_never_under_a_part() -> TestResult {
     assert_eq!(symbol.pins.iter().map(|pin| pin.name.as_str()).collect::<Vec<_>>(), ["A", "Y", "VDD", "VSS", "B"]);
     assert_eq!(sheet.session.symbol(cell)?, siliconcraft_schematic::generate_symbol(&sheet.session.database, cell)?);
     assert!(sheet.session.schematic_nets(view).is_ok());
+
+    // Whatever is in the old view goes, and a net record that would make the new symbol unreadable refuses it.
+    let symbol_view = sheet.session.database.find_view(cell, ViewKind::Symbol)?.unwrap();
+    let master = sheet.view().instances.values().next().unwrap().master;
+    sheet.raw(vec![Command::PlaceInstance { view: symbol_view, master, name: "I1".into(), transform: at(0, 0) }])?;
+    assert!(reason_of(sheet.session.symbol(cell)).contains("places instance \"I1\""));
+    let base = sheet.base();
+    sheet.session.generate_symbol(cell, true, base, origin())?;
+    assert_eq!(sheet.session.symbol(cell)?, symbol);
+    let mut parts = sheet.session.database.to_parts();
+    parts.views.iter_mut().find(|view| view.id == symbol_view).unwrap().nets.values_mut().next().unwrap().global = true;
+    let good = std::mem::replace(&mut sheet.session.database, Database::from_parts(parts)?);
+    let base = sheet.base();
+    let reason = reason_of(sheet.session.generate_symbol(cell, true, base, origin()));
+    assert!(reason.contains("the symbol of cell \"INV\"") && reason.contains("is global"), "{reason}");
+    sheet.session.database = good;
 
     // A cell without a symbol cannot be placed, unless a command does it without these checks. Its first
     // symbol makes that schematic readable.

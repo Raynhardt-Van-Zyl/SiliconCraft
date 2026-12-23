@@ -39,7 +39,7 @@ use siliconcraft_pdk::{self as pdk, PdkLock, Technology};
 pub use siliconcraft_pdk::{GdsLayer, LayerId};
 pub use siliconcraft_refusal::{Refusal, Result};
 pub use siliconcraft_schematic::{
-    Anchor, Device, ErcHierarchy, ErcObject, ErcReport, ErcStatus, ErcViolation, Item, Loose, NetName, Nets, PinRef, SchematicNet, Symbol,
+    Anchor, Device, ErcHierarchy, ErcObject, ErcReport, ErcStatus, ErcViolation, Item, Loose, NetName, Nets, PinRef, PlacedPin, SchematicNet, Symbol,
 };
 use siliconcraft_storage::{self as storage, ProjectIdentity, ProjectManifest};
 

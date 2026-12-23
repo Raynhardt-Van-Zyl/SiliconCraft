@@ -337,6 +337,44 @@ fn a_placed_instance_keeps_names_apart_as_the_netlist_does() -> Result<()> {
     Ok(())
 }
 
+/// A cell cannot be renamed, so one that the netlist would refuse for its name is not placed. The rule holds for a
+/// device too, because a package can give it a longer name.
+#[test]
+fn a_cell_with_a_name_that_no_netlist_takes_is_not_placed() -> Result<()> {
+    const WHAT: &str = "schematic::check_placed";
+    let mut bench = Bench::new()?;
+    let device = |length| DeviceDef { name: "r".repeat(length), ..def(DeviceKind::Resistor, SpiceDefinition::Model, &["1", "2"], &[]) };
+    let devices = [device(MAX_NAME), device(MAX_NAME + 1)];
+    let mut masters = Vec::new();
+    for device in &devices {
+        let cell = bench.db.create_cell(bench.library, &device.name)?;
+        bench.store(&device_symbol(cell, device)?)?;
+        masters.push(cell);
+    }
+    // One that only has such a cell inside is as useless.
+    let (odd, view) = bench.schematic("my-amp")?;
+    bench.place(view, masters[0], "R1", 0, 0)?;
+    bench.symbol(odd, &[])?;
+    let (outer, view) = bench.schematic("outer")?;
+    bench.place(view, odd, "X1", 0, 0)?;
+    bench.symbol(outer, &[])?;
+    let (top, view) = bench.schematic("top")?;
+    for (master, expected) in [(masters[0], None), (masters[1], Some("rrr")), (odd, Some("\"my-amp\"")), (outer, Some("\"my-amp\""))] {
+        let mut after = bench.clone();
+        let new = after.place(view, master, "I1", 0, 0)?;
+        let netlist = to_netlist(&after.db, top, &device_table(&devices));
+        for known in [Some(&devices[..]), None] {
+            let result = check_placed(&bench.db, &after.db, view, new, known);
+            assert_eq!(result.is_err(), netlist.is_err());
+            if let Some(expected) = expected {
+                let reason = refusal(result, WHAT);
+                assert!(reason.contains(expected) && reason.contains("is not a name of 1 to 128"), "{reason}");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The symbol of a PMOS has the source on top, so a supply rail above it reaches the source.
 #[test]
 fn a_pmos_above_an_nmos_makes_an_inverter() -> Result<()> {

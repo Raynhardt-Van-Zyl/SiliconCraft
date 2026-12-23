@@ -137,8 +137,9 @@ pub fn check_device_cell(database: &Database, cell: CellId, device: &DeviceDef) 
 }
 
 /// Whether a cell with this name can have a schematic. [`to_netlist`](crate::to_netlist) needs a name of 1 to
-/// [`MAX_NAME`](crate::MAX_NAME) ASCII letters, digits and underscores. A device of the PDK, or a subcircuit of
-/// its model library, with the same name in any case would leave the netlist with two things of one name.
+/// [`MAX_NAME`](crate::MAX_NAME) ASCII letters, digits and underscores. A device of the PDK, or a subcircuit
+/// that one of them uses, with the same name in any case would leave the netlist with two things of one name.
+/// Nothing reads the model library, so other names in it are not known here.
 pub fn check_cell_name(name: &str, devices: &[DeviceDef]) -> Result<()> {
     const WHAT: &str = "schematic::check_cell_name";
     check_name(name, WHAT)?;
@@ -157,16 +158,19 @@ pub fn check_cell_name(name: &str, devices: &[DeviceDef]) -> Result<()> {
     Ok(())
 }
 
-/// Whether a netlist can hold a newly placed instance beside what `before` has. An instance cannot be renamed,
-/// so this is checked when it is placed. Refused are:
+/// Whether a netlist can hold a newly placed instance beside what `before` has. An instance or a cell cannot be
+/// renamed, so this is checked when it is placed. Refused are:
 ///
+/// - An instance of a cell that has the name of a device and cannot stand for it, as [`check_device_cell`] says.
+/// - One that brings a cell whose name is not 1 to [`MAX_NAME`](crate::MAX_NAME) ASCII letters, digits and
+///   underscores.
 /// - An instance whose line would get the name of another line of the view, in any case.
 ///   [`to_netlist`](crate::to_netlist) says how lines are named: a transistor `1` is `M1`, as `M1` is.
 /// - One that brings a cell with a schematic whose name differs only in case from that of another cell under
 ///   the view, or is the same in another library.
 ///
-/// Without `devices` the letter of a cell that has no schematic is unknown. Such instances are left out, and
-/// so are names that clashed before.
+/// Without `devices` the letter and the terminals of a cell that has no schematic are unknown. Such instances are
+/// left out, and so are names that clashed before.
 pub fn check_placed(before: &Database, after: &Database, view: ViewId, instance: InstanceId, devices: Option<&[DeviceDef]>) -> Result<()> {
     const WHAT: &str = "schematic::check_placed";
     let letters: Option<HashMap<&str, char>> =
@@ -185,6 +189,10 @@ pub fn check_placed(before: &Database, after: &Database, view: ViewId, instance:
     let Some(new) = instances.get(&instance) else {
         return Err(Refusal::invalid(WHAT, format!("{view:?} has no {instance:?}")));
     };
+    let master = &after.cell(new.master)?.name;
+    if let Some(device) = devices.unwrap_or_default().iter().find(|device| device.name == *master) {
+        check_device_cell(after, new.master, device)?;
+    }
     if let Some(name) = line(new)? {
         for other in instances.values().filter(|other| other.id != instance) {
             if let Some(taken) = line(other)?.filter(|taken| taken.eq_ignore_ascii_case(&name)) {
@@ -203,10 +211,15 @@ pub fn check_placed(before: &Database, after: &Database, view: ViewId, instance:
         }
     }
     for (cell, _) in after.hierarchy(view)? {
-        if known.contains(&cell) || after.find_view(cell, ViewKind::Schematic)?.is_none() {
+        if known.contains(&cell) {
             continue;
         }
-        if let Some(&other) = circuits.get(&folded(&after.cell(cell)?.name)) {
+        let name = &after.cell(cell)?.name;
+        check_name(name, WHAT).map_err(|refusal| locate(refusal, format_args!("{cell:?}")))?;
+        if after.find_view(cell, ViewKind::Schematic)?.is_none() {
+            continue;
+        }
+        if let Some(&other) = circuits.get(&folded(name)) {
             let text = |cell: CellId| -> Result<String> {
                 let cell = after.cell(cell)?;
                 Ok(format!("{:?} of library {:?}", cell.name, after.library(cell.library)?.name))

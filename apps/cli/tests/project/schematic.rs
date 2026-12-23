@@ -186,7 +186,8 @@ fn an_edit_says_what_it_made_and_what_that_is_connected_to() {
 
     let refused = act(&sandbox, "move", "INV", &format!("MN --orient R0 {WORK}"), 1);
     assert!(refused.contains("pin \"s\" of instance \"MN\" at (0, -200) would be connected to wire "), "the other way up, {refused}");
-    act(&sandbox, "remove", "INV", &format!("--shape {} {WORK}", ids[0]), 0);
+    let bare = act(&sandbox, "remove", "INV", &format!("--shape {} {WORK}", ids[0]), 0);
+    assert!(bare.contains("Nets\n  Net ") && bare.contains("_d\": MN.d"), "a pin that is left alone, {bare}");
     let moved = act(&sandbox, "move", "INV", &format!("MN --orient R0 {WORK}"), 0);
     assert!(moved.contains("at (0, 0) R0, w=1u, l=130n"), "{moved}");
     let refused = act(&sandbox, "move", "INV", &format!("MN --at 200,0 {WORK}"), 1);
@@ -266,6 +267,7 @@ fn a_check_and_a_netlist_say_by_exit_code_what_they_found() {
 
     // An open gate leaves a netlist with a finding.
     act(&sandbox, "device", "INV", &format!("M3 nmos_core --at 3000,0 --set w=1u --set l=1u {WORK_PDK}"), 0);
+    assert_eq!(act_json(&sandbox, "netlist", "INV", &format!("open_too.cir {WORK_PDK}"), 2)["erc"]["status"], json!("failed"));
     let failed = act(&sandbox, "netlist", "INV", &format!("open.cir {WORK_PDK}"), 2);
     assert!(failed.contains("ERC failed: 4 violation(s)") && failed.contains("unconnected_pin in cell \"INV\" at (2800, 0): "), "{failed}");
     assert!(failed.contains("pin M3.g"), "{failed}");
@@ -333,6 +335,19 @@ fn a_schematic_that_cannot_be_read_can_be_looked_at_and_repaired() {
     act(&sandbox, "remove", "INV", &format!("--shape {} {WORK}", bad.0), 0);
     act(&sandbox, "wire", "INV", &format!("400,300 600,300 {WORK}"), 0);
     act(&sandbox, "list", "INV", WORK, 0);
+
+    // It comes before the shapes that can be read, and its reason can have a long name in it.
+    let mut database = load(&sandbox);
+    for x in 0..30 {
+        let dot = Rect { min: Point { x: 9000 + x, y: 0 }, max: Point { x: 9000 + x, y: 0 } };
+        database.insert_shape(view, LayerId(4_000_000_002), Geometry::Rect(dot)).unwrap();
+    }
+    let label = Geometry::Label { at: Point { x: 0, y: 0 }, text: "\u{1b}".repeat(10_000) };
+    let bad = database.insert_shape(view, LayerId(4_000_000_003), label).unwrap();
+    siliconcraft_storage::save(&sandbox.0.join("chip"), &database).unwrap();
+    let text = act(&sandbox, "list", "INV", WORK, 2);
+    assert!(text.contains(&format!("Shapes\n  ID {}: cannot be read: ", bad.0)) && text.contains("The nets are unknown: "), "{text}");
+    assert!(!text.contains('\u{1b}') && text.lines().all(|line| line.len() < 1100), "{}", text.lines().map(str::len).max().unwrap());
 }
 
 #[test]
@@ -365,6 +380,64 @@ fn text_from_a_design_is_quoted_and_cut() {
             assert!(text.contains("note=\"\\u{1b}[31m\\nxxx") && text.contains("xxx\"...") && text.contains("and 5 more. Use --json"), "{text}");
         }
     }
+}
+
+/// A net can have many names, and a part many pins on it. The nets are listed with all their names once.
+#[test]
+fn the_pins_of_a_net_with_many_names_do_not_repeat_them_all() {
+    let sandbox = project();
+    let mut database = load(&sandbox);
+    let library = database.libraries().find(|library| library.name == "work").unwrap().id;
+    let cell = database.create_cell(library, "TOP").unwrap();
+    let view = database.add_view(cell, ViewKind::Schematic).unwrap();
+    let part = database.create_cell(library, "part").unwrap();
+    let symbol = database.add_view(part, ViewKind::Symbol).unwrap();
+    for x in 0..20 {
+        let name = format!("p{x}");
+        let net = database.create_net(symbol, &name).unwrap();
+        database.create_port(symbol, &name, net, PortDirection::InOut).unwrap();
+        database.insert_shape(symbol, LayerId(4_000_000_004), Geometry::Label { at: Point { x, y: 0 }, text: name }).unwrap();
+    }
+    for index in 0..20 {
+        database.place_instance(view, part, &format!("X{index}"), Transform::default()).unwrap();
+        let label = Geometry::Label { at: Point { x: index, y: 0 }, text: format!("{index}{}", "n".repeat(120)) };
+        database.insert_shape(view, LayerId(4_000_000_003), label).unwrap();
+        let wire = WirePath { points: vec![Point { x: index, y: 0 }, Point { x: index + 1, y: 0 }], width: 10, end: PathEnd::HalfWidth };
+        database.insert_shape(view, LayerId(4_000_000_001), Geometry::Path(wire)).unwrap();
+    }
+    siliconcraft_storage::save(&sandbox.0.join("chip"), &database).unwrap();
+    let text = act(&sandbox, "list", "TOP", WORK, 0);
+    let long = format!("0{}", "n".repeat(120));
+    assert!(text.contains(&format!("p3 at (3, 0) on \"{long}\" and 19 more names")), "{text}");
+    assert_eq!(text.matches(&format!("19{}", "n".repeat(120))).count(), 1, "with its net");
+    assert!(text.len() < 100_000, "{}", text.len());
+}
+
+/// A refusal can quote names from the design too, and what is wrong comes first in it.
+#[test]
+fn a_refusal_is_cut() {
+    let sandbox = project();
+    draw_inverter(&sandbox);
+    let mut database = load(&sandbox);
+    let view = view_of(&database, "INV");
+    for index in 0..2000 {
+        let label = Geometry::Label { at: Point { x: 400, y: 300 }, text: format!("a_long_name_for_a_net_{index}") };
+        database.insert_shape(view, LayerId(4_000_000_003), label).unwrap();
+    }
+    siliconcraft_storage::save(&sandbox.0.join("chip"), &database).unwrap();
+    let cut = |text: &str, expected: &str| {
+        assert!(text.contains(expected) && text.trim_end().ends_with("..."), "{text}");
+        assert!(!text.contains('\u{1b}') && text.len() < 5000, "{}", text.len());
+    };
+    cut(&act(&sandbox, "label", "INV", &format!("B 400,300 {WORK}"), 1), "one net has the names");
+    cut(&act(&sandbox, "netlist", "INV", &format!("none.cir {WORK_PDK}"), 1), "one net has 2001 names");
+    let library = database.libraries().find(|library| library.name == "work").unwrap().id;
+    let part = database.find_cell(library, "INV").unwrap();
+    let top = database.create_cell(library, "TOP").unwrap();
+    let top = database.add_view(top, ViewKind::Schematic).unwrap();
+    database.place_instance(top, part, &format!("\u{1b}[31m{}", "y".repeat(10_000)), Transform::default()).unwrap();
+    siliconcraft_storage::save(&sandbox.0.join("chip"), &database).unwrap();
+    cut(&act(&sandbox, "erc", "TOP", WORK_PDK, 1), "cell \"TOP\": InstanceId(");
 }
 
 /// The message of a violation has names in it too: as many as a net has, and as long as that of a cell.

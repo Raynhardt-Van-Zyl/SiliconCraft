@@ -258,8 +258,8 @@ voltages or which supply a bulk is on, and a transistor's drain counts as someth
 
 `netlist` never replaces a file. It also runs `erc`, and exits with 2 when the file is written but the check
 did not pass. No file is written when a net or a parameter is in doubt, and the exit code is then 1. The file
-only defines subcircuits. Add the models of the PDK, sources and an analysis in a file of your own that
-includes it.
+only defines subcircuits and has no `.end`. Add the models of the PDK, sources and an analysis in a file of
+your own that includes it.
 
 The devices are cells in a library that has the name of the PDK. A cell of yours can't have the name of a
 device. A CLI command can't be undone, so keep the project folder in Git. The shared Rust session makes the

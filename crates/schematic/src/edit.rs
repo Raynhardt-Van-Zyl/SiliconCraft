@@ -17,6 +17,8 @@ use crate::{ErcObject, MAX_PINS_PER_VIEW, NetName, Nets, PinRef, Refusal, Result
 
 /// The most objects that a refusal lists on each side.
 const LISTED: usize = 5;
+/// The most pins of a symbol that the refusal of an unknown one lists.
+const PINS_LISTED: usize = 20;
 
 /// A place in a schematic: a point, or wherever a pin is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,8 +42,10 @@ impl Anchor {
         let about = |refusal| locate(refusal, format_args!("instance {:?}", placed.name));
         let symbol = read_symbol(database, placed.master, WHAT).map_err(about)?;
         let Some(found) = symbol.pins.iter().find(|found| found.name == *pin) else {
-            let pins: Vec<&str> = symbol.pins.iter().map(|pin| pin.name.as_str()).collect();
-            return Err(about(Refusal::invalid(WHAT, format!("it has no pin {pin:?}, only {pins:?}"))));
+            let pins: Vec<&str> = symbol.pins.iter().take(PINS_LISTED).map(|pin| pin.name.as_str()).collect();
+            let more = symbol.pins.len() - pins.len();
+            let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+            return Err(about(Refusal::invalid(WHAT, format!("it has no pin {pin:?}, only {pins:?}{more}"))));
         };
         placed.transform.apply(found.at).map_err(|_| about(Refusal::unsupported(WHAT, format!("pin {pin:?} would be outside the coordinate range"))))
     }
@@ -91,6 +95,8 @@ fn keys(net: &SchematicNet) -> impl Iterator<Item = Key<'_>> {
 /// A schematic view with its nets.
 struct Drawing<'a> {
     sheet: Sheet<'a>,
+    /// The numbers of its pins, sorted by instance and name.
+    pins_by_name: Vec<usize>,
     nets: Nets,
     masters: Masters,
 }
@@ -100,7 +106,9 @@ impl<'a> Drawing<'a> {
         let mut masters = Masters::default();
         let sheet = Sheet::read(database, view, &mut masters, MAX_PINS_PER_VIEW, what)?;
         let nets = trace(&sheet, database.revision()?);
-        Ok(Self { sheet, nets, masters })
+        let mut pins_by_name: Vec<usize> = (0..sheet.pins.len()).collect();
+        pins_by_name.sort_unstable_by_key(|&index| &sheet.pins[index].pin);
+        Ok(Self { sheet, pins_by_name, nets, masters })
     }
 
     fn dot(&self, id: ShapeId) -> Option<Point> {
@@ -108,8 +116,9 @@ impl<'a> Drawing<'a> {
     }
 
     fn pin(&self, instance: InstanceId, name: &str) -> Option<Point> {
-        let start = self.sheet.pins.partition_point(|pin| pin.pin.instance < instance);
-        self.sheet.pins[start..].iter().take_while(|pin| pin.pin.instance == instance).find(|pin| pin.pin.pin == name).map(|pin| pin.at)
+        let pin = |index: usize| &self.sheet.pins[index];
+        let found = self.pins_by_name.binary_search_by(|&index| (pin(index).pin.instance, pin(index).pin.pin.as_str()).cmp(&(instance, name)));
+        found.ok().map(|found| pin(self.pins_by_name[found]).at)
     }
 
     fn pins_of(&self, instance: InstanceId) -> impl Iterator<Item = (Key<'_>, Point)> {

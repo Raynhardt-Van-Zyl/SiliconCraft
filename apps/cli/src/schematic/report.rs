@@ -6,8 +6,8 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 use siliconcraft_engine::{
-    CellId, Database, Device, ErcObject, ErcStatus, ErcViolation, Geometry, Instance, InstanceId, Item, Loose, NetName, Nets, PinRef, Point, Port,
-    PortDirection, PortId, Result, SchematicErc, SchematicNet, Session, Shape, Transform, ViewId, ViewKind,
+    CellId, Database, Device, ErcObject, ErcStatus, ErcViolation, Geometry, Instance, InstanceId, Item, Loose, NetName, Nets, PinRef, PlacedPin,
+    Point, Port, PortDirection, PortId, Refusal, Result, SchematicErc, SchematicNet, Session, Shape, Transform, ViewId, ViewKind,
 };
 
 use super::{ORIENTATIONS, SchematicAction, SchematicRequest};
@@ -167,7 +167,7 @@ fn shape_text(kind: ViewKind, shape: &Shape) -> String {
         Ok(Item::Pin { at, name }) => format!("pin {} at {}", quoted(&name), place(at)),
         Ok(Item::Graphic(Geometry::Label { at, text })) => format!("text {} at {}, only drawn", quoted(&text), place(at)),
         Ok(Item::Graphic(_)) => "graphic, only drawn".to_owned(),
-        Err(refusal) => format!("cannot be read: {}", bounded(&refusal.to_string())),
+        Err(refusal) => format!("cannot be read: {}", bounded(&refusal.to_string(), IN_A_REPORT)),
     };
     format!("ID {}: {what}", shape.id.0)
 }
@@ -196,13 +196,28 @@ fn loose_json(loose: &Loose) -> Value {
     json!({ "id": loose.shape.0, "at": [loose.at.x, loose.at.y], "reason": loose.reason.to_string() })
 }
 
+/// The most characters of a refusal or a violation that is a part of a report.
+const IN_A_REPORT: usize = 1000;
+/// The most characters of the reason why a command was refused. It is all that the command prints, and the
+/// refusal of a wire has a reason for each bend.
+const ALONE: usize = 4000;
+
 /// A refusal or a violation can quote names from the design, which can be long or many.
-fn bounded(text: &str) -> String {
-    const LENGTH: usize = 1000;
-    match text.char_indices().nth(LENGTH) {
+fn bounded(text: &str, length: usize) -> String {
+    match text.char_indices().nth(length) {
         Some((end, _)) => format!("{}...", &text[..end]),
         None => text.to_owned(),
     }
+}
+
+/// The refusal of a command, with a reason that is not too long to read.
+pub(super) fn bounded_refusal(mut refusal: Refusal) -> Refusal {
+    if let Refusal::Unsupported { reason, .. } | Refusal::Invalid { reason, .. } | Refusal::Conflict { reason, .. } | Refusal::Io { reason, .. } =
+        &mut refusal
+    {
+        *reason = bounded(reason, ALONE);
+    }
+    refusal
 }
 
 fn devices(session: &Session) -> BTreeMap<&str, Device> {
@@ -348,7 +363,7 @@ pub(super) fn edit(session: &Session, before: &Before, request: &SchematicReques
     }
     section(&mut lines, "Nets", &touched, |net| Ok(sheet.net_text(net)))?;
     if let Some(Err(refusal)) = &nets {
-        lines.push(format!("The schematic still cannot be read: {}", bounded(&refusal.to_string())));
+        lines.push(format!("The schematic still cannot be read: {}", bounded(&refusal.to_string(), IN_A_REPORT)));
     }
     Ok(lines.join("\n"))
 }
@@ -394,19 +409,29 @@ pub(super) fn list(session: &Session, request: &SchematicRequest) -> Result<(Str
     let known = if read.is_ok() { nets.len().to_string() } else { "unknown".to_owned() };
     lines.push(format!("{} instance(s), {} port(s), {known} net(s), {} shape(s)", view.instances.len(), view.ports.len(), view.shapes.len()));
     if let Err(refusal) = &read {
-        lines.push(format!("The nets are unknown: {}", bounded(&refusal.to_string())));
+        lines.push(format!("The nets are unknown: {}", bounded(&refusal.to_string(), IN_A_REPORT)));
     }
-    let mut net_of: BTreeMap<InstanceId, Vec<String>> = BTreeMap::new();
+    let mut pins_of: BTreeMap<InstanceId, Vec<(&PlacedPin, &SchematicNet)>> = BTreeMap::new();
     for net in nets {
         for pin in &net.pins {
-            let text = format!("{} at {} on {}", plain(&pin.pin.pin), place(pin.at), net_name(net));
-            net_of.entry(pin.pin.instance).or_default().push(text);
+            pins_of.entry(pin.pin.instance).or_default().push((pin, net));
         }
     }
+    let on_net = |&(pin, net): &(&PlacedPin, &SchematicNet)| {
+        // The list of nets has the other names.
+        let net = match &net.name {
+            NetName::Named(name) | NetName::Generated(name) => quoted(name),
+            NetName::Conflict(names) => {
+                let first = names.first().map(|name| quoted(name)).unwrap_or_default();
+                format!("{first} and {} more names", names.len().saturating_sub(1))
+            }
+        };
+        format!("{} at {} on {net}", plain(&pin.pin.pin), place(pin.at))
+    };
     section(&mut lines, "Instances", &view.instances.values().collect::<Vec<_>>(), |placed| {
         let mut text = sheet.instance_text(placed)?;
-        if let Some(pins) = net_of.get(&placed.id) {
-            text += &format!("\n    pins {}", some_of(pins.iter().cloned(), pins.len()));
+        if let Some(pins) = pins_of.get(&placed.id) {
+            text += &format!("\n    pins {}", some_of(pins.iter().map(on_net), pins.len()));
         }
         Ok(text)
     })?;
@@ -465,7 +490,7 @@ fn erc_lines(database: &Database, erc: &SchematicErc) -> Result<Vec<String>> {
         };
         let at = violation.at.map(|at| format!(" at {}", place(at))).unwrap_or_default();
         let objects = some_of(violation.objects.iter().map(object), violation.objects.len());
-        Ok(format!("{} in cell {}{at}: {}: {objects}", violation.rule.id(), quoted(cell), bounded(&violation.message)))
+        Ok(format!("{} in cell {}{at}: {}: {objects}", violation.rule.id(), quoted(cell), bounded(&violation.message, IN_A_REPORT)))
     })?;
     let named = |&cell: &CellId| cell_names(database, cell).map(|(library, cell)| format!("{} of library {}", quoted(cell), quoted(library)));
     section(&mut lines, "Schematics without any instance", &found.empty, named)?;

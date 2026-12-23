@@ -4,7 +4,7 @@
 //! two. The edit is then committed as one undoable transaction, or refused with nothing changed. The rules
 //! are in that crate. This file orders the steps, finds the cells of the PDK devices and names results.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use siliconcraft_commands::{Created, Draft};
@@ -70,7 +70,8 @@ pub struct SchematicNetlist {
     /// The title names the cell, the revision and the PDK lock. It starts with an asterisk, so that it is a
     /// comment in a file that includes the text.
     pub netlist: Netlist,
-    /// The netlist for ngspice. It has no models and no sources.
+    /// The netlist for ngspice, to be included in another file. It has no models and no sources, and no `.end`,
+    /// which would cut off what comes after it there.
     pub text: String,
     pub erc: SchematicErc,
     pub provenance: Provenance,
@@ -81,12 +82,21 @@ fn created<T>(objects: Vec<Created>, pick: impl Fn(Created) -> Option<T>) -> Res
     objects.into_iter().find_map(pick).ok_or_else(|| Refusal::invalid("engine::schematics::created", "a command did not create what it is for"))
 }
 
-/// The net record of a view with this name, which is made if there is none. No command removes one.
-fn net_record(draft: &mut Draft, view: ViewId, name: &str) -> Result<NetId> {
-    if let Some(net) = draft.design().view(view)?.nets.values().find(|net| net.name == name) {
-        return Ok(net.id);
+/// Makes ports in this order, each on the net record with its name. A record that is missing is made too. No
+/// command removes one, so there can be records from earlier ports.
+fn create_ports<'a>(draft: &mut Draft, view: ViewId, ports: impl IntoIterator<Item = (&'a str, PortDirection)>) -> Result<()> {
+    let records: BTreeMap<String, NetId> = draft.design().view(view)?.nets.values().map(|net| (net.name.clone(), net.id)).collect();
+    for (name, direction) in ports {
+        let net = match records.get(name) {
+            Some(&net) => net,
+            None => {
+                let made = draft.run(Command::CreateNet { view, name: name.to_owned() })?;
+                created(made, |object| if let Created::Net(id) = object { Some(id) } else { None })?
+            }
+        };
+        draft.run(Command::CreatePort { view, name: name.to_owned(), net, direction })?;
     }
-    created(draft.run(Command::CreateNet { view, name: name.to_owned() })?, |object| if let Created::Net(id) = object { Some(id) } else { None })
+    Ok(())
 }
 
 /// Fills an empty symbol view. The ports are made in the order of the pins, because that order is kept.
@@ -94,11 +104,7 @@ fn store_symbol(draft: &mut Draft, view: ViewId, symbol: &Symbol) -> Result<()> 
     for (layer, geometry) in symbol.shapes()? {
         draft.run(Command::AddShape { view, layer, geometry })?;
     }
-    for pin in &symbol.pins {
-        let net = net_record(draft, view, &pin.name)?;
-        draft.run(Command::CreatePort { view, name: pin.name.clone(), net, direction: pin.direction })?;
-    }
-    Ok(())
+    create_ports(draft, view, symbol.pins.iter().map(|pin| (pin.name.as_str(), pin.direction)))
 }
 
 fn add_item(draft: &mut Draft, view: ViewId, item: &Item) -> Result<()> {
@@ -167,7 +173,7 @@ impl Session {
     /// An empty schematic for a cell, which is made if the library does not have it.
     ///
     /// The name must be one that a netlist can have, and not that of a device of the locked PDK or of a
-    /// subcircuit of its model library, in any case. A cell cannot be renamed, so this is checked now, and a
+    /// subcircuit that one of them uses, in any case. A cell cannot be renamed, so this is checked now, and a
     /// project with a PDK lock must be open with its package. A cell that has a schematic is refused.
     pub fn create_schematic(&mut self, library: &str, cell: &str, base: Revision, origin: Origin) -> Result<ChangeSet> {
         const WHAT: &str = "engine::Session::create_schematic";
@@ -239,11 +245,12 @@ impl Session {
         self.execute(draft.into_transaction(label, origin)?)
     }
 
-    /// Place a cell, which needs a symbol.
+    /// Place a cell, which needs a symbol. It may be the cell of a device, if it has exactly its terminals and no
+    /// schematic. It may also be a cell that has no schematic yet, and the netlist is refused until it has one.
     ///
-    /// Its name and that of the instance must be ones that a netlist can tell from those that are there, as
+    /// Its name and that of the instance must be ones that a netlist can have beside those that are there, as
     /// [`siliconcraft_schematic::check_placed`] says. If the project has a PDK lock and is open without its
-    /// package, the netlist line of a device is unknown and its name is not compared.
+    /// package, the netlist line of a device is unknown. Its name and its terminals are then not compared.
     pub fn add_instance(&mut self, view: ViewId, master: CellId, placement: Placement, base: Revision, origin: Origin) -> Result<ChangeSet> {
         const WHAT: &str = "engine::Session::add_instance";
         self.check_base(WHAT, "the new instance", base)?;
@@ -392,8 +399,7 @@ impl Session {
         let label = Item::Label { at, name: name.to_owned() };
         label.to_shape()?;
         let mut draft = Draft::new(&self.database)?;
-        let net = net_record(&mut draft, view, name)?;
-        draft.run(Command::CreatePort { view, name: name.to_owned(), net, direction })?;
+        create_ports(&mut draft, view, [(name, direction)])?;
         if schematic::needs_label(&self.database, view, at, name)? {
             add_item(&mut draft, view, &label)?;
         }
@@ -530,7 +536,9 @@ impl Session {
             lock.version,
             lock.sha256
         );
-        let text = netlist::write(&netlist, Dialect::Ngspice)?;
+        let mut text = netlist::write(&netlist, Dialect::Ngspice)?;
+        // It is the last line of the main file, and there it would end that one.
+        text.truncate(text.strip_suffix(".end\n").unwrap_or(&text).len());
         let found = schematic::erc_hierarchy(&self.database, view, &devices)?;
         let erc = SchematicErc { found, provenance: provenance.clone() };
         Ok(SchematicNetlist { netlist, text, erc, provenance })

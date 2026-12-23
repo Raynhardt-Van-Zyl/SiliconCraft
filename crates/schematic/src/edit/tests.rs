@@ -265,6 +265,12 @@ fn a_fault_that_was_there_before_blocks_nothing_else() -> Result<()> {
     let third = refusal(label(&mut bench, view, "Z", 0, 400), WHAT);
     assert!(third.contains("one net has the names [\"X\", \"Y\", \"Z\"]"), "{third}");
     assert!(refusal(label(&mut bench, view, "gnd", 300, 0), WHAT).contains("ground of every cell"));
+    // A net can have any number of labels, and the first of them are enough to find it.
+    for x in 0..6 {
+        bench.label(view, "g", -200 - x, 0)?;
+    }
+    let many = refusal(label(&mut bench, view, "h", -400, 0), WHAT);
+    assert!(many.ends_with(" and 2 more; a netlist cannot be made of that") && many.matches("\"g\" at (").count() == 5, "{many}");
     // The loose label is a fault that a wire can mend.
     assert!(draw(&mut bench, view, (900, 900), (0, -200)).is_ok());
     assert!(!nets(&bench.db, view)?.loose.iter().any(|found| found.shape == loose));
@@ -327,6 +333,14 @@ fn a_drawing_stays_within_the_coordinate_range() -> Result<()> {
     place(&mut bench, view, nch, "M1", i64::MAX - 205, 0, false)?;
     let reason = refusal(place(&mut bench, view, nch, "M2", i64::MAX - 199, 1000, false).map(drop), WHAT);
     assert_eq!(reason, "pin \"b\" of instance \"M2\" would be outside the coordinate range");
+    // Nor can a symbol get that lead when an instance of it is there.
+    let (mut bench, view, nch, _) = transistor()?;
+    bench.place(view, nch, "M1", i64::MAX - 200, 0)?;
+    let mut after = bench.clone();
+    after.add(symbol, Item::Graphic(Geometry::Path(wire((100, 0), (200, 0)).path())))?;
+    let reason = refusal(check_symbol_edit(&bench.db, &after.db, nch), "schematic::check_symbol_edit");
+    assert!(reason.contains("cell \"top\" places it") && reason.ends_with("the drawing would reach outside the coordinate range"), "{reason}");
+    check_symbol_edit(&after.db, &after.db, nch)?;
 
     // A drawing that has no bounds already can be repaired step by step.
     let (mut bench, view, _) = sheet(&[((i64::MAX, 0), (i64::MAX, 10))])?;
@@ -439,6 +453,9 @@ fn a_name_needs_a_label_unless_the_net_has_one() -> Result<()> {
     for (x, y, name) in [(0, 0, "m"), (0, 200, "n"), (50, 50, "n"), (50, 0, "n"), (7, 7, "m"), (8, 8, "n")] {
         assert!(needs(&bench, x, y, name)?, "{name} at ({x}, {y})");
     }
+    // The net has the name, but its label is on nothing here.
+    bench.label(view, "n", 9, 9)?;
+    assert!(needs(&bench, 9, 9, "n")?);
     // A net is one, however it hangs together.
     bench.label(view, "n", 0, 200)?;
     assert!(!needs(&bench, 100, 200, "n")?);
@@ -461,6 +478,12 @@ fn an_anchor_is_a_point_or_a_pin_that_exists() -> Result<()> {
     let refused = |anchor: Anchor, bench: &Bench| refusal(anchor.resolve(&bench.db, view), WHAT);
     assert_eq!(refused(pin(instance, "G"), &bench), "instance \"MN\": it has no pin \"G\", only [\"d\", \"g\", \"s\", \"b\"]");
     assert!(refused(pin(InstanceId(999), "g"), &bench).contains("has no InstanceId(999)"));
+    let names: Vec<String> = (0..25).map(|index| format!("p{index}")).collect();
+    let wide: Vec<_> = names.iter().zip(0..).map(|(name, x)| (name.as_str(), (x, 0), InOut)).collect();
+    let wide = bench.device("wide", &wide)?;
+    let wide = bench.place(view, wide, "X1", 5000, 0)?;
+    let reason = refused(pin(wide, "p25"), &bench);
+    assert!(reason.contains("only [\"p0\", ") && reason.ends_with(", \"p19\"] and 5 more"), "{reason}");
     let far = bench.place(view, nch, "M3", i64::MAX, 0)?;
     assert!(refused(pin(far, "b"), &bench).contains("outside the coordinate range"));
     assert_eq!(pin(far, "g").resolve(&bench.db, view)?, p(i64::MAX - 200, 0));

@@ -364,6 +364,10 @@ fn parse_action(name: &str, rest: &[&str], options: &Options<'_>) -> Result<Opti
 
 /// Run a command. The report, and whether what it was asked to check passed.
 pub(crate) fn run(command: &SchematicCommand) -> Result<(String, bool)> {
+    run_unbounded(command).map_err(report::bounded_refusal)
+}
+
+fn run_unbounded(command: &SchematicCommand) -> Result<(String, bool)> {
     let SchematicCommand::Run(request) = command else {
         return Ok((HELP.trim_end().to_owned(), true));
     };
