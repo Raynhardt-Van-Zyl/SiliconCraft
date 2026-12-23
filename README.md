@@ -112,10 +112,11 @@ kept exactly is refused, with the byte offset of the reason.
 
 A native shape does not touch itself, but a ring in a GDSII file is often one boundary with a cut line
 to its hole. The import divides such a boundary into rectangles, or into polygons if it has sloped edges,
-for example a seal ring with chamfered corners. The area stays the same and no corner is added, and
-`warnings` says how many boundaries were divided. A boundary that winds around some area twice, or
-around two areas in opposite ways, is refused, because programs fill it differently. So is one with
-sloped edges that cross.
+for example a seal ring with chamfered corners. The area stays exactly the same, and `warnings` says how
+many boundaries were divided. The polygons only have corners where the boundary has points. The
+rectangles can have new corners, but only on whole nanometres. A boundary that winds around some area
+twice, or around two areas in opposite ways, is refused, because programs fill it differently. So is one
+with sloped edges that cross.
 
 The file may end with null bytes, which some tools use to fill the last block. The import accepts up to
 64 MiB of them and refuses anything else after the end of the library.

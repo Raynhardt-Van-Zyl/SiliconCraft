@@ -28,8 +28,9 @@ const WHAT: &str = "geometry::decompose_contour";
 ///
 /// - A line that the contour runs along as often one way as the other bounds nothing. It is left out, and
 ///   may cross any other line.
-/// - No two of the other lines may cross between the points of the contour. The area could have a corner
-///   there, and it need not be a whole number of units.
+/// - No two of the other lines may run straight through each other where neither has a point, even if a
+///   third one has a point there. The area could have a corner there, and it need not be a whole number of
+///   units.
 /// - The contour has to wind once, and the same way, around everything that it encloses. Its winding
 ///   number is 0 outside and 1 inside, or -1 if it runs clockwise. Fill rules disagree on whether an area
 ///   is covered that a contour winds around twice, or the other way than around the rest.
@@ -40,7 +41,7 @@ const WHAT: &str = "geometry::decompose_contour";
 /// holes becomes at most n + 1 polygons, because each hole needs two cuts. Every cut runs between two
 /// points of the contour, so every vertex is one of those points and nothing is rounded. No cut can be
 /// left out: the polygons on its two sides also meet elsewhere, so together they would not be simple.
-/// Of the cuts that could be, the longest are left out first.
+/// Of the cuts that could be, the longest are left out first, by the sum of their extents in x and y.
 ///
 /// The result depends on the area alone, and not on where the contour starts, which way it runs or where
 /// its cut lines are. Each polygon is counter-clockwise from its lowest, then leftmost vertex, without
