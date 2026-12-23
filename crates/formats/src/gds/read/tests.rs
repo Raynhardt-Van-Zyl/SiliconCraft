@@ -290,10 +290,16 @@ fn rejects_malformed_boundaries_and_unrepresentable_geometry() -> Result<()> {
     for (points, expected) in [
         (&[(0, 0), (3, 0), (0, 0)][..], "at least four complete coordinate pairs"),
         (&RECT[..4], "missing its closing coordinate"),
-        (&[(4, 4), (4, 4), (4, 4), (4, 4)], "degenerate or non-simple"),
-        (&[(0, 0), (4, 4), (9, 9), (0, 0)], "degenerate or non-simple"),
-        (&[(0, 0), (4, 0), (4, 8), (8, 8), (8, 4), (0, 4), (0, 0)], "degenerate or non-simple"),
-        (&[(0, 0), (4, 0), (4, 4), (1, 4), (1, -1), (3, -1), (3, 3), (0, 3), (0, 0)], "degenerate or non-simple"),
+        (&[(4, 4), (4, 4), (4, 4), (4, 4)], "BOUNDARY encloses no area"),
+        (&[(0, 0), (4, 4), (9, 9), (0, 0)], "BOUNDARY encloses no area"),
+        (
+            &[(0, 0), (4, 0), (4, 8), (8, 8), (8, 4), (0, 4), (0, 0)],
+            "BOUNDARY winds more than once around an area or around areas in opposite directions",
+        ),
+        (
+            &[(0, 0), (4, 0), (4, 4), (1, 4), (1, -1), (3, -1), (3, 3), (0, 3), (0, 0)],
+            "BOUNDARY winds more than once around an area or around areas in opposite directions",
+        ),
     ] {
         let mut stream = header(&CONVENTIONAL_UNITS);
         append_boundary(&mut stream, METAL_PAIR, points);
@@ -309,6 +315,23 @@ fn rejects_malformed_boundaries_and_unrepresentable_geometry() -> Result<()> {
     append_xy(&mut stream, &RECT);
     append_xy(&mut stream, &RECT);
     unsupported(&complete(stream), "a second XY record in one element")?;
+    Ok(())
+}
+
+#[test]
+fn axis_aligned_boundaries_report_winding_or_empty_area() -> Result<()> {
+    let square = [(0, 0), (4, 0), (4, 4), (0, 4)];
+    let mut twice = square.repeat(2);
+    twice.push(square[0]);
+    let empty = [(0, 0), (4, 0), (8, 0), (0, 0)];
+    for (points, reason) in [
+        (twice.as_slice(), "BOUNDARY winds more than once around an area or around areas in opposite directions"),
+        (empty.as_slice(), "BOUNDARY encloses no area"),
+    ] {
+        let mut stream = header(&CONVENTIONAL_UNITS);
+        append_boundary(&mut stream, METAL_PAIR, points);
+        invalid(&complete(stream), &format!("at byte 118, {reason}"))?;
+    }
     Ok(())
 }
 
@@ -1014,7 +1037,7 @@ fn a_boundary_with_an_area_beyond_i128_is_refused_where_it_occurs() -> Result<()
             let reason = if slope {
                 "BOUNDARY with sloped edges: the contour winds more than once around an area"
             } else {
-                "BOUNDARY is a degenerate or non-simple polygon"
+                "BOUNDARY winds more than once around an area or around areas in opposite directions"
             };
             invalid(&complete(stream), &format!("at byte 118, {reason}"))?;
         }
