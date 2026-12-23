@@ -869,6 +869,7 @@ fn a_hundred_thousand_devices() {
     ] {
         let start = std::time::Instant::now();
         let report = with(&layout, &schematic, &options).unwrap();
-        println!("{name}: {:?}, matched: {}, merged: {}", start.elapsed(), report.matched(), report.layout_merges.len());
+        println!("{name}: {:?}, merged: {}", start.elapsed(), report.layout_merges.len());
+        assert!(report.matched(), "{name}");
     }
 }

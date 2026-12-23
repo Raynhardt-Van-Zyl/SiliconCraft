@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::time::Instant;
 
 use proptest::prelude::*;
 
@@ -337,17 +338,52 @@ fn a_name_that_the_subcircuit_has_too_is_refused_or_kept() {
 fn an_instance_of_an_unknown_subcircuit_has_the_parameters_it_gives() {
     refused(".param w=5 l=1\nX1 p nfet w={2*w} l={w}", "subcircuit \"nfet\" has \"w\" too and ngspice 42 may take that, so the value is 5 or 10");
     resolves(".param w=5 l=1\nX1 p nfet w={2*l} l={l+0*w}", &[".param w=5", ".param l=1", "X1 p nfet w=2 l=1"]);
-    refused(".param m=2\nX1 p nfet w={m}\nX2 p nfet m=1", "as the multiplier of its instance, and ngspice 42 may take that, so the value is 2 or 1");
+    refused(
+        ".param m=2\nX1 p nfet w={m}\nX2 p nfet m=1",
+        "has \"m\" too, where m is 1 because \"X2\" of \"nfet\" has an m, and ngspice 42 may take that, so the value is 2 or 1",
+    );
     resolves(".param m=2\nX1 p nfet w={m}", &[".param m=2", "X1 p nfet w=2"]);
 }
 
 #[test]
 fn comparing_the_readings_has_a_limit() {
-    let netlist = netlist(".param a=1\nX1 p s b={a}\n.subckt s p b=1 a=1\n.ends");
-    // Each parameter of `s` and each reading of the value counts, by its text and its steps.
-    assert_eq!(resolve_within(&netlist, 1000), resolve_parameters(&netlist));
-    let refusal = resolve_within(&netlist, 10).expect_err("the limit").to_string();
-    assert!(refusal.contains("comparing what the names on instances can mean takes too much work"), "{refusal}");
+    let within = |text: &str, budget: usize| resolve_within(&netlist(text), budget).map(drop).map_err(|refusal| refusal.to_string());
+    // Each of the two parameters of `s` counts by its text and its steps, and so does each reading of a value.
+    for (card, place, work) in
+        [("b={a}", "the main circuit", 2 * 9), ("b={0*b*a}", "the main circuit", 2 * 9), ("b={0*a}", "subcircuit \"mid\"", 2 * 9 + 5 + 8 * 4)]
+    {
+        let text =
+            if place.starts_with("sub") { format!(".subckt mid p a=2\nX1 p s {card}\n.ends") } else { format!(".param a=1 b=1\nX1 p s {card}") };
+        let text = text + "\n.subckt s p b=1 a=1\n.ends";
+        assert_eq!(within(&text, work), Ok(()), "{card}");
+        let least = work - 1;
+        let reason = format!(
+            "instance \"X1\" in {place}: comparing what the names on the instances up to this one can mean takes more than {least} characters and steps"
+        );
+        assert!(within(&text, least).is_err_and(|refusal| refusal.contains(&reason)), "{card}: {reason}");
+    }
+    // Each step of an expression with `MIL` is worked out twice.
+    let mil = ".param a=5\nX1 p s b={a}\n.subckt s p b=1 a={5mil/1mil}\n.ends";
+    let work = 9 + "{5mil/1mil}".len() + 8 * (1 + 2 * 3);
+    assert!(within(mil, work).is_ok() && within(mil, work - 1).is_err());
+}
+
+/// Whether a subcircuit has a parameter `m` is found out once. Looking for it at each instance took 10 s for a file of
+/// 2 MB with 100,000 instances and as many parameters.
+#[test]
+fn many_instances_of_many_parameters_take_time_in_proportion() {
+    const COUNT: usize = 60_000;
+    let take = |instances: usize, parameters: usize| {
+        let mut source = netlist("X1 p s\n.subckt s p\n.ends");
+        source.instances = (0..instances).map(|at| SubcircuitInstance { name: format!("X{at}"), ..source.instances[0].clone() }).collect();
+        source.subcircuits[0].parameters = (0..parameters).map(|at| (format!("p{at}"), "1".into())).collect();
+        let start = Instant::now();
+        assert!(resolve_parameters(&source).is_ok());
+        start.elapsed()
+    };
+    // Something else on the computer can slow one attempt down.
+    let is_proportional = || take(COUNT, COUNT) < 4 * (take(COUNT, 1) + take(1, COUNT));
+    assert!((0..3).any(|_| is_proportional()));
 }
 
 /// The main circuit has values on every kind of card. Only a plain number on a device, a model or a directive has one

@@ -290,7 +290,6 @@ fn a_word_with_a_sign_is_refused() {
     }
 }
 
-/// In some simulators `m` inside a subcircuit is the multiplier of the instance, and hides an outer `m`.
 /// What ngspice 42 gives each of these was measured. `None` is for those where it agrees with the product of all
 /// multipliers. For the others there are the two values.
 #[test]
@@ -339,8 +338,15 @@ fn a_multiplier_that_another_one_would_replace_is_refused() {
                 assert!(flat.is_err_and(|refusal| refusal.contains("instance \"X1.X2\"") && refusal.contains(&reason)), "{text}{here}");
             }
             Some((here, there)) => {
-                let reason = format!("the m of an instance replaces every m below it, so its m is {here} or {there}; give the instances a parameter");
-                assert!(flat.is_err_and(|refusal| refusal.contains(".R1\": multipliers multiply here") && refusal.contains(&reason)), "{text}");
+                // A 1 is from another instance if that of the device has no `m`.
+                let is_elsewhere = there == "1" && !["X1 p c m", "X1 p c M", "X1 p o m"].iter().any(|given| text.contains(given));
+                let refusal = flat.expect_err(&text);
+                assert!(
+                    refusal.contains(".R1\": multipliers multiply here, and in ngspice 42 the m of an instance replaces every m below it"),
+                    "{text}"
+                );
+                assert_eq!(refusal.contains("below it, also the m=1 that an instance of "), is_elsewhere, "{text}{refusal}");
+                assert!(refusal.contains(&format!(", so its m is {here} or {there}; give the instances a parameter")), "{text}");
             }
         }
     }
@@ -351,6 +357,65 @@ fn a_multiplier_that_another_one_would_replace_is_refused() {
     // A voltage source has no multiplier, so nothing can replace it.
     let source = format!("{}{}{}", cell("V1 p 0 1"), around("X2 p c m=2"), top("X1 p o m=3"));
     assert!(flatten(&netlist(&source), "top").is_ok());
+}
+
+/// The advice is for every instance of the subcircuit, so it has the text of the multiplier and not its value in one of
+/// them. Whoever follows it gets the product that the refusal names.
+#[test]
+fn the_advice_on_a_multiplier_is_right_for_every_instance() -> Result<()> {
+    for (own, advised, expected) in [
+        ("", "{k}", ["3", "3", "42"]),
+        (" m=1", "{k}", ["3", "3", "42"]),
+        (" m=2", "{2*k}", ["6", "6", "84"]),
+        (" m=0.5", "{0.5*k}", ["1.5", "1.5", "21"]),
+        (" m={j}", "{j*k}", ["6", "15", "42"]),
+        (" m=j", "{j*k}", ["6", "15", "42"]),
+        (" m='j + 1'", "{(j + 1)*k}", ["9", "18", "84"]),
+        (" m={{j}+(1)}", "{({{j}+(1)})*k}", ["9", "18", "84"]),
+    ] {
+        // `X3` has a multiplier inside another one.
+        let text = |default: &str, own: &str, [copies, inner, outer]: [&str; 3]| {
+            let c = format!(".subckt c p j=1{default}\nR1 p 0 1{own}\n.ends\n");
+            let mid = format!(".subckt mid p{default}\nX3 p c {inner}\n.ends\n");
+            c + &mid + &format!(".subckt top p\nX1 p c j=2 {copies}\nX2 p c j=5 {copies}\nX9 p mid {outer}\n.ends")
+        };
+        let given = text("", own, ["m=3", "m=7", "m=6"]);
+        refused(&given, &format!("such as k with k=1 on the .subckt card, and the device m={advised}"));
+        let flat = flatten(&netlist(&text(" k=1", &format!(" m={advised}"), ["k=3", "k={7*k}", "k=6"])), "top")?;
+        assert_eq!(flat.devices.iter().map(|device| device.parameters[0].1.as_str()).collect::<Vec<_>>(), expected, "{own}");
+    }
+    let long = format!(".subckt c p j=2\nR1 p 0 1 m={{j{}}}\n.ends\n.subckt top p\nX1 p c m=3\n.ends", "+0".repeat(100));
+    refused(&long, "such as k with k=1 on the .subckt card, and multiply the m of the device by it");
+    assert_eq!(times_k("{j}+{j}").as_deref(), Some("{({j}+{j})*k}"));
+    // Two instances above the device have an `m`.
+    let nested = ".subckt c p\nR1 p 0 1\n.ends\n.subckt mid p\nX2 p c m=2\n.ends\n.subckt top p\nX1 p mid m=3\n.ends";
+    refused(nested, "and the device m={k}; an instance with m=2 inside another one gets k={2*k}");
+    let single = nested.replace(" m=2", "").replace("R1 p 0 1", "R1 p 0 1 m=2");
+    let refusal = flatten(&netlist(&single), "top").expect_err("two multipliers").to_string();
+    assert!(refusal.contains("and the device m={2*k}") && !refusal.contains("inside another one"), "{refusal}");
+    Ok(())
+}
+
+/// If no instance above a device has an `m`, the refusal says which one elsewhere is the reason.
+#[test]
+fn a_multiplier_from_elsewhere_is_named() {
+    let c = ".subckt c p k=1\nR1 p 0 1 m=2\n.ends\n.subckt mid p\nX2 p c\n.ends\n.subckt top p\nX1 p c\n.ends\n";
+    let other = ".subckt other p\nX2 p c\n.ends\nX7 p c\nX8 p other m=6\nX9 p mid m=5";
+    for (cards, by) in [("X9 p c m=5", r#""X9" of "c""#), ("X8 p mid m=1", r#""X8" of "mid""#), (other, r#""X9" of "mid""#)] {
+        let reason = format!("replaces every m below it, also the m=1 that an instance of \"c\" has because {by} has an m, so its m is 2 or 1; give");
+        // Which of several it is does not depend on the order of a hash table.
+        (0..20).for_each(|_| refused(&format!("{c}{cards}"), &reason));
+    }
+    // By the order of the cards, ngspice 42 gives `X2` the m=1 of `X1` or leaves it its own. The device has 1 or 2.
+    let half = ".subckt c p k=1\nR1 p 0 1 m=0.5\n.ends\n.subckt o p k=1\nX2 p c m=2\n.ends\n.subckt far p\nX7 p o\n.ends\n.subckt top p\nX1 p o\n.ends\nX9 q far m=5";
+    refused(half, "\"R.X1.X2.R1\": multipliers multiply here, and in ngspice 42 the m of an instance replaces every m below it, so its m is 1 or 2;");
+    let parameter = ".subckt d p m=2\nR1 p 0 {m}\n.ends\n.subckt c p\nX3 p d\n.ends\n.subckt top p\nX1 p c\n.ends\nX9 p c m=5";
+    refused(parameter, "ngspice 42 sets it to 1, the m=1 that an instance of \"c\" has because \"X9\" of \"c\" has an m; rename the parameter");
+    let name = ".subckt s p n=1\nR1 p 0 {n}\n.ends\n.subckt top p m=2\nX1 p s n={m}\n.ends\nX9 p s m=5";
+    refused(
+        name,
+        "subcircuit \"s\" has \"m\" too, where m is 1 because \"X9\" of \"s\" has an m, and ngspice 42 may take that, so the value is 2 or 1;",
+    );
 }
 
 /// ngspice 42 gives an `m` to the subcircuits of the instances it reads after the one that has it. Those it has read
@@ -389,10 +454,8 @@ fn an_instance_without_a_multiplier_can_hide_the_one_above_it() {
     // An `m` that comes from the instance around another one replaces those of the device too.
     let elsewhere = |parameters: &str| inner(parameters, "R1 p 0 1 m=2") + &mid("") + &top("X1 p c") + "X9 p mid m=5\n";
     for parameters in [" k=1", ""] {
-        refused(
-            &elsewhere(parameters),
-            "\"R.X1.R1\": multipliers multiply here, and in ngspice 42 the m of an instance replaces every m below it, so its m is 2 or 1;",
-        );
+        refused(&elsewhere(parameters), "\"R.X1.R1\": multipliers multiply here");
+        refused(&elsewhere(parameters), "because \"X9\" of \"mid\" has an m, so its m is 2 or 1;");
     }
     // It gets through several levels, but not to a parameter `m`.
     let far = "X9 p far m=5\n.subckt far p\nX1 p mid\n.ends\n";
@@ -400,7 +463,10 @@ fn an_instance_without_a_multiplier_can_hide_the_one_above_it() {
     assert!(flatten(&netlist(&(inner(" m=2", "R1 p 0 {m}") + &mid("") + &top("X1 p c") + far)), "top").is_ok());
     let named = inner(" k=1", "R1 p 0 {k}") + &mid("") + ".subckt top p m=2\nX1 p c k={m}\n.ends\n";
     assert!(flatten(&netlist(&named), "top").is_ok());
-    refused(&(named + "X9 p mid m=5\n"), "has \"m\" too, as the multiplier of its instance, and ngspice 42 may take that, so the value is 2 or 1;");
+    refused(
+        &(named + "X9 p mid m=5\n"),
+        "has \"m\" too, where m is 1 because \"X9\" of \"mid\" has an m, and ngspice 42 may take that, so the value is 2 or 1;",
+    );
 }
 
 /// The circuit `inv` has the parameters `wn`, `wp` and `kind`, and `.param` definitions of `low` and `own`. The
@@ -476,6 +542,13 @@ fn every_choice_of_circuit_for_each_name_counts() {
     refused(&text("a+2*b"), "has \"a\" too and ngspice 42 may take that, so the value is 0 or 1;");
     refused(&text("a*b+2*b"), "has \"b\" too and ngspice 42 may take that, so the value is 0 or 2;");
     assert!(flatten(&netlist(&text("(a-a)*b")), "top").is_ok());
+    // The reason with the fewest names is given, though `a` and `b` together make a difference too.
+    let third = text("a*b+2*c").replace(" b=1", " b=1 c=1").replace(" b=0", " b=0 c=0");
+    refused(&third, "has \"c\" too and ngspice 42 may take that, so the value is 0 or 2;");
+    // The case of a word makes no difference.
+    let word = ".subckt s p kind=slow typ=slow\n.ends\n.subckt top p\nX1 p s kind=typ typ=TYP\n.ends";
+    assert!(flatten(&netlist(word), "top").is_ok());
+    refused(&word.replace("TYP", "fast"), "has \"typ\" too and ngspice 42 may take that, so the value is \"typ\" or \"fast\";");
 
     // Eight names give 255 other readings. More are not compared.
     let names = |count: usize, value: usize| (0..count).map(|at| format!(" n{at}={value}")).collect::<String>();
@@ -493,9 +566,10 @@ fn the_multiplier_of_an_instance_is_a_name_there_too() -> Result<()> {
     assert_eq!(value("X1 p s n={m}")?, "2");
     assert_eq!(value("X1 p s n={m} m={m}")?, "2");
     assert_eq!(value("X1 p s n={m} m={2*m-2}")?, "2");
-    let given = "has \"m\" too, as the multiplier of its instance, and ngspice 42 may take that, so the value is 2 or ";
-    refused(&text("X1 p s n={m} m=3"), &format!("{given}3; use a name that the subcircuit does not have, such as m_outer"));
-    refused(&text("X1 p s n={m}\nX2 p s m=5"), &format!("{given}1;"));
+    let taken = "and ngspice 42 may take that, so the value is 2 or";
+    let advice = "use a name that the subcircuit does not have, such as m_outer";
+    refused(&text("X1 p s n={m} m=3"), &format!("has \"m\" too, as the multiplier of its instance, {taken} 3; {advice}"));
+    refused(&text("X1 p s n={m}\nX2 p s m=5"), &format!("has \"m\" too, where m is 1 because \"X2\" of \"s\" has an m, {taken} 1; {advice}"));
     Ok(())
 }
 
@@ -533,6 +607,7 @@ fn mil_is_refused_in_parameters_and_expressions() -> Result<()> {
     Ok(())
 }
 
+/// In some simulators `m` inside a subcircuit is the multiplier of the instance, and hides an outer `m`.
 #[test]
 fn an_outer_m_inside_a_subcircuit_is_refused() -> Result<()> {
     let text = |cards: &str| format!(".param m=5\n.subckt s p\n{cards}\n.ends\n.subckt top\nX1 a s m=2\n.ends");
@@ -615,6 +690,17 @@ fn the_limit_covers_what_is_evaluated() -> Result<()> {
         source.subcircuits.extend(netlist(".subckt leaf p a=1\n.ends").subcircuits);
         assert!(is_limited(flatten_within(&source, "s0", 1024 * 90_000)));
         assert_eq!(flatten_within(&source, "s0", 1024 * 100_000)?.devices.len(), 1024);
+    }
+
+    // So does comparing what a name on an instance can mean: the parameters of the subcircuit, and each reading.
+    let instances = |parameters: usize, value: &str| {
+        let unused: String = (0..parameters).map(|at| format!(" p{at}=1")).collect();
+        let instances: String = (0..100).map(|at| format!("X{at} p s x={{0*{value}}}\n")).collect();
+        netlist(&format!(".subckt s p x=0 a=1 b=1{unused}\n.ends\n.subckt top p a=2 b=2 c=2\n{instances}.ends"))
+    };
+    for (parameters, factor, budget) in [(1000, "1", 1_500_000), (0, long.as_str(), 30_000_000)] {
+        assert!(flatten_within(&instances(parameters, &format!("c*c*({factor})")), "top", budget).is_ok());
+        assert!(is_limited(flatten_within(&instances(parameters, &format!("a*b*({factor})")), "top", budget)));
     }
 
     // One long word under many short names, 100 GB in all, is refused before it is copied that often.

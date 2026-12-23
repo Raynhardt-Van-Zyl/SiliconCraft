@@ -4,13 +4,14 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::directive::refuse_options;
+use crate::expression::is_identifier;
 use crate::model::bin_of;
 use crate::rational::Rational;
 use crate::scope::{
     Circuit, Found, Meaning, Source, Symbol, Target, Value, dependencies_first, find, refuse_captured, refuse_outer_words, texts_mut,
 };
-use crate::shared::{Given, Multiplied, Shared, multiplied, shared};
-use crate::{DeviceInstance, Model, Netlist, Refusal, Result, Stimulus, Subcircuit, brief, folded, locate};
+use crate::shared::{Given, Multiplied, Shared, because_of, multiplied, shared};
+use crate::{DeviceInstance, Model, Netlist, Refusal, Result, Stimulus, Subcircuit, SubcircuitInstance, brief, folded, locate, number};
 
 const WHAT: &str = "netlist::flatten";
 
@@ -27,9 +28,9 @@ const ITEM_BYTES: usize = 64;
 /// of them makes global is taken as local, and a parameter that one of them defines is not defined.
 ///
 /// The main circuit is not under `top`. Its `.param` definitions, `.global` nets and `.options` play a part, and so does
-/// which subcircuits its instances give an `m`. Nothing else of it is looked at. **Whoever puts the result into a netlist has to carry over** `globals`, `models`, `directives` and
-/// `includes`. Take the models and directives from [`resolve_parameters`](crate::resolve_parameters), which works out
-/// the parameters in them.
+/// which subcircuits its instances give an `m`. Nothing else of it is looked at. **Whoever puts the result into a netlist
+/// has to carry over** `globals`, `models`, `directives` and `includes`. Take the models and directives from
+/// [`resolve_parameters`](crate::resolve_parameters), which works out the parameters in them.
 ///
 /// To flatten the main circuit itself, add a subcircuit to the netlist that has its `devices` and `instances`, and
 /// flatten that one.
@@ -214,7 +215,7 @@ fn flatten_within(netlist: &Netlist, top: &str, budget: usize) -> Result<Subcirc
 fn place_device<'a>(
     mut device: DeviceInstance,
     values: &[Value<'a>],
-    copies: Copies,
+    copies: Copies<'_>,
     find: &impl Fn(Symbol) -> Found<'a>,
     names: &mut FlatNames,
 ) -> Result<DeviceInstance> {
@@ -229,7 +230,7 @@ fn place_device<'a>(
         let meaning = value.meaning(find).map_err(Rc::unwrap_or_clone)?;
         let is_multiplier = has_multiplier && name.is_some_and(|name| name.eq_ignore_ascii_case("m"));
         if is_multiplier && !copies.is_plain() {
-            own = Some(value.number(meaning)?);
+            own = Some((value.number(meaning)?, value.text));
         }
         if is_multiplier && is_multiplied {
             *text = value.multiplied(meaning, copies.count)?;
@@ -248,7 +249,7 @@ fn place_device<'a>(
 
 /// How many of a placement stand in parallel, by each reading.
 #[derive(Debug, Clone, Copy)]
-struct Copies {
+struct Copies<'a> {
     /// The product of the multipliers above it.
     count: Rational,
     /// Each `m` that ngspice 42 can give the devices and instances in it in place of their own. There are several if that
@@ -259,11 +260,14 @@ struct Copies {
     is_kept: bool,
     /// Whether an instance without an `m` can hide those above it.
     is_hidden: bool,
+    /// The subcircuit of an instance without an `m` that has a 1 in ngspice 42 all the same, and the instance that is
+    /// the reason. Then the 1 is among the `replacements`.
+    elsewhere: Option<(&'a str, &'a SubcircuitInstance)>,
 }
 
-impl Copies {
+impl<'a> Copies<'a> {
     /// Those of the circuit that is flattened.
-    const TOP: Self = Self { count: Rational::ONE, replacements: [None; 2], is_kept: true, is_hidden: false };
+    const TOP: Self = Self { count: Rational::ONE, replacements: [None; 2], is_kept: true, is_hidden: false, elsewhere: None };
 
     /// Whether every reading leaves every `m` in the placement as it is.
     fn is_plain(self) -> bool {
@@ -277,25 +281,30 @@ impl Copies {
     }
 
     /// The copies in an instance of `child` with this `m`, for those of the circuit it is in.
-    fn below(self, own: Option<Rational>, child: &Definition<'_>) -> Result<Self> {
+    fn below(self, own: Option<Rational>, child: &Definition<'a>) -> Result<Self> {
         let count = own.map_or(Ok(self.count), |own| self.count.times(own))?;
         // ngspice 42 hands an `m` that replaces others on to every instance. A subcircuit that has none ignores it.
         let is_replaced = self.replacements != [None; 2];
-        let is_lost = is_replaced && child.multiplied == Multiplied::Perhaps;
+        let is_lost = is_replaced && child.multiplied.is_some_and(|multiplied| !multiplied.is_certain);
         let mut below = Self { count, is_kept: is_lost, is_hidden: self.is_hidden || is_lost, ..self };
         if self.is_kept {
-            match own {
-                Some(own) => below.replace(own),
-                None if child.multiplied == Multiplied::Yes => below.replace(Rational::ONE),
-                None => {
-                    below.is_kept = true;
-                    if child.multiplied == Multiplied::Perhaps {
-                        below.replace(Rational::ONE);
-                    }
+            match (own, child.multiplied) {
+                (Some(own), _) => below.replace(own),
+                (None, None) => below.is_kept = true,
+                (None, Some(Multiplied { by, is_certain })) => {
+                    below.is_kept = !is_certain;
+                    below.replace(Rational::ONE);
+                    below.elsewhere = Some((&child.circuit.name, by));
                 }
             }
         }
         Ok(below)
+    }
+
+    /// Where `m` is from, if it is the 1 of an instance without one.
+    fn origin(self, m: Rational) -> Option<String> {
+        let (name, by) = self.elsewhere.filter(|_| m == Rational::ONE)?;
+        Some(format!("the m=1 that an instance of {} has {}", brief(name), because_of(by)))
     }
 
     /// The copies for what is in a circuit that may have a parameter `m`. ngspice 42 gives that parameter the
@@ -306,15 +315,16 @@ impl Copies {
             if !matches!(&own[at], Ok(Meaning::Number(m)) if *m == replacement) {
                 let name = brief(circuit.name.unwrap_or_default());
                 let reason = format!("subcircuit {name} has a parameter \"m\", and ngspice 42 sets it to {}", replacement.shown());
-                return Err(Refusal::unsupported(WHAT, format!("{reason}, the multiplier of an instance above it; rename the parameter")));
+                let origin = self.origin(replacement).unwrap_or_else(|| "the multiplier of an instance above it".into());
+                return Err(Refusal::unsupported(WHAT, format!("{reason}, {origin}; rename the parameter")));
             }
         }
         Ok(Self { count: self.count, ..Self::TOP })
     }
 
-    /// Refuse a device whose `m` is not the same by both readings.
-    fn refuse_replaced(self, own: Option<Rational>) -> Result<()> {
-        let m = own.unwrap_or(Rational::ONE);
+    /// Refuse a device whose `m` is not the same by both readings. `own` is the one on its card, with its text.
+    fn refuse_replaced(self, own: Option<(Rational, &str)>) -> Result<()> {
+        let m = own.map_or(Rational::ONE, |(m, _)| m);
         let here = m.times(self.count)?;
         let kept = self.is_kept.then_some(m);
         let Some(there) = self.replacements.into_iter().flatten().chain(kept).find(|there| *there != here) else { return Ok(()) };
@@ -324,12 +334,36 @@ impl Copies {
             let advice = "write m=1 on each instance that is inside one with an m";
             return Err(Refusal::unsupported(WHAT, format!("{reason}, {consequence}; {advice}")));
         }
-        let factor = if m == Rational::ONE { String::new() } else { format!("{}*", m.shown()) };
         let reason = "multipliers multiply here, and in ngspice 42 the m of an instance replaces every m below it";
+        let origin = self.origin(there).map(|origin| format!(", also {origin}")).unwrap_or_default();
         let consequence = format!("so its m is {} or {}", here.shown(), there.shown());
-        let advice = format!("give the instances a parameter in place of m, such as k with k=1 on the .subckt card, and the device m={{{factor}k}}");
-        Err(Refusal::unsupported(WHAT, format!("{reason}, {consequence}; {advice}")))
+        let device = match own.map_or(Some("{k}".into()), |(_, text)| times_k(text)) {
+            Some(product) => format!("the device m={product}"),
+            None => "multiply the m of the device by it".into(),
+        };
+        // If only one instance has an `m`, that is the product of all.
+        let is_nested = !self.replacements.into_iter().flatten().any(|m| m == self.count);
+        let inner = if is_nested { "; an instance with m=2 inside another one gets k={2*k}" } else { "" };
+        let advice = format!("give the instances a parameter in place of m, such as k with k=1 on the .subckt card, and {device}{inner}");
+        Err(Refusal::unsupported(WHAT, format!("{reason}{origin}, {consequence}; {advice}")))
     }
+}
+
+/// This multiplier times a parameter `k`, as it can be written on a card, unless it is too long for a message. It has the
+/// text and not the value, which can be another one in another instance.
+fn times_k(text: &str) -> Option<String> {
+    let inside = |open, close| text.strip_prefix(open)?.strip_suffix(close);
+    // The braces at the ends of `{a}+{b}` are not a pair.
+    let inner = inside('{', '}').filter(|inner| !inner.contains(['{', '}'])).or_else(|| inside('\'', '\'')).unwrap_or(text).trim();
+    if inner.len() > 40 {
+        return None;
+    }
+    Some(match number::parse_spice_number(inner) {
+        Ok(one) if one == "1" => "{k}".into(),
+        Ok(_) => format!("{{{inner}*k}}"),
+        Err(_) if is_identifier(inner) => format!("{{{inner}*k}}"),
+        Err(_) => format!("{{({inner})*k}}"),
+    })
 }
 
 /// An instance and its subcircuit.
@@ -346,11 +380,11 @@ impl<'a> Instantiated<'_, 'a> {
     /// the circuit it is in.
     fn place(
         &self,
-        copies: Copies,
+        copies: Copies<'a>,
         find: &impl Fn(Symbol) -> Found<'a>,
         globals: &[Found<'a>],
         names: &mut FlatNames,
-    ) -> Result<(Vec<(usize, Meaning<'a>)>, Copies)> {
+    ) -> Result<(Vec<(usize, Meaning<'a>)>, Copies<'a>)> {
         let Self { values, name, child, shared } = self;
         let mut given = Vec::new();
         let mut own = None;
@@ -378,7 +412,7 @@ struct Placement<'a> {
     nets: Vec<Rc<str>>,
     /// The parameters that the instance sets, by position.
     given: Vec<(usize, Meaning<'a>)>,
-    copies: Copies,
+    copies: Copies<'a>,
 }
 
 /// The names in the result so far, and the room left for more.
@@ -464,8 +498,8 @@ struct Definition<'a> {
     children: Vec<(usize, Vec<usize>)>,
     /// For each instance, its values with names that the subcircuit has too.
     shared: Vec<Vec<Shared<'a>>>,
-    /// Whether it has an `m` in ngspice 42 that is only the multiplier of its instance.
-    multiplied: Multiplied,
+    /// Its `m` in ngspice 42, if it can have one that is only the multiplier of its instance.
+    multiplied: Option<Multiplied<'a>>,
 }
 
 /// A net of a subcircuit.
@@ -531,7 +565,7 @@ fn reachable<'a>(netlist: &'a Netlist, top: &str, main: &Circuit<'a>) -> Result<
             circuit.models.iter().flat_map(|model| [Some(model.name.as_str()), bin_of(&model.name)]).flatten().map(folded).collect();
         let uses_own_model = |device: &DeviceInstance| device.model.as_ref().is_some_and(|model| own_models.contains(&folded(model)));
         let uses_own_model = circuit.devices.iter().map(uses_own_model).collect();
-        definitions.push(Definition { circuit, values, nets, terminals, uses_own_model, children, shared: Vec::new(), multiplied: Multiplied::No });
+        definitions.push(Definition { circuit, values, nets, terminals, uses_own_model, children, shared: Vec::new(), multiplied: None });
     }
 
     let uses: Vec<Vec<usize>> = definitions.iter().map(|definition| definition.children.iter().map(|&(child, _)| child).collect()).collect();
@@ -548,12 +582,12 @@ fn reachable<'a>(netlist: &'a Netlist, top: &str, main: &Circuit<'a>) -> Result<
     // Like ngspice 42, this counts the instances of the main circuit and those of everything it contains, and here those of
     // `top` and below it too. Others are never used.
     let multiplied = multiplied([&netlist.instances[..], &definitions[0].circuit.instances], |name| by_name.get(name).copied());
-    let multiplied = |definition: &Definition<'_>| multiplied.get(&folded(&definition.circuit.name)).copied().unwrap_or(Multiplied::No);
+    let multiplied = |definition: &Definition<'_>| multiplied.get(&folded(&definition.circuit.name)).copied();
     let shared_with_children = |definition: &Definition<'a>| -> Vec<_> {
         let instances = definition.values.instances.iter().zip(&definition.children);
         let shared = instances.map(|(values, &(child, _))| {
             let child = &definitions[child];
-            shared(values, &definition.values, main, Some(&child.values), multiplied(child) != Multiplied::No)
+            shared(values, &definition.values, main, Some(&child.values), multiplied(child))
         });
         shared.collect()
     };

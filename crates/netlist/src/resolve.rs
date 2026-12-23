@@ -6,11 +6,12 @@ use std::rc::Rc;
 use crate::directive::refuse_options;
 use crate::scope::{Circuit, Found, Meaning, Source, Symbol, Target, Value, dependencies_first, find, refuse_captured, texts_mut};
 use crate::shared::{Given, Multiplied, multiplied, shared};
-use crate::{DeviceInstance, Directive, Model, Netlist, Refusal, Result, Subcircuit, SubcircuitInstance, folded};
+use crate::{DeviceInstance, Directive, Model, Netlist, Refusal, Result, Subcircuit, SubcircuitInstance, brief, folded};
 
 const WHAT: &str = "netlist::resolve_parameters";
 
-/// The limit on the work of comparing what the names on instances can mean, in the unit of [`Circuit::work`].
+/// The limit on the work of comparing what the names on instances can mean, in the unit of [`Circuit::work`]. That takes
+/// about ten seconds with short numbers, and three minutes with the slowest fractions.
 const MAX_COMPARISON: usize = 1 << 30;
 
 /// Replace every expression that has one value by that value, as a canonical decimal, and keep the
@@ -49,6 +50,10 @@ const MAX_COMPARISON: usize = 1 << 30;
 /// value that differs between instances, such as `1/(n-2)`, is left for `flatten` to refuse. A subcircuit that contains
 /// itself is refused, and so is the option `parhier` with another value than `local`, because then an outer parameter
 /// hides an inner one.
+///
+/// To compare what a name on an instance can mean, the parameters of its subcircuit are worked out for that instance. A
+/// netlist is refused if that takes more than 2^30 characters and steps in all, counting 8 for each value and each number,
+/// name, sign and operation in it. A million instances of a subcircuit with 100 plain numbers come to about that.
 pub fn resolve_parameters(netlist: &Netlist) -> Result<Netlist> {
     resolve_within(netlist, MAX_COMPARISON)
 }
@@ -82,7 +87,7 @@ fn resolve_within(netlist: &Netlist, budget: usize) -> Result<Netlist> {
     let all_instances = subcircuits.iter().map(|circuit| &circuit.instances[..]).chain([&instances[..]]);
     let multiplied = multiplied(all_instances, |name| by_name.get(name).map(|&at| &subcircuits[at]));
     let given = subcircuits.iter().map(|circuit| vec![None; circuit.parameters.len()]).collect();
-    let mut library = Library { main: &main, circuits: &circuits, by_name: &by_name, globals: &globals, multiplied, given, budget };
+    let mut library = Library { main: &main, circuits: &circuits, by_name: &by_name, globals: &globals, multiplied, given, budget, left: budget };
 
     let mut resolved = netlist.clone();
     let Netlist { parameters, models, devices, instances: outer, directives, .. } = &mut resolved;
@@ -111,11 +116,12 @@ struct Library<'n, 'a> {
     by_name: &'n HashMap<String, usize>,
     globals: &'n [Found<'a>],
     /// The subcircuits that may have an `m` in ngspice 42, by their names in lower case.
-    multiplied: HashMap<String, Multiplied>,
+    multiplied: HashMap<String, Multiplied<'a>>,
     /// For each parameter of each circuit nothing, one meaning, or several.
     given: Vec<Vec<Option<Meaning<'a>>>>,
-    /// The work that is left for comparisons.
+    /// The limit on the work of comparisons, and what is left of it.
     budget: usize,
+    left: usize,
 }
 
 impl<'a> Library<'_, 'a> {
@@ -129,7 +135,7 @@ impl<'a> Library<'_, 'a> {
         resolved: &mut [SubcircuitInstance],
         meanings: Vec<Vec<Meaning<'a>>>,
     ) -> Result<()> {
-        let Self { main, circuits, by_name, globals, multiplied, given, budget } = self;
+        let Self { main, circuits, by_name, globals, multiplied, given, budget, left } = self;
         for (((instance, resolved), values), meanings) in instances.iter().zip(resolved).zip(&circuit.instances).zip(meanings) {
             let name = folded(&instance.subcircuit);
             // A subcircuit from an included file is not here, and the parameters of its instances are only resolved.
@@ -145,11 +151,15 @@ impl<'a> Library<'_, 'a> {
                 }
             }
             let child = child.map(|child| &circuits[child]);
-            let shared = shared(values, circuit, main, child, multiplied.contains_key(&name));
+            let shared = shared(values, circuit, main, child, multiplied.get(&name).copied());
             let given = Given { values, meanings: &meanings, name: &instance.subcircuit, child, find: &find, globals };
             let undecided = given.refuse_ambiguous(&shared, |work| {
-                let too_much = || Refusal::unsupported(WHAT, "comparing what the names on instances can mean takes too much work");
-                *budget = budget.checked_sub(work).ok_or_else(too_much)?;
+                *left = left.checked_sub(work).ok_or_else(|| {
+                    let circuit = circuit.name.map_or("the main circuit".into(), |name| format!("subcircuit {}", brief(name)));
+                    let reason = "comparing what the names on the instances up to this one can mean takes more than";
+                    let place = format!("instance {} in {circuit}", brief(&instance.name));
+                    Refusal::unsupported(WHAT, format!("{place}: {reason} {budget} characters and steps"))
+                })?;
                 Ok(())
             })?;
             for at in undecided {

@@ -28,7 +28,8 @@ impl Number {
     pub(crate) const ZERO: Self = Self { negative: false, magnitude: [0; LIMBS] };
     pub(crate) const ONE: Self = Self { negative: false, magnitude: [0, 0, 1, 0] };
 
-    /// The number that a canonical decimal of [`parse_spice_number`] is. There is none for any other text.
+    /// The number that a canonical decimal of [`parse_spice_number`] is, or nothing if it does not fit. No other text may
+    /// be given.
     pub(crate) fn read(decimal: &str) -> Option<Self> {
         let (negative, digits) = decimal.strip_prefix('-').map_or((false, decimal), |digits| (true, digits));
         let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));

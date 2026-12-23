@@ -15,14 +15,13 @@ const WHAT: &str = "netlist::resolve_parameters";
 /// The most names of one value that can mean two different things. Each of them doubles the readings.
 const MAX_NAMES: usize = 8;
 
-/// Whether a subcircuit has an `m` in ngspice 42 that is only the multiplier of its instance.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Multiplied {
-    /// It has none, or a parameter `m`.
-    No,
-    /// That depends on the order of the cards, which a [`Netlist`](crate::Netlist) does not have.
-    Perhaps,
-    Yes,
+/// A subcircuit that has an `m` in ngspice 42 which is only the multiplier of its instance, and no parameter.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Multiplied<'n> {
+    /// An instance with an `m` that gives it to the subcircuit: one of it, or one around those.
+    pub(crate) by: &'n SubcircuitInstance,
+    /// It is not certain if it depends on the order of the cards, which a [`Netlist`](crate::Netlist) does not have.
+    pub(crate) is_certain: bool,
 }
 
 /// The subcircuits that have an `m` in ngspice 42, by their names in lower case. `used` has the instances that count,
@@ -34,56 +33,64 @@ pub(crate) enum Multiplied {
 pub(crate) fn multiplied<'n>(
     used: impl IntoIterator<Item = &'n [SubcircuitInstance]>,
     find: impl Fn(&str) -> Option<&'n Subcircuit>,
-) -> HashMap<String, Multiplied> {
+) -> HashMap<String, Multiplied<'n>> {
     let is_multiplier = |(name, _): &(String, String)| name.eq_ignore_ascii_case("m");
     let parameters = |circuit: &'n Subcircuit| circuit.parameters.iter().chain(&circuit.local_parameters);
     let mut multiplied = HashMap::new();
     let mut found = Vec::new();
-    let mut seen = HashSet::new();
+    // Whether each subcircuit has a parameter `m`. It is looked for once, because there can be many instances of one with
+    // many parameters.
+    let mut has_parameter = HashMap::new();
     let mut pending: Vec<_> = used.into_iter().collect();
     while let Some(instances) = pending.pop() {
         for instance in instances {
             let name = folded(&instance.subcircuit);
-            let circuit = find(&name);
-            let has_parameter = circuit.is_some_and(|circuit| parameters(circuit).any(is_multiplier));
-            if instance.parameters.iter().any(is_multiplier) && !has_parameter && multiplied.insert(name.clone(), Multiplied::Yes).is_none() {
-                found.extend(circuit);
-            }
-            if seen.insert(name) {
+            let has_parameter = *has_parameter.entry(name.clone()).or_insert_with(|| {
+                let circuit = find(&name);
                 pending.extend(circuit.map(|circuit| &circuit.instances[..]));
+                circuit.is_some_and(|circuit| parameters(circuit).any(is_multiplier))
+            });
+            if instance.parameters.iter().any(is_multiplier) && !has_parameter && !multiplied.contains_key(&name) {
+                found.extend(find(&name).map(|circuit| (circuit, instance)));
+                multiplied.insert(name, Multiplied { by: instance, is_certain: true });
             }
         }
     }
-    while let Some(circuit) = found.pop() {
-        for name in circuit.instances.iter().map(|instance| folded(&instance.subcircuit)).collect::<HashSet<_>>() {
-            let inner = find(&name);
-            if multiplied.contains_key(&name) || inner.is_some_and(|inner| parameters(inner).any(is_multiplier)) {
+    while let Some((circuit, by)) = found.pop() {
+        for name in circuit.instances.iter().map(|instance| folded(&instance.subcircuit)) {
+            if multiplied.contains_key(&name) || has_parameter.get(&name) == Some(&true) {
                 continue;
             }
-            let has_parameters = inner.is_none_or(|inner| parameters(inner).next().is_some());
-            multiplied.insert(name, if has_parameters { Multiplied::Perhaps } else { Multiplied::Yes });
-            found.extend(inner);
+            let inner = find(&name);
+            let is_certain = inner.is_some_and(|inner| parameters(inner).next().is_none());
+            multiplied.insert(name, Multiplied { by, is_certain });
+            found.extend(inner.map(|inner| (inner, by)));
         }
     }
     multiplied
 }
 
+/// Where the `m` of an instance without one is from in ngspice 42, for a message.
+pub(crate) fn because_of(by: &SubcircuitInstance) -> String {
+    format!("because {} of {} has an m", brief(&by.name), brief(&by.subcircuit))
+}
+
 /// What a name on an instance means in the subcircuit.
 #[derive(Debug, Clone, Copy)]
-enum Inner {
+enum Inner<'a> {
     /// What this value of the same instance gives it.
     Given(usize),
     /// What this parameter of the subcircuit comes to.
     Parameter(usize),
-    /// One copy. It is `m`, and only other instances have it.
-    OneCopy,
+    /// One copy. It is `m`, and only other instances have it, such as this one.
+    OneCopy(&'a SubcircuitInstance),
 }
 
 struct Name<'a> {
     name: &'a str,
     /// The parameter of the circuit with the instance, or nothing if the name is only a word there.
     outer: Option<Symbol>,
-    inner: Inner,
+    inner: Inner<'a>,
 }
 
 /// A value of an instance with names that the subcircuit has too.
@@ -93,14 +100,14 @@ pub(crate) struct Shared<'a> {
 }
 
 /// Find the values of an instance of `child` that have names in common with it. `outer` has the instance, and
-/// `is_multiplied` tells whether any instance of `child` has an `m`. A `child` that is not in the netlist has the
+/// `multiplied` is there if `child` can have an `m` in ngspice 42. A `child` that is not in the netlist has the
 /// parameters that the instance gives.
 pub(crate) fn shared<'a>(
     values: &[Value<'a>],
     outer: &Circuit<'a>,
     main: &Circuit<'a>,
     child: Option<&Circuit<'a>>,
-    is_multiplied: bool,
+    multiplied: Option<Multiplied<'a>>,
 ) -> Vec<Shared<'a>> {
     let field = |value: &Value<'_>| folded(value.place.field.unwrap_or_default());
     let mut given: Option<HashMap<String, usize>> = None;
@@ -116,11 +123,11 @@ pub(crate) fn shared<'a>(
                 continue;
             }
             let given = given.get_or_insert_with(|| values.iter().enumerate().map(|(at, value)| (field(value), at)).collect());
-            let inner = match (given.get(&key), child.and_then(|child| child.position(&key))) {
-                (Some(&at), _) => Inner::Given(at),
-                (None, Some(at)) => Inner::Parameter(at),
-                (None, None) if is_multiplied && key == "m" => Inner::OneCopy,
-                (None, None) => continue,
+            let inner = match (given.get(&key), child.and_then(|child| child.position(&key)), multiplied) {
+                (Some(&at), ..) => Inner::Given(at),
+                (None, Some(at), _) => Inner::Parameter(at),
+                (None, None, Some(Multiplied { by, .. })) if key == "m" => Inner::OneCopy(by),
+                (None, None, _) => continue,
             };
             names.push(Name { name, outer: symbol, inner });
         }
@@ -166,7 +173,7 @@ impl<'a, F: Fn(Symbol) -> Found<'a>> Given<'_, 'a, F> {
                 let other = match name.inner {
                     Inner::Given(at) => Ok(self.meanings[at]),
                     Inner::Parameter(at) => inner[at].clone(),
-                    Inner::OneCopy => Ok(Meaning::Number(Rational::ONE)),
+                    Inner::OneCopy(_) => Ok(Meaning::Number(Rational::ONE)),
                 };
                 varies |= matches!(other, Ok(Meaning::Varies));
                 if !is_same(&name.outer.map_or(Ok(meaning), &self.find), &other) {
@@ -205,8 +212,12 @@ impl<'a, F: Fn(Symbol) -> Found<'a>> Given<'_, 'a, F> {
 
     fn refusal(&self, value: &Value<'a>, names: &[&Name<'a>], consequence: String) -> Refusal {
         let list = names.iter().take(MAX_NAMES).map(|name| brief(name.name)).collect::<Vec<_>>().join(" and ");
-        let is_multiplier = |name: &&Name<'_>| name.name.eq_ignore_ascii_case("m") && self.child.is_none_or(|child| child.position("m").is_none());
-        let origin = if names.iter().any(is_multiplier) { ", as the multiplier of its instance," } else { "" };
+        let is_multiplier = |name: &&&Name<'_>| name.name.eq_ignore_ascii_case("m") && self.child.is_none_or(|child| child.position("m").is_none());
+        let origin = match names.iter().find(is_multiplier) {
+            Some(Name { inner: Inner::OneCopy(by), .. }) => format!(", where m is 1 {},", because_of(by)),
+            Some(_) => ", as the multiplier of its instance,".into(),
+            None => String::new(),
+        };
         let advice = match names.first() {
             Some(Name { outer: None, .. }) => "rename the parameter of the subcircuit".into(),
             Some(Name { name, .. }) if name.len() <= 40 => {

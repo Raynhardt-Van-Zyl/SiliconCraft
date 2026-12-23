@@ -17,6 +17,11 @@ const WHAT: &str = "netlist::write";
 /// main circuit and then the directives, with one card on each line however long it is. Each `.param` card
 /// defines one parameter and each `.global` card names one net. The parameters and models of a subcircuit
 /// follow its `.subckt` card. SPICE text ends with `.end`.
+///
+/// **ngspice 42 can give another result for this text than for the one that was read**, because one thing depends on the
+/// order of its cards: whether the `m` of an instance reaches an instance without an `m` inside it. It did if the outer
+/// instance was before the subcircuits, and here it comes after them. [`flatten`](crate::flatten()) refuses a circuit in
+/// which that matters. With `m=1` on the inner instance the order makes no difference.
 pub fn write(netlist: &Netlist, dialect: Dialect) -> Result<String> {
     let mut writer = Writer { text: String::new(), builder: Builder::new(dialect), dialect };
     if dialect != Dialect::Cdl {
