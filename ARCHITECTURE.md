@@ -54,7 +54,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `netlist` | §12.2 | M2 | done | units | SPICE and CDL netlist parsing, writing and flattening, exact parameter expressions, SPICE numbers |
 | `schematic` | §4.1 | M2 | 1 | database, geometry, netlist, pdk | Stored form of schematics and symbols, exact nets, junctions, generated symbols, ERC and hierarchical netlisting. Cross-probing to layout is planned. |
 | `connectivity` | §6.2 | M2 | 1 | database, geometry, pdk | Nets extracted through the placed hierarchy, with shorts and opens. Incremental updates are planned. |
-| `pcell` | §9 | M2 | 8 | database, geometry, pdk | Device generators, native and scripted |
+| `pcell` | §9 | M2 | 3 | database, geometry, pdk | MOS transistors, via arrays and guard rings drawn from the declared rules and measured against them. Resistors, capacitors and scripted generators are planned. |
 | `waveform` | §4.3 | M3 | 2 | | ngspice raw files, four-state VCD, measurements, run comparison and display decimation. FST and derived signals are planned. |
 | `adapters` | §15 | M3 | 6 | netlist, waveform | Finds ngspice and KLayout and runs simulations and DRC decks as separate processes, with a record of each run. KLayout LVS, Netgen, Magic, Yosys, OpenROAD and OpenSTA are planned. |
 | `drc` | §4.4 | M3 | 7 | database, geometry, layout, pdk | Native minimum-area checks with rule coverage. Other rule kinds are planned. |
@@ -73,7 +73,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `apps/desktop` | §13 | M1 | 1 | engine, rendering | `siliconcraft` |
 | `apps/web` | §13.3 | M1 | 1 | engine, rendering | Browser build |
 
-85 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
+80 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
 dependency graph above is declared before code uses it; set it back to `warn` once the crates are
 implemented.
 
