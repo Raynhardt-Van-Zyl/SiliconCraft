@@ -3,7 +3,7 @@
 //! - Design: DESIGN_SPEC.md §12.3
 //! - Milestone: M0
 //! - Reuse: the crash-safe save follows PCBCraft's `pcbcraft-storage` `folder.rs` (tangency-labs/pcbcraft,
-//!   revision 94de587) with attribution; see `folder.rs` and ATTRIBUTION.md.
+//!   revision 94de587) with attribution; see `journal.rs` and ATTRIBUTION.md.
 //!
 //! **Status: create, load, save and technology locks are implemented; autosave recovery and archives
 //! are stubs.** The folder layout is recorded in `docs/adr/0002-project-folder-format.md`:
@@ -24,10 +24,23 @@
 //! `.siliconcraft-save-retired-*`, `.siliconcraft-stage-*` and `*.siliconcraft-tmp` are reserved
 //! for project creation and saving.
 //!
+//! After a crash or a power loss at any moment the project opens with the whole old or the whole new design.
+//! `journal.rs` states the steps of a save and which flush each of them rests on. Windows cannot flush a
+//! folder, so there a power loss can undo the last save, and the rest relies on NTFS to keep changes to names
+//! in order.
+//!
+//! A checked save reads every design file to see whether another program has changed one, and compares it
+//! with the design that was opened by length and SHA-256. It writes and flushes the files that changed on
+//! eight threads. In memory it holds these fingerprints, the paths and a small buffer for each thread, but
+//! no copy of the design: about 1 KB for each file. Loading holds the text of at most eight files at a time,
+//! beside the design. A save that finds other bytes than it expects loads the design on disk once more to
+//! compare the two.
+//!
 //! On Windows another program, such as a virus scanner, can block a file for a moment. File operations
 //! that fail this way are repeated for up to two seconds per call before the error is reported.
 #![allow(unused_variables)] // Stub parameters. Remove once this crate's functions are implemented.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -37,15 +50,21 @@ use siliconcraft_database::{Database, Revision, SCHEMA_VERSION};
 use siliconcraft_pdk::PdkLock;
 pub use siliconcraft_refusal::{Refusal, Result};
 
+mod disk;
 mod documents;
 mod export;
+mod fingerprint;
 mod folder;
+mod journal;
 mod retry;
 #[cfg(test)]
 mod tests;
 
 pub use documents::DESIGN_FORMAT;
+use documents::Document;
 pub use export::publish_export;
+use fingerprint::Fingerprint;
+use journal::Edit;
 use retry::{Look, Patience, Step};
 
 /// The project manifest file.
@@ -243,10 +262,13 @@ fn create_project(what: &'static str, dir: &Path, manifest: &ProjectManifest, te
             file.rewind()?;
             file.set_len(0)?;
             file.write_all(text.as_bytes())?;
-            file.sync_all()
+            disk::flush(&file, &pending)
         };
         patience.retry(Step::Write, &pending, write).map_err(|e| folder::io_error(what, &pending, e))?;
-        folder::save(dir, &folder::Documents::new(), &documents::to_documents(&Database::new()?)?, checked, patience, &mut |_| Ok(()))?;
+        let empty = Database::new()?;
+        let edits: Vec<_> =
+            documents::documents(&empty)?.into_iter().map(|(path, document)| Edit { path, before: None, after: Some(document) }).collect();
+        journal::commit(dir, &edits, patience, &|_| Ok(()))?.finish(dir, patience, &|_| Ok(()))?;
         if let Some(technology) = technology {
             write_technology_lock(what, dir, technology, patience)?;
         }
@@ -270,8 +292,9 @@ fn create_project(what: &'static str, dir: &Path, manifest: &ProjectManifest, te
     folder::publish_file(what, &pending, &published, patience, checked, look)
 }
 
-/// Load a project, first completing any save that was interrupted. Refuses a newer schema, an older
-/// one (until migrations exist) and any design that is inconsistent.
+/// Load a project, first completing any save that was interrupted, or undoing it if its new contents are lost
+/// and no document has changed yet. Refuses a newer schema, an older one (until migrations exist) and any
+/// design that is inconsistent.
 pub fn load(dir: &Path) -> Result<(ProjectManifest, Database)> {
     let (_lock, manifest, database) = load_project(dir, &mut Patience::new())?;
     Ok((manifest, database))
@@ -291,29 +314,52 @@ pub fn load_with_technology(dir: &Path) -> Result<(ProjectIdentity, Database, Op
 fn load_project(dir: &Path, patience: &mut Patience) -> Result<(File, ProjectManifest, Database)> {
     const WHAT: &str = "storage::load";
     let (lock, manifest) = lock_project(WHAT, dir, ProjectLock::Shared, patience)?;
-    let (lock, manifest) = if folder::has_journal(dir, patience)? {
+    let (lock, manifest) = if journal::has_journal(dir, patience)? {
         drop(lock);
         let locked = lock_project(WHAT, dir, ProjectLock::Exclusive, patience)?;
-        folder::recover(dir, patience, &mut |_| Ok(()))?;
+        journal::recover(dir, patience, &|_| Ok(()))?;
         locked
     } else {
         (lock, manifest)
     };
-    let database = documents::from_documents(&folder::read_documents(dir, patience)?)?;
+    let database = read_design(dir, patience)?.0;
     Ok((lock, manifest, database))
+}
+
+/// The fingerprints of the documents on disk by their paths.
+type Fingerprints = BTreeMap<String, Fingerprint>;
+
+/// The design in the folder, the fingerprints of its documents, and the siblings that a save left behind.
+fn read_design(dir: &Path, patience: &mut Patience) -> Result<(Database, Fingerprints, Vec<PathBuf>)> {
+    let read = |name: &str, path: &Path| {
+        let bytes = folder::read_regular(path)?;
+        Ok(bytes.map(|bytes| (Fingerprint::of(&bytes), documents::decode(name, &bytes))))
+    };
+    let found = folder::read_documents(dir, patience, read)?;
+    let (mut fingerprints, mut contents) = (BTreeMap::new(), BTreeMap::new());
+    for (path, (fingerprint, content)) in found.documents {
+        fingerprints.insert(path.clone(), fingerprint);
+        contents.insert(path, content);
+    }
+    Ok((documents::assemble(contents)?, fingerprints, found.abandoned))
 }
 
 /// Save the design, crash-safely, with byte-identical output for identical designs (DB-009). Returns
 /// the revision saved.
+///
+/// A refusal leaves the earlier design, with two exceptions. A file error after the commit says that the new
+/// design is committed. And if another program changes a document while a committed save waits, the save stops
+/// half-way with a conflict that names the document. The project then opens only once that document holds its
+/// earlier or its new contents again.
 pub fn save(dir: &Path, database: &Database) -> Result<Revision> {
-    save_with(dir, None, database, &mut Patience::new(), &mut |_| Ok(()))
+    save_with(dir, None, database, &mut Patience::new(), &|_| Ok(()))
 }
 
 /// Save only if the manifest's identity and contents and the technology lock match the opened project
 /// and the design matches `base`. A retry succeeds if the project still matches and the requested
-/// design is already on disk.
+/// design is already on disk. Refusals leave the project as those of [`save`] do.
 pub fn save_checked(dir: &Path, project: &ProjectIdentity, base: &Database, database: &Database) -> Result<Revision> {
-    save_with(dir, Some((project, base)), database, &mut Patience::new(), &mut |_| Ok(()))
+    save_with(dir, Some((project, base)), database, &mut Patience::new(), &|_| Ok(()))
 }
 
 fn save_with(
@@ -321,7 +367,7 @@ fn save_with(
     base: Option<(&ProjectIdentity, &Database)>,
     database: &Database,
     patience: &mut Patience,
-    checkpoint: folder::Checkpoint<'_>,
+    checkpoint: journal::Checkpoint<'_>,
 ) -> Result<Revision> {
     let what = if base.is_some() { "storage::save_checked" } else { "storage::save" };
     let (lock, manifest) = lock_project(what, dir, ProjectLock::Exclusive, patience)?;
@@ -336,27 +382,88 @@ fn save_with(
             return Err(Refusal::conflict(what, format!("the technology lock at {} changed since opening", path.display())));
         }
     }
-    folder::recover(dir, patience, &mut |_| Ok(()))?;
-    let since = patience.waits();
-    let baseline = folder::read_documents(dir, patience)?;
-    if let Some((_, base)) = base {
-        let current = documents::from_documents(&baseline)?;
-        if current == *database {
-            return database.revision();
+    journal::recover(dir, patience, &|_| Ok(()))?;
+    let requested = documents::documents(database)?;
+    let found = folder::read_documents(dir, patience, |_, path| Ok(Fingerprint::of_file(path)?.map(|fingerprint| (fingerprint, ()))))?;
+    let mut on_disk: Fingerprints = found.documents.into_iter().map(|(path, (fingerprint, ()))| (path, fingerprint)).collect();
+    let mut abandoned = found.abandoned;
+    let edits = match base {
+        None => edits_to(requested, on_disk, patience)?,
+        Some((_, base)) => {
+            let opened = documents::documents(base)?;
+            if on_disk == fingerprints(&opened, patience)? {
+                edits_between(&opened, requested, &on_disk)
+            } else {
+                // The design can still be the same one, written in another way, or already the requested one.
+                let current;
+                (current, on_disk, abandoned) = read_design(dir, patience)?;
+                if current == *database {
+                    return database.revision();
+                }
+                if current != *base {
+                    return Err(Refusal::conflict(
+                        what,
+                        format!(
+                            "the saved design differs from the one opened (revision {} on disk, revision {} when opened)",
+                            current.revision()?.0,
+                            base.revision()?.0
+                        ),
+                    ));
+                }
+                edits_to(requested, on_disk, patience)?
+            }
         }
-        if current != *base {
-            return Err(Refusal::conflict(
-                what,
-                format!(
-                    "the saved design differs from the one opened (revision {} on disk, revision {} when opened)",
-                    current.revision()?.0,
-                    base.revision()?.0
-                ),
-            ));
-        }
+    };
+    if !edits.is_empty() {
+        let committed = journal::commit(dir, &edits, patience, checkpoint)?;
+        committed.finish(dir, patience, checkpoint).map_err(|refusal| unfinished(what, refusal))?;
+        patience.discard_each(&abandoned, disk::remove_file);
     }
-    folder::save(dir, &baseline, &documents::to_documents(database)?, since, patience, checkpoint)?;
     database.revision()
+}
+
+/// What a save reports that failed after its commit. A file error otherwise means that nothing was done.
+fn unfinished(what: &'static str, refusal: Refusal) -> Refusal {
+    match refusal {
+        Refusal::Io { reason, .. } => Refusal::io(
+            what,
+            format!("{reason}; the new design is committed. To finish the save, save again before the next change, or open the project."),
+        ),
+        other => other,
+    }
+}
+
+/// The fingerprints of the text of some documents.
+fn fingerprints(documents: &BTreeMap<String, Document<'_>>, patience: &mut Patience) -> Result<Fingerprints> {
+    let documents: Vec<_> = documents.iter().collect();
+    let fingerprints = patience.each(&documents, |_, (path, document)| {
+        Fingerprint::of_written(|output| document.write(output)).map_err(|e| Refusal::invalid("storage::save", format!("{path}: {e}")))
+    })?;
+    Ok(documents.into_iter().map(|(path, _)| path.clone()).zip(fingerprints).collect())
+}
+
+/// What turns the documents on disk into the requested ones, found by comparing the text of all of them.
+fn edits_to<'a>(requested: BTreeMap<String, Document<'a>>, mut on_disk: Fingerprints, patience: &mut Patience) -> Result<Vec<Edit<'a>>> {
+    let wanted = fingerprints(&requested, patience)?;
+    let mut edits: BTreeMap<_, _> = requested
+        .into_iter()
+        .map(|(path, document)| (path, Some(document)))
+        .filter_map(|(path, after)| {
+            let before = on_disk.remove(&path);
+            (before.as_ref() != wanted.get(&path)).then_some((path, (before, after)))
+        })
+        .collect();
+    edits.extend(on_disk.into_iter().map(|(path, fingerprint)| (path, (Some(fingerprint), None))));
+    Ok(edits.into_iter().map(|(path, (before, after))| Edit { path, before, after }).collect())
+}
+
+/// What turns the opened design, which is the one on disk, into the requested one.
+fn edits_between<'a>(opened: &BTreeMap<String, Document<'_>>, requested: BTreeMap<String, Document<'a>>, on_disk: &Fingerprints) -> Vec<Edit<'a>> {
+    let removed = opened.keys().filter(|path| !requested.contains_key(*path)).map(|path| (path.clone(), None));
+    let mut edits: BTreeMap<_, _> = removed.collect();
+    let changed = |(path, document): &(String, Document<'_>)| opened.get(path).is_none_or(|earlier| !earlier.same(document));
+    edits.extend(requested.into_iter().filter(changed).map(|(path, document)| (path, Some(document))));
+    edits.into_iter().map(|(path, after)| Edit { before: on_disk.get(&path).copied(), path, after }).collect()
 }
 
 /// Write `technology.lock`.

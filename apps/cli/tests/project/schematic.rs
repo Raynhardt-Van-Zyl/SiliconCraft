@@ -117,6 +117,40 @@ fn the_commands_of_the_readme_make_an_inverter() {
 }
 
 #[test]
+fn a_drawn_schematic_matches_the_layout_of_its_cell_until_one_changes() {
+    let sandbox = project();
+    act(&sandbox, "create", "INV", WORK_PDK, 0);
+    act(&sandbox, "device", "INV", &format!("MN nmos_core --at 0,0 --set w=240n --set l=100n {WORK_PDK}"), 0);
+    // The model library defines this one as a subcircuit, so the netlist has an X line for it.
+    act(&sandbox, "device", "INV", &format!("MP pmos_low_vt --at 0,600 --set w=300n --set l=150n {WORK_PDK}"), 0);
+    for wire in ["MN.d MP.d", "MN.g MP.g", "MP.s MP.b", "MN.s MN.b"] {
+        act(&sandbox, "wire", "INV", &format!("{wire} {WORK}"), 0);
+    }
+    for port in ["IN input MN.g", "OUT output MN.d", "VDD supply MP.s", "VSS ground MN.s"] {
+        act(&sandbox, "port", "INV", &format!("{port} {WORK}"), 0);
+    }
+    let mut database = load(&sandbox);
+    let cell = database.view(view_of(&database, "INV")).unwrap().cell;
+    let layout = database.add_view(cell, ViewKind::Layout).unwrap();
+    let (shapes, labels) = lvs::inverter();
+    lvs::draw(&mut database, layout, &shapes);
+    for (layer, [x, y], text) in labels {
+        database.insert_shape(layout, LayerId(layer), Geometry::Label { at: Point { x, y }, text: text.into() }).unwrap();
+    }
+    siliconcraft_storage::save(&sandbox.0.join("chip"), &database).unwrap();
+
+    let compare = |file: &str, code: i32| {
+        act(&sandbox, "netlist", "INV", &format!("{file} {WORK_PDK}"), 0);
+        run(&sandbox, &format!("lvs chip INV {WORK_PDK} --netlist {file} --top INV"), code)
+    };
+    let report = compare("drawn.cir", 0);
+    assert!(report.contains("\nMatched: 2 device(s) and 4 net(s) correspond\n"), "{report}");
+    act(&sandbox, "set", "INV", &format!("MP w=301n {WORK_PDK}"), 0);
+    let report = compare("wider.cir", 2);
+    assert!(report.contains("300n") && report.contains("301n"), "{report}");
+}
+
+#[test]
 fn two_inverters_in_a_buffer_flatten_to_four_transistors() {
     let sandbox = project();
     draw_inverter(&sandbox);

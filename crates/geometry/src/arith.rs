@@ -37,13 +37,21 @@ pub(crate) fn cross(what: &'static str, o: Point, a: Point, b: Point) -> Result<
 }
 
 /// Which way `o -> a -> b` turns: `Greater` counter-clockwise, `Less` clockwise and `Equal` when the
-/// three points are collinear. This is the sign of [`cross`], but it can't overflow: a coordinate
-/// difference has a magnitude of at most `2^64 - 1`, so the magnitude of each product fits `u128`.
+/// three points are collinear. This is the sign of [`cross`], but it can't overflow.
 pub(crate) fn turn(o: Point, a: Point, b: Point) -> Ordering {
-    // (p.x - o.x) * (q.y - o.y) as a sign and a magnitude. The magnitude is 0 when the sign is.
-    let product = |p: Point, q: Point| {
-        let sign = delta(o, p).0.signum() * delta(o, q).1.signum();
-        (sign, u128::from(p.x.abs_diff(o.x)) * u128::from(q.y.abs_diff(o.y)))
+    turn_between((o, a), (o, b))
+}
+
+/// Which way the direction from the first point of `a` to its second turns to become that of `b`, by
+/// less than half a turn: `Greater` counter-clockwise, `Less` clockwise and `Equal` when the two are
+/// parallel. A coordinate difference has a magnitude of at most `2^64 - 1`, so the magnitude of each
+/// product fits `u128`.
+pub(crate) fn turn_between(a: (Point, Point), b: (Point, Point)) -> Ordering {
+    // The run of one times the rise of the other, as a sign and a magnitude. The magnitude is 0 when
+    // the sign is.
+    let product = |run: (Point, Point), rise: (Point, Point)| {
+        let sign = delta(run.0, run.1).0.signum() * delta(rise.0, rise.1).1.signum();
+        (sign, u128::from(run.1.x.abs_diff(run.0.x)) * u128::from(rise.1.y.abs_diff(rise.0.y)))
     };
     let (left, right) = (product(a, b), product(b, a));
     left.0.cmp(&right.0).then_with(|| if left.0 < 0 { right.1.cmp(&left.1) } else { left.1.cmp(&right.1) })
@@ -101,6 +109,17 @@ mod tests {
             }
             prop_assert_eq!(turn(a, b, o), turn(o, a, b));
             prop_assert_eq!(turn(o, b, a), turn(o, a, b).reverse());
+        }
+
+        /// Moving one of two directions elsewhere does not change the turn between them.
+        #[test]
+        fn a_turn_between_directions_does_not_depend_on_where_they_are(
+            points in prop::array::uniform3((any::<i64>(), any::<i64>())),
+            offset in (any::<i64>(), any::<i64>()),
+        ) {
+            let [o, a, b] = points.map(|(x, y)| p(x / 2, y / 2));
+            let moved = |point: Point| p(point.x + offset.0 / 2, point.y + offset.1 / 2);
+            prop_assert_eq!(turn_between((o, a), (moved(o), moved(b))), turn(o, a, b));
         }
     }
 }

@@ -31,14 +31,47 @@ amplifier/
 - **Strict reading:** unknown fields, a file whose id or folder does not match its contents, an id
   listed twice and anything `Database::from_parts` rejects (dangling references, duplicate names,
   cyclic hierarchy) make the load fail with the file named. Nothing is repaired silently.
-- **Crash safety:** a save stages every changed file and its previous bytes, publishes a journal
-  by renaming the staging folder into `.siliconcraft-save`, then writes the files. The next save
-  or load finishes an interrupted save. After the new files are durable, recovery moves the journal
-  into a fresh `.siliconcraft-save-retired-*` directory. It syncs the renamed directory entries before
-  removing the journal on platforms that support directory syncing. A terminated process can leave
-  an abandoned staging or retirement directory. If another program changed one of the files
-  meanwhile, recovery stops and keeps the journal. This follows PCBCraft's
-  `pcbcraft-storage` design (ATTRIBUTION.md).
+- **Crash safety:** after a crash or a power loss at any moment, a project opens with the whole old or
+  the whole new design. A save works in these steps, and `journal.rs` states them in more detail:
+  1. *Prepare:* write the new contents of every changed file beside it, as `V3.json.siliconcraft-tmp`,
+     and the journal in a staging folder. The journal has the length and SHA-256 of every changed file,
+     before and after.
+  2. *Check* that each of these files still holds what the save has read and can be replaced.
+  3. *Commit* by renaming the staging folder to `.siliconcraft-save`.
+  4. *Publish:* rename the new contents over the old files, and remove the files that are gone.
+  5. *Retire* the journal: rename it to `.siliconcraft-save-retired-*` and delete it.
+
+  The next save or load finishes a save that was cut off after its commit. If another program changed one
+  of the files meanwhile, that stops and keeps the journal. A file to remove that is already gone counts
+  as removed. If the new contents of a file are missing or damaged, the save is undone while no file has
+  changed yet, and otherwise stops too. The idea of a journal published by a rename comes from PCBCraft's
+  `pcbcraft-storage` (ATTRIBUTION.md).
+- **Flushes:** each file is flushed once. The guarantee needs every flush below. The tests lose power
+  between any two file operations and fail without any one of them.
+
+  | Flushed | Without it a power loss can leave |
+  | --- | --- |
+  | The new contents and the journal, before the commit | A journal whose new contents are empty |
+  | The folders that hold them, before the commit (Unix) | Some new files, and a journal whose other new contents are missing |
+  | The project folder, after the commit and before a recovery publishes (Unix) | Some new files, and no journal to finish the others |
+  | The folders of the documents, after publishing (Unix) | Some old files, and no journal any more |
+  | The project folder, after the journal is renamed (Unix) | The journal back in place with its files deleted |
+
+  Windows has no call that flushes a folder. The save relies on NTFS to log changes to names in order, so
+  that the states of the rows for Unix do not arise there. Microsoft does not promise this, and the tests
+  use a model of a disk rather than a machine that loses power. A power loss can undo a save that was just
+  reported as done. Other filesystems on Windows, such as exFAT, keep no order.
+- **Failures before the commit leave the old design:** a full or read-only disk, a missing right, a
+  read-only file, and a file that another program keeps open are refused with the path. Everything that
+  takes space on the disk happens before the commit.
+- **Journal versions:** this is version 2. Version 1 kept the old and the new contents of every changed
+  file in the journal, and so wrote and flushed up to three files for each. A save of version 1 that was
+  cut off is finished by this version. A program that knows only version 1 refuses to open or save a
+  project with a journal of version 2 and names that version. It can open the project again once this
+  version has.
+- **Leftovers:** a crash can leave `*.siliconcraft-tmp` files, which the next save that changes something
+  removes, and an unused `.siliconcraft-stage-*` or `.siliconcraft-save-retired-*` folder, which a person
+  can delete. None of them affects the design.
 - **Brief denials on Windows:** a virus scanner, an indexer, a backup or a sync client that has a file
   open makes Windows deny renaming, replacing, removing or reading it, usually for milliseconds.
   Storage repeats an operation that fails with access denied (5), sharing violation (32) or lock
@@ -47,13 +80,15 @@ amplifier/
   other code for a permission that is really missing, so that error also comes up to 2 seconds later.
   Every other error, and every error on other systems, is reported at once.
   - A denied rename, removal or hard link can have taken effect. Before each further try, storage
-    looks at the files. The staged journal is recognised by its complete contents, a retired journal by
-    its freshly reserved directory, a document or the technology lock by its bytes, and an export by the
+    looks at the files. The staged journal and a document are recognised by their length and SHA-256, a
+    retired journal by a name that nothing had before, the technology lock by its bytes, and an export by the
     second link to its staged file. An operation that took effect counts as done and does not run again.
+  - A step that covers many files tries each of them once, on eight threads. Then it waits once for all
+    that were denied and tries those again. So the limit does not depend on the number of files.
   - Waiting gives other programs time to write. After any wait, each document must again hold the bytes
     that the plan was checked against before it is replaced or removed. Otherwise recovery stops
-    and keeps the journal, as above. A save that waited before it published its journal first checks the
-    documents that it would change. If another program changed one, the save is refused without leaving a
+    and keeps the journal, as above. A save that waits before its commit checks all the documents that it
+    would change again. If another program changed one, the save is refused without leaving a
     journal that recovery could never finish, so the project can still be opened.
   - A `project.toml` that appears while a project is being created is not replaced; the creation is
     refused. A wait while the documents are read makes storage read them again, until a reading needs no
@@ -91,12 +126,34 @@ amplifier/
   come later as a new format version.
 - The advisory lock coordinates SiliconCraft operations. External tools should avoid replacing
   `project.toml` or modifying design files while an operation is underway.
-- A wait extends the time in which another program's change goes unnoticed, from milliseconds to at most
-  2 seconds. This concerns documents that a save does not touch, the technology lock after a checked save
-  has compared it, and the time between reading the documents and the technology lock in a load.
-- The 2 seconds are for the whole call, so a very large save can still run out of them while every file
-  is being scanned. If the journal is already published, the next save or load continues where it
-  stopped. If not, the project is unchanged.
-- Storage can recover from an interrupted process on Windows. Power-loss durability depends on
-  directory syncing, which this implementation currently performs on Unix.
+- Another program's change goes unnoticed if it comes after storage has looked for the last time: at a
+  document that the save does not touch when the save begins, at one that it writes just before the commit.
+  The time from there to the end of the save is milliseconds for a change to a few files, and up to the time
+  in the table below for many. A wait adds at most 2 seconds. The same holds for the technology lock after a
+  checked save has compared it, and for the time between reading the documents and the technology lock in a
+  load.
+- The 2 seconds are for the whole call. If they run out after the commit, for example because another
+  program opened a file after the check and keeps it open, the save reports an error that says that the new
+  design is committed, and the next save or load continues where it stopped. An open session has to save the
+  same design again first: it still takes the earlier design for the saved one, so after another change its
+  next save is refused as a conflict. If the 2 seconds run out before the commit, the project is unchanged.
+- Times on a Windows 11 laptop with a virus scanner and other work running, for cells with one layout of
+  four rectangles each (`crates/storage/tests/scale.rs`):
+
+  | Cells | First save | Save after a change to one cell | Open |
+  | --- | --- | --- | --- |
+  | 1,000 | 2 s | 0.1 s | 0.05 s |
+  | 10,000 | 15 to 26 s | 0.3 to 1.4 s | 0.3 to 0.5 s |
+  | 100,000 | 4.5 min | 4 min | 7 min |
+
+  A first save takes about 2 ms for each file. About three quarters of that is for creating and flushing it, and
+  the rest for the rename. New files are not read back, so the check before the commit takes hardly any time.
+- A checked save and a load read every document, because a change that keeps the size and the time of a file
+  would otherwise go unnoticed. That is quick while the scanner remembers the files. On this laptop, with
+  less than 3 GB of memory free, it remembered 20,000 files but not 50,000. It then examines all of them
+  again each time, which takes 2 to 5 ms for each file in any program. The minutes for 100,000 cells after
+  the first save come from this.
+- A save keeps no copy of the design in memory. It holds the fingerprints and paths of the documents, about
+  1 KB for each, and a small buffer for each thread. Only when the files on disk hold other bytes than the
+  opened design would give does it load that design a second time to compare the two.
 - Autosave recovery points and portable archives are still stubs.

@@ -79,6 +79,21 @@ impl Database {
         self.tables.libraries().values().map(|library| &***library)
     }
 
+    /// Every cell of every library, in creation order.
+    pub fn cells(&self) -> impl Iterator<Item = &Cell> {
+        self.tables.cells().values().map(|cell| &***cell)
+    }
+
+    /// Every view of every cell, in creation order.
+    pub fn views(&self) -> impl Iterator<Item = &CellView> {
+        self.tables.views().values().map(|view| &***view)
+    }
+
+    /// The next identifier to hand out: above every id in use.
+    pub fn next_id(&self) -> u64 {
+        self.next_id
+    }
+
     /// A library by id.
     pub fn library(&self, id: LibraryId) -> Result<&Library> {
         let library =

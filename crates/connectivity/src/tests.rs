@@ -6,6 +6,7 @@ use super::*;
 
 mod members;
 mod model;
+mod separate;
 
 /// Poly and diffusion share the contact cut to the first metal. The second metal has its own cut.
 const POLY: LayerId = LayerId(1);
