@@ -223,6 +223,7 @@ impl Printer<'_> {
         item(format!("Models that cannot tell devices apart: {}", or_none(listing(shared))));
         item(format!("Layers with shapes that took no part: {}", or_none(listing(scope.unread_layers.iter().map(|&layer| self.layer(layer))))));
         item(format!("Pieces of diffusion that nothing connects to: {}", scope.idle_diffusion));
+        item(format!("Wells with no transistor and no connected tap: {}", scope.idle_wells));
         item(format!("Labels on layers that do not conduct: {}", scope.labels_not_read));
 
         lines.push(SCOPE.to_owned());
@@ -343,6 +344,7 @@ impl Printer<'_> {
                     json!({ "layer": layer.0, "layer_name": self.layers.get(layer) })
                 }).collect::<Vec<_>>(),
                 "idle_diffusion": scope.idle_diffusion,
+                "idle_wells": scope.idle_wells,
                 "labels_on_other_layers": scope.labels_not_read,
             },
             "left_out": lists.left_out,

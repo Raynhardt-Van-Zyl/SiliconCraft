@@ -121,10 +121,21 @@ fn a_well_takes_its_net_from_its_own_taps() -> Result<()> {
     assert_eq!(problems(&extraction), [Problem::TapsDisagree { body: 1, nets: vec!["VDD".into(), "VDDA".into()] }]);
     assert_eq!(bulks(&extraction), ["_well5_n240_n320"]);
 
-    // A well with nothing in it is listed and is no problem.
+    // A well with nothing in it does not change the netlist, so it is no finding. It is counted.
     let empty: Vec<_> = pmos(&well_tap(500, 0)).into_iter().chain([(NWELL, rect(5000, 0, 5100, 100))]).collect();
     let extraction = extract_all(documented(), &empty, &[label(550, "VDD")])?;
     assert_eq!((extraction.findings(), extraction.bodies().len(), extraction.bodies()[2].net.as_str()), (&[][..], 3, "_well5_5000_0"));
+    assert_eq!(extraction.scope().idle_wells, 1);
+    // A tap that something connects to decides its net, and a well with a transistor has a finding of its own.
+    let idle = |shapes: &[(LayerId, Rect)], labels: &[(LayerId, Point, &str)]| -> Result<_> {
+        let extraction = extract_all(documented(), shapes, labels)?;
+        Ok((extraction.scope().idle_wells, problems(&extraction)))
+    };
+    let tied: Vec<_> = well_tap(500, 0).into_iter().chain([(NWELL, rect(400, -100, 700, 200))]).collect();
+    assert_eq!(idle(&tied, &[label(550, "VDD")])?, (0, vec![]));
+    assert_eq!(idle(&tied, &[])?, (1, vec![]));
+    assert_eq!(idle(&pmos(&[]), &[])?, (0, vec![Problem::BodyWithoutTap { body: 1 }]));
+    assert_eq!(idle(&tap(1200, 0), &[])?, (0, vec![]), "the substrate is no well");
     Ok(())
 }
 

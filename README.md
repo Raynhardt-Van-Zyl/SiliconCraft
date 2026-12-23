@@ -184,8 +184,9 @@ comes from the taps in its well or in the substrate. The cell's own labels name 
 case. The ports are those of the layout view, or every labelled net if it has none.
 
 Everything that this leaves open is a finding with its place and reason, such as a bent gate, a layer that
-covers half a transistor, a well without a tap, or one name on two nets. While there is a finding the result
-is incomplete and never a match. The report then shows how the rest compares, which proves nothing.
+covers half a transistor, a transistor in a well without a tap, or one name on two nets. While there is a
+finding the result is incomplete and never a match. The report then shows how the rest compares, which proves
+nothing.
 
 Each finger is one transistor. If the schematic has one transistor for all fingers, `--merge multipliers`
 combines equal ones for `m=2`, and `--merge widths` adds up their widths. Only `w` and `l` are compared, and a
@@ -193,9 +194,10 @@ schematic that sets another parameter, such as `nf`, mismatches.
 
 The report lists what the verdict depends on, such as merges, default parameters, the ports and the net of the
 substrate. It also lists what it does not cover: declared devices that cannot be recognised, models that several
-devices share, and layers that took no part. Differences come with the channels of the layout transistors they
-are about. The text has up to 20 entries of each kind and `--json` up to 64 MiB of them. The first line of the
-netlist is its title and is shown, because a device on that line is not read.
+devices share, layers that took no part, and wells with neither a transistor nor a tap. Differences come with
+the channels of the layout transistors they are about. The text has up to 20 entries of each kind and `--json`
+up to 64 MiB of them. The first line of the netlist is its title and is shown, because a device on that line is
+not read.
 
 The exit code is 0 only for a match. It is 2 when the two differ, when the comparison is undecided or when the
 layout is not understood, and 1 when the command could not run, as for a netlist with a `.model` card or one of

@@ -44,13 +44,13 @@
 //!
 //! Whatever the technology or the layout leaves open is a [`Finding`] with its place and reason: bent and ring
 //! gates, layers that fit no device or several, partial covers, connected diffusion that is no source, drain or
-//! tap, bodies without a tap or with taps on different nets, shorted and repeated names, cuts that join nothing
-//! ([`Problem`] has them all). Then [`Extraction::netlist`] refuses, and [`compare_layout`] answers
+//! tap, bodies with a device and no tap or with taps on different nets, shorted and repeated names, cuts that
+//! join nothing ([`Problem`] has them all). Then [`Extraction::netlist`] refuses, and [`compare_layout`] answers
 //! [`Verdict::Incomplete`], even if everything else matches. Nothing is left out or guessed without one.
 //!
 //! What does not prevent a match, but limits what it says, is in the [`LayoutScope`] of the report: layers that no
-//! device declares, devices without a layout, and models that several devices share. A resistor drawn in poly or
-//! diffusion is a wire here.
+//! device declares, devices without a layout, models that several devices share, and wells with neither a device
+//! nor a tap. A resistor drawn in poly or diffusion is a wire here.
 //!
 //! # What a match means
 //!

@@ -136,6 +136,7 @@ fn a_matching_inverter_exits_with_0_and_says_what_the_match_rests_on() {
             "  Models that cannot tell devices apart: none",
             "  Layers with shapes that took no part: none",
             "  Pieces of diffusion that nothing connects to: 0",
+            "  Wells with no transistor and no connected tap: 0",
             "  Labels on layers that do not conduct: 0",
         ],
     );
@@ -162,11 +163,19 @@ fn a_matching_inverter_exits_with_0_and_says_what_the_match_rests_on() {
             "shared_models": [],
             "unread_layers": [],
             "idle_diffusion": 0,
+            "idle_wells": 0,
             "labels_on_other_layers": 0,
         })
     );
     assert_eq!((&report["revision"], &report["technology"]["name"], &report["left_out"]), (&json!(revision), &json!("example"), &json!({})));
     assert!(report["scope"].as_str().unwrap().contains("not a sign-off"));
+
+    // A well beside the inverter that nothing ties to a net does not change the netlist, and the match mentions it.
+    let (mut shapes, labels) = inverter();
+    shapes.push((NWELL, [5000, 0, 6000, 1000]));
+    let (sandbox, _, _) = project(&shapes, &labels);
+    has_lines(&lvs(&sandbox, &[], 0), &["  Wells with no transistor and no connected tap: 1"]);
+    assert_eq!(lvs_json(&sandbox, 0)["not_covered"]["idle_wells"], json!(1));
 }
 
 #[test]

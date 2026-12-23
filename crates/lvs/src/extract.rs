@@ -95,6 +95,9 @@ pub struct LayoutScope {
     pub unread_layers: Vec<LayerId>,
     /// Pieces of diffusion that nothing connects to and that are beside no channel, such as fill.
     pub idle_diffusion: usize,
+    /// Wells with no transistor and no connected tap. Nothing says which net they are on. [`Extraction::bodies`]
+    /// has their places.
+    pub idle_wells: usize,
     /// Labels of the view on layers that do not conduct. They name nothing.
     pub labels_not_read: usize,
 }
@@ -331,6 +334,7 @@ fn extract_within(database: &Database, view: ViewId, technology: &Technology, li
         shared_models: shared_models(technology, &recognised),
         unread_layers: unread_layers(database, view, technology, &roles)?,
         idle_diffusion,
+        idle_wells: bodies.iter().filter(|body| body.kind != BodyKind::Substrate && body.taps == 0 && body.devices == 0).count(),
         labels_not_read,
     };
     let mut net_order: Vec<usize> = (0..names.nets.len()).collect();

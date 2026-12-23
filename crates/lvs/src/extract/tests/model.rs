@@ -419,6 +419,8 @@ fn check(case: &Case, technology: &Technology, seen: &mut BTreeMap<String, usize
     };
     prop_assert_eq!(sorted(extraction.findings()), sorted(&expected.findings));
     prop_assert_eq!(extraction.scope().idle_diffusion, expected.idle);
+    let idle_wells = expected.bodies[1..].iter().filter(|(taps, devices, _)| taps + devices == 0).count();
+    prop_assert_eq!(extraction.scope().idle_wells, idle_wells);
 
     // The two number and name nets in their own ways, so a pairing of the nets has to exist.
     let mut to_model: BTreeMap<String, Net> = BTreeMap::new();
