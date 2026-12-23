@@ -10,8 +10,9 @@ use std::process::Command;
 
 use siliconcraft_waveform::{WaveformSet, read_ngspice_raw};
 
-/// Seconds that one ngspice process may take.
-const TIME_LIMIT: u32 = 300;
+/// Seconds that one ngspice process may take. The longest needs less than one minute by itself, but passed five where
+/// other programs kept all processors busy.
+const TIME_LIMIT: u32 = 900;
 /// Bytes of address space that it may take.
 const MEMORY_LIMIT: u64 = 2 << 30;
 
@@ -24,7 +25,7 @@ pub struct Batch {
 
 /// What a process wrote.
 pub struct Results {
-    directory: PathBuf,
+    pub directory: PathBuf,
     pub log: String,
 }
 

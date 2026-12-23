@@ -3,7 +3,7 @@
 use std::fmt;
 
 use siliconcraft_spice::{Source, SourceValue};
-use siliconcraft_waveform::{Quantity, Signal, Values, WaveformSet};
+use siliconcraft_waveform::{Complex, Quantity, Signal, Sweep, Values, WaveformSet};
 
 /// What a transient may differ by: a part of the largest magnitude of the signal, plus a fixed amount.
 #[derive(Debug, Clone, Copy)]
@@ -150,4 +150,57 @@ pub fn corners(sources: &[Source], stop: f64) -> Vec<f64> {
         }
     }
     corners
+}
+
+/// A voltage and a current that are 1 at five times or, if complex, frequencies.
+fn ones(complex: bool) -> WaveformSet {
+    let signal = |name: &str, quantity| {
+        let values = if complex { Values::Complex(vec![Complex { re: 1.0, im: 0.0 }; 5]) } else { Values::Real(vec![1.0; 5]) };
+        Signal { name: name.into(), quantity, attributes: Vec::new(), values }
+    };
+    let quantity = if complex { Quantity::Frequency } else { Quantity::Time };
+    WaveformSet {
+        title: "ones".into(),
+        date: String::new(),
+        analysis: "a test".into(),
+        commands: Vec::new(),
+        sweep: Some(Sweep { name: "sweep".into(), quantity, attributes: Vec::new(), values: vec![0.0, 1.0, 2.0, 3.0, 4.0] }),
+        signals: vec![signal("v(a)", Quantity::Voltage), signal("i(v1)", Quantity::Current)],
+    }
+}
+
+const ELEVEN_THOUSANDTHS: Allowance = Allowance { relative: 1e-2, voltage: 1e-3, current: 1e-3, jumping: 1.0 };
+
+/// The planted faults move many samples of many signals. Here one sample of one signal is wrong in one of the results.
+#[test]
+fn one_wrong_sample_is_noticed() {
+    for (off, wrong) in [(0.01, false), (0.012, true), (f64::NAN, true)] {
+        for case in 0..60 {
+            let (sample, signal, second, part) = (case % 5, case / 5 % 2, case / 10 % 2 == 1, case / 20);
+            let [mut changed, right] = [ones(part > 0), ones(part > 0)];
+            match (&mut changed.signals[signal].values, part) {
+                (Values::Real(values), _) => values[sample] += off,
+                (Values::Complex(values), 1) => values[sample].re += off,
+                (Values::Complex(values), _) => values[sample].im += off,
+            }
+            let [a, b] = if second { [&right, &changed] } else { [&changed, &right] };
+            let found = if part > 0 { still(a, b, [1e-2, 1e-3]) } else { moving(a, b, ELEVEN_THOUSANDTHS, |_| false, &|_, _, _| false) };
+            let noticed: Vec<_> = found.iter().map(|distance| distance.part.is_nan() || distance.part > 1.0).collect();
+            assert_eq!(noticed, [wrong && signal == 0, wrong && signal == 1], "{off} in case {case}: {found:?}");
+        }
+    }
+}
+
+#[test]
+#[should_panic(expected = r#"["v(a)"] and ["v(a)", "i(v1)"]"#)]
+fn a_signal_of_one_result_only_is_a_mistake() {
+    let mut less = ones(false);
+    less.signals.pop();
+    moving(&less, &ones(false), ELEVEN_THOUSANDTHS, |_| false, &|_, _, _| false);
+}
+
+#[test]
+#[should_panic(expected = "v(a) is not compared during 1e0 of 4e0 s")]
+fn a_quarter_of_the_time_cannot_be_left_out() {
+    moving(&ones(false), &ones(false), ELEVEN_THOUSANDTHS, |_| false, &|_, at, _| at == 2.0);
 }

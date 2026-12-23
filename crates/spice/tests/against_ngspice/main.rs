@@ -1,6 +1,7 @@
 //! The native solver beside ngspice.
 //!
-//! The comparison is ignored, because it needs an installed ngspice. It takes about a minute:
+//! The comparison is ignored, because it needs an installed ngspice. It takes about a minute, and up to 15 where other
+//! programs keep the processors busy:
 //!
 //! ```text
 //! cargo test --profile ci -p siliconcraft-spice --test against_ngspice -- --ignored --nocapture
@@ -294,7 +295,8 @@ fn the_native_solver_agrees_with_ngspice() {
         }
     }
     println!("{planted} planted faults");
-    assert!(problems.is_empty(), "{} problems:\n{}", problems.len(), problems.join("\n"));
+    let place = results.directory.display();
+    assert!(problems.is_empty(), "{} problems, and the files of ngspice are in {place}:\n{}", problems.len(), problems.join("\n"));
     results.remove();
 }
 
@@ -474,6 +476,8 @@ fn ngspice_answers_where_the_native_solver_refuses() {
     }
     let results = batch.run();
     assert_eq!(results.log.matches("source stepping failed").count(), circuits.len(), "{}", results.log);
+    // The other comparisons rely on these lines to notice such a run.
+    assert!(results.complaints().len() >= circuits.len(), "{:?}", results.complaints());
     for (index, circuit) in circuits.iter().enumerate() {
         assert!(!results.read(&format!("{index}.raw"))[0].signals.is_empty());
         let refusal = operating_point(&native(circuit)).expect_err("there is no single answer");
