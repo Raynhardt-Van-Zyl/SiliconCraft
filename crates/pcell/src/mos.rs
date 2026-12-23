@@ -108,23 +108,28 @@ impl Margins {
     /// The list depends only on the device and the bulk contact, never on the sizes asked for.
     fn read(rules: &Rules, roles: &Roles, contact: &ViaDef, gate_contact: &ViaDef, metal: LayerId) -> Result<Self> {
         let (active, gate) = (roles.active, roles.gate);
+        // On one active layer, the implant of the transistor has to stay off the tap and the other way round.
+        let tap_shares_active = roles.tap.is_some_and(|tap| tap.active == active);
         let covers = || roles.well.into_iter().chain(roles.markers.iter().copied());
         let mut needs = Needs::new(rules);
         for layer in [active, gate, metal].into_iter().chain(roles.implant).chain(covers()) {
             needs.width(layer);
         }
-        needs.clearance(active, active);
-        needs.clearance(gate, gate);
-        needs.clearance(metal, metal);
-        needs.clearance(gate, active);
-        needs.clearance(contact.cut, gate);
-        needs.clearance(gate_contact.cut, active);
-        let contact_in_active = needs.enclosure(contact.cut, active);
-        let contact_in_metal = needs.enclosure(contact.cut, metal);
-        let gate_contact_in_gate = needs.enclosure(gate_contact.cut, gate);
-        let gate_contact_in_metal = needs.enclosure(gate_contact.cut, metal);
-        for outer in roles.implant.into_iter().chain(covers()) {
-            needs.enclosure(active, outer);
+        needs.clearance(active, active, false);
+        needs.clearance(gate, gate, false);
+        needs.clearance(metal, metal, false);
+        needs.clearance(gate, active, true);
+        needs.clearance(contact.cut, gate, rules.cut_starts_on(contact.cut, gate));
+        needs.clearance(gate_contact.cut, active, rules.cut_starts_on(gate_contact.cut, active));
+        let contact_in_active = needs.enclosure(contact.cut, active, rules.cut_starts_beside(contact.cut, active));
+        let contact_in_metal = needs.enclosure(contact.cut, metal, false);
+        let gate_contact_in_gate = needs.enclosure(gate_contact.cut, gate, rules.cut_starts_beside(gate_contact.cut, gate));
+        let gate_contact_in_metal = needs.enclosure(gate_contact.cut, metal, false);
+        if let Some(implant) = roles.implant {
+            needs.enclosure(active, implant, tap_shares_active);
+        }
+        for outer in covers() {
+            needs.enclosure(active, outer, false);
         }
         let end_cap = needs.end_cap(gate, active);
         needs.cut_gap(contact.cut);
@@ -134,20 +139,24 @@ impl Margins {
             for layer in [Some(tap.active), tap.implant].into_iter().flatten() {
                 needs.width(layer);
             }
-            needs.clearance(tap.active, active);
-            needs.clearance(gate, tap.active);
+            needs.clearance(tap.active, active, false);
+            needs.clearance(gate, tap.active, tap_shares_active);
             if let Some(implant) = roles.implant {
-                needs.spacing(implant, tap.active);
+                needs.spacing(implant, tap.active, tap_shares_active);
             }
             if let Some(implant) = tap.implant {
-                needs.spacing(implant, active);
+                needs.spacing(implant, active, tap_shares_active);
             }
             if let (Some(a), Some(b)) = (roles.implant, tap.implant) {
-                needs.spacing(a, b);
+                needs.spacing(a, b, false);
             }
-            tap_contact = needs.enclosure(tap.via.cut, tap.active).max(needs.enclosure(tap.via.cut, metal));
-            for outer in tap.implant.into_iter().chain(covers()) {
-                needs.enclosure(tap.active, outer);
+            let in_active = needs.enclosure(tap.via.cut, tap.active, rules.cut_starts_beside(tap.via.cut, tap.active));
+            tap_contact = in_active.max(needs.enclosure(tap.via.cut, metal, false));
+            if let Some(implant) = tap.implant {
+                needs.enclosure(tap.active, implant, tap_shares_active);
+            }
+            for outer in covers() {
+                needs.enclosure(tap.active, outer, false);
             }
             needs.cut_gap(tap.via.cut);
         }

@@ -1,13 +1,15 @@
 //! Guard rings.
 
+use std::cell::Cell;
+
 use proptest::prelude::*;
 use siliconcraft_geometry::{Coord, Rect};
 use siliconcraft_pdk::{DesignRule, LayerId, Technology};
 
-use super::checker::{Checker, faults};
+use super::checker::Checker;
 use super::deck::*;
-use super::properties::rolls;
-use super::{TestResult, invalid, on_layer, rect, rectangles, unsupported};
+use super::properties::{legal_cell, on_decks};
+use super::{TestResult, faults, invalid, on_layer, rect, rectangles, unsupported};
 use crate::{Allowed, Generator, GuardRing, ParamValue, guard_ring, nmos, pmos};
 
 #[test]
@@ -153,7 +155,7 @@ fn bad_rings_are_refused_by_name() -> TestResult {
 
 fn declared(technology: &Technology, a: LayerId, b: LayerId) -> Coord {
     let gaps = technology.rules.iter().filter_map(|rule| match rule.rule {
-        DesignRule::MinSpacing { layer, other, spacing } if [(a, b), (b, a)].contains(&(layer, other.unwrap_or(layer))) => Some(spacing),
+        DesignRule::MinSpacing { layer, other, spacing, .. } if [(a, b), (b, a)].contains(&(layer, other.unwrap_or(layer))) => Some(spacing),
         _ => None,
     });
     gaps.max().unwrap_or(0)
@@ -163,32 +165,29 @@ fn gap(a: &Rect, b: &Rect) -> Coord {
     [b.min.x - a.max.x, a.min.x - b.max.x, b.min.y - a.max.y, a.min.y - b.max.y].into_iter().max().unwrap()
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(700))]
-
-    #[test]
-    fn rings_are_closed_contacted_in_the_corners_and_clear_of_their_content(
-        rolls in rolls(), sides in (0..60_i64, 0..60_i64), extra in 0..25_i64, corner in (-90..90_i64, -90..90_i64), sparse in 1..300_i64
-    ) {
-        let mut technology = random_deck(&mut Dice::new(rolls));
+#[test]
+fn rings_are_closed_contacted_in_the_corners_and_clear_of_their_content() {
+    let counts = Cell::default();
+    on_decks(|mut dice| {
+        let mut technology = with_meanings(random_deck(&mut dice), Drawn::Ring, &mut dice);
         // Judged on their own below: a ring too small for these is refused, and rightly so.
         technology.rules.retain(|rule| !matches!(rule.rule, DesignRule::MinArea { .. }));
         let grid = technology.grid;
         // A contact that the area inside may hold, on the cut layer of the tap.
         let tap_cut = technology.via("t")?.cut;
-        technology.vias.push(via("sparse", [ACTIVE, tap_cut, METAL1], 2 * grid, sparse));
+        technology.vias.push(via("sparse", [ACTIVE, tap_cut, METAL1], 2 * grid, dice.roll(1, 300)));
         let values = [("device".to_owned(), ParamValue::Text("x".to_owned()))];
         let Allowed::Length { min, step, .. } = GuardRing.parameters(&technology, &values)?[3].allowed else { panic!("a length") };
-        let width = min + extra * step;
-        let (x, y) = (corner.0 * grid, corner.1 * grid);
-        // Tall enough that no band is measured as a rectangle shorter than its minimum width.
-        let around = rect(x, y, x + (sides.0 + 15) * grid, y + (sides.1 + 15) * grid);
+        let width = min + dice.roll(0, 25) * step;
+        let mut steps = |low, high| dice.roll(low, high) * grid;
+        let (x, y) = (steps(-90, 90), steps(-90, 90));
+        // From a single grid step.
+        let around = rect(x, y, x + steps(1, 60), y + steps(1, 60));
         if min > step {
             let refusal = invalid(guard_ring(&technology, "x", around, min - step));
             prop_assert!(refusal.contains(&format!("at least {min} nm")), "{}", refusal);
         }
-        let ring = guard_ring(&technology, "x", around, width)?;
-        prop_assert_eq!(faults(&technology, &rectangles(&ring)), Vec::<String>::new());
+        let ring = legal_cell(&technology, &counts, || guard_ring(&technology, "x", around, width))?;
 
         let tap = technology.devices[0].layout.as_ref().unwrap().bulk_tap.clone().unwrap();
         let via = technology.via(&tap.via)?.clone();
@@ -203,7 +202,12 @@ proptest! {
         let band = i128::from(width);
         prop_assert_eq!(area, long * tall - (long - 2 * band) * (tall - 2 * band));
         let cuts = on_layer(&ring, via.cut);
-        for (x, y) in [(bounds.min.x, bounds.min.y), (bounds.max.x - width, bounds.min.y), (bounds.min.x, bounds.max.y - width), (bounds.max.x - width, bounds.max.y - width)] {
+        for (x, y) in [
+            (bounds.min.x, bounds.min.y),
+            (bounds.max.x - width, bounds.min.y),
+            (bounds.min.x, bounds.max.y - width),
+            (bounds.max.x - width, bounds.max.y - width),
+        ] {
             prop_assert!(cuts.iter().any(|cut| cut.min.x >= x && cut.max.x <= x + width && cut.min.y >= y && cut.max.y <= y + width));
         }
         // No side is left without contacts for longer than two more would need.
@@ -220,5 +224,9 @@ proptest! {
                 prop_assert!(gap(&around, shape) >= least, "{} is {} from {layer:?}, less than {least}", other.name, gap(&around, shape));
             }
         }
-    }
+        Ok(())
+    });
+    // The only two layers of a ring that a spacing rule names are the tap's implant and active, which overlap.
+    let [apart, rest @ ..] = counts.get();
+    assert!(apart == 0 && rest.iter().all(|&count| count > 350), "{counts:?}");
 }

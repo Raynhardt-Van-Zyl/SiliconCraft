@@ -118,10 +118,20 @@ Check a layout cell and its placed hierarchy against the project's installed pac
 cargo run -p siliconcraft-cli -- drc ./amplifier Amp --library analog --pdk ./pdks/example/1.0.0 --json
 ```
 
-Only `min_area` rules are checked today. The report lists the checked rule IDs, the declared rules it
-could not check, and marker polygons in nanometres for every undersized island. A pass covers the
-checked rules only and is not a manufacturing signoff. Unsupported geometry on a checked layer, or
-more than 2^24 placed outline corners (about four million rectangles), stops the check with an error.
+Width, spacing, enclosure, extension and area rules are checked. Density, antenna and other rules are not. [What
+each kind of rule means](docs/pdk-package-format.md#what-each-rule-kind-means) is part of the package format. A rule on
+two layers forbids them to overlap, or a shape of the inner layer to lie beside the outer one, unless the package says
+that it is allowed. The report lists the checked rule IDs, what a rule leaves out because of such a permission, and the
+declared rules it could not check, with the reason. Every violation has marker polygons in nanometres and, for a
+distance, the measured value. A rule lists at most 10,000 markers, and the report names every rule that has more.
+
+A pass covers the checked rules only and is not a manufacturing signoff. The results have not been compared
+with a reference tool yet. The whole check stops with an error if a layer of a checked rule has a sloped edge
+or an unsupported path, or has more than 2^24 placed outline corners (about four million rectangles). A width,
+spacing, enclosure or extension rule also stops it above 2^20 rectangles after merging, counting both layers
+of the rule, or if too many shapes lie within its limit of each other. An extension rule also stops it if its
+layers cross more than about half a million times. Tens of thousands of wires side by side that all end at different
+heights can take minutes, because merging a layer is slow for them.
 
 The exit code is 0 when every checked rule passes, 2 when a rule is broken or no rule could be
 checked, and 1 when the check could not run.

@@ -45,7 +45,9 @@ The GDSII library name defaults to the selected native library name.
 --gds-limits release-6 keeps to the manual's names, layers up to 63 and 200 points. The default
 allows current names and layers up to 65535. long-records also allows 8191 points per shape.
 Use --library=<name> for a native library name that starts with --.
-DRC checks minimum-area rules and names every declared rule it could not check.
+DRC checks width, spacing, enclosure, extension and area rules, and names every declared rule it
+could not check, with the reason. A rule of the package can allow its two layers to overlap or to
+lie apart. DRC then doesn't judge that, and says so.
 DRC exits with 0 when all checked rules pass, 2 when a rule is broken or no rule could be checked,
 and 1 when the check could not run.
 nets finds which drawn conductors connect, in the cell and the cells placed in it, and lists shorts,
@@ -400,12 +402,18 @@ fn drc_json(library: &str, cell: &str, report: &DrcReport) -> String {
             serde_json::json!({ "rule": violation.rule_id, "message": violation.message, "markers_nm": markers })
         })
         .collect();
+    let unsupported = &report.coverage.unsupported;
+    let reasons: BTreeMap<_, _> = unsupported.iter().map(|rule| (&rule.rule_id, &rule.reason)).collect();
+    let exemptions: BTreeMap<_, _> = report.coverage.exempt.iter().map(|exemption| (&exemption.rule_id, &exemption.what)).collect();
     serde_json::json!({
         "library": library,
         "cell": cell,
         "status": drc_status(report.status()),
-        "checked_rules": report.coverage.native,
-        "unsupported_rules": report.coverage.unsupported,
+        "checked_rules": report.coverage.checked,
+        "exemptions": exemptions,
+        "unsupported_rules": unsupported.iter().map(|rule| &rule.rule_id).collect::<Vec<_>>(),
+        "unsupported_reasons": reasons,
+        "truncated_rules": report.truncated,
         "violations": violations,
         "revision": report.provenance.revision.0,
         "technology": report.provenance.pdk,
@@ -415,21 +423,36 @@ fn drc_json(library: &str, cell: &str, report: &DrcReport) -> String {
 }
 
 fn drc_text(library: &str, cell: &str, report: &DrcReport) -> String {
-    let rules = |ids: &[String]| if ids.is_empty() { "none".to_owned() } else { ids.join(", ") };
+    let rules = |ids: Vec<&str>| if ids.is_empty() { "none".to_owned() } else { ids.join(", ") };
     let (provenance, coverage) = (&report.provenance, &report.coverage);
     let verdict = match report.status() {
         DrcStatus::NotVerified => "Not verified: no declared rule could be checked".to_owned(),
-        DrcStatus::Failed => format!("Failed: {} violation(s) of the checked rules", report.violations.len()),
+        DrcStatus::Failed => {
+            // Not "at least": markers that are missing from the list may join listed violations into one.
+            let more = if report.truncated.is_empty() { "" } else { " listed, and the list is not complete" };
+            format!("Failed: {} violation(s) of the checked rules{more}", report.violations.len())
+        }
         DrcStatus::PassedCoveredRules => "Passed the checked rules only".to_owned(),
     };
     let mut lines = vec![
         format!("DRC of cell {cell:?} in library {library:?} at revision {}", provenance.revision.0),
         verdict,
-        format!("Checked rules {}", rules(&coverage.native)),
-        format!("Unsupported rules {}", rules(&coverage.unsupported)),
+        format!("Checked rules {}", rules(coverage.checked.iter().map(String::as_str).collect())),
+    ];
+    // What the package allows, so a pass says nothing about it.
+    lines.extend(coverage.exempt.iter().map(|exemption| format!("  {}: {}", exemption.rule_id, exemption.what)));
+    lines.push(format!("Unsupported rules {}", rules(coverage.unsupported.iter().map(|rule| rule.rule_id.as_str()).collect())));
+    // A reason can be a description from the package, with line breaks or terminal commands of its own.
+    let plain = |text: &str| text.replace(char::is_control, " ");
+    let line = |text: &str| plain(text).split_whitespace().collect::<Vec<_>>().join(" ");
+    lines.extend(coverage.unsupported.iter().map(|rule| format!("  {}: {}", rule.rule_id, line(&rule.reason))));
+    if !report.truncated.is_empty() {
+        lines.push(format!("Not all violations are listed for {}", report.truncated.join(", ")));
+    }
+    lines.extend([
         format!("Technology {} {} (SHA-256 {})", provenance.pdk.name, provenance.pdk.version, provenance.pdk.sha256),
         format!("Tool {} {}", provenance.tool, provenance.tool_version),
-    ];
+    ]);
     for violation in &report.violations {
         lines.push(format!("{}: {}", violation.rule_id, violation.message));
         for marker in &violation.markers {

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
 use siliconcraft_database::{Revision, ViewId};
-use siliconcraft_engine::{DrcReport, DrcStatus, Refusal, Result, Violation};
+use siliconcraft_engine::{DrcReport, DrcStatus, Refusal, Result, RuleCoverage, Violation};
 use siliconcraft_geometry::Polygon;
 
 use super::args::{Args, id, paged_by_position};
@@ -17,8 +17,9 @@ use crate::protocol::Effect;
 pub(super) static TOOLS: [Tool; 2] = [
     Tool {
         name: "verification.run_drc",
-        description: "Check a layout, with everything placed in it, against the design rules of the PDK. Only minimum-area rules are checked today: \
-                      the answer names the checked and the unsupported rules, as far as they fit. `status` is failed, passed_covered_rules, or not_verified when no rule \
+        description: "Check a layout, with everything placed in it, against the design rules of the PDK. The answer names \
+                      the checked rules, with what a rule leaves out by its own meaning in `not_judged`, and the unsupported ones with the reason, as far \
+                      as they fit. If `violations_complete` is false, the rules in `truncated_rules` are broken in more places than are listed. `status` is failed, passed_covered_rules, or not_verified when no rule \
                       could be checked. Violations come in pages with marker polygons. Needs a project that was opened with its PDK.",
         effect: Effect::ReadOnly,
         arguments: || paged_by_position(json!({"view_id": id("A layout view")})),
@@ -50,6 +51,7 @@ struct Outcome {
     revision: Revision,
     status: DrcStatus,
     violations: usize,
+    complete: bool,
 }
 
 fn status_name(status: DrcStatus) -> &'static str {
@@ -67,7 +69,8 @@ fn run_drc(project: &mut Project, args: Args) -> Result<Reply> {
     let revision = project.session.database()?.revision()?;
     if !matches!(&project.checks.last, Some((last, report)) if *last == view && report.provenance.revision == revision) {
         let report = project.session.run_drc(view)?;
-        let outcome = Outcome { revision, status: report.status(), violations: report.violations.len() };
+        let (violations, complete) = (report.violations.len(), report.truncated.is_empty());
+        let outcome = Outcome { revision, status: report.status(), violations, complete };
         project.checks.runs.insert(view, outcome);
         project.checks.last = Some((view, report));
     }
@@ -83,19 +86,35 @@ fn run_drc(project: &mut Project, args: Args) -> Result<Reply> {
     reply.set_text("pdk_name", &report.provenance.pdk.name);
     reply.set_text("pdk_version", &report.provenance.pdk.version);
     reply.set_text("pdk_sha256", &report.provenance.pdk.sha256);
-    let mut rules = |key: &str, names: &[String]| {
-        reply.set(&format!("{key}_rule_count"), json!(names.len()));
-        reply.list(&format!("{key}_rules"), usize::MAX, RULE_NAME_BYTES, names, |name| {
-            let mut entry = Map::new();
-            put_text(&mut entry, "rule_id", name);
-            Value::Object(entry)
-        });
+    let mut rules = |key: &str, entries: Vec<Value>| {
+        reply.set(&format!("{key}_rule_count"), json!(entries.len()));
+        reply.list(&format!("{key}_rules"), usize::MAX, RULE_NAME_BYTES, entries, Value::clone);
     };
-    rules("checked", &report.coverage.native);
-    rules("unsupported", &report.coverage.unsupported);
+    rules("checked", checked_rules(&report.coverage).collect());
+    rules("unsupported", unsupported_rules(&report.coverage).collect());
+    rules("truncated", report.truncated.iter().map(|rule| show_rule(rule, None)).collect());
     reply.set("violation_count", json!(report.violations.len()));
+    reply.set("violations_complete", json!(report.truncated.is_empty()));
     list_by_position(&mut reply, args, "violations", report.violations.iter(), |violation| show_violation(violation))?;
     Ok(reply)
+}
+
+fn checked_rules(coverage: &RuleCoverage) -> impl Iterator<Item = Value> {
+    let exempt: BTreeMap<&str, &str> = coverage.exempt.iter().map(|exemption| (exemption.rule_id.as_str(), exemption.what.as_str())).collect();
+    coverage.checked.iter().map(move |rule| show_rule(rule, exempt.get(rule.as_str()).map(|&what| ("not_judged", what))))
+}
+
+fn unsupported_rules(coverage: &RuleCoverage) -> impl Iterator<Item = Value> {
+    coverage.unsupported.iter().map(|rule| show_rule(&rule.rule_id, Some(("reason", &rule.reason))))
+}
+
+fn show_rule(rule: &str, remark: Option<(&str, &str)>) -> Value {
+    let mut entry = Map::new();
+    put_text(&mut entry, "rule_id", rule);
+    if let Some((key, text)) = remark {
+        put_text(&mut entry, key, text);
+    }
+    Value::Object(entry)
 }
 
 fn show_violation(violation: &Violation) -> Value {
@@ -133,15 +152,15 @@ fn get_coverage(project: &mut Project, args: Args) -> Result<Reply> {
     }
     reply.set("checked_revision", json!(outcome.revision.0));
     reply.set("violation_count", json!(outcome.violations));
+    reply.set("violations_complete", json!(outcome.complete));
     let coverage = &report.coverage;
-    reply.set("checked_rule_count", json!(coverage.native.len()));
+    reply.set("checked_rule_count", json!(coverage.checked.len()));
     reply.set("unsupported_rule_count", json!(coverage.unsupported.len()));
-    let rules = coverage.native.iter().map(|rule| (rule, true)).chain(coverage.unsupported.iter().map(|rule| (rule, false)));
-    list_by_position(&mut reply, args, "rules", rules, |(rule, checked)| {
-        let mut entry = Map::new();
-        put_text(&mut entry, "rule_id", rule);
-        entry.insert("checked".into(), json!(checked));
-        Value::Object(entry)
-    })?;
+    let checked = checked_rules(coverage).map(|rule| (rule, true));
+    let rules = checked.chain(unsupported_rules(coverage).map(|rule| (rule, false))).map(|(mut rule, checked)| {
+        rule["checked"] = json!(checked);
+        rule
+    });
+    list_by_position(&mut reply, args, "rules", rules, Value::clone)?;
     Ok(reply)
 }
