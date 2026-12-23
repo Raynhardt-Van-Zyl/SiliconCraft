@@ -7,10 +7,11 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use siliconcraft_geometry::Coord;
 
+use super::conductors::check_conductors;
 use super::corners::parse_corners;
 use super::declarations::{parse_rules, parse_vias, validate_rule_layers};
 use super::devices::parse_devices;
-use super::fingerprint::{CORNERS, DEVICES, HashedPackage, RULES, VIAS, read_package, read_package_with_declarations};
+use super::fingerprint::{CORNERS, DEVICES, HashedPackage, RULES, VIAS, read_package, read_package_and_file, read_package_with_declarations};
 use super::{GdsLayer, LayerDef, LayerId, LayerPurpose, PdkLock, Qualification, Refusal, Result, Technology};
 
 #[cfg(test)]
@@ -88,6 +89,7 @@ struct LayerRecord {
     gds_datatype: u16,
     purpose: LayerPurpose,
     conducting: bool,
+    conductor: Option<LayerId>,
 }
 
 /// Load an installed package and identify the exact contents used for this technology.
@@ -104,6 +106,8 @@ pub fn load(dir: &Path) -> Result<Technology> {
     let rules = declared(WHAT, &package, manifest.rules_file.as_deref(), |text| parse_rules(WHAT, text))?;
     validate_rule_layers(WHAT, &rules, &layers)?;
     let vias = declared(WHAT, &package, manifest.vias_file.as_deref(), |text| parse_vias(WHAT, text, &layers))?;
+    // The layer map was checked without the vias.
+    check_conductors(WHAT, &layers, &vias)?;
     let devices = declared(WHAT, &package, manifest.devices_file.as_deref(), |text| parse_devices(WHAT, text, manifest.grid_nm, &layers, &vias))?;
     let corners = declared(WHAT, &package, manifest.corners_file.as_deref(), |text| parse_corners(WHAT, text, &package.members))?;
     Ok(Technology {
@@ -135,6 +139,31 @@ pub fn verify(lock: &PdkLock, dir: &Path) -> Result<bool> {
     let package = read_package(dir)?;
     let manifest = Manifest::parse("pdk::verify", &package.manifest)?;
     Ok(manifest.name == lock.name && manifest.version == lock.version && package.sha256.eq_ignore_ascii_case(&lock.sha256))
+}
+
+/// A file of an installed package, as it was when the package matched its lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockedFile {
+    pub path: PathBuf,
+    /// The SHA-256 of the content, in lower-case hexadecimal.
+    pub sha256: String,
+}
+
+/// Check an installed package against a lock as [`verify`] does, and identify one of its files, such as the
+/// model library of a corner, from the same bytes. The path is relative to the package and separated by `/`.
+///
+/// A package that is not the locked one is refused. Whoever reads the file later must compare its hash with
+/// this one, because the file can change in between.
+pub fn locked_file(lock: &PdkLock, dir: &Path, relative: &str) -> Result<LockedFile> {
+    const WHAT: &str = "pdk::locked_file";
+    let (package, file) = read_package_and_file(dir, relative)?;
+    let manifest = Manifest::parse(WHAT, &package.manifest)?;
+    if manifest.name != lock.name || manifest.version != lock.version || !package.sha256.eq_ignore_ascii_case(&lock.sha256) {
+        let reason = format!("{} no longer holds the package {} {} with the hash of the lock", dir.display(), lock.name, lock.version);
+        return Err(Refusal::conflict(WHAT, reason));
+    }
+    let (path, sha256) = file.ok_or_else(|| Refusal::invalid(WHAT, format!("the package {} has no model file {relative:?}", lock.name)))?;
+    Ok(LockedFile { path, sha256 })
 }
 
 /// Discover packages in `<root>/<name>/<version>` directories, sorted by name and version.
@@ -204,8 +233,17 @@ fn parse_layer_map(what: &'static str, text: &str) -> Result<Vec<LayerDef>> {
         if !pairs.insert(pair) {
             return Err(Refusal::invalid(what, format!("duplicate GDS mapping {}/{}", pair.layer, pair.datatype)));
         }
-        layers.push(LayerDef { id: record.id, name: record.name.clone(), gds: pair, purpose: record.purpose, conducting: record.conducting });
+        layers.push(LayerDef {
+            id: record.id,
+            name: record.name.clone(),
+            gds: pair,
+            purpose: record.purpose,
+            conducting: record.conducting,
+            conductor: record.conductor,
+        });
     }
+    // A layer may name one that comes after it.
+    check_conductors(what, &layers, &[])?;
     Ok(layers)
 }
 

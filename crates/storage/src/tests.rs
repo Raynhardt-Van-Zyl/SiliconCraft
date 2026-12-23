@@ -10,6 +10,7 @@ use siliconcraft_pdk::LayerId;
 use super::*;
 use crate::folder::{JOURNAL_DIR, RETIRED_PREFIX};
 
+mod abstracts;
 mod denials;
 mod journals;
 mod power;

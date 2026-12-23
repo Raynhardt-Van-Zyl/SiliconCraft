@@ -2,6 +2,7 @@ use siliconcraft_geometry::{Point, Rect};
 
 use super::*;
 
+mod abstracts;
 mod edits;
 mod history;
 mod plain;

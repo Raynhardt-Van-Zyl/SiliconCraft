@@ -1,11 +1,16 @@
-# Keeps the SHA-pinned CI actions and the Cargo dependencies current. Each update arrives as a PR
-# that CI checks before anyone merges it.
+# Keeps the SHA-pinned CI actions and the Cargo dependencies current. CI does not run the PRs of
+# Dependabot, because they build new code from elsewhere. A maintainer reads an update and brings it
+# in with a PR of their own. A new version has to be two weeks old first, since a harmful one is
+# mostly found within days. Security updates do not wait. A new version of an action also has to be
+# added to the actions that the repository settings allow.
 version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 14
     groups:
       actions:
         patterns: ["*"]
@@ -13,6 +18,8 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 14
     groups:
       cargo:
         patterns: ["*"]

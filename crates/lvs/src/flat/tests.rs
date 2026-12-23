@@ -47,13 +47,13 @@ fn refused(text: &str, other: &str, reason: &str) {
 const PARAMETERISED: &str = "\
 .param wu=0.5u ratio=2.5
 .param lmin=0.13u
-.subckt inv a y vdd vss wn=wu wp={ratio*wn} l={lmin}
-MN y a vss vss nch w={wn} l=l ad='wn * 0.3u'
-MP y a vdd vdd pch w={wp} l={l} m=2
+.subckt inv a y vdd vss wn=wu wp={ratio*wn} l={lmin} k=1
+MN y a vss vss nch w={wn} l=l ad='wn * 0.3u' m={k}
+MP y a vdd vdd pch w={wp} l={l} m={2*k}
 .ends
 .subckt top in out vdd vss wload=1u
 X1 in n1 vdd vss inv wn={wload}
-X2 n1 n2 vdd vss inv wn={taper*wload} m=4
+X2 n1 n2 vdd vss inv wn={taper*wload} k=4
 X3 n2 out vdd vss inv wp=wload
 C1 out vss {wload*2n}
 .param taper=3
@@ -77,14 +77,14 @@ fn a_parameterised_hierarchy_matches_the_flat_circuit_it_describes() {
     matches(FLAT, PARAMETERISED);
     // Other names, defaults and expressions for the same values, and a value that no device uses.
     for (from, to) in [
-        ("taper", "k"),
+        ("taper", "j"),
         ("wn", "width"),
         ("wu=0.5u", "wu={1u/2}"),
         ("taper=3", "taper='wload*3e6'"),
         ("l={lmin}", "l=130n"),
         ("l={lmin}", "unused={1/4} l={lmin}"),
         ("wn * 0.3u", "0.1*wn*3u"),
-        ("m=4", "m={2**(taper-1)}"),
+        ("k=4", "k={2**(taper-1)}"),
         ("inv wp=wload", "INV wn=5e-7 wp={wload}"),
         ("wload=1u", "wload={2*wu}"),
     ] {
@@ -102,11 +102,11 @@ fn one_other_value_or_connection_in_a_hierarchy_is_a_mismatch() {
         ("ratio=2.5", "ratio=2.6"),
         ("lmin=0.13u", "lmin=0.131u"),
         ("wn * 0.3u", "wn * 0.31u"),
-        ("pch w={wp} l={l} m=2", "pch w={wp} l={l}"),
+        ("m={2*k}", "m={k}"),
         ("wload=1u", "wload=1.1u"),
         ("inv wn={wload}", "inv"),
-        ("m=4", "m=5"),
-        (" m=4", ""),
+        ("k=4", "k=5"),
+        (" k=4", ""),
         ("wp=wload", "wn=wload"),
         ("2n", "2.01n"),
         ("taper=3", "taper=4"),
@@ -126,6 +126,22 @@ fn one_other_value_or_connection_in_a_hierarchy_is_a_mismatch() {
         differs(&other, FLAT),
         ["w is 0.000002 in the layout, 2.5u in the schematic: M.X1.MP = M2", "w is 0.000006 in the layout, 7.5u in the schematic: M.X2.MP = M4"]
     );
+}
+
+/// What ngspice 42 reads differently has no single circuit to compare. The rules are those of `flatten`.
+#[test]
+fn a_value_with_two_readings_is_refused_on_either_side() {
+    let plain = ".subckt top a\nR1 a 0 1\n.ends";
+    let text = |device: &str, instance: &str| format!(".subckt cell p r=1 s=1\n{device}\n.ends\n.subckt top a r=2\nX1 a cell {instance}\n.ends");
+    refused(&text("R1 p 0 {r} m=2", "m=3"), plain, "instance \"X1\": \"R.X1.R1\": multipliers multiply here, and in ngspice 42 the m of an instance");
+    refused(&text("R1 p 0 {r}", "s={2*r}"), plain, "\"s\" of \"X1\" in subcircuit \"top\": \"{2*r}\": subcircuit \"cell\" has \"r\" too");
+    refused(&text("R1 p 0 {1mil}", ""), plain, "instance \"X1\": \"R1\" in subcircuit \"cell\": \"{1mil}\": MIL is 25.4e-6 to some simulators");
+    // Written so that they mean the same everywhere.
+    matches(&text("R1 p 0 {r} m={2*s}", "s=3"), ".subckt top a\nR1 a 0 1 m=6\n.ends");
+    matches(&text("R1 p 0 {s}", "s={2*r_outer}\n.param r_outer={r}"), ".subckt top a\nR1 a 0 4\n.ends");
+    // The `m` of a device does not matter if it is ignored.
+    let report = with(&text("R1 p 0 {r} m=2", "m=3"), plain, &ignoring(&[('R', "m")], Reduction::default())).unwrap();
+    assert!(report.matched());
 }
 
 /// Two copies of a circuit share its inner nets if `m` makes them, and do not if they are written out.
@@ -256,7 +272,6 @@ fn refusals_name_the_side_and_the_place() {
         ("r=1", "{r}", "m=1.5", "\"m\" of \"X1\" in subcircuit \"top\": \"1.5\": a multiplier counts parallel copies"),
         ("r={s} s={r}", "1", "", "the parameter \"r\" in subcircuit \"cell\" depends on itself"),
         ("", "1\nX9 p nfet", "", "instance \"X9\" in \"cell\": subcircuit \"nfet\" is not defined"),
-        ("r=1", "{r*1e21}", "", "\"R.X1.R1\": r: 1000000000000000000000 is beyond 1.7e20"),
     ] {
         refused(&cell(defaults, value, instance), plain, reason);
     }
@@ -295,7 +310,7 @@ fn a_word_with_a_value_further_out_is_refused() {
     let leaf = "\n.subckt leaf p kind=x\nR1 p 0 1 note={kind}\n.ends";
     for (cell, reason) in [
         (format!("kind=dvt{cards}"), "\"kind\" in subcircuit \"cell\" is the word \"dvt\""),
-        (format!("kind=y{cards} kind=dvt"), "\"kind\" of \"X9\" in subcircuit \"cell\" is the word \"dvt\""),
+        (format!("kind=y{cards} kind=dvt"), "\"kind\" of \"X9\" in subcircuit \"cell\": \"dvt\": a circuit that contains this one has a parameter"),
         ("\nR1 p 0 dvt".into(), "\"model\" of \"R1\" in subcircuit \"cell\" is the word \"dvt\""),
         // Without a value, this could be one. `flatten` refuses it if `cell` itself has `dvt`.
         ("\nR1 p 0 dvt*2".into(), "\"model\" of \"R1\" in subcircuit \"cell\" is the word \"dvt*2\", in which \"dvt\" has a value only outside"),
@@ -366,8 +381,13 @@ fn an_instance_of_nothing_is_refused() {
 }
 
 /// The names of the parameters that a circuit sees: two that an instance can set, one of its own, and one from
-/// outside every subcircuit.
+/// outside every subcircuit. The number of the circuit follows the first three. Then a value on an instance has no name
+/// that the subcircuit has too, which could mean something else there.
 const NAMES: [&str; 4] = ["ka", "kb", "kc", "kg"];
+
+fn name_in(circuit: usize, name: usize) -> String {
+    if name == 3 { NAMES[name].to_owned() } else { format!("{}{circuit}", NAMES[name]) }
+}
 
 /// A way to write a number of nano-units with the parameters in [`NAMES`].
 #[derive(Debug, Clone, Copy)]
@@ -399,12 +419,14 @@ impl Written {
         }
     }
 
-    fn text(self) -> String {
+    /// As it is written in the circuit with this number.
+    fn text(self, circuit: usize) -> String {
+        let name = |name| name_in(circuit, name);
         match self {
             Self::Number(number) => format!("{number}n"),
-            Self::Name(a) => format!("{{{}}}", NAMES[a]),
-            Self::Product(a, factor) => format!("{{{}*{}/3}}", NAMES[a], factor * 3),
-            Self::Sum(a, b) => format!("'{} + {}'", NAMES[a], NAMES[b]),
+            Self::Name(a) => format!("{{{}}}", name(a)),
+            Self::Product(a, factor) => format!("{{{}*{}/3}}", name(a), factor * 3),
+            Self::Sum(a, b) => format!("'{} + {}'", name(a), name(b)),
         }
     }
 }
@@ -430,18 +452,21 @@ type Flat = (bool, Vec<String>, u64, u64);
 fn cell_text(cells: &[Cell], at: usize) -> String {
     let Cell { defaults, local, devices, instances } = &cells[at];
     let name = |at: usize| if at == 0 { "top".to_owned() } else { format!("c{at}") };
-    let [ka, kb] = defaults.map(Written::text);
-    let mut text = format!(".subckt {} p q ka={ka} kb={kb}\n", name(at));
+    let [ka, kb] = defaults.map(|value| value.text(at));
+    // The number of copies is a parameter, because simulators differ on an `m` inside an instance with an `m`.
+    let mut text = format!(".subckt {} p q ka{at}={ka} kb{at}={kb} copies=1\n", name(at));
     for (index, (transistor, nets, value, m)) in devices.iter().enumerate() {
-        let ([a, b, c, d], value) = (nets.map(|net| NETS[net]), value.text());
-        text += &if *transistor { format!("M{index} {a} {b} {c} {d} nch w={value} m={m}\n") } else { format!("R{index} {a} {b} {value} m={m}\n") };
+        let ([a, b, c, d], value) = (nets.map(|net| NETS[net]), value.text(at));
+        let device = if *transistor { format!("M{index} {a} {b} {c} {d} nch w={value}") } else { format!("R{index} {a} {b} {value}") };
+        text += &format!("{device} m={{{m}*copies}}\n");
     }
     for (index, (child, nets, given, m)) in instances.iter().enumerate().filter(|_| at + 1 < cells.len()) {
         let [a, b] = nets.map(|net| NETS[net]);
-        let given: String = given.iter().zip(NAMES).filter_map(|(value, name)| Some(format!(" {name}={}", (*value)?.text()))).collect();
-        text += &format!("X{index} {a} {b} {}{given} m={m}\n", name(at + 1 + child % (cells.len() - at - 1)));
+        let child = at + 1 + child % (cells.len() - at - 1);
+        let given = given.iter().enumerate().filter_map(|(parameter, value)| Some(format!(" {}={}", name_in(child, parameter), (*value)?.text(at))));
+        text += &format!("X{index} {a} {b} {}{} copies={{copies*{m}}}\n", name(child), given.collect::<String>());
     }
-    text + &format!(".param kc={}\n.ends\n", local.text())
+    text + &format!(".param kc{at}={}\n.ends\n", local.text(at))
 }
 
 /// The oracle: list the devices under one instance, with plain integers.
@@ -597,12 +622,12 @@ proptest! {
 /// Two inverters whose transistors are subcircuits of a model library.
 const LIBRARY: &str = "\
 .subckt inv a y vdd vss w=300n k=1
-XP y a vdd vdd pfet_lib w={2*w} l=150n m={k}
-XN y a vss vss nfet_lib w=w l=150n
+XP y a vdd vdd pfet_lib w={2*w} l=150n m={3*k}
+XN y a vss vss nfet_lib w=w l=150n m={k}
 .ends
 .subckt top in out vdd vss
 X1 in mid vdd vss inv
-X2 mid out vdd vss inv w=0.4u m=2 k=3
+X2 mid out vdd vss inv w=0.4u k=2
 .ends";
 
 fn library(names: &[&str]) -> CompareOptions {
@@ -615,7 +640,7 @@ fn library_transistors_are_compared_as_transistors() {
     // The same circuit without a hierarchy, with other spellings and with exchanged ends.
     let flat = "\
 .subckt top in out vdd vss
-XPA vdd in n1 vdd pfet_lib w=600n l=0.15u
+XPA vdd in n1 vdd pfet_lib w=600n l=0.15u m=3
 XNA n1 in vss vss NFET_LIB w=300n l=150n
 XPB out n1 vdd vdd Pfet_Lib w=800n l=150n m=6
 XNB out n1 vss vss nfet_lib w=400n l=150n m=2
@@ -624,10 +649,16 @@ XNB out n1 vss vss nfet_lib w=400n l=150n m=2
     assert!(result.matched(), "{:?}", result.verdict);
     assert_eq!(result.options, options);
     for (from, to) in
-        [("m=6", "m=3"), ("w=400n", "w=401n"), ("vss vss NFET_LIB", "vss vdd NFET_LIB"), ("XPA vdd in n1", "XPA in vdd n1"), ("NFET_LIB", "pfet_lib")]
+        [("m=6", "m=5"), ("w=400n", "w=401n"), ("vss vss NFET_LIB", "vss vdd NFET_LIB"), ("XPA vdd in n1", "XPA in vdd n1"), ("NFET_LIB", "pfet_lib")]
     {
         assert!(!with(LIBRARY, &flat.replace(from, to), &options).unwrap().matched(), "{from} {to}");
     }
+    // An `m` on the instance is that of a transistor without one. With another on the transistor it has two readings.
+    let on_instance = LIBRARY.replace("inv w=0.4u k=2", "inv w=0.4u m=2");
+    let refusal = with(&on_instance, flat, &options).unwrap_err().to_string();
+    assert!(refusal.contains("\"M.X1.XP\"") && refusal.contains("\"X2\" of \"inv\" has an m, so its m is 3 or 1"), "{refusal}");
+    let plain = on_instance.replace(" m={3*k}", "").replace(" m={k}", "");
+    assert!(with(&plain, &flat.replace(" m=3", "").replace("m=6", "m=2"), &options).unwrap().matched());
     // They merge as transistors do.
     let split = flat.replace("XNA", "XNC n1 in vss vss nfet_lib w=300n l=150n\nXNA");
     let joined = flat.replace("w=300n l=150n", "w=300n l=150n m=2");

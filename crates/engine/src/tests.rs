@@ -9,10 +9,12 @@ use siliconcraft_pcell::{GeneratedCell, MosParams};
 
 use super::*;
 
+mod lef;
 mod lvs;
 mod nets;
 mod schematics;
 mod shapes;
+mod simulation;
 
 struct Scratch(PathBuf);
 

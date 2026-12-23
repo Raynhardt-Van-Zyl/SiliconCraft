@@ -13,13 +13,15 @@ use siliconcraft_geometry::Coord;
 pub use siliconcraft_refusal::{Refusal, Result};
 use std::path::Path as FsPath;
 
+mod conductors;
 mod corners;
 mod declarations;
 mod devices;
 mod fingerprint;
 mod package;
 
-pub use package::{list_installed, load, read_layer_map, verify};
+pub use conductors::check_conductors;
+pub use package::{LockedFile, list_installed, load, locked_file, read_layer_map, verify};
 
 /// A layer of the active technology.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -45,6 +47,13 @@ pub enum LayerPurpose {
     Marker,
 }
 
+impl LayerPurpose {
+    /// Whether layers of this purpose hold pin shapes or names, which describe the conductor of another layer.
+    pub fn annotates(self) -> bool {
+        matches!(self, Self::Pin | Self::Label)
+    }
+}
+
 /// One physical or marker layer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LayerDef {
@@ -53,6 +62,9 @@ pub struct LayerDef {
     pub gds: GdsLayer,
     pub purpose: LayerPurpose,
     pub conducting: bool,
+    /// The conducting drawing layer that this pin or label layer belongs to. Labels here name its nets, and shapes
+    /// here have to lie on it. `None` if the package doesn't say.
+    pub conductor: Option<LayerId>,
 }
 
 /// A via or contact: the layers it joins and its cut.

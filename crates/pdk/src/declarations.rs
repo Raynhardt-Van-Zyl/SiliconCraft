@@ -305,6 +305,7 @@ cut_spacing_nm = 12
             gds: GdsLayer { layer: id, datatype: 0 },
             purpose: LayerPurpose::Drawing,
             conducting,
+            conductor: None,
         })
     }
 

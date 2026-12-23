@@ -48,8 +48,8 @@ pub struct ParameterRule {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Check {
-    /// The layout may differ from the schematic by this many millionths of the schematic value. Less
-    /// than 1,000,000. Words still have to be equal.
+    /// The layout may differ from the schematic by this many millionths of the schematic value, the limit included.
+    /// Less than 1,000,000. The limit is not rounded. Words still have to be equal.
     Within { ppm: u32 },
     /// The parameter is not read, so its value may even be an expression with an undefined name. A match then
     /// says nothing about it. This is about parameters of devices, and `m` includes what the instances around a
@@ -79,7 +79,7 @@ pub struct LvsReport {
     /// The options the verdict depends on, with every tolerance and ignored parameter.
     pub options: CompareOptions,
     /// The parameters that were compared as text on some device, without a tolerance: those that are no numbers, and
-    /// numbers with more than 18 decimal places or 36 digits.
+    /// numbers with more than 36 digits or decimal places.
     pub text_parameters: Vec<TextParameter>,
     /// What [`CompareOptions::reduction`] merged in the layout netlist. The verdict names merged devices.
     pub layout_merges: Vec<Merge>,

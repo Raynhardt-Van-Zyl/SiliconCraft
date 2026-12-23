@@ -48,8 +48,7 @@ fn tables(cells: u64, placed: &[(u64, u64)]) -> Tables {
     let views = ids().map(|cell| {
         let inside = placed.iter().zip(5000..).filter(|((parent, _), _)| *parent == cell.0);
         let instances = inside.map(|(&(_, master), id)| (InstanceId(id), instance(id, CellId(master)))).collect();
-        let (shapes, nets, ports) = Default::default();
-        CellView { id: view_of(cell), cell, kind: ViewKind::Layout, shapes, instances, nets, ports }
+        CellView { instances, ..CellView::empty(view_of(cell), cell, ViewKind::Layout) }
     });
     let cells = ids().map(|id| Cell { id, library: LibraryId(0), name: format!("c{}", id.0), views: vec![view_of(id)] });
     Tables::new(Vec::new(), cells.collect(), views.collect())

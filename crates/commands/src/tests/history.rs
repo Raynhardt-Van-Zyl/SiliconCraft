@@ -262,16 +262,17 @@ fn many_small_edits_of_a_large_view_can_be_undone() -> Result<()> {
 /// The view that is not edited costs nothing, however large it is.
 #[test]
 fn edits_beside_a_large_view_keep_their_steps() -> Result<()> {
-    let (mut database, large, _) = squares(1000)?;
+    let (mut database, large, _) = squares(2000)?;
     let library = database.create_library("beside")?;
     let cell = database.create_cell(library, "small")?;
     let small = database.add_view(cell, ViewKind::Layout)?;
+    // One copy of the large view would fill this. The forty steps take about half of it.
     let mut history = History { most_bytes: database.bytes_beside(&Database::new()?), ..History::new()? };
     for index in 0..40 {
         commit(&mut history, &mut database, vec![Command::AddShape { view: small, layer: METAL1, geometry: square(index, 0) }])?;
     }
     assert_eq!(undo_all(&mut history, &mut database)?, 40);
-    assert!(database.view(small)?.shapes.is_empty() && database.view(large)?.shapes.len() == 1000);
+    assert!(database.view(small)?.shapes.is_empty() && database.view(large)?.shapes.len() == 2000);
     Ok(())
 }
 

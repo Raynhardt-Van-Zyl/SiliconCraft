@@ -130,6 +130,7 @@ struct PlainView {
     instances: BTreeMap<InstanceId, Instance>,
     nets: BTreeMap<NetId, Net>,
     ports: BTreeMap<PortId, Port>,
+    abstract_info: Option<AbstractInfo>,
 }
 
 impl Plain {
@@ -145,6 +146,7 @@ impl Plain {
             instances: copied(&view.instances),
             nets: copied(&view.nets),
             ports: copied(&view.ports),
+            abstract_info: view.abstract_info.clone(),
         };
         Self {
             next_id: database.next_id,
@@ -164,6 +166,7 @@ impl Plain {
             instances: view.instances.into_iter().collect(),
             nets: view.nets.into_iter().collect(),
             ports: view.ports.into_iter().collect(),
+            abstract_info: view.abstract_info,
         };
         let views = self.views.into_iter().map(view).collect();
         DatabaseParts { next_id: self.next_id, revision: self.revision, libraries: self.libraries, cells: self.cells, views }
@@ -267,7 +270,7 @@ fn edit(db: &mut Database, model: &mut Model, op: &Op) -> Option<(Outcome, Outco
             if expected.is_ok() {
                 let id = ViewId(model.new_id());
                 let (shapes, instances, nets, ports) = Default::default();
-                model.0.views.push(PlainView { id, cell, kind, shapes, instances, nets, ports });
+                model.0.views.push(PlainView { id, cell, kind, shapes, instances, nets, ports, abstract_info: None });
                 model.0.cells.iter_mut().filter(|entry| entry.id == cell).for_each(|entry| entry.views.push(id));
             }
             (result, expected)
@@ -574,7 +577,7 @@ fn a_design_prints_as_its_tables_and_counters() -> Result<()> {
     let expected = "Database { \
         libraries: {LibraryId(1): Library { id: LibraryId(1), name: \"lib\", cells: [CellId(2)], read_only: false }}, \
         cells: {CellId(2): Cell { id: CellId(2), library: LibraryId(1), name: \"a\", views: [ViewId(3)] }}, \
-        views: {ViewId(3): CellView { id: ViewId(3), cell: CellId(2), kind: Layout, shapes: {}, instances: {}, nets: {}, ports: {} }}, \
+        views: {ViewId(3): CellView { id: ViewId(3), cell: CellId(2), kind: Layout, shapes: {}, instances: {}, nets: {}, ports: {}, abstract_info: None }}, \
         next_id: 4, revision: Revision(3) }";
     assert_eq!(format!("{db:?}"), expected);
     Ok(())

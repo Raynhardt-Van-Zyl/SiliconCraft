@@ -149,13 +149,47 @@
 //!
 //! A subcircuit does not see the parameters of the circuits that contain it. Some simulators show them,
 //! so a name that could mean one of those or one outside every subcircuit is refused. If only a
-//! containing circuit has the name, it is undefined in an expression, and by itself it is a word. On a model,
-//! [`flatten`](fn@flatten) refuses such a word.
+//! containing circuit has the name, it is undefined in an expression, and by itself it is a word. On a model and on an
+//! instance, [`flatten`](fn@flatten) refuses such a word. **One that is a default on a `.subckt` card it keeps**, though
+//! ngspice 42 takes the value from the containing circuit there too.
 //!
 //! `m` on an instance is not a parameter but the number of parallel copies, a whole number above zero.
 //! It multiplies the `m` of every device inside, or gives one to a device without. Some simulators show
 //! it to the subcircuit as a parameter, so a subcircuit that uses an `m` from outside every subcircuit
 //! is refused.
+//!
+//! # Values that ngspice 42 reads differently
+//!
+//! Some rules above are not those of ngspice 42. A value is worked out by both, and **refused if they differ**. Then
+//! the refusal has the two values and a way to write it that means the same everywhere. What this says of ngspice 42
+//! was measured with it.
+//!
+//! - **A name on an instance that the subcircuit has too.** In `X1 a y inv wp={2*wn}` the `wn` is that of the circuit
+//!   with the instance. If `inv` has a parameter `wn` as well, ngspice 42 can take that one, by the order in which it
+//!   works out the parameters of `inv`. So each such name is tried with both meanings, in every combination. That
+//!   includes the names on the `.param` cards of the subcircuit, a word such as `kind=w`, and `m`. In ngspice 42 a
+//!   subcircuit can have an `m` as soon as some instance of it, or one around that, gives one. A parameter that the
+//!   instance sets is no such name in its own value, so `wn={wn}` and `wn={2*wn}` are fine. Otherwise use another name:
+//!   `.param wn_outer={wn}` and `wp={2*wn_outer}`. A value with more than 8 names whose meanings differ is refused.
+//! - **`MIL` in an expression or a parameter.** It is 25.4e-6, and there it is a thousandth to ngspice 42. So `{5mil}`,
+//!   `.param l=5mil` and `X1 a y inv l=5mil` are refused, and `{5mil/1mil}` is 5. As a plain number on a device, a
+//!   model or a directive it is 25.4e-6 to both. Otherwise write the number without `MIL`. A `.temp` is an exception:
+//!   ngspice 42 takes no scale factor there, also not in `0.085k`. It prints a warning and uses 27 degrees Celsius.
+//! - **An `m` inside an instance with an `m`.** In ngspice 42 the `m` of an instance replaces every `m` below it,
+//!   also if it is 1. In a subcircuit of which only another instance has an `m`, each `m` becomes 1. So
+//!   [`flatten`](fn@flatten) refuses an `m=2` inside an instance with `m=3`, on a device or on another instance. A
+//!   subcircuit with a parameter `m` below an instance with an `m` gets that value there, and is refused too. Otherwise
+//!   pass the number of copies as a parameter: `k=1` on the `.subckt` card, `m={2*k}` on the device, and `k=3` on the
+//!   instance. In a subcircuit that has a `k` itself, an instance with `m=2` gets `k={2*k}`.
+//! - **An instance without an `m` inside one with an `m`.** ngspice 42 hands the `m` down only if it reads the outer
+//!   instance first. If the subcircuits stand before the instances that use them, as is usual, it ignores the `m` for
+//!   everything in the inner one. A [`Netlist`] does not have the order of its subcircuits and instances, and
+//!   [`write`](fn@write) puts the subcircuits first, so both readings count and [`flatten`](fn@flatten) refuses it if
+//!   they differ. Otherwise write `m=1` on the inner instance. An inner subcircuit without any parameters is accepted:
+//!   there ngspice 42 hands the `m` down or stops with an error.
+//!
+//! [`resolve_parameters`] keeps the hierarchy and its multipliers, so it refuses only the first two. Of a subcircuit
+//! that is not in the netlist it knows only the parameters that the instance gives.
 //!
 //! # Which models a circuit sees
 //!
@@ -176,6 +210,7 @@ mod parse;
 mod rational;
 mod resolve;
 mod scope;
+mod shared;
 mod source;
 mod token;
 mod write;

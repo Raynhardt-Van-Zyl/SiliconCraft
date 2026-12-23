@@ -325,6 +325,8 @@ SiliconCraft builds on PCBCraft, SolidCraft and solidcore wherever their code fi
 
 The MCP server machinery was planned as a git dependency. SolidCraft's repository is 1.9 GB and needs Rust 1.98, while SiliconCraft promises Rust 1.95, and only the part that serves tools over standard input and output is needed. That part is ported instead.
 
+For the same two reasons the desktop app starts with plain egui instead of the UI kit and the viewport crates: [ADR 0004](docs/adr/0004-desktop-interface.md) says why and what a switch would touch.
+
 The following are not reused:
 
 - **2D layout geometry.** PCBCraft's `pcbcraft-geometry` is floating-point planar geometry backed by solidcore's B-rep kernel. IC layout needs exact integer booleans (§7), so SiliconCraft's geometry kernel is native.

@@ -52,6 +52,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             "write" => fs::write(rest, "from the tool")?,
             "folder" => fs::create_dir(rest)?,
+            // Make a file of this many bytes without writing them.
+            "size" => {
+                let (size, name) = rest.split_once(' ').ok_or("a size and a name")?;
+                File::create(name)?.set_len(size.parse()?)?;
+            }
             // Let a file grow to 3 MB in steps.
             "grow" => {
                 let mut file = File::create(rest)?;

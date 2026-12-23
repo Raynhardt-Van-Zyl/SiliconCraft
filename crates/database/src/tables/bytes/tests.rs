@@ -7,7 +7,9 @@ use siliconcraft_pdk::LayerId;
 
 use super::*;
 use crate::shared_map::tests::{allocation, rounded};
-use crate::{CellId, Database, PortDirection, Result, ViewKind};
+use crate::{
+    AbstractDefinition, AbstractPin, CellId, Database, LaterPort, PinAttributes, PinDefinition, PinUse, PortDirection, Result, Symmetry, ViewKind,
+};
 
 type Allocations = BTreeMap<usize, usize>;
 
@@ -46,6 +48,10 @@ fn allocations(database: &Database) -> Allocations {
         }
         found.extend(view.nets.values().filter_map(|net| string(&net.name)));
         found.extend(view.ports.values().filter_map(|port| string(&port.name)));
+        if let Some(info) = &view.abstract_info {
+            found.extend(info.foreign.iter().chain(&info.sites).filter_map(string));
+            found.extend([allocation(&info.sites), allocation(&info.pins), allocation(&info.later_ports)].into_iter().flatten());
+        }
     }
     let count = found.len();
     let found: Allocations = found.into_iter().collect();
@@ -114,6 +120,41 @@ fn every_kind_of_content_is_counted() -> Result<()> {
     let step = before.bytes_beside(&db);
     assert!((2 * block(16_000) + text..2 * block(16_000) + text + 2000).contains(&step), "{step}");
     assert_bytes_beside(&before, &db);
+    Ok(())
+}
+
+/// What an abstract says about its cell is counted, beside its shapes, nets and ports.
+#[test]
+fn what_an_abstract_says_is_counted() -> Result<()> {
+    let long = "x".repeat(1000);
+    let square = Rect { min: Point { x: 0, y: 0 }, max: Point { x: 1, y: 1 } };
+    let block_of_one = vec![(LayerId(1), Geometry::Rect(square))];
+    let bytes_with = |change: &dyn Fn(&mut AbstractDefinition)| -> Result<usize> {
+        let attributes = PinAttributes::usual(PortDirection::Input);
+        let mut definition = AbstractDefinition {
+            name: "a".into(),
+            outline: square,
+            foreign: None,
+            class: None,
+            symmetry: Symmetry::default(),
+            sites: Vec::new(),
+            pins: vec![PinDefinition { name: "A".into(), attributes, ports: vec![block_of_one.clone()] }],
+            obstructions: Vec::new(),
+        };
+        change(&mut definition);
+        let (mut db, nothing) = (Database::new()?, Database::new()?);
+        let library = db.create_library("lib")?;
+        db.append_abstract(library, &definition)?;
+        assert_bytes_beside(&db, &nothing);
+        Ok(db.bytes_beside(&nothing))
+    };
+    let plain = bytes_with(&|_| ())?;
+    assert_eq!(bytes_with(&|definition| definition.foreign = Some(long.clone()))?, plain + block(1000));
+    let sites = 2 * block(1000) + block(2 * size_of::<String>());
+    assert_eq!(bytes_with(&|definition| definition.sites = vec![long.clone(); 2])?, plain + sites);
+    assert!(bytes_with(&|definition| definition.pins[0].attributes.usage = PinUse::Clock)? >= plain + size_of::<AbstractPin>());
+    let blocks = 100 * (size_of::<Shape>() + size_of::<LaterPort>());
+    assert!(bytes_with(&|definition| definition.pins[0].ports = vec![block_of_one.clone(); 101])? >= plain + blocks);
     Ok(())
 }
 

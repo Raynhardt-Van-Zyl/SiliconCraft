@@ -11,7 +11,7 @@ use siliconcraft_geometry::{Path, Polygon};
 
 use super::{CellRecord, LibraryRecord, Record, Tables, ViewRecord};
 use crate::shared_map::{block, list_block, shared_block};
-use crate::{Cell, CellView, Geometry, Instance, Library, Net, Port, Shape, SharedMap};
+use crate::{AbstractInfo, Cell, CellView, Geometry, Instance, Library, Net, Port, Shape, SharedMap};
 
 /// The nodes of a map beside those of the same map in the other design, if that has it.
 pub(super) fn map_beside<K: Ord, V>(map: &SharedMap<K, V>, other: Option<&SharedMap<K, V>>, held: impl FnMut(&K, &V) -> usize) -> usize {
@@ -49,14 +49,22 @@ fn cell(record: &CellRecord, other: Option<&CellRecord>) -> usize {
 }
 
 fn view(record: &ViewRecord, other: Option<&ViewRecord>) -> usize {
-    let Record { object: CellView { id: _, cell: _, kind: _, shapes, instances, nets, ports }, derived } = record;
+    let Record { object: CellView { id: _, cell: _, kind: _, shapes, instances, nets, ports, abstract_info }, derived } = record;
     sum([
         map_beside(shapes, other.map(|other| &other.shapes), |_, held| shape(held)),
         map_beside(instances, other.map(|other| &other.instances), |_, held| instance(held)),
         map_beside(nets, other.map(|other| &other.nets), |_, Net { id: _, name, global: _ }| text(name)),
         map_beside(ports, other.map(|other| &other.ports), |_, Port { id: _, name, net: _, direction: _ }| text(name)),
+        abstract_info.as_ref().map_or(0, about_abstract),
         derived.bytes_beside(other.map(|other| &other.derived)),
     ])
+}
+
+/// What an abstract says about its cell. It is copied whole with the record of its view.
+fn about_abstract(info: &AbstractInfo) -> usize {
+    let AbstractInfo { outline: _, foreign, class: _, symmetry: _, sites, pins, later_ports } = info;
+    let texts = foreign.iter().chain(sites).map(text);
+    sum([list_block(sites), list_block(pins), list_block(later_ports)].into_iter().chain(texts))
 }
 
 fn shape(shape: &Shape) -> usize {

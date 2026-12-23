@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use siliconcraft_database::{Cell, CellView, DatabaseParts, Instance, Library, Net, Port, Shape, SharedMap};
+use siliconcraft_database::{AbstractInfo, Cell, CellView, DatabaseParts, Instance, Library, Net, Port, Shape, SharedMap};
 
 use super::*;
 
@@ -26,6 +26,7 @@ pub(super) struct PlainView {
     pub instances: BTreeMap<InstanceId, Instance>,
     pub nets: BTreeMap<NetId, Net>,
     pub ports: BTreeMap<PortId, Port>,
+    pub abstract_info: Option<AbstractInfo>,
 }
 
 fn copied<K: Copy + Ord, V: Clone>(map: &SharedMap<K, V>) -> BTreeMap<K, V> {
@@ -42,6 +43,7 @@ impl PlainView {
             instances: copied(&view.instances),
             nets: copied(&view.nets),
             ports: copied(&view.ports),
+            abstract_info: view.abstract_info.clone(),
         }
     }
 }
@@ -72,6 +74,7 @@ impl Plain {
             instances: view.instances.clone().into_iter().collect(),
             nets: view.nets.clone().into_iter().collect(),
             ports: view.ports.clone().into_iter().collect(),
+            abstract_info: view.abstract_info.clone(),
         };
         let views = self.views.iter().map(view).collect();
         let (libraries, cells) = (self.libraries.clone(), self.cells.clone());

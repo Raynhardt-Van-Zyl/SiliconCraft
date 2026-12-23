@@ -16,6 +16,7 @@ mod bodies;
 mod definitions;
 mod generated;
 mod limits;
+mod linked;
 mod matches;
 mod model;
 mod names;
@@ -32,6 +33,9 @@ const LOW_VT: LayerId = LayerId(6);
 const CONTACT: LayerId = LayerId(10);
 const METAL1: LayerId = LayerId(11);
 const METAL2: LayerId = LayerId(13);
+/// The pin and the text layer of the first metal.
+const METAL1_PIN: LayerId = LayerId(14);
+const METAL1_TEXT: LayerId = LayerId(15);
 /// Layers that some tests add to the package.
 const TAP: LayerId = LayerId(20);
 const GATE2: LayerId = LayerId(21);

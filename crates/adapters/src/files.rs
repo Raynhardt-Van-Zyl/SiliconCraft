@@ -27,7 +27,12 @@ fn io_error(what: &'static str, path: &Path, error: io::Error) -> Refusal {
 }
 
 pub(crate) fn sha256(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    lower_hex(Sha256::digest(bytes))
+}
+
+/// Two lowercase hexadecimal digits for each byte.
+fn lower_hex(bytes: impl IntoIterator<Item = u8>) -> String {
+    bytes.into_iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// The absolute form of a path. It must be Unicode text, because the record of a run is, and because
@@ -66,7 +71,16 @@ pub(crate) fn hash(what: &'static str, path: &Path) -> Result<FileRecord> {
             Err(error) => return Err(io_error(what, &path, error)),
         }
     }
-    Ok(FileRecord { path, sha256: format!("{:x}", digest.finalize()) })
+    Ok(FileRecord { path, sha256: lower_hex(digest.finalize()) })
+}
+
+/// Read an input of a run that is at most `limit` bytes long, and record what was read.
+pub fn read_input(path: &Path, limit: u64) -> Result<(Vec<u8>, FileRecord)> {
+    const WHAT: &str = "adapters::read_input";
+    let (path, _) = absolute(WHAT, path)?;
+    let bytes = read(WHAT, &path, limit)?;
+    let sha256 = sha256(&bytes);
+    Ok((bytes, FileRecord { path, sha256 }))
 }
 
 /// Read a file of at most `limit` bytes.
@@ -152,7 +166,7 @@ impl Scratch {
         for _ in 0..10_000 {
             let number = NEXT.fetch_add(1, Ordering::Relaxed);
             let path = parent.join(format!("siliconcraft-{}-{number}", std::process::id()));
-            match fs::create_dir(&path) {
+            match create_private(&path) {
                 Ok(()) => return Ok(Self(path)),
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(io_error(what, &path, error)),
@@ -165,6 +179,38 @@ impl Scratch {
 impl Drop for Scratch {
     fn drop(&mut self) {
         remove_dir(&self.0);
+    }
+}
+
+/// Create a directory that only its owner can read, where the system can say so. The temporary directory of
+/// a Unix system is shared by all of its users. That of Windows belongs to one.
+fn create_private(path: &Path) -> io::Result<()> {
+    #[allow(unused_mut)] // Only changed on Unix.
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path)
+}
+
+/// A new, empty directory in the temporary directory of the system, for a run whose files are of no use once
+/// its result is there. It is removed with all it holds when this value is dropped, unless
+/// [`keep`](Self::keep) is called. On Unix only its owner can read it.
+pub struct TemporaryFolder(Scratch);
+
+impl TemporaryFolder {
+    pub fn new() -> Result<Self> {
+        Scratch::new("adapters::TemporaryFolder::new").map(Self)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0.0
+    }
+
+    /// Leave the directory where it is, such as after a failed run whose log is in it, and return its path.
+    pub fn keep(self) -> PathBuf {
+        let path = self.0.0.clone();
+        std::mem::forget(self);
+        path
     }
 }
 
@@ -200,6 +246,8 @@ mod tests {
         assert_eq!(hash(WHAT, &path)?, FileRecord { path: path.clone(), sha256: expected.to_owned() });
         assert_eq!(sha256(b"abc"), expected);
         assert_eq!(read(WHAT, &path, 3)?, b"abc");
+        assert_eq!(read_input(&path, 3)?, (b"abc".to_vec(), hash(WHAT, &path)?));
+        assert!(read_input(&path, 2).is_err());
         assert!(matches!(read(WHAT, &path, 2), Err(Refusal::Unsupported { reason, .. }) if reason.contains("more than the 2 bytes")));
         // The buffer for a large file does not double as it is read.
         assert!(read(WHAT, &path, u64::MAX)?.capacity() <= 8);
@@ -237,6 +285,22 @@ mod tests {
         drop(scratch);
         assert!(!path.exists());
         assert_ne!(Scratch::new(WHAT)?.0, path, "another directory could be taken for the removed one");
+        Ok(())
+    }
+
+    #[test]
+    fn a_temporary_folder_is_removed_unless_it_is_kept() -> Result<()> {
+        let folder = TemporaryFolder::new()?;
+        let path = folder.path().to_path_buf();
+        let mut run = Workdir::claim(WHAT, &path)?;
+        run.write_log(WHAT, "said")?;
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&path).expect("the folder").permissions()) & 0o777, 0o700);
+        drop(run);
+        assert_eq!(folder.keep(), path);
+        assert_eq!(fs::read(path.join(LOG)).expect("the log"), b"said");
+        drop(TemporaryFolder(Scratch(path.clone())));
+        assert!(!path.exists());
         Ok(())
     }
 

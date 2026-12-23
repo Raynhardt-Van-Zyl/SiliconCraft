@@ -102,7 +102,7 @@ fn a_section_of_a_file_of_models_is_used() -> Result<()> {
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("corners {}.lib", std::process::id()));
     fs::write(&path, "* corners\n.lib tt\n.model rx r(rsh=100)\n.endl tt\n.lib ss\n.model rx r(rsh=300)\n.endl ss\n").expect("a file");
     for (section, expected) in [("tt", 0.5), ("SS", 0.25)] {
-        let models = [ModelFile { path: path.clone(), section: Some(section.into()) }];
+        let models = [ModelFile { path: path.clone(), sha256: None, section: Some(section.into()) }];
         let set = simulate_with("R1 in out rx l=1u w=1u\nR2 out 0 100", "V1 in 0 1", &models, &Analysis::OperatingPoint)?;
         assert!((real(&set, "v(out)")[0] - expected).abs() < 1e-6, "{section}: {:?}", real(&set, "v(out)"));
     }

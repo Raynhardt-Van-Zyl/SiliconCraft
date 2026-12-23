@@ -77,6 +77,7 @@ fn layers() -> Vec<LayerDef> {
         gds: GdsLayer { layer: 0, datatype: 0 },
         purpose,
         conducting: true,
+        conductor: None,
     };
     LAYERS.map(layer).into()
 }

@@ -160,6 +160,32 @@ fn lock_binds_relative_names_metadata_and_model_bytes() -> std::result::Result<(
 }
 
 #[test]
+fn a_file_is_identified_only_while_the_package_matches_its_lock() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let scratch = Scratch::new()?;
+    write_release(&scratch.0, "example", "1")?;
+    let model = scratch.0.join("models/models.spice");
+    // The SHA-256 of "abc" from FIPS 180-4.
+    fs::write(&model, b"abc")?;
+    let lock = load(&scratch.0)?.lock;
+    let found = locked_file(&lock, &scratch.0, "models/models.spice")?;
+    assert_eq!(fs::canonicalize(&found.path)?, fs::canonicalize(&model)?);
+    assert_eq!(found.sha256, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    for other in ["models.spice", "models", "MODELS/models.spice", "../models.spice", "pdk.toml", ""] {
+        let refused = locked_file(&lock, &scratch.0, other);
+        assert!(matches!(&refused, Err(Refusal::Invalid { reason, .. }) if reason.contains("has no model file")), "{other}: {refused:?}");
+    }
+    let renamed = PdkLock { version: "2".into(), ..lock.clone() };
+    for wrong in [renamed, PdkLock { name: "other".into(), ..lock.clone() }, PdkLock { sha256: "0".repeat(64), ..lock.clone() }] {
+        let refused = locked_file(&wrong, &scratch.0, "models/models.spice");
+        assert!(matches!(&refused, Err(Refusal::Conflict { reason, .. }) if reason.contains("no longer holds")), "{refused:?}");
+    }
+    // Another file of the package counts as well.
+    fs::write(scratch.0.join("notes.txt"), b"new")?;
+    assert!(matches!(locked_file(&lock, &scratch.0, "models/models.spice"), Err(Refusal::Conflict { .. })));
+    Ok(())
+}
+
+#[test]
 fn package_manifest_refuses_unsupported_schema_and_inconsistent_metadata() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let scratch = Scratch::new()?;
     write_release(&scratch.0, "example", "1")?;
@@ -341,6 +367,10 @@ fn the_documented_package_loads_with_its_devices_and_corners() -> std::result::R
     assert_eq!(technology.devices_of_kind(DeviceKind::Pmos), [&technology.devices[1], &technology.devices[2]]);
     assert!(technology.devices_of_kind(DeviceKind::Npn).is_empty());
 
+    let linked: Vec<_> = technology.layers.iter().filter_map(|layer| Some((layer.name.as_str(), layer.id.0, layer.conductor?))).collect();
+    let metal = technology.layer("metal1")?.id;
+    assert_eq!(linked, [("metal1_pin", 14, metal), ("metal1_label", 15, metal)]);
+
     let corner = |name: &str, section: &str| Corner { name: name.into(), model_library: "models/core.lib".into(), section: section.into() };
     assert_eq!(technology.corners, [corner("typical", "tt"), corner("slow", "ss")]);
     Ok(())
@@ -380,6 +410,41 @@ fn load_reports_the_declaration_file_that_breaks_a_reference() -> std::result::R
     }
     fs::remove_file(root.join("models/core.lib"))?;
     assert!(matches!(load(root), Err(Refusal::Invalid { reason, .. }) if reason.contains("corners.toml") && reason.contains("models/core.lib")));
+    Ok(())
+}
+
+/// The vias are only known to `load`, so it checks the conductors again with them.
+#[test]
+fn load_refuses_a_conductor_that_is_or_names_a_cut_layer() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let scratch = Scratch::new()?;
+    let root = &scratch.0;
+    write_documented(root)?;
+    let (layers, vias) = (fs::read_to_string(root.join("layers.toml"))?, fs::read_to_string(root.join("vias.toml"))?);
+    assert_eq!((vias.matches("cut = 12").count(), layers.matches("name = \"via1\"").count()), (1, 1));
+    fs::write(root.join("vias.toml"), vias.replace("cut = 12", "cut = 15"))?;
+    let refused = |reason: &str| Err(Refusal::invalid("pdk::load", reason));
+    assert_eq!(load(root), refused("layer \"metal1_label\" (ID 15) has conductor 11, but a via has its cuts on \"metal1_label\""));
+
+    fs::write(root.join("vias.toml"), vias)?;
+    let conducting = layers.replace(
+        "gds_layer = 12\ngds_datatype = 0\npurpose = \"drawing\"\nconducting = false",
+        "gds_layer = 12\ngds_datatype = 0\npurpose = \"drawing\"\nconducting = true",
+    );
+    assert_ne!(conducting, layers);
+    fs::write(root.join("layers.toml"), &conducting)?;
+    load(root)?;
+    fs::write(root.join("layers.toml"), conducting.replacen("conductor = 11", "conductor = 12", 1))?;
+    assert_eq!(load(root), refused("layer \"metal1_pin\" (ID 14) has conductor 12, but a via has its cuts on \"via1\""));
+    // A layer map by itself knows no vias.
+    assert!(read_layer_map(&fs::read_to_string(root.join("layers.toml"))?).is_ok());
+    Ok(())
+}
+
+/// A package from before the field loads as it did, without conductors.
+#[test]
+fn a_package_that_does_not_use_the_field_names_no_conductor() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let layers = read_layer_map(&format!("{LAYERS}{VIA_LAYERS}"))?;
+    assert_eq!(layers.iter().map(|layer| (layer.id.0, layer.conductor)).collect::<Vec<_>>(), [(17, None), (3, None), (29, None), (45, None)]);
     Ok(())
 }
 

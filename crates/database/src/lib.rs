@@ -9,7 +9,8 @@
 //! and ports can be removed. Hierarchy, flattening and bounding boxes work without flattening the
 //! stored design, however deep it is nested. Edits take about logarithmic time. Copies share what they
 //! have in common: an edit copies a few small nodes of the view that it changes, however large that is
-//! ([`shared_map`]). The representation is recorded in
+//! ([`shared_map`]). An abstract view is added whole, to a cell that exists or a new one, and read back as a
+//! definition without identifiers (`docs/adr/0005-abstract-views.md`). The representation is recorded in
 //! `docs/adr/0001-design-database-representation.md`. Serialisation lives in `siliconcraft-storage`;
 //! transactions, undo and redo in `siliconcraft-commands`.
 
@@ -20,6 +21,7 @@ use siliconcraft_geometry::{Path, Point, Polygon, Rect, Transform};
 use siliconcraft_pdk::{LayerId, PdkLock};
 pub use siliconcraft_refusal::{Refusal, Result};
 
+mod abstracts;
 mod hierarchy;
 mod parts;
 pub mod shared_map;
@@ -28,6 +30,9 @@ mod tables;
 #[cfg(test)]
 mod tests;
 
+pub use abstracts::{
+    AbstractDefinition, AbstractInfo, AbstractPin, CellClass, LaterPort, PinAttributes, PinDefinition, PinDirection, PinShape, PinUse, Symmetry,
+};
 pub use hierarchy::{FlatShape, PathStep};
 pub use parts::DatabaseParts;
 pub use shared_map::SharedMap;
@@ -183,6 +188,16 @@ pub struct CellView {
     pub instances: SharedMap<InstanceId, Instance>,
     pub nets: SharedMap<NetId, Net>,
     pub ports: SharedMap<PortId, Port>,
+    /// Only in an abstract view: what its shapes, nets and ports do not say (ADR 0005).
+    pub abstract_info: Option<AbstractInfo>,
+}
+
+impl CellView {
+    /// A view with nothing in it.
+    pub(crate) fn empty(id: ViewId, cell: CellId, kind: ViewKind) -> Self {
+        let (shapes, instances, nets, ports) = Default::default();
+        Self { id, cell, kind, shapes, instances, nets, ports, abstract_info: None }
+    }
 }
 
 /// A cell: a name in a library, and at most one view of each kind.
