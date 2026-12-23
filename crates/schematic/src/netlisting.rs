@@ -75,6 +75,19 @@ pub struct Device {
     pub parameters: Vec<DeviceParameter>,
 }
 
+/// The letter of a line that uses a subcircuit.
+pub(crate) const CIRCUIT_LETTER: char = 'X';
+
+impl Device {
+    /// The letter that the name of its line starts with.
+    pub(crate) fn letter(&self) -> char {
+        match &self.line {
+            DeviceLine::Element { element, .. } => element.letter(),
+            DeviceLine::Subcircuit { .. } => CIRCUIT_LETTER,
+        }
+    }
+}
+
 /// The netlist of a cell's schematic and every schematic under it. `devices` says how to write the
 /// placed cells that have no schematic.
 ///
@@ -155,6 +168,16 @@ struct Cells<'a> {
     circuits: Vec<(&'a str, &'a CellView)>,
     kinds: HashMap<CellId, Kind<'a>>,
     masters: Masters,
+}
+
+/// The name of the line of an instance, which starts with the letter of its element.
+pub(crate) fn element_name(letter: char, instance: &str) -> String {
+    if instance.starts_with([letter, letter.to_ascii_lowercase()]) { instance.to_owned() } else { format!("{letter}{instance}") }
+}
+
+/// Why two instances cannot be in one netlist, each with the name of its line.
+pub(crate) fn one_element((first, first_line): (&str, &str), (second, second_line): (&str, &str)) -> String {
+    format!("instances {first:?} and {second:?} would be elements {first_line:?} and {second_line:?}, one name in SPICE")
 }
 
 impl<'a> Cells<'a> {
@@ -291,14 +314,12 @@ fn subcircuit(name: &str, sheet: &Sheet<'_>, nets: &Nets, kinds: &HashMap<CellId
             return Err(Refusal::invalid(WHAT, format!("instance {:?} places {:?}, which is not in the hierarchy", instance.name, instance.master)));
         };
         let letter = match kind {
-            Kind::Device(Device { line: DeviceLine::Element { element, .. }, .. }) => element.letter(),
-            Kind::Circuit(..) | Kind::Device(_) => 'X',
+            Kind::Device(device) => device.letter(),
+            Kind::Circuit(..) => CIRCUIT_LETTER,
         };
-        let starts_with_letter = instance.name.starts_with([letter, letter.to_ascii_lowercase()]);
-        let element = if starts_with_letter { instance.name.clone() } else { format!("{letter}{}", instance.name) };
+        let element = element_name(letter, &instance.name);
         if let Some((other, spelling)) = elements.insert(folded(&element), (&instance.name, element.clone())) {
-            let reason = format!("instances {other:?} and {:?} would be elements {spelling:?} and {element:?}, one name in SPICE", instance.name);
-            return Err(Refusal::invalid(WHAT, reason));
+            return Err(Refusal::invalid(WHAT, one_element((other, &spelling), (&instance.name, &element))));
         }
         match kind {
             Kind::Circuit(subcircuit, ports) => {

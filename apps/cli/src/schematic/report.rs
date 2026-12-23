@@ -7,7 +7,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 use siliconcraft_engine::{
     CellId, Database, Device, ErcObject, ErcStatus, ErcViolation, Geometry, Instance, InstanceId, Item, Loose, NetName, Nets, PinRef, Point, Port,
-    PortDirection, PortId, Refusal, Result, SchematicErc, SchematicNet, Session, Shape, Transform, ViewId, ViewKind,
+    PortDirection, PortId, Result, SchematicErc, SchematicNet, Session, Shape, Transform, ViewId, ViewKind,
 };
 
 use super::{ORIENTATIONS, SchematicAction, SchematicRequest};
@@ -167,7 +167,7 @@ fn shape_text(kind: ViewKind, shape: &Shape) -> String {
         Ok(Item::Pin { at, name }) => format!("pin {} at {}", quoted(&name), place(at)),
         Ok(Item::Graphic(Geometry::Label { at, text })) => format!("text {} at {}, only drawn", quoted(&text), place(at)),
         Ok(Item::Graphic(_)) => "graphic, only drawn".to_owned(),
-        Err(refusal) => format!("cannot be read: {}", bounded(&refusal)),
+        Err(refusal) => format!("cannot be read: {}", bounded(&refusal.to_string())),
     };
     format!("ID {}: {what}", shape.id.0)
 }
@@ -196,13 +196,12 @@ fn loose_json(loose: &Loose) -> Value {
     json!({ "id": loose.shape.0, "at": [loose.at.x, loose.at.y], "reason": loose.reason.to_string() })
 }
 
-/// A refusal can quote a name from the design, which can be long.
-fn bounded(refusal: &Refusal) -> String {
+/// A refusal or a violation can quote names from the design, which can be long or many.
+fn bounded(text: &str) -> String {
     const LENGTH: usize = 1000;
-    let text = refusal.to_string();
     match text.char_indices().nth(LENGTH) {
         Some((end, _)) => format!("{}...", &text[..end]),
-        None => text,
+        None => text.to_owned(),
     }
 }
 
@@ -349,7 +348,7 @@ pub(super) fn edit(session: &Session, before: &Before, request: &SchematicReques
     }
     section(&mut lines, "Nets", &touched, |net| Ok(sheet.net_text(net)))?;
     if let Some(Err(refusal)) = &nets {
-        lines.push(format!("The schematic still cannot be read: {}", bounded(refusal)));
+        lines.push(format!("The schematic still cannot be read: {}", bounded(&refusal.to_string())));
     }
     Ok(lines.join("\n"))
 }
@@ -395,7 +394,7 @@ pub(super) fn list(session: &Session, request: &SchematicRequest) -> Result<(Str
     let known = if read.is_ok() { nets.len().to_string() } else { "unknown".to_owned() };
     lines.push(format!("{} instance(s), {} port(s), {known} net(s), {} shape(s)", view.instances.len(), view.ports.len(), view.shapes.len()));
     if let Err(refusal) = &read {
-        lines.push(format!("The nets are unknown: {}", bounded(refusal)));
+        lines.push(format!("The nets are unknown: {}", bounded(&refusal.to_string())));
     }
     let mut net_of: BTreeMap<InstanceId, Vec<String>> = BTreeMap::new();
     for net in nets {
@@ -466,7 +465,7 @@ fn erc_lines(database: &Database, erc: &SchematicErc) -> Result<Vec<String>> {
         };
         let at = violation.at.map(|at| format!(" at {}", place(at))).unwrap_or_default();
         let objects = some_of(violation.objects.iter().map(object), violation.objects.len());
-        Ok(format!("{} in cell {}{at}: {}: {objects}", violation.rule.id(), quoted(cell), violation.message))
+        Ok(format!("{} in cell {}{at}: {}: {objects}", violation.rule.id(), quoted(cell), bounded(&violation.message)))
     })?;
     let named = |&cell: &CellId| cell_names(database, cell).map(|(library, cell)| format!("{} of library {}", quoted(cell), quoted(library)));
     section(&mut lines, "Schematics without any instance", &found.empty, named)?;

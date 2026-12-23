@@ -101,6 +101,9 @@ cannot read, and removing it is always possible.
 - **Faults.** An edit may not add a fault that stops a netlist: two names on one net, names that differ
   only in case, a net named as ground, or a label or dot that does nothing. A fault that was there before
   does not block other edits.
+- **Names of parts.** An instance or a cell cannot be renamed. So an instance is not placed if its netlist
+  line would have the name of another one, as `1` and `M1` do on transistors, or if two cells under the
+  schematic would be subcircuits with one name.
 - **Dots.** A dot is stored wherever a new wire makes a joint that needs one to be seen. These are nodes
   already, so the dots change no net. A dot that a move or a removal leaves without effect goes in the
   same step. A label that would lose its net refuses the edit.

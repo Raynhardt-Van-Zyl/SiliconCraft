@@ -287,6 +287,8 @@ pub fn loosened(before: &Database, after: &Database, view: ViewId) -> Result<Loo
 ///   a net named as ground, and a label or a dot that does nothing. One that was there before stays
 ///   allowed.
 /// - A drawing that no longer has a bounding box within the coordinate range.
+///
+/// The names of instances and cells are not compared here. [`check_placed`](crate::check_placed) does that.
 pub fn check_edit(before: &Database, after: &Database, view: ViewId, asked: Asked<'_>) -> Result<()> {
     const WHAT: &str = "schematic::check_edit";
     let (old, new) = (Drawing::read(before, view, WHAT)?, Drawing::read(after, view, WHAT)?);

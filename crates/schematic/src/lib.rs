@@ -55,7 +55,7 @@ mod symbol;
 mod testing;
 mod wire;
 
-pub use device::{check_cell_name, check_device_cell, device_symbol, device_table};
+pub use device::{check_cell_name, check_device_cell, check_placed, device_symbol, device_table};
 pub use edit::{Anchor, Asked, Loosened, check_edit, check_symbol_edit, loosened, missing_dots, needs_label, wire_routes};
 pub use erc::{ErcHierarchy, ErcObject, ErcReport, ErcRule, ErcStatus, ErcViolation, erc, erc_hierarchy};
 pub use item::{Item, check_instance_name, layers};

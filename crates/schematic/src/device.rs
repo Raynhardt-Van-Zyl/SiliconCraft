@@ -1,15 +1,15 @@
 //! PDK devices in schematics: the table a netlist needs, their symbols and what their names rule out.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
-use siliconcraft_database::{CellId, Database, Geometry, Instance, PortDirection, ViewKind};
+use siliconcraft_database::{CellId, Database, Geometry, Instance, InstanceId, PortDirection, ViewId, ViewKind};
 use siliconcraft_geometry::{Coord, Point, Rect};
 use siliconcraft_pdk::{DeviceDef, DeviceKind, SpiceDefinition};
 
 use crate::item::check_name;
-use crate::netlisting::{check_value, undeclared};
+use crate::netlisting::{CIRCUIT_LETTER, check_value, element_name, one_element, undeclared};
 use crate::symbol::read_symbol;
-use crate::{Device, DeviceLine, DeviceParameter, Element, PIN_PITCH, Refusal, Result, Symbol, SymbolPin, Wire, locate};
+use crate::{Device, DeviceLine, DeviceParameter, Element, PIN_PITCH, Refusal, Result, Symbol, SymbolPin, Wire, folded, locate};
 
 impl Device {
     /// The netlist side of a device that a PDK package declares. The model name, the order of the terminals
@@ -151,6 +151,67 @@ pub fn check_cell_name(name: &str, devices: &[DeviceDef]) -> Result<()> {
                 "{name:?} is the subcircuit {:?} of the model library, which device {:?} uses, so give the cell another name",
                 device.spice_model, device.name
             );
+            return Err(Refusal::invalid(WHAT, reason));
+        }
+    }
+    Ok(())
+}
+
+/// Whether a netlist can hold a newly placed instance beside what `before` has. An instance cannot be renamed,
+/// so this is checked when it is placed. Refused are:
+///
+/// - An instance whose line would get the name of another line of the view, in any case.
+///   [`to_netlist`](crate::to_netlist) says how lines are named: a transistor `1` is `M1`, as `M1` is.
+/// - One that brings a cell with a schematic whose name differs only in case from that of another cell under
+///   the view, or is the same in another library.
+///
+/// Without `devices` the letter of a cell that has no schematic is unknown. Such instances are left out, and
+/// so are names that clashed before.
+pub fn check_placed(before: &Database, after: &Database, view: ViewId, instance: InstanceId, devices: Option<&[DeviceDef]>) -> Result<()> {
+    const WHAT: &str = "schematic::check_placed";
+    let letters: Option<HashMap<&str, char>> =
+        devices.map(|devices| devices.iter().map(|device| (device.name.as_str(), Device::from_pdk(device).letter())).collect());
+    let line = |placed: &Instance| -> Result<Option<String>> {
+        let letter = if after.find_view(placed.master, ViewKind::Schematic)?.is_some() {
+            Some(CIRCUIT_LETTER)
+        } else {
+            let name = after.cell(placed.master)?.name.as_str();
+            // A cell that is not a device needs a schematic before it can be in a netlist.
+            letters.as_ref().map(|letters| letters.get(name).copied().unwrap_or(CIRCUIT_LETTER))
+        };
+        Ok(letter.map(|letter| element_name(letter, &placed.name)))
+    };
+    let instances = &after.view(view)?.instances;
+    let Some(new) = instances.get(&instance) else {
+        return Err(Refusal::invalid(WHAT, format!("{view:?} has no {instance:?}")));
+    };
+    if let Some(name) = line(new)? {
+        for other in instances.values().filter(|other| other.id != instance) {
+            if let Some(taken) = line(other)?.filter(|taken| taken.eq_ignore_ascii_case(&name)) {
+                return Err(Refusal::invalid(WHAT, one_element((&other.name, &taken), (&new.name, &name))));
+            }
+        }
+    }
+
+    // The cells that would be subcircuits, by name.
+    let mut circuits: HashMap<String, CellId> = HashMap::new();
+    let mut known = BTreeSet::new();
+    for (cell, _) in before.hierarchy(view)? {
+        known.insert(cell);
+        if before.find_view(cell, ViewKind::Schematic)?.is_some() {
+            circuits.insert(folded(&before.cell(cell)?.name), cell);
+        }
+    }
+    for (cell, _) in after.hierarchy(view)? {
+        if known.contains(&cell) || after.find_view(cell, ViewKind::Schematic)?.is_none() {
+            continue;
+        }
+        if let Some(&other) = circuits.get(&folded(&after.cell(cell)?.name)) {
+            let text = |cell: CellId| -> Result<String> {
+                let cell = after.cell(cell)?;
+                Ok(format!("{:?} of library {:?}", cell.name, after.library(cell.library)?.name))
+            };
+            let reason = format!("cells {} and {} would be subcircuits with one name in SPICE", text(other)?, text(cell)?);
             return Err(Refusal::invalid(WHAT, reason));
         }
     }

@@ -2,7 +2,7 @@
 //! of docs/pdk-package-format.md.
 
 use siliconcraft_database::{DatabaseParts, NetId};
-use siliconcraft_netlist as netlist;
+use siliconcraft_netlist::{self as netlist, Netlist};
 
 use super::*;
 
@@ -377,11 +377,15 @@ fn the_inverter_of_the_readme_is_drawn_checked_and_netlisted() -> TestResult {
     let revision = session.database.revision()?;
     let result = session.schematic_netlist(view)?;
     let lock = session.technology()?.lock.clone();
-    let title = format!("INV, revision {}, PDK example 1.0.0 (SHA-256 {})", revision.0, lock.sha256);
+    let title = format!("* INV, revision {}, PDK example 1.0.0 (SHA-256 {})", revision.0, lock.sha256);
     let cards = ".subckt INV A Y VDD VSS\nMN Y A VSS VSS nmos_core_model w=1u l=130n\nMP Y A VDD VDD pmos_core_model w=2u l=130n\n.ends INV\n";
     assert_eq!(result.netlist.title, title);
     assert!(result.text.starts_with(&title) && result.text.contains(cards), "{}", result.text);
     assert_eq!(netlist::parse(&result.text, netlist::Dialect::Ngspice)?, result.netlist);
+    // A test bench that includes the file has a title of its own, and then every line of the file is a card.
+    // Without the asterisk the first one would be a current source.
+    let bench = netlist::parse(&format!("test bench\n{}", result.text), netlist::Dialect::Ngspice)?;
+    assert_eq!(bench, Netlist { title: "test bench".into(), ..result.netlist.clone() });
     let provenance = &result.provenance;
     assert_eq!((provenance.revision, &provenance.pdk, provenance.tool.as_str()), (revision, &lock, "siliconcraft-schematic"));
     assert_eq!(result.erc, session.run_erc(view)?);
@@ -554,6 +558,64 @@ fn a_cell_that_is_not_the_device_is_never_placed_for_it() -> TestResult {
     let base = sheet.base();
     sheet.session.add_instance(sheet.view, drawn, placement("X1", 0, 0), base, origin())?;
     assert!(reason_of(sheet.set("X1", "w=1u")).contains("has a schematic, and such cells have no parameters"));
+    Ok(())
+}
+
+/// An instance cannot be renamed, so one that no netlist could hold beside the others is not placed.
+#[test]
+fn a_part_whose_name_a_netlist_could_not_tell_apart_is_not_placed() -> TestResult {
+    let scratch = Scratch::new()?;
+    let (mut session, _) = project(&scratch)?;
+    let big = inverter(&mut session)?.view().cell;
+    let mut leaf = sheet(&mut session, "inv")?;
+    leaf.device("M1", "nmos_core", 0, 0, "w=1u l=1u")?;
+    let gate = leaf.pin("M1.g");
+    leaf.port("G", PortDirection::Input, &gate)?;
+    let (small, base) = (leaf.view().cell, leaf.base());
+    leaf.session.generate_symbol(small, false, base, origin())?;
+
+    let mut top = sheet(&mut session, "TOP")?;
+    let place = |top: &mut Sheet<'_>, cell, name: &str, x| {
+        let base = top.base();
+        top.session.add_instance(top.view, cell, placement(name, x, 0), base, origin())
+    };
+    // Transistors are `M` lines, and `pmos_low_vt` is a subcircuit of the model library.
+    top.device("1", "nmos_core", 0, 0, "w=1u l=1u")?;
+    top.device("M2", "pmos_low_vt", 1000, 0, "w=1u l=1u")?;
+    place(&mut top, big, "3", 2000)?;
+    let before = top.session.database.clone();
+    let refusals = [
+        (top.device("m1", "pmos_core", 5000, 0, ""), "instances \"1\" and \"m1\" would be elements \"M1\" and \"m1\", one name in SPICE"),
+        (top.device("XM2", "pmos_low_vt", 5000, 0, ""), "instances \"M2\" and \"XM2\" would be elements \"XM2\" and \"XM2\""),
+        (place(&mut top, big, "xm2", 5000), "instances \"M2\" and \"xm2\" would be elements"),
+        (place(&mut top, big, "X3", 5000), "instances \"3\" and \"X3\" would be elements"),
+        (place(&mut top, small, "X4", 5000), "cells \"INV\" of library \"work\" and \"inv\" of library \"work\" would be subcircuits with one name"),
+    ];
+    for (refused, expected) in refusals {
+        let reason = reason_of(refused);
+        assert!(reason.contains(expected), "{reason}");
+    }
+    assert_eq!(top.session.database, before);
+    // The same number on another letter is another name.
+    top.device("X1", "gate_resistor", 5000, 0, "w=1u l=1u")?;
+    top.device("2", "nmos_core", 6000, 0, "w=1u l=1u")?;
+    let view = top.view;
+    assert!(session.schematic_netlist(view).is_ok());
+
+    // Without the package the letter of a device is unknown, and that of a cell is not.
+    session.save()?;
+    let mut without = Session::open(&session.dir)?;
+    let mut top = Sheet { session: &mut without, view };
+    assert!(reason_of(place(&mut top, big, "x3", 7000)).contains("one name in SPICE"));
+    place(&mut top, big, "XM2", 7000)?;
+    // What is there already blocks no other part, and the netlist still says it.
+    session.execute(transaction(
+        session.database.revision()?,
+        vec![Command::PlaceInstance { view, master: small, name: "X9".into(), transform: at(9000, 0) }],
+    ))?;
+    let mut top = Sheet { session: &mut session, view };
+    place(&mut top, big, "X10", 12000)?;
+    assert!(reason_of(top.session.schematic_netlist(view)).contains("one name in SPICE"));
     Ok(())
 }
 

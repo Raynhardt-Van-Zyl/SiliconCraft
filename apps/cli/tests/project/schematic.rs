@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use siliconcraft_database::ViewId;
+use siliconcraft_database::{PortDirection, ViewId};
 use siliconcraft_netlist::{Dialect, Netlist, flatten, parse};
 
 use super::*;
@@ -100,7 +100,7 @@ fn the_commands_of_the_readme_make_an_inverter() {
     let expected = parse(&format!("{}\n{cards}", netlist.title), Dialect::Ngspice).unwrap();
     assert_eq!(netlist, expected);
     let lock = &siliconcraft_engine::Session::open(&sandbox.0.join("inverter")).unwrap().summary().unwrap().technology.unwrap();
-    assert!(netlist.title.starts_with("INV, revision ") && netlist.title.ends_with(&format!("PDK example 1.0.0 (SHA-256 {})", lock.sha256)));
+    assert!(netlist.title.starts_with("* INV, revision ") && netlist.title.ends_with(&format!("PDK example 1.0.0 (SHA-256 {})", lock.sha256)));
 
     // Flattened, it is the two transistors of an inverter and nothing else.
     let flat = flatten(&netlist, "INV").unwrap();
@@ -365,4 +365,32 @@ fn text_from_a_design_is_quoted_and_cut() {
             assert!(text.contains("note=\"\\u{1b}[31m\\nxxx") && text.contains("xxx\"...") && text.contains("and 5 more. Use --json"), "{text}");
         }
     }
+}
+
+/// The message of a violation has names in it too: as many as a net has, and as long as that of a cell.
+#[test]
+fn a_violation_is_cut_in_text_and_complete_in_json() {
+    let sandbox = project();
+    draw_inverter(&sandbox);
+    let mut database = load(&sandbox);
+    let view = view_of(&database, "INV");
+    let library = database.libraries().find(|library| library.name == "work").unwrap().id;
+    let long = format!("\u{1b}[31m{}", "y".repeat(10_000));
+    let part = database.create_cell(library, &long).unwrap();
+    database.add_view(part, ViewKind::Symbol).unwrap();
+    let inside = database.add_view(part, ViewKind::Schematic).unwrap();
+    let net = database.create_net(inside, "P").unwrap();
+    database.create_port(inside, "P", net, PortDirection::Input).unwrap();
+    database.place_instance(view, part, "X1", Transform::default()).unwrap();
+    for index in 0..2000 {
+        let label = Geometry::Label { at: Point { x: 400, y: 300 }, text: format!("a_long_name_for_a_net_{index}") };
+        database.insert_shape(view, LayerId(4_000_000_003), label).unwrap();
+    }
+    siliconcraft_storage::save(&sandbox.0.join("chip"), &database).unwrap();
+    let text = act(&sandbox, "erc", "INV", WORK_PDK, 2);
+    assert!(text.contains("name_conflict in cell \"INV\"") && text.contains("stale_symbol in cell \"INV\""), "{text}");
+    assert!(!text.contains('\u{1b}') && text.lines().all(|line| line.len() < 4000), "{}", text.lines().map(str::len).max().unwrap());
+    let report = act_json(&sandbox, "erc", "INV", WORK_PDK, 2);
+    let messages: Vec<_> = report["erc"]["violations"].as_array().unwrap().iter().map(|found| found["message"].as_str().unwrap()).collect();
+    assert!(messages.iter().any(|message| message.contains("a_long_name_for_a_net_1999")) && messages.iter().any(|message| message.len() > 10_000));
 }

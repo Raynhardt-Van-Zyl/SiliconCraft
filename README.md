@@ -224,7 +224,7 @@ cargo run -p siliconcraft-cli -- schematic erc ./inverter INV --library work --p
 cargo run -p siliconcraft-cli -- schematic netlist ./inverter INV ./inverter.cir --library work --pdk ./pdks/example/1.0.0
 ```
 
-`inverter.cir` then holds this subcircuit, after a title with the revision and the PDK:
+`inverter.cir` then holds this subcircuit, after a comment with the revision and the PDK:
 
 ```spice
 .subckt INV A Y VDD VSS
@@ -246,7 +246,8 @@ and `--json` works for all of them.
 - **Parts.** A device is placed with `device` and a cell of your own with `place`. If a pin would touch
   something, the command refuses unless you add `--connect`. `move` leaves the wires where they are.
 - **Names.** `label` names a net, and two nets with one name are one. `port` labels the net too, and the ports
-  are in the netlist in the order you added them. Names are letters, digits and `_`.
+  are in the netlist in the order you added them. Names are letters, digits and `_`. SPICE ignores case and
+  starts the name of a part with the letter of its kind, so a transistor `1` can't be beside one named `M1`.
 - **Parameters.** Values are written to the netlist as you give them, and most models read `w=1` as one metre.
   `set` changes them. The netlist refuses a device that lacks a parameter its package requires.
 

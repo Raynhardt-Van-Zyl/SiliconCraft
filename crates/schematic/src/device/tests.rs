@@ -252,6 +252,91 @@ fn a_cell_does_not_take_the_name_of_something_in_the_model_library() -> Result<(
     Ok(())
 }
 
+/// A placed instance is refused exactly if the netlist would refuse the two for their names.
+#[test]
+fn a_placed_instance_keeps_names_apart_as_the_netlist_does() -> Result<()> {
+    const WHAT: &str = "schematic::check_placed";
+    let mut bench = Bench::new()?;
+    let model = def(DeviceKind::Resistor, SpiceDefinition::Model, &["1", "2"], &[]);
+    let devices = [
+        DeviceDef { name: "res".into(), ..model.clone() },
+        DeviceDef { name: "mos".into(), ..def(DeviceKind::Nmos, SpiceDefinition::Model, &MOS, &[]) },
+        DeviceDef { name: "sub".into(), spice_model: "sub_core".into(), spice_definition: SpiceDefinition::Subcircuit, ..model },
+    ];
+    let mut masters = Vec::new();
+    for device in &devices {
+        let cell = bench.db.create_cell(bench.library, &device.name)?;
+        bench.store(&device_symbol(cell, device)?)?;
+        masters.push(cell);
+    }
+    // Two cells whose names differ in case, a third in another library, and one that has the second inside.
+    let other = bench.db.create_library("other")?;
+    let home = bench.library;
+    for (library, name, inside) in [(home, "INV", 0), (home, "inv", 0), (other, "INV", 0), (home, "buf", 4)] {
+        bench.library = library;
+        let (cell, view) = bench.schematic(name)?;
+        bench.place(view, masters[inside], "R1", 0, 0)?;
+        bench.symbol(cell, &[])?;
+        masters.push(cell);
+    }
+    bench.library = home;
+
+    let table = device_table(&devices);
+    let mut found = [0, 0];
+    for (first, &below) in masters.iter().enumerate() {
+        for (second, &above) in masters.iter().enumerate() {
+            for (one, two) in [("1", "R1"), ("1", "m1"), ("X1", "1"), ("M1", "XM1"), ("1", "2"), ("a", "A"), ("r1", "R1")] {
+                let mut before = bench.clone();
+                let (top, view) = before.schematic("top")?;
+                before.place(view, below, one, 0, 0)?;
+                let mut after = before.clone();
+                let new = after.place(view, above, two, 5000, 0)?;
+                let context = format!("{one} of {first}, {two} of {second}");
+                let result = check_placed(&before.db, &after.db, view, new, Some(&devices));
+                let netlist = to_netlist(&after.db, top, &table);
+                // Without the package only cells with a schematic are known to be `X` lines.
+                let is_known = first > 2 && second > 2;
+                assert_eq!(is_known && result.is_err(), check_placed(&before.db, &after.db, view, new, None).is_err(), "{context}");
+                found[usize::from(result.is_ok())] += 1;
+                if result.is_err() {
+                    let (reason, expected) = (refusal(result, WHAT), refusal(netlist, "schematic::to_netlist"));
+                    assert!(reason.contains("one name in SPICE") && expected.contains("one name in SPICE"), "{context}: {reason}, {expected}");
+                } else {
+                    netlist?;
+                }
+            }
+        }
+    }
+    assert!(found[0] > 100 && found[1] > 100, "{found:?}");
+
+    // A cell that is not a device can only become a subcircuit.
+    masters.push(bench.device("later", &[])?);
+    // A clash that is there already is not the fault of the next instance, which is compared by its own name.
+    let (_, view) = bench.schematic("top")?;
+    for (index, name) in ["1", "R1"].into_iter().enumerate() {
+        bench.place(view, masters[0], name, index as i64 * 1000, 0)?;
+    }
+    for index in [3, 4] {
+        bench.place(view, masters[index], &format!("X{index}"), index as i64 * 1000, 0)?;
+    }
+    for (master, name, clash) in [
+        (0, "2", None),
+        (6, "X6", None),
+        (0, "r1", Some("instances \"1\" and \"r1\"")),
+        (5, "X5", Some("library \"other\"")),
+        (7, "x3", Some("\"X3\" and \"x3\"")),
+    ] {
+        let mut after = bench.clone();
+        let new = after.place(view, masters[master], name, 9000, 0)?;
+        let result = check_placed(&bench.db, &after.db, view, new, Some(&devices));
+        match clash {
+            None => result?,
+            Some(clash) => assert!(refusal(result, WHAT).contains(clash), "{name}"),
+        }
+    }
+    Ok(())
+}
+
 /// The symbol of a PMOS has the source on top, so a supply rail above it reaches the source.
 #[test]
 fn a_pmos_above_an_nmos_makes_an_inverter() -> Result<()> {

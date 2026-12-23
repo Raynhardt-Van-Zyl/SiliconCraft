@@ -67,7 +67,8 @@ pub struct SchematicErc {
 /// A netlist of a schematic hierarchy, with the check of the same revision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchematicNetlist {
-    /// The title names the cell, the revision and the PDK lock.
+    /// The title names the cell, the revision and the PDK lock. It starts with an asterisk, so that it is a
+    /// comment in a file that includes the text.
     pub netlist: Netlist,
     /// The netlist for ngspice. It has no models and no sources.
     pub text: String,
@@ -171,16 +172,10 @@ impl Session {
     pub fn create_schematic(&mut self, library: &str, cell: &str, base: Revision, origin: Origin) -> Result<ChangeSet> {
         const WHAT: &str = "engine::Session::create_schematic";
         self.check_base(WHAT, "the new schematic", base)?;
-        let devices = match (&self.technology, &self.technology_lock) {
-            (Some(technology), _) => technology.devices.as_slice(),
-            (None, None) => &[],
-            (None, Some(lock)) => {
-                let reason = format!(
-                    "the name {cell:?} cannot be checked against the devices of PDK {:?}; open the project with its installed PDK",
-                    lock.name
-                );
-                return Err(Refusal::unsupported(WHAT, reason));
-            }
+        let Some(devices) = self.known_devices() else {
+            let lock = self.technology_lock.as_ref().map(|lock| lock.name.as_str()).unwrap_or_default();
+            let reason = format!("the name {cell:?} cannot be checked against the devices of PDK {lock:?}; open the project with its installed PDK");
+            return Err(Refusal::unsupported(WHAT, reason));
         };
         schematic::check_cell_name(cell, devices)?;
         let library_id = self.library_named(WHAT, library)?.id;
@@ -208,6 +203,8 @@ impl Session {
     ///
     /// Parameters must have the exact names the package declares, and plain numbers that SPICE and SI read
     /// alike. One that is required may be missing here. The netlist refuses the instance until it is set.
+    ///
+    /// The name must be one that a netlist can tell from those that are there: a transistor `1` is `M1` in it.
     pub fn add_device(
         &mut self,
         view: ViewId,
@@ -238,10 +235,15 @@ impl Session {
             draft.run(Command::SetParameter { view, instance, name: name.clone(), value: value.clone() })?;
         }
         schematic::check_edit(&self.database, draft.design(), view, placement.touch.asked(instance))?;
+        schematic::check_placed(&self.database, draft.design(), view, instance, Some(&technology.devices))?;
         self.execute(draft.into_transaction(label, origin)?)
     }
 
     /// Place a cell, which needs a symbol.
+    ///
+    /// Its name and that of the instance must be ones that a netlist can tell from those that are there, as
+    /// [`siliconcraft_schematic::check_placed`] says. If the project has a PDK lock and is open without its
+    /// package, the netlist line of a device is unknown and its name is not compared.
     pub fn add_instance(&mut self, view: ViewId, master: CellId, placement: Placement, base: Revision, origin: Origin) -> Result<ChangeSet> {
         const WHAT: &str = "engine::Session::add_instance";
         self.check_base(WHAT, "the new instance", base)?;
@@ -252,6 +254,7 @@ impl Session {
         let mut draft = Draft::new(&self.database)?;
         let instance = place(&mut draft, view, master, &placement)?;
         schematic::check_edit(&self.database, draft.design(), view, placement.touch.asked(instance))?;
+        schematic::check_placed(&self.database, draft.design(), view, instance, self.known_devices())?;
         self.execute(draft.into_transaction(label, origin)?)
     }
 
@@ -518,8 +521,9 @@ impl Session {
         let provenance = self.schematic_provenance()?;
         let mut netlist = schematic::to_netlist(&self.database, cell, &devices)?;
         let lock = &provenance.pdk;
+        // Only the first line of the main file is a title in SPICE. In an included file it is a card.
         netlist.title = format!(
-            "{}, revision {}, PDK {} {} (SHA-256 {})",
+            "* {}, revision {}, PDK {} {} (SHA-256 {})",
             self.database.cell(cell)?.name,
             provenance.revision.0,
             lock.name,
@@ -537,6 +541,16 @@ impl Session {
         let result = self.schematic_netlist(view)?;
         storage::publish_export(&self.dir, destination, result.text.as_bytes())?;
         Ok(result)
+    }
+
+    /// The devices of the verified package, none for a project without a PDK, or nothing if the package of the
+    /// project is not open.
+    fn known_devices(&self) -> Option<&[DeviceDef]> {
+        match (&self.technology, &self.technology_lock) {
+            (Some(technology), _) => Some(&technology.devices),
+            (None, None) => Some(&[]),
+            (None, Some(_)) => None,
+        }
     }
 
     fn schematic_provenance(&self) -> Result<Provenance> {
