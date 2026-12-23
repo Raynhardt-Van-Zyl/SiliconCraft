@@ -9,7 +9,7 @@ use siliconcraft_pdk::LayerId;
 
 use super::islands::{Islands, STEPS, moved};
 use super::roles::Roles;
-use super::{Limits, Place, WHAT};
+use super::{Limits, Place, WHAT, on};
 use crate::{Refusal, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,7 +77,8 @@ pub(super) struct Wells {
 
 impl Wells {
     pub(super) fn read(database: &Database, view: ViewId, roles: &Roles<'_>, limits: Limits) -> Result<Self> {
-        let regions = roles.wells().into_iter().map(|(layer, n_type)| Ok((layer, n_type, merged_layer(database, view, layer)?)));
+        let read = |layer: LayerId| on(format_args!("layer {}", layer.0), merged_layer(database, view, layer));
+        let regions = roles.wells().into_iter().map(|(layer, n_type)| Ok((layer, n_type, read(layer)?)));
         let regions = regions.collect::<Result<Vec<_>>>()?;
         let count: usize = regions.iter().map(|(.., region)| region.rectangles().len()).sum();
         if count > limits.wells {
@@ -120,7 +121,8 @@ impl Wells {
         for (at, one) in n_wells.iter().enumerate() {
             for other in &n_wells[at + 1..] {
                 for step in [Point::default()].into_iter().chain(STEPS) {
-                    let shared = intersection(one.islands.region(), &moved(other.islands.region(), step)?)?;
+                    let shared = moved(other.islands.region(), step).and_then(|other| intersection(one.islands.region(), &other));
+                    let shared = on(format_args!("well layer {} against well layer {}", one.layer.0, other.layer.0), shared)?;
                     for rect in shared.rectangles() {
                         // Both squares are in their layers, so the way back does not leave the range.
                         let back = Point { x: rect.min.x.saturating_sub(step.x), y: rect.min.y.saturating_sub(step.y) };

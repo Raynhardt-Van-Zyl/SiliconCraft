@@ -81,6 +81,35 @@ pub enum Problem {
     WithoutArea,
 }
 
+impl Problem {
+    /// The number of names and layers it lists, and the length of the names. One that stands for a label or a port
+    /// is there once, so it counts as nothing.
+    pub(super) fn size(&self) -> (usize, usize) {
+        let text = |names: &[String]| (names.len(), names.iter().map(String::len).sum());
+        match self {
+            Self::SeveralGates { gates: layers }
+            | Self::PartlyCovered { by: layers }
+            | Self::NoSuchDevice { covers: layers }
+            | Self::UnexplainedDiffusion { covers: layers } => (layers.len(), 0),
+            Self::SeveralDevices { devices: names } | Self::TapsDisagree { nets: names, .. } | Self::BodiesNotIsolated { nets: names, .. } => {
+                text(names)
+            }
+            Self::OutsideLimits { device, .. } | Self::SizeNotInNetlist { device, .. } => (1, device.len()),
+            Self::ChannelNotRectangle
+            | Self::ChannelSides { .. }
+            | Self::DiffusionLayersMeet { .. }
+            | Self::BodyWithoutTap { .. }
+            | Self::Short { .. }
+            | Self::NameOnSeveralNets { .. }
+            | Self::UnusableName { .. }
+            | Self::PortWithoutNet { .. }
+            | Self::LooseLabel { .. }
+            | Self::DanglingCut
+            | Self::WithoutArea => (0, 0),
+        }
+    }
+}
+
 fn layers(layers: &[LayerId]) -> String {
     match layers {
         [] => "no layer".to_owned(),

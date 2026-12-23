@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use siliconcraft_geometry::{Point, Rect, Region, difference};
 use siliconcraft_pdk::LayerId;
 
-use crate::expand::{MAX_PATH_STEPS, MAX_PLACED, Placed};
+use crate::expand::{MAX_PATH_STEPS, MAX_PLACED, Placed, about};
 use crate::layers::Layer;
 use crate::members::merge_visits;
 use crate::tree::{Tree, around, overlap};
@@ -91,7 +91,8 @@ pub(crate) fn cut(
     let mut cutters = BTreeMap::new();
     for (&conductor, by) in &separating {
         let on = placed.shapes.iter().enumerate().filter(|(_, shape)| by.contains(&shape.layer));
-        let merged = Region::from_rectangles(on.flat_map(|(node, _)| pieces_of(node)).copied().collect())?;
+        let merged = Region::from_rectangles(on.flat_map(|(node, _)| pieces_of(node)).copied().collect());
+        let merged = merged.map_err(|refusal| about(what, format_args!("the shapes that separate layer {}", conductor.0), refusal))?;
         let rectangles = merged.rectangles().to_vec();
         let index = Tree::new(rectangles.iter().enumerate().map(|(number, &rect)| (rect, number)).collect());
         cutters.insert(conductor, Cutter { rectangles, index });
@@ -145,8 +146,10 @@ pub(crate) fn cut(
         // One separating rectangle can lie over several pieces of the shape.
         cuts.sort_unstable();
         cuts.dedup();
-        let away = Region::from_rectangles(cutter.over(&cuts, pieces))?;
-        let left = difference(&Region::from_rectangles(pieces.to_vec())?, &away)?;
+        let away = Region::from_rectangles(cutter.over(&cuts, pieces));
+        let left = away.and_then(|away| difference(&Region::from_rectangles(pieces.to_vec())?, &away));
+        let left =
+            left.map_err(|refusal| about(what, format_args!("what is left of shape {} on layer {}", shape.shape.0, shape.layer.0), refusal))?;
         // A separated layer holds no cuts, so each of its rectangles counted once.
         rectangles = rectangles.saturating_sub(pieces.len() as u128) + left.rectangles().len() as u128;
         if rectangles > limits.placed {

@@ -1,6 +1,7 @@
 //! Recognising MOS transistors in layout geometry and writing them as a netlist.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 use siliconcraft_connectivity::{Connectivity, ExtractedNet, PlacedShape, Separation, extract_separated};
 use siliconcraft_database::{Database, Geometry, Provenance, ViewId, ViewKind};
@@ -8,7 +9,7 @@ use siliconcraft_geometry::{Point, Rect, Transform};
 use siliconcraft_netlist::{DeviceInstance, Netlist, Subcircuit, SubcircuitInstance, is_name};
 use siliconcraft_pdk::{DeviceDef, DeviceKind, LayerId, SizeLimits, SpiceDefinition, Technology};
 
-use crate::circuit::folded;
+use crate::circuit::{folded, locate};
 use crate::{Refusal, Result};
 
 use bodies::Wells;
@@ -28,7 +29,7 @@ mod roles;
 
 const WHAT: &str = "lvs::extract_netlist";
 
-/// The most rectangles of merged geometry that one extraction indexes.
+/// The most rectangles of merged geometry that one extraction indexes, and what its result may repeat.
 #[derive(Debug, Clone, Copy)]
 struct Limits {
     /// In the channels of all active layers together. No layout has more transistors than that.
@@ -37,9 +38,56 @@ struct Limits {
     diffusion: usize,
     /// In the wells of all layers together.
     wells: usize,
+    /// Bytes of names and lists, with [`ITEM_BYTES`] for each. A net name is on every device of the net, and a
+    /// label can be long, so the numbers above do not bound them.
+    lists: usize,
 }
 
-const LIMITS: Limits = Limits { channels: 1 << 18, diffusion: 1 << 21, wells: 1 << 18 };
+const LIMITS: Limits = Limits { channels: 1 << 18, diffusion: 1 << 21, wells: 1 << 18, lists: 1 << 30 };
+/// About what one name takes besides its text. A layer in a list takes less.
+const ITEM_BYTES: usize = 64;
+
+/// What the names and lists of one extraction may still take.
+struct Room {
+    left: usize,
+    limit: usize,
+}
+
+impl Room {
+    fn new(limit: usize) -> Self {
+        Self { left: limit, limit }
+    }
+
+    /// Take the room for some items with this much text, before they are made. `last` says what they are about.
+    fn take(&mut self, items: usize, text: usize, last: impl FnOnce() -> String) -> Result<()> {
+        let bytes = items.saturating_mul(ITEM_BYTES).saturating_add(text);
+        self.left = self.left.checked_sub(bytes).ok_or_else(|| {
+            let reason = format!("the names and layer lists take more than the limit of {} bytes, counted up to {}", self.limit, last());
+            Refusal::unsupported(WHAT, reason)
+        })?;
+        Ok(())
+    }
+}
+
+/// What was not understood so far, and the room that is left for the result.
+struct Findings {
+    all: Vec<Finding>,
+    room: Room,
+}
+
+impl Findings {
+    fn add(&mut self, problem: Problem, places: Vec<Place>) -> Result<()> {
+        let (items, text) = problem.size();
+        self.room.take(items, text, || format!("the finding{}", places.first().map(|place| format!(" at {}", at(place))).unwrap_or_default()))?;
+        self.all.push(Finding { problem, places });
+        Ok(())
+    }
+}
+
+/// Say which layers an operation on their geometry refused. Such operations know only rectangles.
+fn on<T>(place: fmt::Arguments<'_>, result: Result<T>) -> Result<T> {
+    result.map_err(|refusal| locate(refusal, WHAT, &format!("{place}: ")))
+}
 
 /// One transistor found in the layout. Each finger is one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -254,6 +302,8 @@ struct Found<'a> {
 /// - More than 2^18 rectangles of merged active under gates, 2^21 of merged active outside them, or 2^18 of
 ///   merged wells. They are counted before any device is made. The limits of [`extract_separated`] and of
 ///   [`merged_layer`](siliconcraft_layout::merged_layer) hold as well.
+/// - Names and layer lists of more than 1 GiB, counting 64 bytes for each on top of its text. A long label names
+///   a net on each of its devices again.
 pub fn extract_netlist(database: &Database, view: ViewId, technology: &Technology) -> Result<Extraction> {
     extract_within(database, view, technology, LIMITS)
 }
@@ -269,19 +319,21 @@ fn extract_within(database: &Database, view: ViewId, technology: &Technology, li
     let gates = roles.gates();
     let separations: Vec<_> = roles.actives().iter().flat_map(|&conductor| gates.iter().map(move |&by| Separation { conductor, by })).collect();
     let connectivity = extract_separated(database, view, technology, &separations)?;
-    divided.cover(database, view, &roles)?;
+    let mut findings = Findings { all: Vec::new(), room: Room::new(limits.lists) };
+    divided.cover(database, view, &roles, &mut findings.room)?;
 
-    let mut findings = Vec::new();
     let found = recognise(&divided, &roles, &connectivity, &mut wells, &mut findings)?;
     let idle_diffusion = read_diffusion(&divided, &roles, &connectivity, &mut wells, &mut findings)?;
     drop(divided);
-    findings.sort_by_key(|finding| finding.places.first().map(by_place));
-    let sizes = found.iter().flat_map(size_findings);
-    findings.extend(sizes);
+    findings.all.sort_by_key(|finding| finding.places.first().map(by_place));
+    for found in &found {
+        size_findings(found, &mut findings)?;
+    }
 
     let mut named = Vec::new();
     let names = Names::new(&connectivity, top, &mut named);
     let bodies = name_bodies(&wells, &names, &mut findings)?;
+    let Findings { all: mut findings, mut room } = findings;
     findings.append(&mut named);
     let labels_not_read = loose_labels(&connectivity, &mut findings);
     for cut in connectivity.dangling_cuts() {
@@ -311,9 +363,15 @@ fn extract_within(database: &Database, view: ViewId, technology: &Technology, li
     let mut circuit = Subcircuit { name: top_name.clone(), ports: names.ports, ..Subcircuit::default() };
     let mut devices = Vec::with_capacity(found.len());
     for found in &found {
+        let [drain, gate, source] = found.nets.map(|net| &names.nets[net]);
+        let nets = [drain, gate, source, &bodies[found.body].net];
+        let repeated = nets.into_iter().chain([&found.device.name, &found.device.spice_model]);
+        // Its own name comes on top three times, and so do the names and values of two parameters.
+        room.take(13, repeated.map(String::len).sum(), || {
+            format!("the transistor at {}", at(&Place { layer: found.active, area: found.channel.area }))
+        })?;
         let device = extracted(found);
-        let [drain, gate, source] = found.nets.map(|net| names.nets[net].clone());
-        let nets = vec![drain, gate, source, bodies[found.body].net.clone()];
+        let nets = nets.map(String::clone).to_vec();
         let parameters = parameters(found);
         let (name, model) = (device.name.clone(), found.device.spice_model.clone());
         match found.device.spice_definition {
@@ -367,7 +425,7 @@ fn recognise<'a>(
     roles: &Roles<'a>,
     connectivity: &Connectivity,
     wells: &mut Wells,
-    findings: &mut Vec<Finding>,
+    findings: &mut Findings,
 ) -> Result<Vec<Found<'a>>> {
     let mut all = Vec::new();
     for diffusion in &divided.diffusions {
@@ -406,7 +464,7 @@ fn recognise<'a>(
                     }
                 }
             };
-            findings.push(Finding { problem, places: vec![Place { layer: active, area: diffusion.channel_bounds(number) }] });
+            findings.add(problem, vec![Place { layer: active, area: diffusion.channel_bounds(number) }])?;
         }
     }
     all.sort_by_key(|found| by_place(&Place { layer: found.active, area: found.channel.area }));
@@ -415,13 +473,7 @@ fn recognise<'a>(
 
 /// Read the diffusion beside no channel: taps, what cannot be explained, and what nothing connects to, which is
 /// only counted.
-fn read_diffusion(
-    divided: &Divided,
-    roles: &Roles<'_>,
-    connectivity: &Connectivity,
-    wells: &mut Wells,
-    findings: &mut Vec<Finding>,
-) -> Result<usize> {
+fn read_diffusion(divided: &Divided, roles: &Roles<'_>, connectivity: &Connectivity, wells: &mut Wells, findings: &mut Findings) -> Result<usize> {
     let mut idle = 0;
     // Whether anything besides diffusion of its own layer is on a net, or a label names it.
     let is_connected = |net: &ExtractedNet| {
@@ -454,37 +506,37 @@ fn read_diffusion(
                 wells.bodies[body].add_tap(net, place);
                 continue;
             };
-            findings.push(Finding { problem, places: vec![place] });
+            findings.add(problem, vec![place])?;
         }
     }
     Ok(idle)
 }
 
 /// What the netlist would not show about the size of a device.
-fn size_findings(found: &Found<'_>) -> Vec<Finding> {
+fn size_findings(found: &Found<'_>, findings: &mut Findings) -> Result<()> {
     let Found { device, channel: Channel { area, width, length, .. }, active, .. } = found;
     let Some(layout) = &device.layout else {
-        return Vec::new();
+        return Ok(());
     };
     let is_inside = |size: u64, limits: SizeLimits| {
         let size = i128::from(size);
         size >= i128::from(limits.min) && limits.max.is_none_or(|max| size <= i128::from(max))
     };
-    let mut problems = Vec::new();
+    let places = || vec![Place { layer: *active, area: *area }];
     if !is_inside(*width, layout.width) || !is_inside(*length, layout.length) {
-        problems.push(Problem::OutsideLimits { device: device.name.clone(), width: *width, length: *length });
+        findings.add(Problem::OutsideLimits { device: device.name.clone(), width: *width, length: *length }, places())?;
     }
     for (size, limits) in [("w", layout.width), ("l", layout.length)] {
         let is_declared = device.parameters.iter().any(|name| name.eq_ignore_ascii_case(size));
         if !is_declared && limits.max != Some(limits.min) {
-            problems.push(Problem::SizeNotInNetlist { device: device.name.clone(), size });
+            findings.add(Problem::SizeNotInNetlist { device: device.name.clone(), size }, places())?;
         }
     }
-    problems.into_iter().map(|problem| Finding { problem, places: vec![Place { layer: *active, area: *area }] }).collect()
+    Ok(())
 }
 
 /// Give every body the net of its taps, or a net of its own if they do not decide it.
-fn name_bodies(wells: &Wells, names: &Names, findings: &mut Vec<Finding>) -> Result<Vec<Body>> {
+fn name_bodies(wells: &Wells, names: &Names, findings: &mut Findings) -> Result<Vec<Body>> {
     let name = |net: &usize| names.nets[*net].clone();
     let place = |body: usize| match (wells.bodies[body].kind, wells.bodies[body].place) {
         (BodyKind::Well(layer), Some(area)) => Some(Place { layer, area }),
@@ -492,12 +544,16 @@ fn name_bodies(wells: &Wells, names: &Names, findings: &mut Vec<Finding>) -> Res
     };
     let mut bodies = Vec::with_capacity(wells.bodies.len());
     for (number, body) in wells.bodies.iter().enumerate() {
+        // Its own net is one of these, or has a short name.
+        let text = body.taps.keys().map(|&net| names.nets[net].len()).sum::<usize>();
+        findings.room.take(2 * body.taps.len() + 1, 2 * text, || {
+            place(number).map_or_else(|| "the taps of the substrate".to_owned(), |place| format!("the taps of the well at {}", at(&place)))
+        })?;
         let tap_nets: Vec<String> = body.taps.keys().map(name).collect();
         if body.taps.is_empty() && body.devices > 0 {
-            findings.push(Finding { problem: Problem::BodyWithoutTap { body: number }, places: place(number).into_iter().collect() });
+            findings.add(Problem::BodyWithoutTap { body: number }, place(number).into_iter().collect())?;
         } else if tap_nets.len() > 1 {
-            let problem = Problem::TapsDisagree { body: number, nets: tap_nets.clone() };
-            findings.push(Finding { problem, places: body.taps.values().copied().collect() });
+            findings.add(Problem::TapsDisagree { body: number, nets: tap_nets.clone() }, body.taps.values().copied().collect())?;
         }
         let net = match (body.net(), body.kind) {
             (Some(net), _) => name(&net),
@@ -508,7 +564,7 @@ fn name_bodies(wells: &Wells, names: &Names, findings: &mut Vec<Finding>) -> Res
     }
     for (joined, nets) in wells.not_isolated()? {
         let places = joined.iter().filter_map(|&body| place(body)).collect();
-        findings.push(Finding { problem: Problem::BodiesNotIsolated { bodies: joined, nets: nets.iter().map(name).collect() }, places });
+        findings.add(Problem::BodiesNotIsolated { bodies: joined, nets: nets.iter().map(name).collect() }, places)?;
     }
     Ok(bodies)
 }

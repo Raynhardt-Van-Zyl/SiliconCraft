@@ -11,7 +11,7 @@ use siliconcraft_geometry::Rect;
 use siliconcraft_lvs::{Check, Finding, Merge, Mismatch, ParallelTransistors, Place, PortSource, Reduction, Side, Verdict};
 use siliconcraft_netlist::{Dialect, Netlist, parse};
 
-use crate::nets::{JSON_LISTS, LISTED, Lists, listing, object, quoted, section};
+use crate::nets::{JSON_LISTS, LISTED, Lists, labels_in_placed_cells, listing, object, quoted, section};
 use crate::{Refusal, Result};
 
 /// The largest netlist file that is read. Parsing takes about forty times this much memory, and a flat line for each
@@ -136,7 +136,14 @@ impl Printer<'_> {
         let devices = layout_devices(mismatch);
         let places = devices.iter().filter_map(|name| {
             let device = self.layout.device(name)?;
-            Some(format!("\n    {} has its channel at {}", cut(name), self.place_text(&Place { layer: device.active, area: device.channel })))
+            let place = self.place_text(&Place { layer: device.active, area: device.channel });
+            let merge = self.report.layout_merges.iter().find(|merge| merge.device == **name && merge.from.len() > 1);
+            Some(match merge {
+                None => format!("\n    {} has its channel at {place}", cut(name)),
+                Some(Merge { from, .. }) => {
+                    format!("\n    {} stands for {} merged transistors, the first with its channel at {place}", cut(name), from.len())
+                }
+            })
         });
         let shown: String = places.take(LISTED).collect();
         let more = devices.len().saturating_sub(LISTED);
@@ -209,6 +216,9 @@ impl Printer<'_> {
         for text in report.text_parameters.iter().take(LISTED) {
             item(format!("{} {} is compared as text on {} device(s)", text.element, cut(&text.parameter), text.devices));
         }
+        if report.text_parameters.len() > LISTED {
+            item(format!("{} more parameters are compared as text. Use --json to list them", report.text_parameters.len() - LISTED));
+        }
 
         lines.push("The verdict does not cover this".to_owned());
         let scope = layout.scope();
@@ -225,6 +235,7 @@ impl Printer<'_> {
         item(format!("Pieces of diffusion that nothing connects to: {}", scope.idle_diffusion));
         item(format!("Wells with no transistor and no connected tap: {}", scope.idle_wells));
         item(format!("Labels on layers that do not conduct: {}", scope.labels_not_read));
+        item(format!("Labels inside placed cells, which name nothing here: {}", labels_in_placed_cells(layout.connectivity())));
 
         lines.push(SCOPE.to_owned());
         lines.push(format!("Technology {} {} (SHA-256 {})", provenance.pdk.name, provenance.pdk.version, provenance.pdk.sha256));
@@ -346,6 +357,7 @@ impl Printer<'_> {
                 "idle_diffusion": scope.idle_diffusion,
                 "idle_wells": scope.idle_wells,
                 "labels_on_other_layers": scope.labels_not_read,
+                "labels_in_placed_cells": labels_in_placed_cells(layout.connectivity()),
             },
             "left_out": lists.left_out,
             "scope": SCOPE,
@@ -479,6 +491,15 @@ mod tests {
             let json: Value = serde_json::from_str(&printer.json(0)?).map_err(|error| Refusal::invalid("test", error.to_string()))?;
             assert_eq!((&json["findings"], &json["left_out"]), (&json!([]), &json!({ "findings": 1 })));
         }
+
+        // A comparison lists a limited number of differences, and then says how many there are.
+        report.verdict = Verdict::Mismatched { mismatches: vec![Mismatch::MisplacedPorts { ports: vec![] }], omitted: 3 };
+        let printer = Printer { args: &args, netlist, layout: &layout, report: &report, layers: BTreeMap::new() };
+        let text = printer.text()?;
+        assert!(text.contains("\nMismatched: 4 difference(s)\n"), "{text}");
+        assert!(text.contains("\n3 more differences were found and are not listed anywhere\n"), "{text}");
+        let json: Value = serde_json::from_str(&printer.json(JSON_LISTS)?).map_err(|error| Refusal::invalid("test", error.to_string()))?;
+        assert_eq!((&json["counts"]["mismatches"], &json["counts"]["mismatches_not_listed"]), (&json!(1), &json!(3)));
         Ok(())
     }
 

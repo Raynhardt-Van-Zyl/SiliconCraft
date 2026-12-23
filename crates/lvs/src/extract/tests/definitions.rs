@@ -249,6 +249,33 @@ fn diffusion_layers_that_meet_are_reported_and_a_gap_is_enough() -> Result<()> {
     Ok(())
 }
 
+/// Each active layer is read by itself, and still everything is in one order: from below, then from the left.
+#[test]
+fn transistors_and_findings_are_in_the_order_of_their_places() -> Result<()> {
+    let mut technology = documented();
+    declare(&mut technology, TAP, true);
+    let mut other = technology.devices[0].clone();
+    other.name = "nmos_other".into();
+    other.layout.as_mut().unwrap().active = TAP;
+    technology.devices.push(other);
+    let places = [(ACTIVE, 0, 1000), (ACTIVE, 3000, 0), (TAP, 2000, 500), (TAP, 1000, 0)];
+    let run = |implant: bool| {
+        let one = |&(layer, x, y): &(LayerId, Coord, Coord)| {
+            let covers = implant.then(|| (NPLUS, rect(x, y, x + 300, y + 240)));
+            [(layer, rect(x, y, x + 300, y + 240)), (GATE, rect(x + 100, y - 20, x + 200, y + 260))].into_iter().chain(covers)
+        };
+        let shapes: Vec<_> = places.iter().flat_map(one).chain([(ACTIVE, rect(500, 700, 600, 800))]).collect();
+        let (bench, view) = drawn(technology.clone(), &shapes, &[(ACTIVE, p(550, 750), "X")])?;
+        bench.extract(view)
+    };
+    let names: Vec<_> = run(true)?.devices().iter().map(|device| device.name.clone()).collect();
+    assert_eq!(names, ["M_1100_0", "M_3100_0", "M_2100_500", "M_100_1000"]);
+    let channel = |layer, x, y| Finding { problem: Problem::NoSuchDevice { covers: vec![] }, places: vec![on(layer, rect(x, y, x + 100, y + 240))] };
+    let piece = Finding { problem: Problem::UnexplainedDiffusion { covers: vec![] }, places: vec![on(ACTIVE, rect(500, 700, 600, 800))] };
+    assert_eq!(run(false)?.findings(), [channel(TAP, 1100, 0), channel(ACTIVE, 3100, 0), channel(TAP, 2100, 500), piece, channel(ACTIVE, 100, 1000)]);
+    Ok(())
+}
+
 #[test]
 fn a_cover_that_is_1_nm_short_is_reported_wherever_it_ends() -> Result<()> {
     let channel = [on(ACTIVE, rect(100, 0, 200, 240))];

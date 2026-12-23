@@ -6,6 +6,7 @@ use siliconcraft_geometry::{Coord, Point, Rect, Region, difference, intersection
 use siliconcraft_pdk::LayerId;
 use siliconcraft_spatial::{Entry, RTree};
 
+use super::Room;
 use crate::Result;
 
 /// The four ways to step to a neighbouring unit square.
@@ -82,8 +83,8 @@ pub(super) struct Cover {
     pub(super) part: Vec<LayerId>,
 }
 
-/// The layers over every island. Islands under the same layers share an entry, so that many layers over
-/// many islands take no more memory than there are combinations.
+/// The layers over every island. Islands under the same layers share an entry, and only combinations that some
+/// island has are kept.
 pub(super) struct Covers {
     known: Vec<Cover>,
     of: Vec<usize>,
@@ -102,7 +103,10 @@ impl Covers {
     ///
     /// What is inside and what is outside are regions of their own, and each of their rectangles lies in
     /// one island. Their areas are not needed, which could be too large to count.
-    pub(super) fn add(&mut self, layer: LayerId, geometry: &Region, islands: &Islands) -> Result<()> {
+    ///
+    /// A few layers of stripes can give every island a combination of its own, and then each further layer is in
+    /// the list of every island. So this layer takes its room before the lists are made.
+    pub(super) fn add(&mut self, layer: LayerId, geometry: &Region, islands: &Islands, room: &mut Room) -> Result<()> {
         let inside = intersection(islands.region(), geometry)?;
         if inside.is_empty() {
             return Ok(());
@@ -116,20 +120,29 @@ impl Covers {
                 }
             }
         }
-        let mut entries = BTreeMap::new();
-        for (island, of) in self.of.iter_mut().enumerate().filter(|(island, _)| is_inside[*island]) {
-            let is_whole = !is_outside[island];
-            *of = *entries.entry((*of, is_whole)).or_insert_with(|| {
-                let mut cover = self.known[*of].clone();
-                if is_whole {
-                    cover.whole.push(layer)
-                } else {
-                    cover.part.push(layer)
-                }
-                self.known.push(cover);
-                self.known.len() - 1
-            });
+        // The new combinations by the old one and how this layer adds to it, numbered as they come.
+        let mut numbers = BTreeMap::new();
+        for (island, of) in self.of.iter_mut().enumerate() {
+            let is_whole = is_inside[island].then(|| !is_outside[island]);
+            let next = numbers.len();
+            *of = *numbers.entry((*of, is_whole)).or_insert(next);
         }
+        let layers = |known: &Cover| known.whole.len() + known.part.len() + 1;
+        let before: usize = self.known.iter().map(layers).sum();
+        let after: usize = numbers.keys().map(|&(old, is_whole)| layers(&self.known[old]) + usize::from(is_whole.is_some())).sum();
+        // Every combination is still there or was divided, so there are no fewer entries than before.
+        room.take(after.saturating_sub(before), 0, || "the combinations of this layer with others".to_owned())?;
+        let mut known = vec![Cover::default(); numbers.len()];
+        for ((old, is_whole), number) in numbers {
+            let mut cover = self.known[old].clone();
+            match is_whole {
+                Some(true) => cover.whole.push(layer),
+                Some(false) => cover.part.push(layer),
+                None => {}
+            }
+            known[number] = cover;
+        }
+        self.known = known;
         Ok(())
     }
 }
@@ -158,4 +171,27 @@ pub(super) fn met_by(region: &Region, islands: &Islands) -> Result<Vec<bool>> {
         }
     }
     Ok(met)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Stripes that halve again and again divide the islands. A layer over all of them divides nothing.
+    #[test]
+    fn only_combinations_that_an_island_has_are_kept() -> Result<()> {
+        let square = |at: i64| Rect { min: Point { x: 100 * at, y: 0 }, max: Point { x: 100 * at + 50, y: 50 } };
+        let on = |test: &dyn Fn(i64) -> bool| Region::from_rectangles((0..8).filter(|&at| test(at)).map(square).collect());
+        let islands = Islands::new(on(&|_| true)?)?;
+        let mut covers = Covers::new(&islands);
+        let mut room = Room::new(1 << 20);
+        let mut kept = Vec::new();
+        for layer in 0..20 {
+            covers.add(LayerId(layer), &on(&|at| layer > 2 || at >> layer & 1 == 1)?, &islands, &mut room)?;
+            kept.push(covers.known.len());
+        }
+        assert_eq!((&kept[..3], &kept[3..]), (&[2, 4, 8][..], &[8; 17][..]));
+        assert_eq!(covers.of(5), &Cover { whole: [0, 2].into_iter().chain(3..20).map(LayerId).collect(), part: vec![] });
+        Ok(())
+    }
 }

@@ -204,6 +204,30 @@ fn crossed() -> Result<(Design, ViewId)> {
     Ok((design, view))
 }
 
+/// The separating shapes are merged first, and that has a limit of its own. The two arrays make a grid with a few more
+/// pieces than a merged region may have.
+#[test]
+fn a_limit_of_the_merged_separating_shapes_names_the_layer() -> Result<()> {
+    const LINES: u32 = 2897;
+    let length = 100 * i64::from(LINES);
+    let (mut design, view, _) = flat([(DIFFUSION, rect(0, 0, 300, 240))])?;
+    for (name, line, columns, rows) in [("across", rect(0, 0, length, 50), 1, LINES), ("up", rect(0, 0, 50, length), LINES, 1)] {
+        let (cell, lines) = design.cell(name)?;
+        design.add(lines, POLY, line)?;
+        let array = ArraySpec { columns, rows, column_pitch: p(100, 0), row_pitch: p(0, 100) };
+        design.database.place_array_instance(view, cell, name, Transform::default(), array)?;
+    }
+    assert_eq!(
+        refusal(separated(&design, view)),
+        format!(
+            "connectivity::extract_separated does not support this: the shapes that separate layer {}: the result has more than the limit of 8388608 \
+             rectangles",
+            DIFFUSION.0
+        )
+    );
+    Ok(())
+}
+
 #[test]
 fn every_limit_is_checked_at_its_exact_count_and_named() -> Result<()> {
     let (design, view) = crossed()?;

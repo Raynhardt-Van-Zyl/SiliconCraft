@@ -502,6 +502,8 @@ fn devices_of_one_model_are_listed_because_the_netlist_cannot_tell_them_apart() 
     let mut technology = documented();
     let mut thick = technology.devices[0].clone();
     thick.name = "nmos_low_vt".into();
+    // SPICE reads this as the same model.
+    thick.spice_model = "NMOS_core_model".into();
     thick.layout.as_mut().unwrap().markers.push(LOW_VT);
     technology.devices.push(thick);
     // Only the wrong one is drawn. The netlist is the same, so the match needs the list.
@@ -513,5 +515,20 @@ fn devices_of_one_model_are_listed_because_the_netlist_cannot_tell_them_apart() 
     assert_eq!(extraction.devices()[0].device, "nmos_low_vt");
     let shared = vec![("nmos_core_model".to_owned(), vec!["nmos_core".to_owned(), "nmos_low_vt".to_owned()])];
     assert_eq!(report.layout.unwrap().shared_models, shared);
+    Ok(())
+}
+
+/// A library can define its resistors as subcircuits too, even with four terminals.
+#[test]
+fn only_transistors_of_the_library_are_compared_as_transistors() -> Result<()> {
+    let mut technology = documented();
+    let resistor = technology.devices.iter_mut().find(|device| device.kind == DeviceKind::Resistor).unwrap();
+    resistor.spice_definition = SpiceDefinition::Subcircuit;
+    resistor.spice_model = "rpoly".into();
+    let (bench, view) = drawn(technology, &NMOS, &NMOS_LABELS)?;
+    let extraction = bench.extract(view)?;
+    assert!(matched(&extraction, NMOS_NETLIST));
+    let text = refusal(compared(&extraction, &NMOS_NETLIST.replace(".ends", "XR D G S B rpoly\n.ends"), &CompareOptions::default()));
+    assert!(text.contains("rpoly") && text.contains("is not defined"), "{text}");
     Ok(())
 }

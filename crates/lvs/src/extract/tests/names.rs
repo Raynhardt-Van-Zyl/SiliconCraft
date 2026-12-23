@@ -175,7 +175,7 @@ fn rectangles_without_area_and_stray_cuts_have_their_place_in_top_coordinates() 
     bench.draw(inner, &[(METAL1, rect(10, 20, 10, 40)), (CONTACT, rect(0, 0, 5, 7)), (NPLUS, rect(3, 3, 3, 9))])?;
     let (_, view) = bench.cell("top")?;
     let turned = Transform { rotation: Rotation::R90, offset: p(1000, 0), ..Transform::default() };
-    let array = ArraySpec { columns: 2, rows: 1, column_pitch: p(0, 500), row_pitch: p(0, 0) };
+    let array = ArraySpec { columns: 2, rows: 2, column_pitch: p(0, 500), row_pitch: p(3000, 7000) };
     bench.database.place_array_instance(view, cell, "inner", turned, array)?;
     let found = bench.extract(view)?;
     let at = |problem: &Problem, layer, area| Finding { problem: problem.clone(), places: vec![Place { layer, area }] };
@@ -183,9 +183,13 @@ fn rectangles_without_area_and_stray_cuts_have_their_place_in_top_coordinates() 
         found.findings(),
         [
             at(&Problem::DanglingCut, CONTACT, rect(993, 0, 1000, 5)),
+            at(&Problem::DanglingCut, CONTACT, rect(3993, 7000, 4000, 7005)),
             at(&Problem::DanglingCut, CONTACT, rect(993, 500, 1000, 505)),
+            at(&Problem::DanglingCut, CONTACT, rect(3993, 7500, 4000, 7505)),
             at(&Problem::WithoutArea, METAL1, rect(960, 10, 980, 10)),
+            at(&Problem::WithoutArea, METAL1, rect(3960, 7010, 3980, 7010)),
             at(&Problem::WithoutArea, METAL1, rect(960, 510, 980, 510)),
+            at(&Problem::WithoutArea, METAL1, rect(3960, 7510, 3980, 7510)),
         ]
     );
     Ok(())

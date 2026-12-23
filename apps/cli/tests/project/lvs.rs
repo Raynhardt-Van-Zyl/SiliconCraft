@@ -138,6 +138,7 @@ fn a_matching_inverter_exits_with_0_and_says_what_the_match_rests_on() {
             "  Pieces of diffusion that nothing connects to: 0",
             "  Wells with no transistor and no connected tap: 0",
             "  Labels on layers that do not conduct: 0",
+            "  Labels inside placed cells, which name nothing here: 0",
         ],
     );
     assert!(text.contains("No comparison with a reference LVS tool has been made, and this is not a sign-off result."));
@@ -165,17 +166,29 @@ fn a_matching_inverter_exits_with_0_and_says_what_the_match_rests_on() {
             "idle_diffusion": 0,
             "idle_wells": 0,
             "labels_on_other_layers": 0,
+            "labels_in_placed_cells": 0,
         })
     );
     assert_eq!((&report["revision"], &report["technology"]["name"], &report["left_out"]), (&json!(revision), &json!("example"), &json!({})));
     assert!(report["scope"].as_str().unwrap().contains("not a sign-off"));
 
     // A well beside the inverter that nothing ties to a net does not change the netlist, and the match mentions it.
+    // So it does with labels in a cell below, one of which even names another net.
     let (mut shapes, labels) = inverter();
     shapes.push((NWELL, [5000, 0, 6000, 1000]));
-    let (sandbox, _, _) = project(&shapes, &labels);
-    has_lines(&lvs(&sandbox, &[], 0), &["  Wells with no transistor and no connected tap: 1"]);
-    assert_eq!(lvs_json(&sandbox, 0)["not_covered"]["idle_wells"], json!(1));
+    let (sandbox, mut database, view) = project(&shapes, &labels);
+    let library = database.cell(database.view(view).unwrap().cell).unwrap().library;
+    let cell = database.create_cell(library, "TEXT").unwrap();
+    let text = database.add_view(cell, ViewKind::Layout).unwrap();
+    for at in [Point { x: 300, y: -150 }, Point { x: 9000, y: 0 }] {
+        database.insert_shape(text, LayerId(METAL1), Geometry::Label { at, text: "VDD".into() }).unwrap();
+    }
+    database.place_instance(view, cell, "T", Transform::default()).unwrap();
+    siliconcraft_storage::save(&sandbox.0.join("amplifier"), &database).unwrap();
+    let expected = ["  Wells with no transistor and no connected tap: 1", "  Labels inside placed cells, which name nothing here: 2"];
+    has_lines(&lvs(&sandbox, &[], 0), &expected);
+    let not_covered = &lvs_json(&sandbox, 0)["not_covered"];
+    assert_eq!((&not_covered["idle_wells"], &not_covered["labels_in_placed_cells"]), (&json!(1), &json!(2)));
 }
 
 #[test]
@@ -195,6 +208,21 @@ fn a_difference_exits_with_2_and_leads_back_to_the_layout() {
     let report = lvs_json(&sandbox, 2);
     assert_eq!((&report["status"], &report["counts"]["mismatches"], &report["matched_devices"]), (&json!("mismatched"), &json!(1), &json!([])));
     assert_eq!(report["mismatches"][0]["layout_devices"][0]["channel"]["bounds_nm"], json!([[100, 0], [200, 245]]));
+
+    // A port that only the netlist has.
+    fs::write(sandbox.0.join("inv.cir"), SCHEMATIC.replace("vdd vss w", "vdd vss spare w")).unwrap();
+    let text = lvs(&sandbox, &[], 2);
+    has_lines(&text, &["  Ports: the layout view has none, so its 4 labelled net(s) are taken. The netlist has 5"]);
+    let counts = &lvs_json(&sandbox, 2)["counts"];
+    assert_eq!((&counts["layout_ports"], &counts["netlist_ports"]), (&json!(4), &json!(5)));
+
+    // One parameter more than the text lists. The report says so.
+    let words: String = (10..31).map(|at| format!(" p{at}=word")).collect();
+    fs::write(sandbox.0.join("inv.cir"), SCHEMATIC.replace("l=150n", &format!("l=150n{words}"))).unwrap();
+    let text = lvs(&sandbox, &[], 2);
+    has_lines(&text, &["  M p29 is compared as text on 1 device(s)", "  1 more parameters are compared as text. Use --json to list them"]);
+    assert_eq!(text.matches(" is compared as text on ").count(), 20);
+    assert_eq!(lvs_json(&sandbox, 2)["parameters_compared_as_text"].as_array().unwrap().len(), 21);
 
     // A device on the first line is a title, and the report shows it.
     let (shapes, labels) = inverter();
@@ -270,6 +298,12 @@ fn fingers_match_one_transistor_only_with_merge() {
             assert!(text.contains(&format!("  Merged: parallel transistors by their {by}, into 1 in the layout and")), "{text}");
         }
     }
+    // The one name in the difference stands for both fingers, and only the first is at that place.
+    fs::write(sandbox.0.join("inv.cir"), circuit("w=481n l=100n")).unwrap();
+    has_lines(
+        &lvs(&sandbox, &["--merge", "widths"], 2),
+        &["    M_100_0 stands for 2 merged transistors, the first with its channel at (100, 0) to (200, 240) nm on \"active\""],
+    );
     let report: Value = serde_json::from_str(&lvs(&sandbox, &["--merge", "widths", "--json"], 2)).unwrap();
     assert_eq!((&report["merge"], &report["layout_merges"]), (&json!("widths"), &json!([{ "device": "M_100_0", "from": ["M_100_0", "M_300_0"] }])));
 }

@@ -7,7 +7,7 @@ use siliconcraft_pdk::LayerId;
 
 use super::islands::{Cover, Covers, Islands, met_by};
 use super::roles::Roles;
-use super::{Limits, WHAT};
+use super::{Limits, Room, WHAT, on};
 use crate::{Refusal, Result};
 
 /// The sides of a channel. Opposite sides are neighbours in this order.
@@ -66,18 +66,21 @@ pub(super) struct Divided {
 /// Divide every active layer into channels and the diffusion between them. The rectangles are counted
 /// before they are indexed.
 pub(super) fn divide(database: &Database, view: ViewId, roles: &Roles<'_>, limits: Limits) -> Result<Divided> {
-    let read = |layer| merged_layer(database, view, layer);
+    let read = |layer: LayerId| on(format_args!("layer {}", layer.0), merged_layer(database, view, layer));
     let gates = roles.gates().into_iter().map(|gate| Ok((gate, read(gate)?))).collect::<Result<Vec<_>>>()?;
     let mut all = Region::default();
     for (_, gate) in &gates {
-        all = union(&all, gate)?;
+        all = on(format_args!("all gate layers together"), union(&all, gate))?;
     }
     let actives = roles.actives();
     let (mut whole, mut parts) = (Vec::new(), Vec::new());
     let (mut channels, mut diffusion) = (0, 0);
     for &layer in &actives {
         let active = read(layer)?;
-        let part = (intersection(&active, &all)?, difference(&active, &all)?);
+        let part = (
+            on(format_args!("active layer {} under the gates", layer.0), intersection(&active, &all))?,
+            on(format_args!("active layer {} outside the gates", layer.0), difference(&active, &all))?,
+        );
         channels += part.0.rectangles().len();
         diffusion += part.1.rectangles().len();
         parts.push(part);
@@ -99,25 +102,28 @@ pub(super) fn divide(database: &Database, view: ViewId, roles: &Roles<'_>, limit
 impl Divided {
     /// Find out what covers each channel and each piece. Every implant, well and marker layer is read,
     /// used and dropped in turn, so only one of them is in memory.
-    pub(super) fn cover(&mut self, database: &Database, view: ViewId, roles: &Roles<'_>) -> Result<()> {
+    pub(super) fn cover(&mut self, database: &Database, view: ViewId, roles: &Roles<'_>, room: &mut Room) -> Result<()> {
+        // What `layer` does on the active layer `over`.
+        let both = |layer: LayerId, over: LayerId, result| on(format_args!("layer {} over active layer {}", layer.0, over.0), result);
         for (layer, gate) in &self.gates {
             for diffusion in &mut self.diffusions {
-                diffusion.gates.add(*layer, gate, &diffusion.channels)?;
+                both(*layer, diffusion.layer, diffusion.gates.add(*layer, gate, &diffusion.channels, room))?;
             }
         }
         for layer in roles.covers() {
-            let geometry = merged_layer(database, view, layer)?;
+            let geometry = on(format_args!("layer {}", layer.0), merged_layer(database, view, layer))?;
             for diffusion in &mut self.diffusions {
-                diffusion.channel_covers.add(layer, &geometry, &diffusion.channels)?;
-                diffusion.piece_covers.add(layer, &geometry, &diffusion.pieces)?;
+                both(layer, diffusion.layer, diffusion.channel_covers.add(layer, &geometry, &diffusion.channels, room))?;
+                both(layer, diffusion.layer, diffusion.piece_covers.add(layer, &geometry, &diffusion.pieces, room))?;
             }
         }
         for (at, geometry) in self.whole.iter().enumerate() {
             let other = self.diffusions[at].layer;
             for diffusion in self.diffusions.iter_mut().filter(|diffusion| diffusion.layer != other) {
-                let Diffusion { channels, pieces, channel_meets, piece_meets, .. } = diffusion;
+                let Diffusion { layer, channels, pieces, channel_meets, piece_meets, .. } = diffusion;
                 for (islands, meets) in [(channels, channel_meets), (pieces, piece_meets)] {
-                    for (meets, met) in meets.iter_mut().zip(met_by(geometry, islands)?) {
+                    let met = on(format_args!("active layer {} against active layer {}", other.0, layer.0), met_by(geometry, islands))?;
+                    for (meets, met) in meets.iter_mut().zip(met) {
                         if met && meets.is_none() {
                             *meets = Some(other);
                         }
@@ -222,7 +228,8 @@ impl Diffusion {
         let mut layers: Vec<_> = parts.iter().flat_map(|cover| cover.whole.iter().chain(&cover.part)).copied().collect();
         layers.sort_unstable();
         layers.dedup();
-        let (whole, part) = layers.into_iter().partition(|layer| parts.iter().all(|cover| cover.whole.contains(layer)));
+        // The lists are in ID order, and a technology can have thousands of layers.
+        let (whole, part) = layers.into_iter().partition(|layer| parts.iter().all(|cover| cover.whole.binary_search(layer).is_ok()));
         Cover { whole, part }
     }
 

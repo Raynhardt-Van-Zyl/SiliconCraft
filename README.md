@@ -195,9 +195,9 @@ schematic that sets another parameter, such as `nf`, mismatches.
 The report lists what the verdict depends on, such as merges, default parameters, the ports and the net of the
 substrate. It also lists what it does not cover: declared devices that cannot be recognised, models that several
 devices share, layers that took no part, and wells with neither a transistor nor a tap. Differences come with
-the channels of the layout transistors they are about. The text has up to 20 entries of each kind and `--json`
-up to 64 MiB of them. The first line of the netlist is its title and is shown, because a device on that line is
-not read.
+the channels of the layout transistors they are about, or of the first one after a merge. The text has up to 20
+entries of each kind and `--json` up to 64 MiB of them. The first line of the netlist is its title and is shown,
+because a device on that line is not read.
 
 The exit code is 0 only for a match. It is 2 when the two differ, when the comparison is undecided or when the
 layout is not understood, and 1 when the command could not run, as for a netlist with a `.model` card or one of

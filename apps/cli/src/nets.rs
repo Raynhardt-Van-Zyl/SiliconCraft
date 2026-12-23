@@ -335,7 +335,7 @@ fn named_nets(found: &Connectivity) -> impl Iterator<Item = (usize, &ExtractedNe
 }
 
 /// The labels under the cell that are not its own. Attached or not, they name no net of this cell.
-fn labels_in_placed_cells(found: &Connectivity) -> usize {
+pub(crate) fn labels_in_placed_cells(found: &Connectivity) -> usize {
     let attached = found.nets().iter().map(|net| net.labels.len() - net.naming_labels().count()).sum::<usize>();
     attached + found.unattached_labels().iter().filter(|label| !label.label.placed.path.is_empty()).count()
 }

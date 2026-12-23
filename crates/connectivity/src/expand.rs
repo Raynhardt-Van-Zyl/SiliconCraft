@@ -95,7 +95,7 @@ struct Occurrences {
 
 /// Say which object a refusal is about. An overflow carries no text, so it becomes an unsupported
 /// input that names the object.
-fn about(what: &'static str, object: fmt::Arguments<'_>, refusal: Refusal) -> Refusal {
+pub(crate) fn about(what: &'static str, object: fmt::Arguments<'_>, refusal: Refusal) -> Refusal {
     match refusal {
         Refusal::Invalid { reason, .. } => Refusal::invalid(what, format!("{object}: {reason}")),
         Refusal::Unsupported { reason, .. } => Refusal::unsupported(what, format!("{object}: {reason}")),
