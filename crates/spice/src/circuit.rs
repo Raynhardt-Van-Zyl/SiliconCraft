@@ -419,7 +419,7 @@ impl Mna {
             title: self.title.clone(),
             date: String::new(),
             analysis: analysis.into(),
-            commands: vec![format!("siliconcraft-spice {}, not compared with a reference simulator", env!("CARGO_PKG_VERSION"))],
+            commands: vec![format!("siliconcraft-spice {}", env!("CARGO_PKG_VERSION"))],
             sweep: None,
             signals: signals.collect(),
         }

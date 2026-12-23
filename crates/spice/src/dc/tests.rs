@@ -57,7 +57,7 @@ fn the_result_describes_itself() -> Result<()> {
     let set = solved(&bench("R1 out 0 1e3", &[dc("V1", "out", "0", 1.0)]));
     assert_eq!((set.title.as_str(), set.date.as_str(), set.analysis.as_str()), ("a test", "", "Operating Point"));
     assert_eq!(set.sweep, None);
-    assert!(set.commands[0].starts_with("siliconcraft-spice ") && set.commands[0].ends_with("not compared with a reference simulator"));
+    assert_eq!(set.commands[0], format!("siliconcraft-spice {}", env!("CARGO_PKG_VERSION")));
     let quantities: Vec<_> = set.signals.iter().map(|signal| signal.quantity.unit()).collect();
     assert_eq!(quantities, [Some("V"), Some("A")]);
     // The same circuit as a subcircuit and as the main circuit.
