@@ -1,4 +1,4 @@
-//! What the points of a `BOUNDARY` enclose, without changing the enclosed area.
+//! What the points of a GDSII `BOUNDARY` or a LEF `POLYGON` enclose, without changing the enclosed area.
 
 use std::collections::BTreeMap;
 use std::mem;
@@ -10,7 +10,7 @@ use crate::{Refusal, Result};
 /// The ring without repeated points and zero-width spikes. Neither bounds any area, so the same
 /// region stays enclosed. Points along a straight edge are kept, and so is the first point unless
 /// it is the tip of a spike. Takes linear time.
-pub(super) fn cleaned(what: &'static str, points: &[Point]) -> Result<Vec<Point>> {
+pub(crate) fn cleaned(what: &'static str, points: &[Point]) -> Result<Vec<Point>> {
     let mut ring: Vec<Point> = Vec::with_capacity(points.len());
     for &point in points {
         while let [.., before, tip] = ring[..]
@@ -50,7 +50,7 @@ fn doubles_back(what: &'static str, before: Point, tip: Point, after: Point) -> 
     Ok(product(ax, bx)? > 0 || product(ay, by)? > 0)
 }
 
-pub(super) fn is_manhattan(points: &[Point]) -> bool {
+pub(crate) fn is_manhattan(points: &[Point]) -> bool {
     points.iter().zip(points.iter().cycle().skip(1)).all(|(a, b)| a.x == b.x || a.y == b.y)
 }
 
@@ -60,7 +60,7 @@ pub(super) fn is_manhattan(points: &[Point]) -> bool {
 /// Returns `None` when the ring winds around some area more than once, or around different areas in
 /// different directions. Fill rules disagree on what such a ring covers. The number of rectangles
 /// stays below twice the number of vertical edges, since each one starts where an edge starts or ends.
-pub(super) fn rectangles(points: &[Point]) -> Option<Vec<Rect>> {
+pub(crate) fn rectangles(points: &[Point]) -> Option<Vec<Rect>> {
     struct Edge {
         x: i64,
         low: i64,

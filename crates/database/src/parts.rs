@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::ops::ControlFlow;
 
+use crate::abstracts::check_record;
 use crate::store::{check_geometry, check_name};
 use crate::tables::Tables;
 use crate::{Cell, CellView, Database, Library, Refusal, Result, Revision};
@@ -87,6 +88,7 @@ impl Database {
                 }
                 claim(port.id.0)?;
             }
+            check_record(WHAT, view)?;
         }
 
         let database = Database::unchecked(parts);

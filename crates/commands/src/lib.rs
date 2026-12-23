@@ -19,8 +19,8 @@
 use std::collections::BTreeSet;
 
 use siliconcraft_database::{
-    ArraySpec, Cell, CellId, CellView, Database, Geometry, Instance, InstanceId, LibraryId, Net, NetId, Port, PortDirection, PortId, Revision, Shape,
-    ShapeId, ViewId, ViewKind,
+    AbstractDefinition, AbstractPin, ArraySpec, Cell, CellId, CellView, Database, Geometry, Instance, InstanceId, LaterPort, LibraryId, Net, NetId,
+    Port, PortDirection, PortId, Revision, Shape, ShapeId, ViewId, ViewKind,
 };
 use siliconcraft_geometry::{Point, Transform};
 use siliconcraft_pdk::LayerId;
@@ -45,6 +45,9 @@ const UNDO_BYTES: usize = 1 << 30;
 /// The commands that set one value of a shape or an instance keep its id and everything else about it.
 /// Setting a value that is already there changes nothing. Array pitches are in the parent view's
 /// coordinates. A port is on a net of its own view, and removing a shape or a port keeps its net.
+///
+/// [`Command::AppendAbstracts`] adds an abstract view to the cell of each name, and creates the cells that
+/// the library does not have. It refuses a cell that has an abstract already.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Command {
@@ -53,6 +56,7 @@ pub enum Command {
     AddView { cell: CellId, kind: ViewKind },
     AddShape { view: ViewId, layer: LayerId, geometry: Geometry },
     AppendLayouts { library: LibraryId, layouts: Vec<LayoutDefinition> },
+    AppendAbstracts { library: LibraryId, abstracts: Vec<AbstractDefinition> },
     SetShapeGeometry { view: ViewId, shape: ShapeId, geometry: Geometry },
     SetShapeLayer { view: ViewId, shape: ShapeId, layer: LayerId },
     RemoveShape { view: ViewId, shape: ShapeId },
@@ -225,6 +229,10 @@ fn snapshot_bytes(database: &Database, cells: &[CellId], views: &[ViewId]) -> us
             bytes += instance.name.len() + parameters.sum::<usize>();
         }
         bytes += view.nets.values().map(|net| net.name.len()).chain(view.ports.values().map(|port| port.name.len())).sum::<usize>();
+        if let Some(info) = &view.abstract_info {
+            bytes += info.pins.len() * size_of::<AbstractPin>() + info.later_ports.len() * size_of::<LaterPort>();
+            bytes += info.foreign.as_ref().map_or(0, String::len) + info.sites.iter().map(|site| size_of::<String>() + site.len()).sum::<usize>();
+        }
     }
     bytes
 }
@@ -277,6 +285,7 @@ impl Command {
             Command::AddView { .. } => "cell.add_view",
             Command::AddShape { .. } => "layout.create_shape",
             Command::AppendLayouts { .. } => "layout.append",
+            Command::AppendAbstracts { .. } => "abstract.append",
             Command::SetShapeGeometry { .. } => "layout.set_shape_geometry",
             Command::SetShapeLayer { .. } => "layout.set_shape_layer",
             Command::RemoveShape { .. } => "layout.remove_shape",
@@ -323,6 +332,7 @@ impl Command {
                 touched.view(database, *view)?;
             }
             Command::AppendLayouts { library, layouts } => append_layouts(database, *library, layouts, touched)?,
+            Command::AppendAbstracts { library, abstracts } => append_abstracts(database, *library, abstracts, touched)?,
             Command::SetShapeGeometry { view, shape, geometry } => {
                 database.set_shape_geometry(*view, *shape, geometry.clone())?;
                 touched.view(database, *view)?;
@@ -409,6 +419,29 @@ fn append_layouts(database: &mut Database, library: LibraryId, layouts: &[Layout
             };
             touched.created.push(Created::Instance(instance));
         }
+    }
+    Ok(())
+}
+
+fn append_abstracts(database: &mut Database, library: LibraryId, abstracts: &[AbstractDefinition], touched: &mut Touched) -> Result<()> {
+    if abstracts.is_empty() {
+        return Err(Refusal::invalid("commands::append_abstracts", "a batch of abstracts must contain at least one cell"));
+    }
+    for definition in abstracts {
+        let is_new = database.find_cell(library, &definition.name).is_err();
+        let id = database.append_abstract(library, definition)?;
+        let view = database.view(id)?;
+        touched.cells.insert(view.cell);
+        touched.views.insert(id);
+        touched.created.extend(is_new.then_some(Created::Cell(view.cell)));
+        touched.created.push(Created::View(id));
+        // Objects get their ids in the order in which they are created.
+        let nets = view.nets.keys().map(|&net| (net.0, Created::Net(net)));
+        let ports = view.ports.keys().map(|&port| (port.0, Created::Port(port)));
+        let shapes = view.shapes.keys().map(|&shape| (shape.0, Created::Shape(shape)));
+        let mut created: Vec<_> = nets.chain(ports).chain(shapes).collect();
+        created.sort_unstable_by_key(|&(id, _)| id);
+        touched.created.extend(created.into_iter().map(|(_, object)| object));
     }
     Ok(())
 }

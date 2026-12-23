@@ -28,6 +28,8 @@ amplifier/
   always saves to the same bytes, and a save that changes nothing writes nothing.
 - **Schema versions (DB-008):** `project.toml` names the schema. A newer schema is refused; an
   older one is refused until a migration exists. `design.json` carries a format tag as well.
+  Amended on 2026-12-23 by [ADR 0005](0005-abstract-views.md): a view file can have the member `abstract`.
+  It is left out when a view has none, so the schema stays 1.
 - **Strict reading:** unknown fields, a file whose id or folder does not match its contents, an id
   listed twice and anything `Database::from_parts` rejects (dangling references, duplicate names,
   cyclic hierarchy) make the load fail with the file named. Nothing is repaired silently.

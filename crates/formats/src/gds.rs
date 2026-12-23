@@ -12,7 +12,6 @@ use siliconcraft_pdk::{GdsLayer, LayerId};
 
 use crate::{GdsLimits, GdsOptions, Refusal, Result};
 
-mod outline;
 mod read;
 
 pub use read::read_gds;

@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use siliconcraft_database::{
-    Cell, CellId, CellView, Database, DatabaseParts, Instance, Library, Net, Port, Refusal, Result, Revision, Shape, ViewId, ViewKind,
+    AbstractInfo, Cell, CellId, CellView, Database, DatabaseParts, Instance, Library, Net, Port, Refusal, Result, Revision, Shape, ViewId, ViewKind,
 };
 
 use crate::folder::Documents;
@@ -40,6 +40,9 @@ struct ViewFile {
     instances: Vec<Instance>,
     nets: Vec<Net>,
     ports: Vec<Port>,
+    /// Left out of a view that has none, so a design without abstracts keeps the bytes it had before (ADR 0005).
+    #[serde(default, rename = "abstract", skip_serializing_if = "Option::is_none")]
+    abstract_info: Option<AbstractInfo>,
 }
 
 /// The folder a view kind is filed in: the DESIGN_SPEC.md §12.3 folders where one fits.
@@ -96,6 +99,7 @@ pub(crate) fn to_documents(database: &Database) -> Result<Documents> {
             instances: view.instances.into_values().collect(),
             nets: view.nets.into_values().collect(),
             ports: view.ports.into_values().collect(),
+            abstract_info: view.abstract_info,
         };
         documents.insert(path, encode(&file)?);
     }
@@ -139,6 +143,7 @@ pub(crate) fn from_documents(documents: &Documents) -> Result<Database> {
                     instances: keyed(path, file.instances, |i| i.id)?,
                     nets: keyed(path, file.nets, |n| n.id)?,
                     ports: keyed(path, file.ports, |p| p.id)?,
+                    abstract_info: file.abstract_info,
                 });
             }
             _ => {}

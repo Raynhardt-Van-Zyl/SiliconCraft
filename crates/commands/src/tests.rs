@@ -2,6 +2,7 @@ use siliconcraft_geometry::{Point, Rect};
 
 use super::*;
 
+mod abstracts;
 mod edits;
 
 const METAL1: LayerId = LayerId(1);
@@ -388,6 +389,23 @@ fn the_size_of_a_copy_counts_every_kind_of_content() -> Result<()> {
     grew(&database, 1000);
     database.create_port(view, &long, net, PortDirection::Input)?;
     grew(&database, 1000);
+
+    // The record of an abstract: its structure, its sites, and the shapes outside the first PORT block.
+    let mut abstract_bytes = |change: &dyn Fn(&mut AbstractDefinition)| -> Result<usize> {
+        let mut definition = abstracts::definition("a");
+        change(&mut definition);
+        let library = database.create_library(&format!("library {}", database.revision()?.0))?;
+        let before = copy_bytes(&database);
+        database.append_abstract(library, &definition)?;
+        Ok(copy_bytes(&database) - before)
+    };
+    let plain = abstract_bytes(&|_| ())?;
+    assert_eq!(abstract_bytes(&|definition| definition.foreign = Some(long.clone()))?, plain + 999);
+    assert_eq!(abstract_bytes(&|definition| definition.sites = vec![long.clone(); 2])?, plain + 2 * (size_of::<String>() + 1000));
+    let blocks = 100 * (2 * size_of::<Shape>() + size_of::<LaterPort>());
+    assert_eq!(abstract_bytes(&|definition| definition.pins[0].ports = vec![vec![(METAL1, rect(1, 1))]; 101])?, plain + blocks);
+    let clock = |definition: &mut AbstractDefinition| definition.pins[0].attributes.usage = siliconcraft_database::PinUse::Clock;
+    assert_eq!(abstract_bytes(&clock)?, plain + size_of::<AbstractPin>());
     Ok(())
 }
 
