@@ -289,7 +289,12 @@ fn publish(root: &Path, changes: &[&Change], since: u32, patience: &mut Patience
                 patience.discard(&sibling, || disk::remove_file(&sibling));
             }
         } else {
-            patience.repeat(Step::Remove, &target, since, || disk::remove_file(&target), look, refuse)?;
+            let remove = || match disk::remove_file(&target) {
+                // Another program has removed it since the check, which is all that was wanted.
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+                result => result,
+            };
+            patience.repeat(Step::Remove, &target, since, remove, look, refuse)?;
         }
         checkpoint("published")
     })?;

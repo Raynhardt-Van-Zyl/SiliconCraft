@@ -457,6 +457,32 @@ fn a_save_into_a_folder_that_was_removed_is_refused() -> Result<()> {
     Ok(())
 }
 
+/// Undoing the creation of a view and saving removes its file, and another program can do that first.
+#[test]
+fn a_document_to_remove_that_is_already_gone_does_not_fail_the_save() -> Result<()> {
+    let (old, new) = versions(2)?;
+    let removed = "libraries/L8.json";
+    assert!(texts(&old)?.contains_key(removed) && !texts(&new)?.contains_key(removed));
+    let expected = snapshot(project(&new)?.path());
+    for step in ["prepared", "checked", "committed"] {
+        for recovers in [false, true] {
+            let dir = project(&old)?;
+            let target = folder::document_path(dir.path(), removed);
+            let another_program = |at: &str| {
+                if at == step {
+                    fs::remove_file(&target).unwrap();
+                }
+                if recovers && at == "committed" { Err(Refusal::io("test", "simulated crash")) } else { Ok(()) }
+            };
+            let result = save_with(dir.path(), None, &new, &mut Patience::new(), &another_program);
+            assert_eq!(result.is_ok(), !recovers, "{step}: {result:?}");
+            assert_eq!(load(dir.path())?.1, new);
+            assert_eq!(snapshot(dir.path()), expected);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn a_folder_removed_during_a_save_leaves_the_journal_unpublished() -> Result<()> {
     let (old, new) = versions(2)?;

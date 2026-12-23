@@ -42,9 +42,10 @@ amplifier/
   5. *Retire* the journal: rename it to `.siliconcraft-save-retired-*` and delete it.
 
   The next save or load finishes a save that was cut off after its commit. If another program changed one
-  of the files meanwhile, that stops and keeps the journal. If the new contents of a file are missing or
-  damaged, the save is undone while no file has changed yet, and otherwise stops too. The idea of a
-  journal published by a rename comes from PCBCraft's `pcbcraft-storage` (ATTRIBUTION.md).
+  of the files meanwhile, that stops and keeps the journal. A file to remove that is already gone counts
+  as removed. If the new contents of a file are missing or damaged, the save is undone while no file has
+  changed yet, and otherwise stops too. The idea of a journal published by a rename comes from PCBCraft's
+  `pcbcraft-storage` (ATTRIBUTION.md).
 - **Flushes:** each file is flushed once. The guarantee needs every flush below. The tests lose power
   between any two file operations and fail without any one of them.
 
@@ -143,8 +144,8 @@ amplifier/
   | 10,000 | 15 to 26 s | 0.3 to 1.4 s | 0.3 to 0.5 s |
   | 100,000 | 4.5 min | 4 min | 7 min |
 
-  A first save takes about 2 ms for each file: creating and flushing it, the scan of its contents when it is
-  read back for the check, and the rename.
+  A first save takes about 2 ms for each file. About three quarters of that is for creating and flushing it, and
+  the rest for the rename. New files are not read back, so the check before the commit takes hardly any time.
 - A checked save and a load read every document, because a change that keeps the size and the time of a file
   would otherwise go unnoticed. That is quick while the scanner remembers the files. On this laptop, with
   less than 3 GB of memory free, it remembered 20,000 files but not 50,000. It then examines all of them
