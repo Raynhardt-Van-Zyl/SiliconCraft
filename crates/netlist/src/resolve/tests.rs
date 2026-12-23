@@ -101,6 +101,17 @@ fn sources_models_and_directives_are_resolved() {
     refused("V1 a 0 PWL(0 0 1n vd)", "\"value of a point\" of \"V1\" in the main circuit: \"vd\"");
     refused("V1 a 0 SIN(0 1 {1/3})", "\"frequency\" of \"V1\" in the main circuit: \"{1/3}\": the result 1/3 has no finite decimal");
     refused(".model mod r rsh={x}", "\"rsh\" of \"mod\" in the main circuit: \"{x}\"");
+    // ngspice 42 reads `2*v` on a model as 2, `1+1` as 1 and `-.5*v` as -0.5, and goes on.
+    for value in ["2*v", "1+1", "1-v", "-.5*v", "+2/v", "1e1-3"] {
+        let reason =
+            format!("\"rsh\" of \"mod\" in the main circuit: {value:?}: some simulators read only the number at its start; put it in braces");
+        refused(&format!(".param v=4\n.model mod r rsh={value}"), &reason);
+        refused(&format!(".subckt s v=4\n.model mod r rsh={value}\n.ends"), "read only the number at its start");
+    }
+    resolves(
+        ".param v=4\n.model mod r rsh=v*2 tc1=-v tc2={2*v} w='1+1' l=-1.5e-3k",
+        &[".param v=4", ".model mod r rsh=8 tc1=-4 tc2=8 w=2 l=-1.5e-3k"],
+    );
     refused(".tran 1n {x}", "\"stop\" of \".tran\" in the main circuit: \"{x}\"");
     refused(".ic v(out)={x}", "\"out\" of \".ic\" in the main circuit: \"{x}\"");
     refused(".options reltol={x}", "\"reltol\" of \".options\" in the main circuit: \"{x}\"");

@@ -133,6 +133,17 @@ impl<'a> Value<'a> {
         Ok(Self { text, place, form, numeric })
     }
 
+    /// Refuse a calculation without delimiters that starts with a number, such as `2*w`. On a model, ngspice 42 takes
+    /// that number for the value and goes on, at most with a warning. On a device it stops with an error.
+    fn refuse_cut_short(self) -> Result<Self> {
+        let starts_with_number = self.text.trim_start_matches(['+', '-']).starts_with(|c: char| c.is_ascii_digit() || c == '.');
+        if starts_with_number && matches!(self.form, Form::Expression(_)) {
+            let reason = "some simulators read only the number at its start; put it in braces";
+            return Err(blame(self.place, self.text, Refusal::unsupported(WHAT, reason)));
+        }
+        Ok(self)
+    }
+
     pub(crate) fn meaning(&self, find: impl Fn(Symbol) -> Found<'a>) -> Found<'a> {
         let refuse = |refusal| Rc::new(blame(self.place, self.text, refusal));
         let meaning = match &self.form {
@@ -309,7 +320,8 @@ impl<'a> Circuit<'a> {
         }
 
         let read_model = |model: &'a Model| {
-            read_parameters(&model.parameters, |_| false, names, Place { card: Some(&model.name), field: None, circuit }).collect()
+            let values = read_parameters(&model.parameters, |_| false, names, Place { card: Some(&model.name), field: None, circuit });
+            values.map(|value| value.and_then(Value::refuse_cut_short)).collect()
         };
         let models = models.iter().map(read_model).collect::<Result<Vec<Vec<_>>>>()?;
         let devices = devices.iter().map(|device| read_device(device, names, circuit)).collect::<Result<Vec<_>>>()?;

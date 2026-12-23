@@ -188,7 +188,7 @@ fn pulse(rise: Option<&str>, delay: Option<&str>) -> TimeFunction {
 #[test]
 fn what_would_not_read_back_is_refused_by_name() {
     type Change = fn(&mut Netlist);
-    let changes: [(Change, &str); 44] = [
+    let changes: [(Change, &str); 45] = [
         (|n| n.title = "a\nb".into(), "title: the title has a control character"),
         (|n| n.title = "a\r".into(), "title: the title has a control character"),
         (|n| n.title = "\u{feff}a".into(), "title: the title has a control character"),
@@ -212,6 +212,7 @@ fn what_would_not_read_back_is_refused_by_name() {
         (|n| n.devices[1].terminals.push("b".into()), "\"V1\" in the main circuit: \"V1\": a second DC value"),
         (|n| stimulus(n).dc = Some("AC".into()), "the DC value should be a number"),
         (|n| stimulus(n).dc = Some("1 AC 2".into()), "\"I1\" in the main circuit"),
+        (|n| stimulus(n).ac = Some(AcStimulus { magnitude: "vdd".into(), phase: "0".into() }), "\"vdd\" is not a number; put a parameter in braces"),
         (|n| stimulus(n).function = Some(pulse(Some("1n"), None)), "\"I1 0 in AC 1 0 PULSE(0 1 1n)\" would not read back"),
         (|n| n.globals[0] = "a b".into(), "global net \"a b\": \".global a b\" would not read back"),
         (|n| n.models[0].kind = "xnor".into(), "model \"nch\" in the main circuit: \"xnor\", the kind of the model"),
@@ -299,7 +300,8 @@ fn device(nasty: u32) -> impl Strategy<Value = DeviceInstance> {
 fn source(nasty: u32) -> impl Strategy<Value = DeviceInstance> {
     let value = text(&["0", "1.8", "-5m", "{x}", "'a b'", "vdd"], nasty);
     let dc = prop::option::of(value.clone());
-    let ac = prop::option::of((value.clone(), value.clone()).prop_map(|(magnitude, phase)| AcStimulus { magnitude, phase }));
+    let magnitude = text(&["1", "-5m", "{x}", "'a b'"], nasty);
+    let ac = prop::option::of((magnitude, value.clone()).prop_map(|(magnitude, phase)| AcStimulus { magnitude, phase }));
     // How many of the arguments after the required ones are given. Odd text can leave a gap.
     let gap = prop::bool::weighted(f64::from(nasty) / 1000.0);
     let function = (0_usize..5, prop::collection::vec(value.clone(), 8), 0_usize..6, gap, prop::bool::ANY);

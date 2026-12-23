@@ -348,7 +348,7 @@ fn the_limit_covers_what_is_evaluated() -> Result<()> {
     // 10,001 characters and as many steps, in a definition, on a device and on an instance.
     let long = format!("0{}", "+1".repeat(5000));
     let changes: [fn(&mut Subcircuit, String); 5] = [
-        |circuit, long| circuit.models = vec![Model { parameters: vec![("a".into(), long)], ..Model::default() }],
+        |circuit, long| circuit.models = vec![Model { parameters: vec![("a".into(), format!("{{{long}}}"))], ..Model::default() }],
         |circuit, long| {
             circuit.devices = netlist("V1 p 0").devices;
             circuit.devices[0].stimulus = Some(Stimulus { dc: Some(long), ..Stimulus::default() });

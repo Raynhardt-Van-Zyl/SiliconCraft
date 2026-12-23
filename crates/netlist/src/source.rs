@@ -87,7 +87,8 @@ pub enum TimeFunction {
     /// `PWL(time value time value ...) r=repeat_from td=delay`: straight lines through the points. Before the
     /// first point it has the first value, and after the last one the last value.
     PiecewiseLinear {
-        /// At least one pair of a time and a value. Whether the times increase is not checked.
+        /// At least one pair of a time and a value. Whether the times increase is not checked. With one pair and no
+        /// `dc`, ngspice 42 does not take the value of the pair for the operating point, but an arbitrary one.
         points: Vec<(String, String)>,
         /// The time of a point from which the function starts again each time it has reached the last point.
         /// `None` or -1 is no repetition. Only for a voltage source, and only in ngspice.
@@ -174,7 +175,9 @@ impl Stimulus {
         };
         let texts: Vec<_> = arguments!(function).collect();
         let (arguments, fields) = texts.split_at(texts.len() - fields);
-        text.extend([" ", name, "("]);
+        // ngspice 42 replaces the name of a parameter only after a blank, or stops at it.
+        let starts_with_name = arguments.first().is_some_and(|(_, argument)| argument.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_'));
+        text.extend([" ", name, if starts_with_name { "( " } else { "(" }]);
         for (at, (_, argument)) in arguments.iter().enumerate() {
             text.extend([if at == 0 { "" } else { " " }, argument]);
         }
@@ -186,11 +189,13 @@ impl Stimulus {
     }
 }
 
-/// The words on a source card that are no values. Those from `sffm` on are refused by name.
+/// The words on a source card that are no values. Those from `pwr` on are refused by name.
 const KEYWORDS: [&str; 18] = [
-    "dc", "ac", "pulse", "sin", "exp", "pwl", "sffm", "am", "trnoise", "trrandom", "external", "distof1", "distof2", "portnum", "z0", "pwr", "freq",
+    "dc", "ac", "pulse", "sin", "exp", "pwl", "pwr", "sffm", "am", "trnoise", "trrandom", "external", "distof1", "distof2", "portnum", "z0", "freq",
     "file",
 ];
+/// How many of them are no values between parentheses either. ngspice takes the others there for parameters.
+const KEYWORDS_IN_PARENTHESES: usize = 7;
 
 /// Whether a device has what its element letter says: a stimulus and little else for a source, and none for the rest.
 /// Only netlists that no card was read for can be otherwise.
@@ -232,7 +237,11 @@ struct Reader {
 
 impl Reader {
     fn value(&mut self) -> Result<Option<String>> {
-        self.tokens.value(&KEYWORDS, self.dialect == Dialect::Ngspice)
+        self.value_among(&KEYWORDS)
+    }
+
+    fn value_among(&mut self, keywords: &[&str]) -> Result<Option<String>> {
+        self.tokens.value(keywords, self.dialect == Dialect::Ngspice)
     }
 
     fn required_value(&mut self, field: &str) -> Result<String> {
@@ -276,7 +285,8 @@ impl Reader {
     }
 
     fn amplitude(&mut self) -> Result<AcStimulus> {
-        let Some(magnitude) = self.value()? else {
+        // ngspice 42 replaces the name of a parameter in the phase, but stops at one in the magnitude.
+        let Some(magnitude) = self.tokens.value(&KEYWORDS, false)? else {
             return Ok(AcStimulus { magnitude: "1".into(), phase: "0".into() });
         };
         let phase = if self.tokens.eat(&Token::Comma) { Some(self.required_value("the AC phase")?) } else { self.value()? };
@@ -286,12 +296,14 @@ impl Reader {
     /// The arguments of a function, which may stand in parentheses. Blanks separate them, or single commas.
     fn arguments(&mut self) -> Result<Vec<String>> {
         let is_open = self.tokens.eat(&Token::Open);
-        let mut arguments: Vec<String> = self.value()?.into_iter().collect();
+        let keywords = if is_open { &KEYWORDS[..KEYWORDS_IN_PARENTHESES] } else { &KEYWORDS[..] };
+        let takes_names = self.dialect == Dialect::Ngspice;
+        let mut arguments: Vec<String> = self.value_among(keywords)?.into_iter().collect();
         if !arguments.is_empty() {
             loop {
                 if self.tokens.eat(&Token::Comma) {
-                    arguments.push(self.required_value("what follows a comma")?);
-                } else if let Some(argument) = self.value()? {
+                    arguments.push(self.tokens.required_value("what follows a comma", keywords, takes_names)?);
+                } else if let Some(argument) = self.value_among(keywords)? {
                     arguments.push(argument);
                 } else {
                     break;

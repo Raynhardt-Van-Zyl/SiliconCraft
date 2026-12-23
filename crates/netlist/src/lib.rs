@@ -85,7 +85,8 @@
 //! 1. Text that is a SPICE number is that number, and keeps its spelling.
 //! 2. Text in braces or quotes is an expression. So is text without them that starts as a number does
 //!    or has one of `+ - * / ^ % ? < > & | ( )` in it, such as `2*wn`. Only digits with two or more points
-//!    between them, such as the `4.8.2` of a model version, are a word.
+//!    between them, such as the `4.8.2` of a model version, are a word. On a model, a calculation that starts with a
+//!    number has to be in braces or quotes, because ngspice 42 reads `2*wn` there as 2.
 //! 3. The name of a parameter that the circuit sees means that parameter.
 //! 4. Anything else is a word, such as the name of a model, and is kept. That makes a misspelt name a
 //!    word too, so a word is refused where only a number will do: in a `.param` definition, as the
@@ -269,8 +270,8 @@ pub enum Dialect {
     /// is a command that the simulator runs, and is refused if there is a letter or digit in it.
     Spice3,
     /// As [`Spice3`](Self::Spice3), and `;`, `//` or `$` with a blank after it starts a comment
-    /// that runs to the end of the line. The marker needs a blank before it. In a source, `.ic` and `.nodeset`,
-    /// the name of a parameter is a value without braces too.
+    /// that runs to the end of the line. The marker needs a blank before it. In `.ic`, `.nodeset` and a source,
+    /// except for its AC magnitude, the name of a parameter is a value without braces too.
     Ngspice,
     /// There is no title line, and sources, `.model`, `.global` and the cards of a [`Directive`] are not read. `/` may
     /// stand between the nets and the subcircuit of an `X` line.

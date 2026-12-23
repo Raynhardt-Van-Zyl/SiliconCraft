@@ -65,7 +65,7 @@ fn analyses_have_their_arguments_in_fields() {
 #[test]
 fn requests_and_settings_have_their_names_and_values_in_fields() -> Result<()> {
     let save = Directive::Save(["v(a,b)", "all", "@m.x1.m1[gm]", "V1#branch", "i(V1)"].map(str::to_owned).to_vec());
-    reads(".save v( a , b ) all @m.x1.m1[gm] V1#branch i (V1)", &save, ".save v(a,b) all @m.x1.m1[gm] V1#branch i(V1)");
+    reads(".save v( a , b ) all @m.x1.m1[gm] V1#branch i( V1)", &save, ".save v(a,b) all @m.x1.m1[gm] V1#branch i(V1)");
     let voltages = pairs(&[("x1.b", "1.5"), ("A", "{vdd}")]);
     reads(".ic V ( x1.b ) = 1.5 v(A)={vdd}", &Directive::InitialConditions(voltages.clone()), ".ic v(x1.b)=1.5 v(A)={vdd}");
     reads(".nodeset V(x1.b)=1.5 v(A)={vdd}", &Directive::NodeSet(voltages), ".nodeset v(x1.b)=1.5 v(A)={vdd}");
@@ -113,6 +113,10 @@ fn cards_that_do_not_fit_are_refused() {
         (".save a=b", "\"=\" stands where a name belongs"),
         (".save v(a", "is not closed"),
         (".save v(", ".save ends inside a signal"),
+        (".save v(a)-v(b)", "nothing separates the signal \"v(a)\" from the text after it"),
+        (".save v(a)v(b)", "nothing separates the signal \"v(a)\" from the text after it"),
+        (".save v(a) i (V1)", "a blank before the parenthesis of the signal \"i\""),
+        (".save a\t(b)", "a blank before the parenthesis of the signal \"a\""),
         (".ic", ".ic has no v(net)=value"),
         (".ic v(a)", "the card ends where a part of v(net)=value belongs, the only form of .ic that is read"),
         (".ic v(a,b)=1", "\",\" stands where a part of v(net)=value belongs"),

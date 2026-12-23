@@ -67,7 +67,7 @@ V2 b 0 5
     (
         "frequency response",
         "\
-.param f=1meg
+.param f=1meg angle=45
 .subckt top in out
 R1 in out 1k
 C1 out 0 {1/(6.25*f)}
@@ -75,7 +75,7 @@ C2 out x 0.0123434f
 R2 x 0 1e12
 .ends
 X0 a b top
-V1 a 0 1 ac = {2*1},45
+V1 a 0 1 ac = {2*1},angle
 I1 0 b ac
 .ac Dec 5 1k {f}",
     ),
@@ -84,7 +84,7 @@ I1 0 b ac
         "\
 .param lo=0.2 t=1u
 .subckt top a b c d e
-V1 a 0 PULSE({lo} 1 't/10' 10n 20n 0.2u {t})
+V1 a 0 PULSE( lo 1 't/10' 10n 20n 0.2u t)
 V2 b 0 0.5 SIN(0.5 0.4 2meg 0.3u 1e6 30)
 V3 c 0 EXP(0,1,0.1u,50n,0.6u,80n)
 V4 d 0 PWL 0,0 0.1u,1 0.3u,{lo} 0.4u,0 r = 0.1u td=50n

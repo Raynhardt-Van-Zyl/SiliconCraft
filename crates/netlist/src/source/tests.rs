@@ -52,6 +52,8 @@ fn dc_and_ac_values_stand_in_any_order_and_form() {
         ("ac {a} , {p}", None, Some(["{a}", "{p}"])),
         ("AC", None, Some(["1", "0"])),
         ("AC DC 5", Some("5"), Some(["1", "0"])),
+        ("ac 1 p", None, Some(["1", "p"])),
+        ("ac {a},p dc v", Some("v"), Some(["{a}", "p"])),
     ] {
         assert_eq!(stimulus(rest), expected(dc, ac), "{rest}");
     }
@@ -117,6 +119,35 @@ fn time_functions_take_their_arguments_by_position() {
     assert_eq!(stimulus("PWL(0 0 1n {v}) td=1n dc 3"), Stimulus { dc: some("3"), ac: None, function: Some(line(None, some("1n"))) });
 }
 
+/// `freq`, `file` and others are words of ngspice on the rest of the card. In parentheses it takes them for parameters.
+#[test]
+fn a_parameter_may_have_any_name_that_is_no_part_of_a_source() {
+    for name in ["freq", "z0", "file", "am", "external", "td", "r", "m"] {
+        let TimeFunction::Sine { frequency, .. } = function(&format!("SIN(0 1 {name})")) else { panic!("{name}") };
+        assert_eq!(frequency.as_deref(), Some(name));
+    }
+    // ngspice 42 reads some of these as the start of the next part, even in parentheses.
+    for name in ["dc", "ac", "pulse", "sin", "exp", "pwl"] {
+        refused(&format!("V1 a 0 SIN(0 1 {name})"), Dialect::Ngspice, "stands where an argument or the closing parenthesis");
+    }
+    refused("V1 a 0 SIN 0 1 freq", Dialect::Ngspice, "the source function or parameter \"freq\"");
+}
+
+/// ngspice 42 puts the value in place of a name only after a blank, and passes over one straight after a parenthesis.
+#[test]
+fn a_name_is_written_where_ngspice_finds_it() {
+    for (rest, written) in [
+        ("PULSE(lo hi 1n)", " PULSE( lo hi 1n)"),
+        ("SIN( _lo hi )", " SIN( _lo hi)"),
+        ("PWL(t 0 2n hi) td=t", " PWL( t 0 2n hi) td=t"),
+        ("PULSE(0 hi)", " PULSE(0 hi)"),
+        ("EXP({lo} hi 1n)", " EXP({lo} hi 1n)"),
+        ("dc=lo ac 1,p", " DC lo AC 1 p"),
+    ] {
+        assert_eq!(stimulus(rest).render(), written, "{rest}");
+    }
+}
+
 /// ngspice 42 passes over each of these in silence, reads it in its own way or stops.
 #[test]
 fn what_is_not_certain_on_a_source_is_refused() {
@@ -129,6 +160,8 @@ fn what_is_not_certain_on_a_source_is_refused() {
         ("AC 1 AC 2", "a second AC value"),
         ("AC 1 2 3", "\"3\" stands where"),
         ("AC 1,", "the AC phase should be a number"),
+        ("AC mag", "\"mag\" is not a number; put a parameter in braces"),
+        ("AC = mag 90", "\"mag\" is not a number; put a parameter in braces"),
         ("SIN(0 1 1meg) 5", "\"5\" stands where"),
         ("SIN(0 1) PULSE(0 1)", "a second time function"),
         ("PULSE(0)", "a time function with 1 arguments; expected PULSE("),

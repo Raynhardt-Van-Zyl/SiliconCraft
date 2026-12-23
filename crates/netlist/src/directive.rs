@@ -1,7 +1,7 @@
 //! Analyses, and the settings and requests that go with them.
 
 use crate::expression::is_identifier;
-use crate::token::{Punctuation, Token, Tokens};
+use crate::token::{BLANKS, Punctuation, Token, Tokens};
 use crate::{Dialect, Netlist, Refusal, Result, brief, folded};
 
 const WHAT: &str = "netlist::parse";
@@ -172,6 +172,7 @@ impl Directive {
                 (Self::Transient { step, stop, start, max_step, use_initial_conditions }, "step stop [start [max_step]] [uic]")
             }
             ".save" => {
+                refuse_loose_signals(rest)?;
                 let mut signals = Vec::new();
                 while tokens.peek(0).is_some() {
                     signals.push(read_signal(&mut tokens)?);
@@ -329,6 +330,22 @@ fn read_voltage(tokens: &mut Tokens, head: &str, takes_names: bool) -> Result<(S
     expect(tokens, &|token| *token == Token::Equals)?;
     let value = tokens.required_value(&format!("the voltage of {net:?} in {head}"), &[], takes_names)?;
     Ok((net, value))
+}
+
+/// Refuse blanks and other text around the parentheses of signals that the tokens do not show. ngspice 42 takes
+/// `v(a)-v(b)` for one signal, which does not exist, and `v (a)` for two.
+fn refuse_loose_signals(text: &str) -> Result<()> {
+    for (at, c) in text.char_indices().filter(|(_, c)| matches!(c, '(' | ')')) {
+        let (before, after) = (&text[..at], &text[at + 1..]);
+        let word = |text: &str| brief(text.trim_end_matches(BLANKS).rsplit(BLANKS).next().unwrap_or_default());
+        if c == '(' && before.ends_with(BLANKS) {
+            return Err(Refusal::unsupported(WHAT, format!("a blank before the parenthesis of the signal {}", word(before))));
+        }
+        if c == ')' && !after.is_empty() && !after.starts_with(BLANKS) {
+            return Err(Refusal::unsupported(WHAT, format!("nothing separates the signal {} from the text after it", word(&text[..=at]))));
+        }
+    }
+    Ok(())
 }
 
 /// Read a signal such as `v(a, b)`, `@M1[gm]` or `all` without the blanks in it.
