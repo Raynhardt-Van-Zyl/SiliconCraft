@@ -3,9 +3,8 @@
 use proptest::prelude::*;
 use siliconcraft_geometry::Coord;
 
-use super::checker::faults;
 use super::deck::*;
-use super::{TestResult, invalid, on_layer, rect, rectangles, unsupported};
+use super::{TestResult, faults, invalid, on_layer, rect, rectangles, unsupported};
 use crate::{MAX_SHAPES, Refusal, via_array};
 
 /// The page's technology with the rules that the via between the metals needs.

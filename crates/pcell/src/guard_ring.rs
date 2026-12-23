@@ -53,26 +53,27 @@ pub(crate) fn draw(
     for layer in [Some(tap.active), Some(metal), tap.implant, roles.well].into_iter().flatten() {
         needs.width(layer);
     }
-    needs.clearance(tap.active, tap.active);
-    needs.clearance(metal, metal);
+    needs.clearance(tap.active, tap.active, false);
+    needs.clearance(metal, metal, false);
     if let Some(implant) = tap.implant {
-        needs.spacing(implant, implant);
+        needs.spacing(implant, implant, false);
     }
-    needs.clearance(tap.active, roles.active);
-    needs.clearance(tap.active, roles.gate);
+    // The ring draws no gate and no implant of the device, so nothing of its own overlaps those.
+    needs.clearance(tap.active, roles.active, false);
+    needs.clearance(tap.active, roles.gate, false);
     if let Some(implant) = roles.implant {
-        needs.spacing(implant, tap.active);
+        needs.spacing(implant, tap.active, false);
     }
     if let Some(implant) = tap.implant {
-        needs.spacing(implant, roles.active);
+        needs.spacing(implant, roles.active, tap.active == roles.active);
     }
     if let (Some(a), Some(b)) = (roles.implant, tap.implant) {
-        needs.spacing(a, b);
+        needs.spacing(a, b, false);
     }
-    let margin = needs.enclosure(cut, tap.active).max(needs.enclosure(cut, metal));
-    let implant_margin = tap.implant.map_or(0, |implant| needs.enclosure(tap.active, implant));
+    let margin = needs.enclosure(cut, tap.active, false).max(needs.enclosure(cut, metal, false));
+    let implant_margin = tap.implant.map_or(0, |implant| needs.enclosure(tap.active, implant, false));
     if let Some(well) = roles.well {
-        needs.enclosure(tap.active, well);
+        needs.enclosure(tap.active, well, false);
     }
     let gap = needs.cut_gap(cut);
     needs.finish()?;

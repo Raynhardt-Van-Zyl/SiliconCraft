@@ -181,6 +181,7 @@ id = "gate.active_space"
 kind = "min_spacing"
 layer = 2
 other = 1
+overlap = "allowed"
 spacing_nm = 40
 
 [[rules]]
@@ -195,6 +196,7 @@ id = "contact.gate_space"
 kind = "min_spacing"
 layer = 10
 other = 2
+overlap = "allowed"
 spacing_nm = 45
 
 [[rules]]
@@ -202,6 +204,7 @@ id = "contact.active_space"
 kind = "min_spacing"
 layer = 10
 other = 1
+overlap = "allowed"
 spacing_nm = 55
 
 [[rules]]
@@ -209,6 +212,7 @@ id = "contact.in_active"
 kind = "min_enclosure"
 inner = 10
 outer = 1
+inner_beside_outer = "allowed"
 enclosure_nm = 20
 
 [[rules]]
@@ -216,7 +220,13 @@ id = "contact.in_gate"
 kind = "min_enclosure"
 inner = 10
 outer = 2
+inner_beside_outer = "allowed"
 enclosure_nm = 25
+
+[[rules]]
+id = "contact.landing"
+kind = "unsupported"
+description = "Every contact lies on exactly one of active and gate"
 
 [[rules]]
 id = "contact.in_metal1"
@@ -242,6 +252,7 @@ id = "nplus.active_space"
 kind = "min_spacing"
 layer = 3
 other = 1
+overlap = "allowed"
 spacing_nm = 60
 
 [[rules]]
@@ -249,6 +260,7 @@ id = "nplus.of_active"
 kind = "min_enclosure"
 inner = 1
 outer = 3
+inner_beside_outer = "allowed"
 enclosure_nm = 30
 
 [[rules]]
@@ -268,6 +280,7 @@ id = "pplus.active_space"
 kind = "min_spacing"
 layer = 4
 other = 1
+overlap = "allowed"
 spacing_nm = 60
 
 [[rules]]
@@ -275,6 +288,7 @@ id = "pplus.of_active"
 kind = "min_enclosure"
 inner = 1
 outer = 4
+inner_beside_outer = "allowed"
 enclosure_nm = 30
 
 [[rules]]
@@ -295,6 +309,7 @@ id = "nwell.of_active"
 kind = "min_enclosure"
 inner = 1
 outer = 5
+inner_beside_outer = "allowed"
 enclosure_nm = 100
 
 [[rules]]
@@ -308,6 +323,7 @@ id = "low_vt.of_active"
 kind = "min_enclosure"
 inner = 1
 outer = 6
+inner_beside_outer = "allowed"
 enclosure_nm = 40
 ```
 
@@ -341,8 +357,8 @@ cut_spacing_nm = 10
 | Rule kind | Fields after `id` and `kind` |
 | --- | --- |
 | `min_width` | `layer`, `width_nm` |
-| `min_spacing` | `layer`, optional `other`, `spacing_nm` |
-| `min_enclosure` | `inner`, `outer`, `enclosure_nm` |
+| `min_spacing` | `layer`, optional `other`, optional `overlap` if there is an `other`, `spacing_nm` |
+| `min_enclosure` | `inner`, `outer`, optional `inner_beside_outer`, `enclosure_nm` |
 | `min_extension` | `layer`, `over`, `extension_nm` |
 | `min_area` | `layer`, `area_nm2` as a TOML integer or decimal string |
 | `density` | `layer`, `min_percent`, `max_percent`, `window_nm` |
@@ -350,31 +366,195 @@ cut_spacing_nm = 10
 
 Rule IDs and via names are unique within the package. A via connects two distinct conducting
 layers through a third declared cut layer. Width, area, density window and via cut size are positive.
-Spacing, enclosure and extension may be zero. Density limits are ordered integers from 0 to 100.
+Spacing, enclosure and extension may be zero. `overlap` and `inner_beside_outer` are `"forbidden"` or `"allowed"`.
+`overlap` is refused in a rule on a single layer, whatever its value, and so is a field that a kind doesn't have.
+Density limits are ordered integers from 0 to 100.
 Use `Technology::rules_for` for the rules associated with a layer, `via_between` for a bottom-to-top pair
 and `via` for a via by its exact name.
 
-### What the rules mean
+### What each rule kind means
 
-Shapes of one layer are merged first. The merged layer is cut into its widest horizontal bands, called
-pieces below. An island is a set of pieces connected by shared edges. Two pieces that touch at a point
-aren't connected. The gap between two pieces is the larger of their gaps along x and along y, so it is never
-more than the real distance.
+Native DRC and the generators read every rule as this section defines it. Declare a rule with one of these
+kinds only if it means the same in the process. Otherwise declare it as `unsupported`. The report then names it
+as not checked, which is better than a pass that means something else.
 
-| Rule kind | Met when |
+**Common to all kinds**
+
+- A rule reads each layer merged through the placed hierarchy. Seams between shapes, cell boundaries, nets
+  and labels play no part. A rule reads one layer ID: if the drawing, pin and fill shapes of a metal are
+  separate layers, the space between them is not checked.
+- A *shape* below is a piece of the merged layer that hangs together through edges. Pieces that only meet at a
+  point are two shapes. Two layers *overlap*, or *meet*, if they share area. Touching is not overlapping.
+- Distances are Euclidean, and a distance equal to the limit passes. Squares whose corners are 80 nm apart in
+  both x and y are 113 nm apart, so they pass a limit of 100 nm. A process that compares the larger of the two
+  extents would fail them.
+- Within one layer, parallel edges count where they stand opposite each other. Corners count if they stand
+  diagonally opposite and nothing else touches the box between them.
+- Only shapes with edges along x and y can be checked. Any other shape on a layer of a checked rule stops the
+  whole run with an error, and so does a layer above the size limits.
+- Every violation repeats the ID of its rule, so a rule with an ID longer than 256 bytes is not checked. The
+  report names it with that reason.
+
+In the examples, `[x0, y0, x1, y1]` is a rectangle in nanometres.
+
+**`min_width`**: how wide `layer` is, between parallel edges and also at a neck between two concave corners.
+Pieces that only touch at a point are 0 nm wide there.
+
+> `[0, 0, 10, 10]` with `[7, 6, 17, 16]` has a neck of 3 by 4 nm. It passes 5 nm and fails 6 nm.
+
+**`min_spacing`** without `other`: the space between separate shapes of `layer`, and also in notches, slots and
+holes of one shape. Shapes that touch at a point are 0 nm apart. With `other` equal to `layer`, the rule means the
+same.
+
+> `[0, 0, 10, 10]` and `[13, 14, 20, 20]` are 5 nm apart. They pass 5 nm and fail 6 nm.
+
+#### Two layers that may overlap or lie apart
+
+Some layers must never touch, such as the two implants. Others cross in every transistor, such as gate and active.
+Two optional fields say which it is. Each takes `"forbidden"` or `"allowed"`, and a rule without the field forbids.
+
+| Field | On | What it allows | Use it for | Never for |
+| --- | --- | --- | --- | --- |
+| `overlap` | `min_spacing` with `other` | The two layers may share area | Gate and active, a contact and the gate or active, an implant and the active of a tap | Layers that never cross, such as n-type and p-type implants |
+| `inner_beside_outer` | `min_enclosure` | A shape of `inner` may share no area with `outer` | A contact in active and the same contact layer in gate, active in an implant or a well | A contact in metal, a via in either of its metals |
+
+A field that stands in the wrong place gives a pass that nobody meant: a contact without metal, or two crossed
+implants. A report therefore lists what each checked rule leaves out because of its field.
+
+**`min_spacing`** with `other`, overlap forbidden: every point of one layer is at least the limit away from every
+point of the other. Shared area is a violation at every limit, even 0. Shapes that touch are 0 nm apart, so they
+pass 0 and fail 1 nm. Two implants that may abut but not overlap have a limit of 0. Distances within one of the
+layers are not checked.
+
+> `[0, 0, 10, 5]` on one layer and `[10, 0, 20, 5]` on the other pass 0 and fail 1 nm.
+
+**`min_spacing`** with `other` and `overlap = "allowed"`: shared area is never a violation, however small it is. A
+violation is a pair of sides or a pair of corners, one of each layer, that face each other from less than the
+limit. **It doesn't matter what lies between them**, on either layer.
+
+- Two parallel sides face each other if each has its own layer behind it, each looks towards the other, and they
+  stand opposite each other over some length. Sides that coincide are 0 nm apart.
+- An *outward corner* is a point where a layer covers one quadrant and neither quadrant beside it. The other layer
+  plays no part in that. Two outward corners face each other if they point in opposite directions and each lies in
+  the direction that the other points to. Straight above, straight beside and at the same point count.
+- A report leaves out a pair with a nearer pair of the same sort between them.
+
+Any two shapes, one of each layer, that share no area are therefore at least the limit apart at every point. If the
+two layers don't overlap anywhere, both meanings of the rule give the same result. A limit of 0 can't be broken.
+
+A gate that crosses active is no violation at any limit. Where the two outlines meet, the sides are perpendicular, so
+they don't face each other. Around the crossing, everything counts. In this table, active is `[0, 0, 100, 60]` and
+the gate is `[40, -20, 50, 75]`, unless the first column gives other shapes. The gate passes a limit as large as the
+distance and fails the next one.
+
+| Layout | Distance |
 | --- | --- |
-| `min_width` | Both sides of every piece are at least `width_nm`, and so is every edge that two pieces share. |
-| `min_spacing` on one layer | Any two pieces that share no edge have a gap of at least `spacing_nm`. This includes notches. `other` may be left out or repeat `layer`. |
-| `min_spacing` between two layers | Any two pieces that don't overlap, one of each layer, have a gap of at least `spacing_nm`. The pieces of two islands are exempt only if one island lies wholly inside the other, such as a contact in its own pad. |
-| `min_enclosure` | Every island of `inner` that overlaps `outer` is covered by it, with `enclosure_nm` to spare on every side and at every corner. An island beside `outer` is exempt, because one cut layer can serve several contacts. |
-| `min_extension` | Where `layer` overlaps a piece of `over`, it passes two opposite sides of it, and passes every side it reaches by `extension_nm`. Of the gate over active, this is the end cap. Of active over the gate, it is the length of the source and drain. Of an implant over active, it is an enclosure. |
-| `min_area` | Every island has at least `area_nm2`. Holes don't count. |
+| The gate alone | none |
+| Bend `[50, 65, 90, 75]` above active | 5 nm |
+| Bend `[50, 60, 90, 70]`, flush with the edge of active | 0 nm |
+| Bend `[50, 50, 90, 70]`, across that edge | none |
+| L-shaped gate `[40, -20, 50, 30]`, `[40, 20, 120, 30]` that bends on active and leaves it on the right | none |
+| Gate `[90, -20, 100, 80]`, `[90, 70, 130, 80]`, `[120, 30, 130, 80]` that comes back beside active | 20 nm |
+| U-shaped gate `[20, -20, 30, 75]`, `[60, -20, 70, 75]`, `[20, 75, 70, 85]` with its base above active | 15 nm |
+| Active with a step `[0, 60, 30, 100]` beside the gate | 10 nm |
+| Gate `[40, -20, 60, 75]` without `[50, 60, 60, 65]`, a notch right above active | 5 nm |
+| Gate `[-30, -40, -3, -4]`, corner to corner 3 by 4 nm from active | 5 nm |
+| Gate `[103, 64, 120, 90]`, the same distance. A second gate `[95, -20, 101, 62]` over that corner of active changes nothing | 5 nm |
+| Gate `[100, 0, 120, 60]` or `[100, 60, 110, 80]`, which touches active along an edge or at a point | 0 nm |
+| Active `[0, 0, 10, 40]` and gate `[0, 30, 10, 60]`, `[0, 50, 50, 60]`, `[40, 40, 50, 50]`, whose end is level with active's corner | 30 nm |
 
-If two rules limit the same thing, both hold. The generators in `siliconcraft-pcell` measure every cell this
-way. A band can be shorter than the shape it is part of, such as the side of a small ring, and then the
-measurement may refuse a legal cell. Shapes of two layers that overlap aren't too close by these rules, so a
-wire may cross a gate. `density` and `unsupported` rules are only reported as unchecked. Enter a rule that
-holds only in some places, such as a wider spacing in large contact arrays, as `unsupported`.
+A shape that lies wholly inside one of the other layer has no distance to it. It does have one to the next shape, and
+also to another arm of the same shape or to the far side of a hole. Nets play no part, so such a violation can be
+harmless.
+
+> Contact `[5, 5, 55, 55]` in gate `[0, 0, 60, 60]` passes every limit. With a second gate `[70, 0, 130, 60]`, or if
+> that is an arm of the same gate, it passes 15 nm and fails 16 nm. Contact `[5, 20, 15, 30]` in the gate without
+> `[20, 20, 40, 40]` is 25 nm from the far side of the hole.
+
+Three things are not a matter of distance here, so declare the rules that see them:
+
+- A contact that lies half on a gate, such as `[50, 5, 100, 55]` on `[0, 0, 60, 60]`. `min_enclosure` fails it at
+  every limit, with either meaning. Declare one for every such pair.
+- A gate that ends on active, or turns back on it like a U. `min_extension` of gate over active reports it.
+- A gate that runs along active and covers its edge by 1 nm. `min_extension` of active over gate reports it, because
+  active ends on the gate. Gate and active need all three rules.
+
+**`min_enclosure`**, every shape of `inner` on `outer`: every point of `inner` is at least the limit away from area
+without `outer`, on all sides and diagonally. Area of `inner` without `outer` on it is a violation at every limit,
+even 0. So is every shape of `inner` if the layout has no `outer` at all.
+
+> `inner` `[5, 5, 10, 10]` in `outer` `[0, 0, 15, 20]` passes 5 nm. It fails 6 nm on three sides.
+
+**`min_enclosure`** with `inner_beside_outer = "allowed"`: a shape of `inner` that shares no area with `outer` is not
+judged. Every other shape is judged as a whole, exactly as above. With `outer` `[0, 0, 15, 20]`:
+
+| `inner` | Result |
+| --- | --- |
+| `[5, 5, 10, 10]` | passes 5 nm and fails 6 nm |
+| `[30, 5, 35, 10]`, apart from `outer` | not judged |
+| `[15, 5, 20, 10]`, which touches it from outside | not judged. The `min_spacing` of the pair sees 0 nm |
+| A shape in a hole of `outer` | not judged |
+| `[13, 5, 18, 10]`, partly on it | fails every limit |
+| `[12, 5, 20, 10]`, if `outer` has a second shape `[17, 0, 30, 20]` | fails every limit, because the 2 nm between the two are not covered |
+| The same, if the second shape is `[15, 0, 30, 20]` | passes 5 nm, because `outer` is one shape there |
+
+A contact on neither active nor gate passes both of its enclosure rules with this field, and a contact on the channel
+can pass them too. No kind of rule says that every contact lies on exactly one of the two. Declare it as
+`unsupported`, as this page's `contact.landing` does, so that every report names it.
+
+#### Extension, area and density
+
+**`min_extension`**: how far `layer` goes on past `over` where it crosses it. Of gate over active, this is the end
+cap. Of active over gate, it is the length of the source and drain. It has two parts:
+
+- From each side of `over` that `layer` covers, `layer` goes on straight outwards for at least the limit. Another
+  `over` shape on the way changes nothing. From a corner of `over` that `layer` covers all around, the distance
+  to the nearest notch in `layer` counts in the same way.
+- `layer` crosses `over` completely. It is a violation at every limit, even 0, if `layer` ends on `over`, has a stub
+  on it, turns back on it like a U or a ring, or covers just one of its corners. Other bends and steps on `over`
+  pass if every arm leaves `over`. So does a `layer` shape that covers one end of `over` or all of it.
+
+The exact test for the second part counts the corners of `layer` that have `over` across both of their edges. A shared
+area is a violation if one of its edges has outward corners at both ends and `over` across all of it, or if one of its
+outlines, outer or around a hole, has more outward than inward corners. So a covered corner of `over` passes if a slot
+in `layer` splits the cover into two arms. An end of `layer` at the edge of a slot in `over` is not such a violation
+either, but it extends into the slot by 0 nm.
+
+Nothing is checked where the two layers share no area. A gate that stops just before active is not reported.
+
+> `over` `[0, 0, 100, 60]` and `layer` `[40, -20, 50, 75]`: passes 15 nm and fails 16 nm at the top.
+> `over` `[0, 0, 20, 12]` and `layer` `[8, -4, 10, 6]`: always fails, because `layer` ends on `over`.
+
+This is not an enclosure. A contact that sticks out of one straight side of a metal passes `min_extension` of the
+metal over the contact.
+
+**`min_area`**: the area of each separate shape of `layer`. Pieces that share an edge are one shape, pieces that
+touch at a point are two, and holes don't count.
+
+**`density`**: not checked by a run yet. The rule declares a window, but neither the step between windows nor the
+area they must cover, so a report names it as not checked.
+
+#### What to declare as `unsupported`
+
+- A rule that measures corners by their larger extent, or only counts edges that face each other.
+- A limit that depends on the width, the parallel length or the net of a shape, or that is different for notches.
+- A different limit for a gate's own active and for unrelated active, or an exemption for shapes of one net.
+- An enclosure on two sides only, or one that reads a combination of layers.
+- An enclosure that `inner` may keep in part, such as a tap that lies half in one implant and half in the other. A
+  shape that is partly on `outer` always fails.
+- A rule that forbids bends of `layer` on `over`, or allows it to turn back there, such as a U-shaped gate. A bend
+  of a crossing gate that covers the edge of active by 1 nm can pass all three rules for gate and active.
+- A rule that holds only in some places, such as a wider spacing in large contact arrays.
+
+If two rules limit the same thing, both hold. Native DRC doesn't check the manufacturing grid or the sizes in
+`vias.toml`.
+
+#### Packages from before the two fields
+
+A package without the fields loads as before and keeps its digest. DRC gives it the same results as before: a rule on
+two layers that says nothing reports every overlap and every shape beside the outer layer. So no old failure turns
+into a pass. The generators used to accept such rules for gate and active and for contacts. They now refuse them, and
+name each rule and the field that it lacks.
 
 ## Devices
 
@@ -499,10 +679,11 @@ own `markers` if they must be told apart there.
 
 ### Rules that the generators need
 
-A generator refuses a device if one of these rules is missing, and names all that are. Declare 0 for a
-spacing, an enclosure or an extension only if the process has no such limit. The width of a layer without a
-limit is the manufacturing grid. The page's own `rules.toml` has everything its two transistors and their guard
-rings need.
+The rules mean the same here as in [What each rule kind means](#what-each-rule-kind-means). A generator refuses a
+device if one of the rules below is missing or forbids what the cell has to do. It names all of them before it draws
+anything. Declare 0 for a spacing, an enclosure or an extension only if the process has no such limit. The width of a
+layer without a limit is the manufacturing grid. The page's own `rules.toml` has everything its two transistors and
+their guard rings need.
 
 | Rule | A transistor needs it for |
 | --- | --- |
@@ -524,11 +705,35 @@ to `active`, `gate` and `implant`, and of the tap's `implant` to `active` and `i
 
 An array of vias needs `min_width` of both layers and `min_enclosure` of the cut in both.
 
-A `min_extension` of the outer layer over the inner one counts as an enclosure. The spacing between conductors
-or cuts and the extension of the gate can't be 0, because parts of the device would touch. The spacing between
-implants can. `cut_spacing_nm` applies beside any `min_spacing` of the cut layer. The generators need a
-`cut_size_nm` that is a multiple of the manufacturing grid and layers with the purpose `drawing` for every via
-they draw.
+Some of these rules have to allow what the cell does. A silent rule is refused there. Every other rule named above may
+have either meaning.
+
+| Field | Rule | Needed if |
+| --- | --- | --- |
+| `overlap = "allowed"` | `gate` to `active` | always in a transistor |
+| | A cut layer to `gate` or `active` | a contact of the transistor on that cut layer starts on that layer. With one contact layer for both, this is the source and drain cut to `gate` and the gate cut to `active` |
+| | `implant` to the tap's `active`, `gate` to the tap's `active` | the transistor has a bulk contact on its own `active` layer |
+| | The tap's `implant` to `active` | the same, and in a guard ring if the tap is on the `active` layer of the device |
+| `inner_beside_outer = "allowed"` | A cut layer in `gate` or in an `active` | another contact of the transistor on that cut layer starts on another layer |
+| | `active` in `implant`, the tap's `active` in its `implant` | the transistor has a bulk contact on its own `active` layer |
+
+The generators draw with bounding boxes and keep the larger of the gaps along x and y at the limit. The real distance
+is never less than that, so this only makes a cell a little larger. A `min_extension` of the outer layer over the inner
+one counts as an enclosure when a cell is drawn. Then native DRC checks the finished cell against every declared rule.
+A cell that a generator returns therefore passes DRC on its own, except for `density` and `unsupported` rules, which it
+lists as unchecked.
+
+This last check also sees rules that the generator didn't ask about, such as a silent `min_spacing` of `implant` to
+`gate`. The refusal names every rule that the cell breaks, says what is wrong, and gives the field if a permission alone
+would let the cell pass that rule. One case is easy to miss:
+without `inner_beside_outer = "allowed"`, a `min_enclosure` fails if a cell draws the inner layer and not the outer one.
+An array of the active contact has no implant or well, an `nmos` in the substrate has no n-well, and a guard ring has
+none of the device's markers. This is why `nwell.of_active` and `low_vt.of_active` have the field.
+
+The spacing between conductors or cuts and the extension of the gate can't be 0, because parts of the device would
+touch. The spacing between implants can be 0. `cut_spacing_nm` applies beside any `min_spacing` of the cut layer. The
+generators need a `cut_size_nm` that is a multiple of the manufacturing grid and layers with the purpose `drawing` for
+every via they draw.
 
 Declare every other rule that the process has, because a generator can't tell that one is missing. Without a
 `min_extension` of `active` over `gate`, for example, the source and drain are only as long as their contacts,

@@ -44,7 +44,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `units` | §7.1 | M0 | done | | Integer-nanometre lengths and SI quantities (ported from PCBCraft) |
 | `geometry` | §7 | M0-M1 | done | | Exact polygons, paths, transforms, Manhattan region booleans and sizing, trapezoid decomposition and triangulation |
 | `spatial` | §7.3 | M1 | done | geometry | Balanced incremental bounds index with exact range and nearest queries |
-| `pdk` | §8 | M2 | 2 | geometry, units | Installed package locks, layer maps, and native rule, via, device and corner declarations. Rule coverage and installation are planned. |
+| `pdk` | §8 | M2 | 1 | geometry, units | Installed package locks, layer maps, and native rule, via, device and corner declarations. Installation is planned. |
 | `database` | §6 | M0 | done | geometry, pdk | Libraries, cells, views, instances, shapes, nets, ports, revisions, with indexes that keep edits fast in large designs |
 | `commands` | §14.2 | M0 | done | database, geometry, pdk | Commands that create, change and remove design objects, transactions, undo, redo, audit |
 | `storage` | §12.3 | M0 | 4 | database, pdk | Project folders, deterministic saves, recovery, archives |
@@ -55,10 +55,10 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `netlist` | §12.2 | M2 | done | units | SPICE and CDL netlist parsing, writing and flattening, exact parameter expressions, SPICE numbers |
 | `schematic` | §4.1 | M2 | 1 | database, geometry, netlist, pdk | Stored form of schematics and symbols, exact nets, junctions, generated symbols, ERC and hierarchical netlisting. Cross-probing to layout is planned. |
 | `connectivity` | §6.2 | M2 | 1 | database, geometry, pdk | Nets extracted through the placed hierarchy, with their geometry, shorts and opens. Incremental updates are planned. |
-| `pcell` | §9 | M2 | 3 | database, geometry, pdk | MOS transistors, via arrays and guard rings drawn from the declared rules and measured against them. Resistors, capacitors and scripted generators are planned. |
+| `pcell` | §9 | M2 | 3 | database, drc, geometry, pdk | MOS transistors, via arrays and guard rings drawn from the declared rules and checked against them by native DRC. Resistors, capacitors and scripted generators are planned. |
 | `waveform` | §4.3 | M3 | 2 | | ngspice raw files, four-state VCD, measurements, run comparison and display decimation. FST and derived signals are planned. |
 | `adapters` | §15 | M3 | 6 | netlist, waveform | Finds ngspice and KLayout and runs simulations and DRC decks as separate processes, with a record of each run. KLayout LVS, Netgen, Magic, Yosys, OpenROAD and OpenSTA are planned. |
-| `drc` | §4.4 | M3 | 7 | database, geometry, layout, pdk | Native minimum-area checks with rule coverage. Other rule kinds are planned. |
+| `drc` | §4.4 | M3 | 1 | database, geometry, layout, pdk | Native width, spacing, enclosure, extension, area and density checks, the one implementation of what a declared rule means, rule coverage and report comparison. Antenna checks are planned. |
 | `lvs` | §4.4 | M3-M5 | 1 | database, netlist, pdk, connectivity | Comparison of netlists, with parameterised hierarchies on either side and a checked mapping of devices and nets, and reduction of parallel and series devices. Device extraction from a layout is planned. |
 | `pex` | §4.4, §12.1 | M3-M5 | 1 | database, netlist, pdk, connectivity, units | SPEF reading and writing, back-annotation of a netlist with parasitics. Extraction from layout is planned. |
 | `spice` | §10 | M3-M5 | 7 | netlist, waveform | Analyses and the native simulator |
@@ -74,7 +74,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `apps/desktop` | §13 | M1 | 1 | engine, rendering | `siliconcraft` |
 | `apps/web` | §13.3 | M1 | 1 | engine, rendering | Browser build |
 
-74 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
+67 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
 dependency graph above is declared before code uses it; set it back to `warn` once the crates are
 implemented.
 

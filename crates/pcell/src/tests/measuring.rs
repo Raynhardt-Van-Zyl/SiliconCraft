@@ -1,29 +1,38 @@
-//! The two rule checkers on small drawings: the one that guards every generated cell, and the
-//! independent one of these tests.
+//! Native DRC, which guards every generated cell, and the independent checker of these tests on small drawings. Both
+//! read the rules from docs/pdk-package-format.md, so they have to agree.
+
+use std::rc::Rc;
 
 use proptest::prelude::*;
-use siliconcraft_geometry::Rect;
+use siliconcraft_drc::{RuleCheck, check_rule};
+use siliconcraft_geometry::{Rect, Region};
 use siliconcraft_pdk::{DesignRule, LayerId};
 
 use super::checker::Checker;
 use super::deck::*;
-use super::{TestResult, rect};
-use crate::measure::{Layers, Outcome};
+use super::rect;
 
 fn on(layer: LayerId, shapes: &[Rect]) -> Vec<(LayerId, Rect)> {
     shapes.iter().map(|&rect| (layer, rect)).collect()
 }
 
+/// Whether native DRC finds no breach of a rule.
+fn passes_drc(shapes: &[(LayerId, Rect)], rule: &DesignRule) -> bool {
+    let region = |layer: LayerId| {
+        let drawn = shapes.iter().filter(|(id, _)| *id == layer).map(|&(_, rect)| rect).collect();
+        Region::from_rectangles(drawn).map(Rc::new)
+    };
+    match check_rule(rule, region).unwrap() {
+        RuleCheck::Checked { breaches, .. } => breaches.is_empty(),
+        RuleCheck::NotChecked { reason } => panic!("{rule:?}: {reason}"),
+    }
+}
+
 /// What both checkers say about a rule. They must agree.
 #[track_caller]
 fn meets(shapes: &[(LayerId, Rect)], rule: &DesignRule) -> bool {
-    let measured = Layers::new(shapes.iter().copied()).unwrap().outcome(rule);
-    let met = match &measured {
-        Outcome::Met => true,
-        Outcome::Broken(_) => false,
-        other => panic!("{rule:?} gave {other:?}"),
-    };
-    assert_eq!(Checker::new(shapes).meets(rule), Some(met), "{rule:?} on {shapes:?}: {measured:?}");
+    let met = passes_drc(shapes, rule);
+    assert_eq!(Checker::new(shapes).meets(rule), Some(met), "{rule:?} on {shapes:?}");
     met
 }
 
@@ -32,66 +41,91 @@ fn width_sees_thin_shapes_and_the_neck_between_two_squares() {
     let bar = on(METAL1, &[rect(0, 0, 100, 50)]);
     assert!(meets(&bar, &width(METAL1, 50)));
     assert!(!meets(&bar, &width(METAL1, 51)));
-    // Every horizontal and vertical chord is at least 100, and yet the squares join in 10 nm.
+    // Every horizontal and vertical chord is at least 100, and yet the squares join in a neck of 10 by 10 nm.
     let squares = on(METAL1, &[rect(0, 0, 100, 100), rect(90, 90, 190, 190)]);
-    assert!(meets(&squares, &width(METAL1, 10)));
-    assert!(!meets(&squares, &width(METAL1, 50)));
+    assert!(meets(&squares, &width(METAL1, 14)));
+    assert!(!meets(&squares, &width(METAL1, 15)));
     // Two rectangles that share an edge of 20.
     let step = on(METAL1, &[rect(0, 0, 100, 100), rect(80, 100, 180, 200)]);
     assert!(meets(&step, &width(METAL1, 20)));
     assert!(!meets(&step, &width(METAL1, 21)));
+    // Shapes that only touch at a point have no width there.
+    assert!(!meets(&on(METAL1, &[rect(0, 0, 10, 10), rect(10, 10, 20, 20)]), &width(METAL1, 1)));
 }
 
 #[test]
 fn spacing_on_one_layer_covers_corners_and_notches() {
     let diagonal = on(METAL1, &[rect(0, 0, 10, 10), rect(14, 13, 24, 23)]);
-    assert!(meets(&diagonal, &spacing(METAL1, METAL1, 4)));
-    assert!(!meets(&diagonal, &spacing(METAL1, METAL1, 5)));
+    assert!(meets(&diagonal, &spacing(METAL1, METAL1, 5)));
+    assert!(!meets(&diagonal, &spacing(METAL1, METAL1, 6)));
     let corners = on(METAL1, &[rect(0, 0, 10, 10), rect(10, 10, 20, 20)]);
     assert!(meets(&corners, &spacing(METAL1, METAL1, 0)));
     assert!(!meets(&corners, &spacing(METAL1, METAL1, 1)));
     let notch = on(METAL1, &[rect(0, 0, 50, 10), rect(0, 10, 20, 40), rect(28, 10, 50, 40)]);
     assert!(meets(&notch, &spacing(METAL1, METAL1, 8)));
-    assert!(!meets(&notch, &spacing(METAL1, METAL1, 9)));
-    let same = DesignRule::MinSpacing { layer: METAL1, other: Some(METAL1), spacing: 9 };
-    assert!(!meets(&notch, &same));
+    let same = |overlap| DesignRule::MinSpacing { layer: METAL1, other: Some(METAL1), overlap, spacing: 9 };
+    for rule in [spacing(METAL1, METAL1, 9), same(Default::default()), same(siliconcraft_pdk::Permission::Allowed)] {
+        assert!(!meets(&notch, &rule), "{rule:?}");
+    }
 }
 
+/// A contact in its own gate, next to another gate.
 #[test]
-fn spacing_between_layers_exempts_a_contact_from_its_own_pad_only() {
+fn spacing_between_layers_allows_an_overlap_only_if_the_rule_does() {
     let mut shapes = on(GATE, &[rect(0, 0, 60, 60), rect(70, 0, 130, 60)]);
     shapes.extend(on(CONTACT, &[rect(5, 5, 55, 55)]));
-    assert!(meets(&shapes, &spacing(CONTACT, GATE, 15)));
-    assert!(!meets(&shapes, &spacing(CONTACT, GATE, 45)));
-    assert!(!meets(&shapes, &spacing(GATE, CONTACT, 16)));
-    // An implant that lies inside a well is not beside it either.
-    let mut nested = on(NWELL, &[rect(0, 0, 100, 100)]);
-    nested.extend(on(NPLUS, &[rect(1, 1, 99, 99)]));
-    assert!(meets(&nested, &spacing(NWELL, NPLUS, 50)));
+    assert!(meets(&shapes, &allowed(spacing(CONTACT, GATE, 15))));
+    assert!(!meets(&shapes, &allowed(spacing(GATE, CONTACT, 16))));
+    assert!(!meets(&shapes, &spacing(CONTACT, GATE, 0)));
+    // Side by side the two meanings are the same.
+    let mut beside = on(NWELL, &[rect(0, 0, 100, 100)]);
+    beside.extend(on(NPLUS, &[rect(103, 104, 199, 199)]));
+    for rule in [spacing(NWELL, NPLUS, 5), allowed(spacing(NWELL, NPLUS, 5))] {
+        assert!(meets(&beside, &rule));
+    }
+    for rule in [spacing(NWELL, NPLUS, 6), allowed(spacing(NWELL, NPLUS, 6))] {
+        assert!(!meets(&beside, &rule));
+    }
+    // In a gate with a hole, the far side of the hole counts. It is 25 nm away.
+    let mut frame = on(GATE, &[rect(0, 0, 60, 20), rect(0, 20, 20, 40), rect(40, 20, 60, 40), rect(0, 40, 60, 60)]);
+    frame.extend(on(CONTACT, &[rect(5, 20, 15, 30)]));
+    assert!(meets(&frame, &allowed(spacing(CONTACT, GATE, 25))));
+    assert!(!meets(&frame, &allowed(spacing(CONTACT, GATE, 30))));
 }
 
 #[test]
-fn enclosure_judges_whole_islands() {
+fn enclosure_judges_whole_shapes() {
     let square = |x1: i64| {
         let mut shapes = on(CONTACT, &[rect(0, 0, 10, 10)]);
         shapes.extend(on(ACTIVE, &[rect(-5, -5, x1, 15)]));
         shapes
     };
-    assert!(meets(&square(15), &enclosure(CONTACT, ACTIVE, 5)));
-    assert!(!meets(&square(14), &enclosure(CONTACT, ACTIVE, 5)));
-    // The left half of the island is covered and the right half is not.
+    // The left half of the shape is covered and the right half is not.
     let mut straddling = on(CONTACT, &[rect(0, 0, 10, 10), rect(10, 0, 20, 10)]);
     straddling.extend(on(ACTIVE, &[rect(-5, -5, 10, 15)]));
-    assert!(!meets(&straddling, &enclosure(CONTACT, ACTIVE, 0)));
-    // The corner counts: a plus shape covers the sides of the grown square but not its corners.
+    // The corner counts: a plus covers the sides of the grown square but not its corners.
     let mut plus = on(CONTACT, &[rect(0, 0, 10, 10)]);
     plus.extend(on(ACTIVE, &[rect(-5, 0, 15, 10), rect(0, -5, 10, 15)]));
-    assert!(!meets(&plus, &enclosure(CONTACT, ACTIVE, 5)));
-    assert!(meets(&plus, &enclosure(CONTACT, ACTIVE, 0)));
-    // A contact elsewhere is none of this layer's business.
+    // Within 3 nm of a side and 4 nm of the other one, the corner still has 5 nm.
+    let mut notched = on(CONTACT, &[rect(0, 0, 10, 10)]);
+    notched.extend(on(ACTIVE, &[rect(-9, -9, 13, 19), rect(13, -9, 19, 14)]));
+    let within = |limit| enclosure(CONTACT, ACTIVE, limit);
+    for rule in [within, |limit| allowed(enclosure(CONTACT, ACTIVE, limit))] {
+        assert!(meets(&square(15), &rule(5)));
+        assert!(!meets(&square(14), &rule(5)));
+        assert!(!meets(&straddling, &rule(0)));
+        assert!(!meets(&plus, &rule(5)));
+        assert!(meets(&plus, &rule(0)));
+        assert!(meets(&notched, &rule(5)));
+        assert!(!meets(&notched, &rule(6)));
+    }
+    // A contact beside active, touching it. Only one of the two meanings lets it be.
     let mut beside = on(CONTACT, &[rect(0, 0, 10, 10)]);
+    assert!(!meets(&beside, &within(0)), "without any active, nothing encloses the contact");
+    assert!(meets(&beside, &allowed(within(5))));
     beside.extend(on(ACTIVE, &[rect(10, 0, 30, 10)]));
-    assert!(meets(&beside, &enclosure(CONTACT, ACTIVE, 5)));
+    assert!(meets(&beside, &allowed(within(5))));
+    assert!(!meets(&beside, &within(0)));
 }
 
 #[test]
@@ -110,6 +144,14 @@ fn extension_needs_the_layer_to_cross() {
     // A cover that passes all four sides has to pass each of them.
     assert!(meets(&crossing(rect(-10, -10, 110, 50)), &extension(GATE, ACTIVE, 10)));
     assert!(!meets(&crossing(rect(-9, -10, 110, 50)), &extension(GATE, ACTIVE, 10)));
+    // A plus passes all four sides far enough, but no corner.
+    let mut plus = on(ACTIVE, &[rect(0, 0, 10, 10)]);
+    plus.extend(on(GATE, &[rect(-5, 0, 15, 10), rect(0, -5, 10, 15)]));
+    assert!(!meets(&plus, &extension(GATE, ACTIVE, 5)));
+    // The gate ends right where active gets wider.
+    let mut wider = on(ACTIVE, &[rect(1, 2, 7, 5), rect(1, 5, 5, 7)]);
+    wider.extend(on(GATE, &[rect(1, 5, 4, 7)]));
+    assert!(!meets(&wider, &extension(GATE, ACTIVE, 0)));
 }
 
 #[test]
@@ -120,42 +162,22 @@ fn area_counts_each_island_on_its_own() {
 }
 
 #[test]
-fn a_breach_states_what_was_measured() -> TestResult {
-    let gate = [(ACTIVE, rect(0, 0, 100, 40)), (GATE, rect(40, -10, 50, 47))];
-    let shapes: Vec<_> =
-        gate.into_iter().chain(on(CONTACT, &[rect(10, 10, 20, 20)])).chain(on(METAL1, &[rect(0, 0, 4, 4), rect(9, 0, 13, 4)])).collect();
-    let layers = Layers::new(shapes)?;
-    for (rule, found) in [
-        (width(GATE, 12), "(40, -10, 50, 47) is 10 nm wide, less than 12 nm"),
-        (spacing(METAL1, METAL1, 6), "are 5 nm apart, less than 6 nm"),
-        (enclosure(CONTACT, ACTIVE, 30), "is enclosed by 10 nm, less than 30 nm"),
-        (enclosure(GATE, ACTIVE, 3), "is only partly covered, and needs an enclosure of 3 nm"),
-        (extension(GATE, ACTIVE, 9), "passes it by 7 nm, less than 9 nm"),
-        (extension(CONTACT, ACTIVE, 9), "doesn't pass two opposite sides of it"),
-        (area(METAL1, 17), "has an area of 16 nm^2, less than 17 nm^2"),
-    ] {
-        let outcome = layers.outcome(&rule);
-        assert!(matches!(&outcome, Outcome::Broken(reason) if reason.contains(found)), "{found}: {outcome:?}");
-    }
-    assert_eq!(layers.outcome(&width(NWELL, 1)), Outcome::NotDrawn);
-    assert_eq!(layers.outcome(&spacing(GATE, NWELL, 1)), Outcome::NotDrawn);
-    Ok(())
-}
-
-#[test]
 fn shapes_at_the_ends_of_the_coordinate_range_are_measured_without_overflow() {
     let (low, high) = (i64::MIN, i64::MAX);
     let everything =
         [(NWELL, rect(low, low, high, high)), (CONTACT, rect(low, low, low + 2, low + 2)), (CONTACT, rect(high - 2, high - 2, high, high))];
-    let layers = Layers::new(everything).unwrap();
-    assert_eq!(layers.outcome(&width(NWELL, high)), Outcome::Met);
-    assert_eq!(layers.outcome(&spacing(CONTACT, CONTACT, high)), Outcome::Met);
-    assert_eq!(layers.outcome(&area(NWELL, i128::MAX)), Outcome::Met);
-    assert_eq!(layers.outcome(&enclosure(CONTACT, NWELL, 0)), Outcome::Met);
-    assert_eq!(layers.outcome(&extension(NWELL, CONTACT, 0)), Outcome::Met);
-    for rule in [enclosure(CONTACT, NWELL, 1), extension(NWELL, CONTACT, 1), enclosure(CONTACT, NWELL, high)] {
-        assert!(matches!(layers.outcome(&rule), Outcome::Broken(_)));
-    }
+    let met = [
+        width(NWELL, high),
+        spacing(CONTACT, CONTACT, high),
+        allowed(spacing(CONTACT, NWELL, high)),
+        area(NWELL, i128::MAX),
+        enclosure(CONTACT, NWELL, 0),
+        allowed(enclosure(CONTACT, NWELL, 0)),
+        extension(NWELL, CONTACT, 0),
+    ];
+    assert!(met.iter().all(|rule| meets(&everything, rule)));
+    let broken = [spacing(CONTACT, NWELL, 0), enclosure(CONTACT, NWELL, 1), allowed(enclosure(CONTACT, NWELL, high)), extension(NWELL, CONTACT, 1)];
+    assert!(broken.iter().all(|rule| !meets(&everything, rule)));
 }
 
 fn drawing() -> impl Strategy<Value = Vec<(LayerId, Rect)>> {
@@ -167,28 +189,22 @@ fn drawing() -> impl Strategy<Value = Vec<(LayerId, Rect)>> {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(2000))]
 
-    /// On drawings that no generator would make, the guard and the independent checker still agree.
+    /// On drawings that no generator would make, DRC and the independent checker still agree. Of an extension the
+    /// checker knows a stricter form, and whatever that accepts has to pass DRC.
     #[test]
     fn both_checkers_agree_on_random_rectangles(shapes in drawing(), value in 0..8_i64) {
-        let layers = Layers::new(shapes.iter().copied()).unwrap();
         let checker = Checker::new(&shapes);
-        let mut rules = Vec::new();
-        for a in [ACTIVE, GATE, CONTACT] {
-            rules.extend([width(a, value + 1), area(a, i128::from(value * 9 + 1))]);
-            for b in [ACTIVE, GATE, CONTACT] {
-                rules.extend([spacing(a, b, value), enclosure(a, b, value), extension(a, b, value)]);
+        let layers = [ACTIVE, GATE, CONTACT];
+        let mut rules: Vec<_> = layers.into_iter().flat_map(|a| [width(a, value + 1), area(a, i128::from(value * 9 + 1)), spacing(a, a, value)]).collect();
+        for (a, b) in layers.into_iter().flat_map(|a| layers.map(|b| (a, b))).filter(|(a, b)| a != b) {
+            for rule in [spacing(a, b, value), enclosure(a, b, value)] {
+                rules.extend([allowed(rule.clone()), rule]);
             }
+            let rule = extension(a, b, value);
+            prop_assert!(checker.meets(&rule) == Some(false) || passes_drc(&shapes, &rule), "{:?}", rule);
         }
         for rule in rules {
-            let expected = match checker.meets(&rule) {
-                None => Outcome::NotDrawn,
-                Some(true) => Outcome::Met,
-                Some(false) => match layers.outcome(&rule) {
-                    broken @ Outcome::Broken(_) => broken,
-                    other => return Err(TestCaseError::fail(format!("{rule:?}: the checker finds a breach, but the measurement says {other:?}"))),
-                },
-            };
-            prop_assert_eq!(layers.outcome(&rule), expected, "{:?}", rule);
+            prop_assert_eq!(checker.meets(&rule), Some(passes_drc(&shapes, &rule)), "{:?}", rule);
         }
     }
 }
