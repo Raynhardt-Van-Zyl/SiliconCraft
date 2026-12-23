@@ -3,7 +3,7 @@
 //! Only a proven match reads as one. A layout that was not understood as a whole is incomplete, whatever the rest
 //! of it compares to, and a comparison that found no answer is undecided.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
 use siliconcraft_database::{Database, ViewId};
@@ -140,26 +140,32 @@ fn port_count(netlist: &Netlist, top: &str) -> usize {
 fn check_size(netlist: &Netlist, top: &str, limit: usize) -> Result<()> {
     let circuits: BTreeMap<String, &Subcircuit> = netlist.subcircuits.iter().map(|circuit| (circuit.name.to_ascii_lowercase(), circuit)).collect();
     // The devices of each circuit, and one for each part that has none. A circuit whose parts are being counted has
-    // none yet, so the count ends for one that contains itself too, and the comparison refuses it.
-    let mut sizes: BTreeMap<String, usize> = BTreeMap::new();
+    // no number yet, so the count ends for one that contains itself too, and the comparison refuses it.
+    let mut sizes: BTreeMap<String, Option<usize>> = BTreeMap::new();
     let mut open = vec![top.to_ascii_lowercase()];
     while let Some(name) = open.last() {
         // What the netlist does not define is one device of a model library, or refused later.
         let Some(circuit) = circuits.get(name) else {
-            sizes.insert(open.pop().unwrap_or_default(), 1);
+            sizes.insert(open.pop().unwrap_or_default(), Some(1));
             continue;
         };
         let parts = circuit.instances.iter().map(|part| part.subcircuit.to_ascii_lowercase());
-        if sizes.contains_key(name) {
-            let size = parts.fold(circuit.devices.len(), |size, part| size.saturating_add(sizes.get(&part).copied().unwrap_or_default().max(1)));
-            sizes.insert(open.pop().unwrap_or_default(), size);
-        } else {
-            sizes.insert(name.clone(), 0);
-            let parts: Vec<String> = parts.filter(|part| !sizes.contains_key(part)).collect();
-            open.extend(parts);
+        match sizes.get(name) {
+            // It waits once for each of its instances, and is counted for the first.
+            Some(Some(_)) => drop(open.pop()),
+            Some(None) => {
+                let size_of = |part| sizes.get(&part).copied().flatten().unwrap_or_default().max(1);
+                let size = parts.fold(circuit.devices.len(), |size, part| size.saturating_add(size_of(part)));
+                sizes.insert(open.pop().unwrap_or_default(), Some(size));
+            }
+            None => {
+                sizes.insert(name.clone(), None);
+                let parts: Vec<String> = parts.filter(|part| !sizes.contains_key(part)).collect();
+                open.extend(parts);
+            }
         }
     }
-    if sizes.values().any(|&size| size > limit) {
+    if sizes.into_values().flatten().any(|size| size > limit) {
         return Err(Refusal::unsupported(WHAT, format!("{top:?} stands for more than {limit} devices, which is more than a layout can have")));
     }
     Ok(())
@@ -264,23 +270,21 @@ impl Compared {
     /// What the verdict does not cover. None of it prevents a match.
     fn not_covered(&self) -> Value {
         let scope = self.layout.scope();
-        let names = |names: &Vec<String>| names.iter().take(8).map(|name| text(name)).collect::<Value>();
+        // Half of the list that the entry is in, so that one entry with very many names is still shown.
+        let with_names = |key: &str, name: &str, list: &str, names: &[String]| {
+            let mut entry = Map::new();
+            put_text(&mut entry, key, name);
+            put_list(&mut entry, list, PART / 2, names.iter(), |name| text(name));
+            Value::Object(entry)
+        };
         let mut not = Map::new();
         put_list(&mut not, "unrecognised_devices", PART, scope.unrecognised.iter(), |device| text(&device.device));
-        put_list(
-            &mut not,
-            "parameters_not_extracted",
-            PART,
-            scope.not_given.iter(),
-            |(device, parameters)| json!({"device": text(device), "parameters": names(parameters)}),
-        );
-        put_list(
-            &mut not,
-            "models_shared_by_devices",
-            PART,
-            scope.shared_models.iter(),
-            |(model, devices)| json!({"model": text(model), "devices": names(devices)}),
-        );
+        put_list(&mut not, "parameters_not_extracted", PART, scope.not_given.iter(), |(device, parameters)| {
+            with_names("device", device, "parameters", parameters)
+        });
+        put_list(&mut not, "models_shared_by_devices", PART, scope.shared_models.iter(), |(model, devices)| {
+            with_names("model", model, "devices", devices)
+        });
         put_list(&mut not, "layer_ids_not_read", PART, scope.unread_layers.iter(), |layer| json!(layer.0));
         for (key, count) in [
             ("idle_diffusion_count", scope.idle_diffusion),
@@ -353,6 +357,9 @@ impl Compared {
         };
         entry.insert("problem".into(), json!(kind));
         put_text(&mut entry, "message", &mismatch.to_string());
+        // Several terminals can be of one device, and both sides can name one net.
+        let mut seen = BTreeSet::new();
+        places.retain(|named| seen.insert(*named));
         put_list(&mut entry, "layout_places", 2 * PART, places.into_iter(), |named| self.place(session, *named));
         Value::Object(entry)
     }
@@ -393,7 +400,7 @@ impl Compared {
 }
 
 /// Something in the layout netlist.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Named<'a> {
     Device(&'a str),
     Net(&'a str),

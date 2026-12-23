@@ -181,3 +181,17 @@ fn a_circuit_is_counted_before_it_is_written_out() {
     let deep = parse(&format!("title\n{deep}.subckt d5000 a\nM1 a a a a n\n.ends"), Dialect::Ngspice).unwrap();
     assert!(check_size(&deep, "d0", 1).is_ok() && check_size(&deep, "d0", 0).is_err());
 }
+
+/// Counting takes no longer than reading the text did, however often a circuit is used.
+#[test]
+fn a_circuit_that_is_used_very_often_is_counted_once() {
+    let parts = |circuit: &str| (0..3000).map(|i| format!("X{i} a {circuit}\n")).collect::<String>();
+    let text = format!("title\n.subckt top a\n{}.ends\n.subckt mid a\n{}.ends\n.subckt low a\nM1 a a a a n\n.ends", parts("mid"), parts("low"));
+    let started = std::time::Instant::now();
+    let netlist = parse(&text, Dialect::Ngspice).unwrap();
+    let reading = started.elapsed();
+    let started = std::time::Instant::now();
+    assert!(check_size(&netlist, "top", 9_000_000).is_ok() && check_size(&netlist, "top", 8_999_999).is_err());
+    let counting = started.elapsed();
+    assert!(counting < 4 * reading, "{counting:?} to count, {reading:?} to read");
+}

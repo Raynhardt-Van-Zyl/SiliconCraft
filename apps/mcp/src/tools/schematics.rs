@@ -154,8 +154,12 @@ impl<'a> Sheet<'a> {
         Value::Object(entry)
     }
 
-    /// The parameters that a placed device of the loaded PDK still needs. A netlist is refused without them.
+    /// The parameters that a placed device of the loaded PDK still needs. A netlist is refused without them. A cell
+    /// with a schematic is no device, and takes none.
     fn missing(&self, instance: &Instance) -> Vec<String> {
+        if self.database.find_view(instance.master, ViewKind::Schematic).is_ok_and(|view| view.is_some()) {
+            return Vec::new();
+        }
         let device = self.technology.zip(self.database.cell(instance.master).ok()).and_then(|(technology, cell)| technology.device(&cell.name).ok());
         device.map(|device| Device::from_pdk(device).missing_parameters(instance).into_iter().map(str::to_owned).collect()).unwrap_or_default()
     }
@@ -225,12 +229,17 @@ fn put_net_name(entry: &mut Map<String, Value>, name: &NetName) {
     }
 }
 
-/// The net of a pin, or null for a pin that is connected to nothing. A net with several names shows the first few.
+/// The net of a pin, or null for a pin that is connected to nothing. A net with several names shows the first few, and
+/// how many there are if that is not all.
 fn net_of_pin(net: &SchematicNet) -> Value {
+    const NAMES: usize = 4;
     match &net.name {
         NetName::Generated(_) if net.pins.len() + net.ports.len() + net.shapes.len() == 1 => Value::Null,
         NetName::Named(name) | NetName::Generated(name) => text(name),
-        NetName::Conflict(names) => names.iter().take(4).map(|name| text(name)).collect(),
+        NetName::Conflict(names) => {
+            let shown: Value = names.iter().take(NAMES).map(|name| text(name)).collect();
+            if names.len() > NAMES { json!({"names": shown, "names_cut_from": names.len()}) } else { shown }
+        }
     }
 }
 

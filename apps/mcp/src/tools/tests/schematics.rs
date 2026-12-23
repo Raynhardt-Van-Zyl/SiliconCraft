@@ -1,8 +1,11 @@
 //! Drawing, reading and checking schematics, and comparing them with layouts, against the package of
 //! docs/pdk-package-format.md.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use proptest::prelude::*;
-use siliconcraft_database::PortDirection;
+use siliconcraft_database::{CellView, PortDirection};
+use siliconcraft_engine::Item;
 
 use super::*;
 use crate::tools::reply::Reply;
@@ -13,6 +16,11 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 impl Scratch {
     /// A project with the documented package and the empty library `work`.
     pub(in crate::tools) fn documented() -> (Self, LibraryId) {
+        Self::documented_with(&[])
+    }
+
+    /// The same with other texts in the files of the package.
+    pub(in crate::tools) fn documented_with(changes: &[(&str, &str)]) -> (Self, LibraryId) {
         let scratch = Self::new();
         let package = scratch.0.join("package");
         fs::create_dir(package.join("models")).unwrap();
@@ -20,6 +28,7 @@ impl Scratch {
             for block in include_str!("../../../../../docs/pdk-package-format.md").split(fence).skip(1) {
                 let text = block.split("```").next().unwrap();
                 let name = text.lines().next().and_then(|line| line.strip_prefix(comment)).unwrap();
+                let text = changes.iter().fold(text.to_owned(), |text, (old, new)| text.replace(old, new));
                 fs::write(package.join(name), text).unwrap();
             }
         }
@@ -629,6 +638,7 @@ fn a_layout_is_compared_with_the_text_of_a_netlist() {
     assert_eq!((&answer["matched"], &ports["only_in_layout"][0]["layout"]), (&json!(false), &json!("VSS")), "{answer}");
     assert_eq!(ports["only_in_other"], json!([{"other": "gnd!", "layout": "VSS"}]));
     assert_eq!((&ports["layout_places"][0]["net"], &ports["layout_places"][0]["first_shape"]["layer_id"]), (&json!("VSS"), &json!(1)));
+    assert_eq!(ports["layout_places"].as_array().unwrap().len(), 1, "one net is one place, although both sides name it");
     let crossed = same.replace("MN y a vss", "MN y vdd vss");
     let answer = client.call("verification.run_lvs", compare(&crossed, "inverter"));
     let connection = found(&answer["problems"], "problem", "connection");
@@ -639,6 +649,13 @@ fn a_layout_is_compared_with_the_text_of_a_netlist() {
     assert_eq!(connection["terminals"], json!([{"layout": "M_100_0 gate", "other": "MN gate"}]));
     assert_eq!(connection["layout_places"][0]["net"], "A");
     assert_eq!(connection["layout_places"][1]["channel"]["bounds"], json!({"min_nm": [100, 0], "max_nm": [230, 1000]}));
+    // Two terminals of one transistor are on the wrong net, and the transistor is in one place.
+    let lifted = same.replace("MN y a vss vss", "MN y a vdd vdd");
+    let answer = client.call("verification.run_lvs", compare(&lifted, "inverter"));
+    let connection = found(&answer["problems"], "problem", "connection");
+    let places: Vec<_> = connection["layout_places"].as_array().unwrap().iter().map(|place| [&place["net"], &place["device"]]).collect();
+    assert_eq!(connection["terminals"].as_array().unwrap().len(), 2, "{connection}");
+    assert_eq!(places, [[&json!("VSS"), &Value::Null], [&Value::Null, &json!("M_100_0")]]);
     let extra = same.replace(".ends", "M3 y a vss vss nmos_core_model w=9u l=130n\n.ends");
     let answer = client.call("verification.run_lvs", compare(&extra, "inverter"));
     let missing = found(&answer["problems"], "problem", "devices_only_in_other");
@@ -827,4 +844,193 @@ fn edits_of_a_schematic_are_logged_under_the_name_of_the_agent() {
     assert!(log.as_array().unwrap().iter().all(|entry| entry["origin"] == "agent" && entry["origin_name"] == "layout agent"), "{log}");
     assert_eq!(log.as_array().unwrap().len(), 2);
     assert!(log[1]["label"].as_str().unwrap().contains("nmos_core"), "{log}");
+}
+
+/// What a comparison does not cover is told in full, or with how much is left out.
+#[test]
+fn no_parameter_or_device_that_a_comparison_leaves_out_is_dropped() {
+    let names: Vec<_> = (0..40).map(|i| format!("p{i}")).collect();
+    let mut sharing: Vec<_> = (0..12).map(|i| format!("nmos_{i}")).collect();
+    let device = |name: &String| {
+        format!(
+            "[[devices]]\nname = '{name}'\nkind = 'nmos'\nspice_model = 'nmos_core_model'\nspice_definition = 'model'\n\
+             terminals = ['d', 'g', 's', 'b']\nparameters = ['w', 'l']\n\n"
+        )
+    };
+    let more = "# devices.toml\n".to_owned() + &sharing.iter().map(device).collect::<String>();
+    let parameters = format!("parameters = ['w', 'l', '{}']", names.join("', '"));
+    let (scratch, library) = Scratch::documented_with(&[("# devices.toml\n", &more), ("parameters = [\"w\", \"l\", \"m\"]", &parameters)]);
+    let client = scratch.serve(Permission::Edit);
+    client.sheet(library, "INV");
+    let layout = client.layout_of("INV");
+    client.draw_layout(layout, &SHAPES, &LABELS);
+    let answer = client.call("verification.run_lvs", json!({"view_id": layout, "netlist": OTHER, "top": "inverter"}));
+    let not = &answer["not_covered"];
+    assert_eq!(found(&not["parameters_not_extracted"], "device", "nmos_core")["parameters"], json!(names));
+    sharing.push("nmos_core".into());
+    assert_eq!(not["models_shared_by_devices"], json!([{"model": "nmos_core_model", "devices": sharing}]));
+}
+
+/// A cell with a schematic of its own is no device, whatever its name is, so it needs no parameters.
+#[test]
+fn only_devices_are_said_to_need_parameters() {
+    let (_scratch, library, client) = drawing(Permission::Edit);
+    let cell = client.edit("library.create_cell", json!({"library_id": library.0, "name": "nmos_core"}))["created"][0]["id"].clone();
+    client.edit("cell.add_view", json!({"cell_id": cell, "kind": "schematic"}));
+    let view = client.sheet(library, "TOP");
+    client.edit("cell.place_instance", json!({"view_id": view, "master_cell_id": cell, "name": "X1", "offset_nm": [0, 0]}));
+    let listed = client.call("schematic.list_objects", json!({"view_id": view}));
+    assert_eq!(listed["objects"][0]["cell"], "nmos_core");
+    assert!(listed["objects"][0].get("missing_parameters").is_none(), "{listed}");
+}
+
+/// A net can have more names than an answer shows for each of its pins, and then it says so.
+#[test]
+fn a_pin_on_a_net_with_many_names_says_how_many_it_leaves_out() {
+    let (scratch, library, client) = drawing(Permission::Edit);
+    let view = client.sheet(library, "TOP");
+    let device = json!({"view_id": view, "device": "nmos_core", "name": "M1", "offset": [0, 0]});
+    client.edit("schematic.place_device", device);
+    client.edit("project.save", json!({}));
+    drop(client);
+    let mut database = scratch.saved();
+    for i in 0..9 {
+        let (layer, geometry) = Item::Label { at: p(0, 200), name: format!("n{i}") }.to_shape().unwrap();
+        database.insert_shape(ViewId(view), layer, geometry).unwrap();
+    }
+    scratch.save(&database);
+    let client = scratch.serve(Permission::Edit);
+    let listed = client.call("schematic.list_objects", json!({"view_id": view, "kind": "instance"}));
+    assert_eq!(listed["objects"][0]["pins"][0]["net"], json!({"names": ["n0", "n1", "n2", "n3"], "names_cut_from": 9}));
+}
+
+/// What one random edit does, with small numbers so that edits meet each other.
+type Step = (u8, [i64; 4], u8, bool);
+
+/// The step as a call, or nothing if there is no object for it.
+fn random_edit(view: &CellView, (kind, [a, b, c, d], choice, flag): Step) -> Option<(&'static str, Value)> {
+    let names: Vec<&str> = view.instances.values().map(|instance| instance.name.as_str()).collect();
+    let instance = (!names.is_empty()).then(|| names[usize::from(choice) % names.len()]);
+    let place = |x: i64, y: i64| match instance {
+        Some(instance) if (x + y) % 3 == 0 => json!(format!("{instance}.{}", ["d", "g", "s", "b"][(x + 2 * y).rem_euclid(4) as usize])),
+        _ => json!([100 * x, 100 * y]),
+    };
+    let name = ["a", "b", "c"][usize::from(choice) % 3];
+    Some(match kind {
+        0..=2 => {
+            let device = if choice.is_multiple_of(2) { "nmos_core" } else { "pmos_core" };
+            let name = format!("M{choice}");
+            let turned = json!([0, 90, 180, 270][d as usize % 4]);
+            let offset = json!([200 * a, 200 * b]);
+            let arguments = json!({"device": device, "name": name, "offset": offset, "rotation_deg": turned, "connect_touching": flag});
+            ("schematic.place_device", arguments)
+        }
+        3..=8 => ("schematic.draw_wire", json!({"from": place(a, b), "to": place(c, d)})),
+        9 => ("schematic.add_label", json!({"name": name, "at": place(a, b)})),
+        10 => ("schematic.add_junction", json!({"at": place(a, b)})),
+        11 => ("schematic.add_port", json!({"name": name, "direction": "input", "at": place(a, b)})),
+        12 | 13 => {
+            ("schematic.move_instance", json!({"instance": instance?, "offset": [200 * a, 200 * b], "mirror_x": flag, "connect_touching": c > 3}))
+        }
+        14 => ("schematic.set_parameters", json!({"instance": instance?, "parameters": [{"name": "w", "value": format!("{choice}u")}]})),
+        _ => {
+            let shapes: Vec<_> = view.shapes.keys().map(|id| id.0).collect();
+            let ports: Vec<_> = view.ports.values().map(|port| port.name.clone()).collect();
+            let mut arguments = json!({});
+            if flag && !shapes.is_empty() {
+                let mut chosen = vec![shapes[a as usize % shapes.len()], shapes[b as usize % shapes.len()]];
+                chosen.dedup();
+                arguments["shape_ids"] = json!(chosen);
+            }
+            if c > 5 {
+                arguments["instances"] = json!([instance?]);
+            }
+            if d > 5 && !ports.is_empty() {
+                arguments["ports"] = json!([ports[a as usize % ports.len()]]);
+            }
+            ("schematic.remove_objects", arguments)
+        }
+    })
+}
+
+/// The nets of a schematic as sets: the name if there is one, the pins and the ports.
+fn net_sets(client: &Client, view: u64) -> BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> {
+    let entries = pages(client, "schematic.list_nets", &json!({"view_id": view}), "nets").concat();
+    let mut nets: BTreeMap<_, (BTreeSet<_>, BTreeSet<_>)> = BTreeMap::new();
+    for entry in entries {
+        let (pins, ports) = nets.entry(entry["name"].as_str().unwrap().to_owned()).or_default();
+        pins.extend(entry["pins"].as_array().unwrap().iter().map(|pin| pin["pin"].as_str().unwrap().to_owned()));
+        ports.extend(entry["ports"].as_array().into_iter().flatten().map(|port| port.as_str().unwrap().to_owned()));
+    }
+    nets
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 32, ..ProptestConfig::default() })]
+
+    /// After any edit the answer has every object that is new or different, every one that is gone, and every net
+    /// that is not what it was. The same edits as one step make the same design.
+    #[test]
+    fn the_answer_to_any_edit_tells_all_that_it_did(
+        steps in proptest::collection::vec((0..18_u8, [0..8_i64, 0..8_i64, 0..8_i64, 0..8_i64], 0..6_u8, any::<bool>()), 1..40)
+    ) {
+        let (_scratch, library, client) = drawing(Permission::Edit);
+        let view = client.sheet(library, "TOP");
+        let read = || client.design(|database| database.view(ViewId(view)).unwrap().clone());
+        let mut made = Vec::new();
+        let (mut old, mut old_nets) = (read(), net_sets(&client, view));
+        for step in steps {
+            let Some((tool, mut arguments)) = random_edit(&old, step) else { continue };
+            let edit = json!({tool: arguments.clone()});
+            arguments["view_id"] = json!(view);
+            arguments["base_revision"] = json!(client.revision());
+            let before = client.design(Database::to_parts);
+            let (text, refused) = client.text(tool, &arguments);
+            if refused {
+                prop_assert_eq!(client.design(Database::to_parts), before);
+                continue;
+            }
+            made.push(edit);
+            let answer: Value = serde_json::from_str(&text).unwrap();
+            let (now, nets) = (read(), net_sets(&client, view));
+
+            let id = |object: &Value| ["instance_id", "port_id", "shape_id"].iter().find_map(|key| object[*key].as_u64()).unwrap();
+            let ids = |key: &str| answer[key].as_array().into_iter().flatten().map(id).collect::<BTreeSet<_>>();
+            let mut expected: BTreeSet<_> = now.instances.values().filter(|part| old.instances.get(&part.id) != Some(part)).map(|part| part.id.0).collect();
+            expected.extend(now.ports.keys().filter(|id| !old.ports.contains_key(id)).map(|id| id.0));
+            expected.extend(now.shapes.keys().filter(|id| !old.shapes.contains_key(id)).map(|id| id.0));
+            prop_assert_eq!(ids("objects"), expected);
+            let mut gone: BTreeSet<_> = old.instances.keys().filter(|id| !now.instances.contains_key(id)).map(|id| id.0).collect();
+            gone.extend(old.ports.keys().filter(|id| !now.ports.contains_key(id)).map(|id| id.0));
+            gone.extend(old.shapes.keys().filter(|id| !now.shapes.contains_key(id)).map(|id| id.0));
+            prop_assert_eq!(ids("removed_objects"), gone);
+
+            let texts = |list: &Value| list.as_array().into_iter().flatten().map(|text| text.as_str().unwrap().to_owned()).collect::<BTreeSet<_>>();
+            let shown: BTreeMap<_, _> = answer["nets"].as_array().unwrap().iter()
+                .map(|net| (net["name"].as_str().unwrap().to_owned(), (texts(&net["pins"]), texts(&net["ports"])))).collect();
+            for (name, net) in &shown {
+                prop_assert_eq!(nets.get(name), Some(net));
+            }
+            for (name, net) in &nets {
+                prop_assert!(shown.contains_key(name) || old_nets.get(name) == Some(net), "{} is not in {}", name, answer);
+            }
+            // The pins of a part are on the nets that the list of nets has them on.
+            for part in answer["objects"].as_array().unwrap().iter().filter(|object| object["kind"] == "instance") {
+                for pin in part["pins"].as_array().unwrap() {
+                    let full = format!("{}.{}", part["name"].as_str().unwrap(), pin["pin"].as_str().unwrap());
+                    let (name, (pins, _)) = nets.iter().find(|(_, (pins, _))| pins.contains(&full)).unwrap();
+                    prop_assert!(pin["net"] == json!(name) || (pin["net"].is_null() && pins.len() == 1), "{} {}", pin, name);
+                }
+            }
+            (old, old_nets) = (now, nets);
+        }
+        if !made.is_empty() {
+            let (_other, library, together) = drawing(Permission::Edit);
+            let view = together.sheet(library, "TOP");
+            together.draw(view, json!(made));
+            prop_assert_eq!(together.design(Database::to_parts), client.design(Database::to_parts));
+            together.edit("history.undo", json!({}));
+            prop_assert_eq!(together.design(|database| database.view(ViewId(view)).unwrap().shapes.len()), 0);
+        }
+    }
 }
