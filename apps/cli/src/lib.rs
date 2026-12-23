@@ -3,7 +3,7 @@
 //! - Design: DESIGN_SPEC.md §19
 //! - Milestone: M0
 //!
-//! Create, inspect or edit a native project folder using the shared engine.
+//! Create, inspect, edit or check a native project folder using the shared engine.
 
 use siliconcraft_engine::{Command, DrcReport, DrcStatus, GdsImport, GdsLayer, GdsLimits, LayerId, Origin, ProjectSummary, Session, Transaction};
 pub use siliconcraft_refusal::{Refusal, Result};
@@ -14,6 +14,7 @@ use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod nets;
 mod shapes;
 
 const HELP: &str = "\
@@ -27,6 +28,7 @@ Usage
       [--gds-library <name>] [--gds-limits <release-6|current|long-records>]
       [--layer-map <native-id>=<layer>/<datatype>]... [--json]
   siliconcraft-cli drc <dir> <cell> --library <name> --pdk <dir> [--json]
+  siliconcraft-cli nets <dir> <cell> --library <name> --pdk <dir> [--json]
   siliconcraft-cli shapes <dir> <cell> --library <name> [--layer <native-id>] [--json]
   siliconcraft-cli off-grid <dir> <cell> --library <name> --pdk <dir> [--json]
   siliconcraft-cli snap <dir> <cell> --library <name> --pdk <dir> [--shape <id>]... [--json]
@@ -46,6 +48,15 @@ Use --library=<name> for a native library name that starts with --.
 DRC checks minimum-area rules and names every declared rule it could not check.
 DRC exits with 0 when all checked rules pass, 2 when a rule is broken or no rule could be checked,
 and 1 when the check could not run.
+nets finds which drawn conductors connect, in the cell and the cells placed in it, and lists shorts,
+opens and loose ends: labels on no net, cuts that join nothing or leave a conductor apart, and shapes
+without area. Only the cell's own labels name nets. This is not LVS: diffusion stays connected under
+a gate, so a chain of shapes through a transistor counts as a short.
+nets prints up to 20 entries of each kind. --json lists every net and finding, up to 64 MiB, and
+counts what it left out.
+nets exits with 0 when it found none of these, 2 when it found one, or when labels name a net in fewer
+than two places and no short or open could have shown, and 1 when it could not run. A short shows
+between two names and an open for a name in two places. The report says which of them it could check.
 shapes, off-grid and snap cover the cell's own shapes, not the cells placed in it.
 off-grid exits with 0 when no shape is off the manufacturing grid, 2 when one is, and 1 when the
 check could not run. It does not check labels.
@@ -101,6 +112,13 @@ pub enum CliCommand {
         pdk: PathBuf,
         json: bool,
     },
+    Nets {
+        dir: PathBuf,
+        cell: String,
+        library: String,
+        pdk: PathBuf,
+        json: bool,
+    },
     Shapes {
         dir: PathBuf,
         cell: String,
@@ -143,6 +161,7 @@ enum Subcommand {
     ImportGds,
     ExportGds,
     Drc,
+    Nets,
     Shapes,
     OffGrid,
     Snap,
@@ -166,6 +185,7 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
         Some("import-gds") => Subcommand::ImportGds,
         Some("export-gds") => Subcommand::ExportGds,
         Some("drc") => Subcommand::Drc,
+        Some("nets") => Subcommand::Nets,
         Some("shapes") => Subcommand::Shapes,
         Some("off-grid") => Subcommand::OffGrid,
         Some("snap") => Subcommand::Snap,
@@ -177,8 +197,12 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
     };
 
     let is_gds = matches!(subcommand, Subcommand::ImportGds | Subcommand::ExportGds);
-    let takes_pdk = matches!(subcommand, Subcommand::New | Subcommand::Info | Subcommand::Drc | Subcommand::OffGrid | Subcommand::Snap);
-    let takes_cell = matches!(subcommand, Subcommand::ExportGds | Subcommand::Drc | Subcommand::Shapes | Subcommand::OffGrid | Subcommand::Snap);
+    let takes_pdk =
+        matches!(subcommand, Subcommand::New | Subcommand::Info | Subcommand::Drc | Subcommand::Nets | Subcommand::OffGrid | Subcommand::Snap);
+    let takes_cell = matches!(
+        subcommand,
+        Subcommand::ExportGds | Subcommand::Drc | Subcommand::Nets | Subcommand::Shapes | Subcommand::OffGrid | Subcommand::Snap
+    );
     let takes_library = takes_cell || subcommand == Subcommand::ImportGds;
     let mut dir = None;
     let mut name = None;
@@ -279,6 +303,12 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
             let library = library.ok_or_else(|| Refusal::invalid(WHAT, "--library is required to select a cell's library"))?;
             let pdk = pdk.ok_or_else(|| Refusal::invalid(WHAT, "--pdk is required to load the project's design rules"))?;
             Ok(CliCommand::Drc { dir, cell, library, pdk, json })
+        }
+        Subcommand::Nets => {
+            let cell = name.ok_or_else(|| Refusal::invalid(WHAT, "a cell name is required. Use --help for usage."))?;
+            let library = library.ok_or_else(|| Refusal::invalid(WHAT, "--library is required to select a cell's library"))?;
+            let pdk = pdk.ok_or_else(|| Refusal::invalid(WHAT, "--pdk is required to load the project's layers and vias"))?;
+            Ok(CliCommand::Nets { dir, cell, library, pdk, json })
         }
         Subcommand::Shapes | Subcommand::OffGrid | Subcommand::Snap => {
             let cell = name.ok_or_else(|| Refusal::invalid(WHAT, "a cell name is required. Use --help for usage."))?;
@@ -507,6 +537,13 @@ pub fn execute(command: &CliCommand) -> Result<ExitCode> {
                 exit = ExitCode::from(2);
             }
             if *json { drc_json(library, cell, &report) } else { drc_text(library, cell, &report) }
+        }
+        CliCommand::Nets { dir, cell, library, pdk, json } => {
+            let (report, passed) = nets::list(dir, library, cell, pdk, *json)?;
+            if !passed {
+                exit = ExitCode::from(2);
+            }
+            report
         }
         CliCommand::Shapes { dir, cell, library, layer, json } => shapes::list(dir, library, cell, *layer, *json)?,
         CliCommand::OffGrid { dir, cell, library, pdk, json } => {

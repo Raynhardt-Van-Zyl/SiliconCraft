@@ -3,8 +3,8 @@
 //! - Design: DESIGN_SPEC.md §6.2
 //! - Milestone: M2
 //!
-//! **Status:** extraction through the placed hierarchy, net lookup, shorts and opens are
-//! implemented. Incremental updates are planned.
+//! **Status:** extraction through the placed hierarchy, net lookup by point or shape, the geometry
+//! of a net, shorts and opens are implemented. Incremental updates are planned.
 //!
 //! This is connectivity of declared conductors, not device extraction. The technology does not
 //! declare devices yet, so a diffusion shape that runs under a gate stays one conductor and joins
@@ -39,11 +39,13 @@ use siliconcraft_pdk::{LayerId, Technology};
 pub use siliconcraft_refusal::{Refusal, Result};
 
 use expand::{Placed, expand};
-use graph::{ChainSearch, Graph, group};
+use graph::{ChainSearch, Graph};
+use members::Members;
 
 mod expand;
 mod graph;
 mod layers;
+mod members;
 #[cfg(test)]
 mod tests;
 mod tree;
@@ -139,6 +141,30 @@ impl Open {
     }
 }
 
+/// The names given by the labels of the extracted view itself. They are all that shorts and opens
+/// can be found from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NameCoverage {
+    /// How many different names are on a net. Only two different names can show a short.
+    pub names: usize,
+    /// How many of them have labels in more than one place, which is a layer and a point. Only such
+    /// a name can show an open, because labels in one place are on one net.
+    pub repeated: usize,
+}
+
+/// What an extraction shows about the view (DESIGN_SPEC.md §16.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    /// There is a short, an open or a loose end. A loose end is a label on no net, a dangling cut or
+    /// a rectangle without area, in the view or in a cell placed under it.
+    Found,
+    /// Nothing was found, but the labels of the view name a net in fewer than two places. Neither a
+    /// short nor an open could have shown.
+    NotChecked,
+    /// Nothing was found from the names in the [`NameCoverage`].
+    NothingFound,
+}
+
 /// The extracted connectivity of one layout view and everything placed under it.
 ///
 /// An owned snapshot of one design revision, which stays usable after the design changes. Net
@@ -152,8 +178,7 @@ pub struct Connectivity {
     dangling_cuts: Vec<DanglingCut>,
     without_area: Vec<PlacedShape>,
     graph: Graph,
-    /// The net of each shape in `graph`. A dangling cut may have none.
-    net_of: Vec<Option<usize>>,
+    members: Members,
 }
 
 impl Connectivity {
@@ -206,7 +231,7 @@ impl Connectivity {
         if !self.graph.conducts(layer) {
             return Err(Refusal::invalid(WHAT, format!("the technology declares no conducting layer {}", layer.0)));
         }
-        match self.graph.nets_at(&self.net_of, (layer, at))[..] {
+        match self.graph.nets_at(&self.members.net_of, (layer, at))[..] {
             [] => Ok(None),
             [net] => Ok(Some(net)),
             [first, second, ..] => {
@@ -223,7 +248,6 @@ impl Connectivity {
             return Ok(shorts);
         }
         let mut search = ChainSearch::new(&self.graph);
-        let positions = self.positions();
         for (number, net) in self.nets.iter().enumerate() {
             let [first, _, ..] = &net.names[..] else {
                 continue;
@@ -240,7 +264,7 @@ impl Connectivity {
                 net: number,
                 names: net.names.clone(),
                 between: [first.clone(), ends[end].text.to_string()],
-                path: chain.into_iter().map(|node| net.shapes[positions[node]].clone()).collect(),
+                path: chain.into_iter().map(|node| self.placed(node).clone()).collect(),
             });
         }
         Ok(shorts)
@@ -257,22 +281,37 @@ impl Connectivity {
         Ok(nets.into_iter().filter(|(_, nets)| nets.len() > 1).map(|(name, nets)| Open { name: name.to_owned(), nets }).collect())
     }
 
-    /// For each shape in the graph, its position among the shapes of its net.
-    fn positions(&self) -> Vec<usize> {
-        let mut sizes = vec![0; self.nets.len()];
-        let next = |net: &Option<usize>| {
-            net.map_or(0, |net| {
-                sizes[net] += 1;
-                sizes[net] - 1
-            })
-        };
-        self.net_of.iter().map(next).collect()
+    /// The names that shorts and opens were found from.
+    pub fn coverage(&self) -> NameCoverage {
+        // The first place of each name, and whether it has another.
+        let mut names = BTreeMap::new();
+        for label in self.nets.iter().flat_map(ExtractedNet::naming_labels) {
+            let place = (label.placed.layer, label.at);
+            let (first, repeated) = names.entry(&*label.text).or_insert((place, false));
+            *repeated |= *first != place;
+        }
+        NameCoverage { names: names.len(), repeated: names.values().filter(|(_, repeated)| *repeated).count() }
+    }
+
+    /// Whether anything was found, and whether there was anything to find it from.
+    pub fn status(&self) -> Status {
+        let NameCoverage { names, repeated } = self.coverage();
+        let shorted = self.nets.iter().any(|net| net.names.len() > 1);
+        // A name on several nets counts once for each of them.
+        let open = self.nets.iter().map(|net| net.names.len()).sum::<usize>() > names;
+        if shorted || open || !self.unattached_labels.is_empty() || !self.dangling_cuts.is_empty() || !self.without_area.is_empty() {
+            Status::Found
+        } else if names < 2 && repeated == 0 {
+            Status::NotChecked
+        } else {
+            Status::NothingFound
+        }
     }
 }
 
 impl ExtractedNet {
     /// The labels that name the net: those of the extracted view itself.
-    fn naming_labels(&self) -> impl Iterator<Item = &PlacedLabel> {
+    pub fn naming_labels(&self) -> impl Iterator<Item = &PlacedLabel> {
         self.labels.iter().filter(|label| label.placed.path.is_empty())
     }
 }
@@ -303,16 +342,21 @@ pub fn extract(database: &Database, view: ViewId, technology: &Technology) -> Re
     let layers = layers::read_layers(WHAT, technology)?;
     let mut placed = expand(WHAT, database, top, &layers)?;
     let (graph, dangling) = Graph::new(&mut placed, &layers);
+    let (net_of, count) = graph.trace();
+    let members = Members::new(net_of, count, &dangling);
     let Placed { shapes, labels, without_area, .. } = placed;
     let dangling_cuts =
         dangling.into_iter().map(|cut| DanglingCut { cut: shapes[cut.node].clone(), lands_on: cut.lands_on, joins: cut.joins }).collect();
-
-    let (net_of, count) = graph.trace();
-    let mut nets: Vec<_> = group(shapes, &net_of, count).into_iter().map(|shapes| ExtractedNet { shapes, ..ExtractedNet::default() }).collect();
+    let mut nets = vec![ExtractedNet::default(); count];
+    for (shape, net) in shapes.into_iter().zip(&members.net_of) {
+        if let Some(net) = *net {
+            nets[net].shapes.push(shape);
+        }
+    }
     let mut unattached_labels = Vec::new();
     for label in labels {
         let layer = label.placed.layer;
-        let reason = match graph.nets_at(&net_of, (layer, label.at))[..] {
+        let reason = match graph.nets_at(&members.net_of, (layer, label.at))[..] {
             _ if !graph.conducts(layer) => UnattachedReason::LayerNotConducting,
             [] => UnattachedReason::NoConductor,
             [net] => {
@@ -333,5 +377,5 @@ pub fn extract(database: &Database, view: ViewId, technology: &Technology) -> Re
         tool: "SiliconCraft connectivity".to_owned(),
         tool_version: env!("CARGO_PKG_VERSION").to_owned(),
     };
-    Ok(Connectivity { view, provenance, nets, unattached_labels, dangling_cuts, without_area, graph, net_of })
+    Ok(Connectivity { view, provenance, nets, unattached_labels, dangling_cuts, without_area, graph, members })
 }
