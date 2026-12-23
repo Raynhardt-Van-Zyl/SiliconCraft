@@ -25,6 +25,9 @@ pub fn net_key(net: &str) -> String {
 ///
 /// A simulator that knows `gnd` as ground, such as ngspice 42, connects everything on such a port to ground. It leaves
 /// the net of the instance open there and prints no warning.
+///
+/// This looks at the names in one circuit. A net that is a port of the circuit around the instance can be the ground all the
+/// same, if that circuit is placed on it. [`flatten`](crate::flatten()) follows this through the hierarchy.
 pub fn ignored_connection<'a>(instance: &'a SubcircuitInstance, circuit: &'a Subcircuit) -> Option<(&'a str, &'a str)> {
     let connected = circuit.ports.iter().zip(&instance.connections);
     connected.map(|(port, net)| (port.as_str(), net.as_str())).find(|(port, net)| is_ground(port) && !is_ground(net))
@@ -38,10 +41,9 @@ fn name_of(dialect: Dialect) -> &'static str {
     }
 }
 
-/// Refuse a net `gnd` that is no port, in a dialect in which it may not be the ground.
-pub(crate) fn refuse_other_ground(net: &str, ports: &[String], dialect: Dialect) -> Result<()> {
-    let is_port = || ports.iter().any(|port| port.eq_ignore_ascii_case(net));
-    if dialect == Dialect::Ngspice || net == "0" || !is_ground(net) || is_port() {
+/// Refuse a net `gnd` in a dialect in which it may not be the ground, unless its circuit has a port of that name.
+pub(crate) fn refuse_other_ground(net: &str, is_port: bool, dialect: Dialect) -> Result<()> {
+    if is_port || dialect == Dialect::Ngspice || net == "0" || !is_ground(net) {
         return Ok(());
     }
     let reason = match dialect {

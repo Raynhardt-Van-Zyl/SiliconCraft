@@ -166,6 +166,7 @@ pub fn check_ngspice(job: &NgspiceJob) -> Result<()> {
 ///
 /// This is not a sandbox. ngspice itself, the start-up file of its installation, `tool` and
 /// [`RunOptions::environment`] are trusted, and so is the caller's choice of `models`.
+/// If that start-up file sets `no_auto_gnd`, ngspice takes `gnd` for an ordinary net, and nothing here finds that out.
 ///
 /// # What counts as a result
 ///

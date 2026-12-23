@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use super::*;
 use crate::{Netlist, flatten, parse, write};
 
@@ -113,4 +115,25 @@ fn a_deep_and_wide_hierarchy_is_checked_in_time() -> Result<()> {
     text += &format!(".subckt top a gnd\nX1 a t{}\n.ends\n", DEPTH - 1);
     assert!(parse(&text, Dialect::Spice3).is_err_and(|refusal| refusal.to_string().contains("\"top\" has the port \"gnd\"")));
     Ok(())
+}
+
+/// Whether a subcircuit has a port `gnd` is found out once. Looking for it at each net `gnd` took 1.6 s for a file of
+/// half a megabyte with 30,000 ports, and twice as many take four times as long.
+#[test]
+fn many_grounds_in_a_circuit_of_many_ports_take_time_in_proportion() {
+    const COUNT: usize = 30_000;
+    let letters = || ('a'..='z').chain('0'..='9');
+    // As long as the word they are compared with.
+    let names = letters().flat_map(|a| letters().flat_map(move |b| letters().map(move |c| format!(" {a}{b}{c}"))));
+    let names: Vec<String> = names.filter(|name| name != " gnd").take(COUNT).collect();
+    let take = |ports: usize, devices: usize| {
+        let devices: String = (0..devices).map(|at| format!("R{at} aaa gnd 1\n")).collect();
+        let text = format!("t\n.subckt s{} gnd\n{devices}.ends\n", names[..ports].concat());
+        let start = Instant::now();
+        assert!(parse(&text, Dialect::Spice3).is_ok());
+        start.elapsed()
+    };
+    // Something else on the computer can slow one attempt down.
+    let is_proportional = || take(COUNT, COUNT) < 4 * (take(COUNT, 1) + take(1, COUNT));
+    assert!((0..3).any(|_| is_proportional()));
 }

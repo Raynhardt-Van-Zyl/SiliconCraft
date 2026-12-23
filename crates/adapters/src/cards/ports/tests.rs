@@ -21,6 +21,8 @@ fn only_a_ground_port_on_another_net_is_refused() {
         "Xgnd vss vss vss gnd inv",
         // A port is the ground if everything that places its subcircuit says so.
         ".subckt two a y vdd vss\nX1 a n vdd vss inv\nX2 n y vdd vss inv\n.ends\nX1 a y vdd gnd two\nX2 b z vdd 0 two",
+        // Nothing places the subcircuit that has another net on the port of `two`.
+        ".subckt two a y vdd vss\nX1 a y vdd vss inv\n.ends\n.subckt unused a y vdd\nX1 a y vdd n two\n.ends\nX1 a y vdd 0 two",
         // Nothing places this one.
         ".subckt unused a y vdd vss\nX1 a y vdd vss inv\n.ends\nX1 a y vdd 0 inv",
         // The subcircuit is not known, or has another port there.
@@ -34,6 +36,7 @@ fn only_a_ground_port_on_another_net_is_refused() {
         ("X1 a y vdd gnd inv\nX2 a y vdd gnd! inv w=1 l = 2", 5, "connects \"gnd!\""),
         ("X1 (a y vdd vss) inv params: w=1", 4, "connects \"vss\""),
         ("X1 a y\n* a note\n+ vdd vss\n+ inv params:", 4, "connects \"vss\""),
+        ("X1 a y vdd vss inv w,=2", 4, "connects \"vss\""),
         // The name of the instance ends at the first bracket or comma as well.
         ("X1,a y vdd vss inv", 4, "connects \"vss\""),
         ("X1( a y vdd vss ) inv", 4, "connects \"vss\""),
@@ -46,6 +49,9 @@ fn only_a_ground_port_on_another_net_is_refused() {
         // The outer port is the reason. What is inside has the ground as it says.
         (".subckt two a y vdd gnd\nX1 a y vdd gnd inv\n.ends\nX1 a y vdd vss two", 7, "connects \"vss\" to the port \"gnd\" of \"two\""),
         (".subckt zero a 0\nR1 a 0 1\n.ends\nX1 a vss zero", 7, "connects \"vss\" to the port \"0\" of \"zero\""),
+        // A comma ends the port in front of the first parameter as well.
+        (".subckt load p gnd,w=1\nR1 p gnd 1\n.ends\nX1 p vss load", 7, "connects \"vss\" to the port \"gnd\" of \"load\""),
+        (".subckt load (p gnd),w = 1\nR1 p gnd 1\n.ends\nX1 p vss load", 7, "connects \"vss\" to the port \"gnd\" of \"load\""),
         // One subcircuit inside another, and one that places itself.
         (".subckt two a y vdd vss\n.subckt in a gnd\nR1 a gnd 1\n.ends\nX1 a vss in\n.ends\nX1 a y vdd vss two", 8, "of \"in\""),
         (".subckt loop a gnd\nX1 a b loop\n.ends\nX1 a 0 loop", 5, "connects \"b\""),

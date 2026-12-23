@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use crate::card::{Card, comment_markers};
 use crate::ground::{refuse_other_ground, refuse_replaced_name, refuse_second_ground};
 use crate::token::BLANKS;
-use crate::{Dialect, Netlist, Refusal, Result, Subcircuit, folded, locate};
+use crate::{Dialect, Netlist, Refusal, Result, Subcircuit, folded, is_ground, locate};
 
 const WHAT: &str = "netlist::parse";
 
@@ -123,6 +123,8 @@ struct Names {
     parameters: HashSet<String>,
     models: HashSet<String>,
     nets: Spellings,
+    /// Whether one of its ports is called `gnd`.
+    has_ground_port: bool,
 }
 
 /// The first spelling of each name, kept for CDL only.
@@ -187,16 +189,15 @@ impl Builder {
             }
         }
         let dialect = self.dialect;
-        let (ports, parameters, models, devices, instances, names) = match &mut self.open {
-            Some((Subcircuit { ports, local_parameters, models, devices, instances, .. }, names)) => {
-                (&ports[..], local_parameters, models, devices, instances, names)
-            }
+        let (parameters, models, devices, instances, names) = match &mut self.open {
+            Some((Subcircuit { local_parameters, models, devices, instances, .. }, names)) => (local_parameters, models, devices, instances, names),
             None => {
                 let Netlist { parameters, models, devices, instances, .. } = &mut self.netlist;
-                (&[][..], parameters, models, devices, instances, &mut self.main)
+                (parameters, models, devices, instances, &mut self.main)
             }
         };
-        let refuse_net = |net: &String| refuse_other_ground(net, ports, dialect);
+        let has_ground_port = names.has_ground_port;
+        let refuse_net = |net: &String| refuse_other_ground(net, has_ground_port, dialect);
         match card {
             Card::Param(definitions) => {
                 definitions.iter().try_for_each(|(name, _)| names.parameter(name, dialect))?;
@@ -249,7 +250,7 @@ impl Builder {
                 }
                 self.subcircuits.check(dialect, &circuit.name)?;
                 refuse_replaced_name("subcircuit", &circuit.name, dialect)?;
-                let mut names = Names::default();
+                let mut names = Names { has_ground_port: circuit.ports.iter().any(|port| is_ground(port)), ..Names::default() };
                 circuit.ports.iter().try_for_each(|net| names.nets.check(dialect, net))?;
                 circuit.parameters.iter().try_for_each(|(name, _)| names.parameter(name, dialect))?;
                 self.open = Some((circuit, names));

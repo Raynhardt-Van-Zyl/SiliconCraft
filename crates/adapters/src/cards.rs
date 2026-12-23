@@ -33,7 +33,7 @@ pub(crate) enum Role {
 const ELEMENTS: &[u8] = b"bcdefghijklmoqrstvwxz";
 
 /// Cards that need no check of their own.
-const CARDS: [&str; 9] = [".else", ".elseif", ".endif", ".ends", ".global", ".ic", ".if", ".nodeset", ".temp"];
+const CARDS: [&str; 10] = [".else", ".elseif", ".endif", ".ends", ".global", ".ic", ".if", ".nodeset", ".param", ".temp"];
 
 /// The model types of the elements above that are built into ngspice and only calculate. Code models
 /// have types of their own, such as `d_process`, and so have numerical models.
@@ -104,6 +104,8 @@ pub(crate) fn check(text: &[u8], role: Role, place: &str) -> Result<Vec<String>>
         names.extend(check_card(card, role)?);
         Ok(())
     })?;
+    // In a comment, as in `.param w=3 ; gnd = 0`, it is no parameter.
+    each_card_of(text, place, without_comment, refuse_parameter_gnd)?;
     Ok(names)
 }
 
@@ -248,7 +250,7 @@ fn possible_nets<'a>(head: &str, rest: &'a str) -> impl Iterator<Item = &'a str>
     let is_expression = head.starts_with(['b', 'e', 'f', 'g', 'h']);
     // The last word before the first equal sign is the name of a parameter.
     let nets = match rest.split_once('=') {
-        Some((nets, _)) if !is_expression => nets.trim_end().rsplit_once([' ', '\t']).map_or("", |(nets, _)| nets),
+        Some((nets, _)) if !is_expression => nets.trim_end_matches([' ', '\t', ',']).rsplit_once([' ', '\t', ',']).map_or("", |(nets, _)| nets),
         _ => rest,
     };
     nets.split(move |c: char| c.is_ascii_whitespace() || c == ',' || is_expression && "=(){}'\"*/+-?:<>&|!^".contains(c))
@@ -390,11 +392,7 @@ fn check_card(card: &str, role: Role) -> std::result::Result<Vec<String>, String
             };
         }
         (".endl", Role::Models) => {}
-        (".subckt", _) => {
-            refuse_replaced("the subcircuit", [words.next().unwrap_or_default()])?;
-            refuse_replaced("the parameter", assigned(&card[head.len()..]).iter().map(String::as_str))?;
-        }
-        (".param", _) => refuse_replaced("the parameter", assigned(&card[head.len()..]).iter().map(String::as_str))?,
+        (".subckt", _) => refuse_replaced("the subcircuit", [words.next().unwrap_or_default()])?,
         (".func", _) => refuse_replaced("the function", words.next().unwrap_or_default().split('(').take(1))?,
         (".include" | ".inc" | ".lib", _) => {
             return Err("it reads another file; pass every file of models by itself".to_owned());
@@ -416,6 +414,16 @@ fn refuse_replaced<'a>(kind: &str, names: impl IntoIterator<Item = &'a str>) -> 
     match names.into_iter().find(|name| *name == "gnd") {
         Some(name) => Err(format!("{kind} {name:?}: ngspice replaces the word gnd by 0, wherever it stands; use another name")),
         None => Ok(()),
+    }
+}
+
+/// Refuse a parameter with the name `gnd`, on a card without its comments.
+fn refuse_parameter_gnd(card: &str) -> std::result::Result<(), String> {
+    match card.split_once([' ', '\t']) {
+        Some((head, rest)) if [".param", ".subckt"].iter().any(|name| head.eq_ignore_ascii_case(name)) => {
+            refuse_replaced("the parameter", assigned(&rest.to_ascii_lowercase()).iter().map(String::as_str))
+        }
+        _ => Ok(()),
     }
 }
 

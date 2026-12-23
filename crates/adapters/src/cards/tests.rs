@@ -89,7 +89,6 @@ fn refuses_whatever_could_run_or_read_something() {
     assert!(refusal(".save v(out) > /tmp/x", Role::Circuit).contains("only names of signals"));
 }
 
-/// The names come from somebody else's file. A person or an agent reads the refusal.
 /// ngspice reads `0` there, so `{2*(gnd)}` is 0 and a resistor with this model has a thousandth of an ohm.
 #[test]
 fn refuses_to_define_gnd_as_anything_but_a_net() -> Result<()> {
@@ -108,9 +107,18 @@ fn refuses_to_define_gnd_as_anything_but_a_net() -> Result<()> {
         }
     }
     let nets = ".subckt gnd_cell a gnd\nR1 a gnd {w}\n.ends\n.param w='v(gnd)' gnd2=1\n.global gnd\n.ic v(gnd)=0\n.model gndx r\nRgnd a GND 1";
-    check(nets.as_bytes(), Role::Circuit, "the text").map(drop)
+    check(nets.as_bytes(), Role::Circuit, "the text")?;
+    // ngspice 42 reads none of these comments.
+    for card in [".param w=3 ; gnd = 0", ".param w=3 $ gnd = 0", ".subckt s p vss // supply gnd = 0\n+ w=1 ; gnd=0\n.ends"] {
+        for role in [Role::Circuit, Role::Models] {
+            assert_eq!(check(card.as_bytes(), role, "the text"), Ok(vec![]), "{card}");
+        }
+    }
+    assert!(refusal(".param w=3 ; a note\n+ gnd=5", Role::Circuit).contains("line 1 of the text: the parameter \"gnd\""));
+    Ok(())
 }
 
+/// The names come from somebody else's file. A person or an agent reads the refusal.
 #[test]
 fn a_refusal_quotes_only_the_start_of_a_long_name() {
     let long = "x".repeat(100_000);

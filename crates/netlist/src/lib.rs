@@ -102,7 +102,7 @@
 //!   The author can only have meant the net, and the simulator would not use it.
 //! - For a comparison with a layout, [`flatten_as_drawn`] takes the port as connected to that net. A layout has no names that
 //!   join nets by themselves, so for it there is no other reading.
-//! - [`ignored_connection`] finds such an instance.
+//! - [`ignored_connection`] finds such an instance by the names in the circuit around it, without following that circuit further up.
 //! - A port `0` is refused everywhere. No cell has one that means anything else than the ground.
 //!
 //! ngspice 42 replaces the word in other places as well. A transistor with a model `gnd` stops it, a resistor with one gets a
