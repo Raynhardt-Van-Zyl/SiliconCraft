@@ -1,6 +1,6 @@
 [package]
 name = "siliconcraft-spice"
-description = "Circuit simulation: analysis setup and the native Rust simulator for linear circuits (MNA, sparse LU, TR-BDF2)"
+description = "Circuit simulation: analysis setup and the native Rust simulator (MNA, sparse solver, Newton-Raphson)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,6 +15,3 @@ workspace = true
 siliconcraft-refusal = { workspace = true }
 siliconcraft-netlist = { workspace = true }
 siliconcraft-waveform = { workspace = true }
-
-[dev-dependencies]
-proptest = { version = "1.12", default-features = false, features = ["std"] }
