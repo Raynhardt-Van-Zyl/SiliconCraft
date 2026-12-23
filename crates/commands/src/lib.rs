@@ -41,8 +41,9 @@ pub const UNDO_LIMIT: usize = 200;
 ///
 /// Moving one of a million rectangles in a view takes about 6 KB, and moving all of them about 100 MB.
 ///
-/// Undone steps, which wait to be redone, are not counted: the design itself held their memory before the
-/// undo, and the next transaction frees it. The audit log is not counted either.
+/// Undone steps, which wait to be redone, are not counted. They hold what the design and the undo steps held
+/// before the undo, so undoing takes no more memory, but it frees none either until the next transaction. The
+/// audit log is not counted either.
 pub const UNDO_BYTES: usize = 1 << 30;
 
 /// Every change to a design. Each variant's [`Command::name`] is its MCP tool name (DESIGN_SPEC.md §14.1).

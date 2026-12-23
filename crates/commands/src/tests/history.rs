@@ -146,6 +146,42 @@ fn a_step_takes_what_it_replaced() -> Result<()> {
     Ok(())
 }
 
+/// Undo and redo only move what a history holds from one side to the other. The steps to redo can hold far more
+/// than the design does, all of it from steps that were counted before the undo.
+#[test]
+fn undo_takes_no_memory_and_frees_none() -> Result<()> {
+    const STEPS: usize = 5;
+    let (mut database, view, shapes) = squares(1000)?;
+    let design = database.bytes_beside(&Database::new()?);
+    let mut history = History::new()?;
+    for step in 1..=STEPS {
+        let moved = shapes.iter().enumerate().map(|(index, &shape)| Command::SetShapeGeometry { view, shape, geometry: square(index, step as i64) });
+        commit(&mut history, &mut database, moved.collect())?;
+    }
+    // Each state beside the one next to it, on the side of the current design.
+    let held = |history: &History, database: &Database| -> Result<(usize, usize, usize)> {
+        let beside = |steps: &[Step]| {
+            let nearer = steps.iter().skip(1).map(|step| &step.state).chain([database]);
+            steps.iter().zip(nearer).map(|(step, nearer)| step.state.bytes_beside(nearer)).sum::<usize>()
+        };
+        Ok((beside(&history.undo), database.bytes_beside(&Database::new()?), beside(&history.redo)))
+    };
+    let (undo, current, redo) = held(&history, &database)?;
+    assert_eq!(redo, 0);
+    let all = undo + current;
+    for undone in 1..=STEPS {
+        history.undo(&mut database, Origin::Person)?;
+        let (undo, current, redo) = held(&history, &database)?;
+        assert_eq!((undo + current + redo, history.redo.len()), (all, undone));
+    }
+    let (undo, _, redo) = held(&history, &database)?;
+    assert_eq!((undo, history.reach().undo_bytes), (0, 0));
+    assert!(redo > (STEPS - 1) * design, "{redo} bytes to redo beside a design of {design}");
+    commit(&mut history, &mut database, vec![Command::RemoveShape { view, shape: shapes[0] }])?;
+    assert_eq!((history.reach().redo_steps, held(&history, &database)?.2), (0, 0));
+    Ok(())
+}
+
 /// Every earlier position of 20,000 squares comes back, and a step is far smaller than the view. Without
 /// sharing the steps would take some hundred megabytes.
 #[test]

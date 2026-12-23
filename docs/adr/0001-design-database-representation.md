@@ -49,7 +49,7 @@ instances, nets and ports, also as `BTreeMap`s keyed by id.
   Amended on 2026-12-23: the maps that the text above calls `BTreeMap` are now `SharedMap`s, in the tables, in
   the views and in the derived data. A `SharedMap` reads the same way, in the order of its keys, but copies of
   it share their nodes. It is a B+ tree with up to 32 entries in a node, and every node is behind an `Arc`. An
-  edit copies the nodes from the root to one leaf that a copy still uses, four of them in a view of a
+  edit copies the nodes from the root to one leaf that a copy still uses, five of them in a view of a
   million shapes, and changes nodes that no copy uses in place. Equality, printing and saving follow the
   entries, never the shape of the tree, so files on disk are the same bytes as before.
 - **Undo:** each step of undo is a copy of the whole design before a transaction, so undo needs no inverse of
@@ -59,9 +59,10 @@ instances, nets and ports, also as `BTreeMap`s keyed by id.
   a design of a million rectangles, and leaves room on a machine with 8 GB. `History::reach` says how many
   steps are left and how many were dropped, and for which reason. The count is an estimate from what the design
   asks of the allocator. For 200 steps it was within 6% of what an allocator counted. The limit does not include
-  the steps to redo, whose memory the design itself held before the undo; the audit log; the copy that a session
-  keeps of what it last saved; copies that a viewer or an open draft holds; and the design that a commit is
-  building.
+  the steps to redo; the audit log; the copy that a session keeps of what it last saved; copies that a viewer or
+  an open draft holds; and the design that a commit is building. The steps to redo hold what the design and the
+  undo steps held before the undo. That can be about 1 GiB more than the design took, and the next transaction
+  frees it.
 
 ## Alternatives considered
 
