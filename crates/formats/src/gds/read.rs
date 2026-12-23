@@ -4,7 +4,7 @@ use std::io::Read;
 use std::ops::RangeInclusive;
 
 use siliconcraft_database::{ArraySpec, CellId, Database, Geometry, LibraryId, ViewId, ViewKind};
-use siliconcraft_geometry::{Path, PathEnd, Point, Polygon, Rect, Rotation, Transform};
+use siliconcraft_geometry::{Path, PathEnd, Point, Polygon, Rect, Rotation, Transform, decompose_contour};
 use siliconcraft_pdk::{GdsLayer, LayerId};
 
 use super::*;
@@ -36,12 +36,18 @@ const TEXT_APPEARANCE: &[Optional] =
 /// The stream follows the Release 6 manual, with the wider limits current tools use: layer and type
 /// numbers are the 16 bits read without a sign (0 to 65535), structure names are any printable ASCII
 /// without spaces, and an element may have as many coordinates as one `XY` record holds (8191 pairs).
-/// It must end immediately after `ENDLIB`. Reported cells follow stream order.
+/// After `ENDLIB`, up to 64 MiB of null bytes may follow, as some tools fill the last block of a file with
+/// them. Anything else there is refused. Reported cells follow stream order.
 ///
 /// - `BOUNDARY` becomes a counter-clockwise polygon at any angle. Repeated points and zero-width
-///   spikes are dropped. An axis-parallel boundary that touches itself, as one with a cut line to a
-///   hole does, becomes the rectangles it covers. The area never changes. A boundary that encloses
-///   nothing, crosses itself, or touches itself and has sloped edges is refused.
+///   spikes are dropped. A boundary that touches itself, as one with a cut line to a hole does, becomes
+///   several shapes: the rectangles it covers if it is axis-parallel, and simple polygons if it has
+///   sloped edges ([`decompose_contour`]). The polygons only have corners where the boundary has points,
+///   so none is rounded. The area never changes. It is where the boundary winds around once, all the same
+///   way. A boundary that winds around some area twice, or around two areas in opposite ways, is refused,
+///   because programs fill it differently. So is one with sloped edges that cross, and one that encloses
+///   nothing. A cut line or spike that is run along once in each direction bounds nothing, and may cross
+///   other edges.
 /// - `PATH` becomes a wire with the same points. A missing `WIDTH` is 0 and a missing `PATHTYPE` is 0
 ///   (flush), as in the manual. A missing `BGNEXTN` or `ENDEXTN` of path type 4 is 0, and either can be
 ///   negative. An absolute (negative) `WIDTH` is read as its size: it only differs under a magnified
@@ -259,24 +265,28 @@ impl<R: Read> Elements<'_, R> {
         }
         let degenerate = || xy.invalid("BOUNDARY is a degenerate or non-simple polygon");
         let mut polygon = Polygon { points: ring };
-        // A simple boundary in the range of the format has twice an area below 2^126, so one that
-        // exceeds i128 winds around itself.
-        let area = polygon.signed_area2().map_err(|_| degenerate())?;
-        if area == 0 {
-            return Err(degenerate());
-        }
         if polygon.is_simple()? {
-            if area < 0 {
+            // In the range of the format, twice the area is below 2^126.
+            if polygon.signed_area2()? < 0 {
                 polygon.points[1..].reverse();
             }
             return Ok(vec![Geometry::Polygon(polygon)]);
         }
-        if !outline::is_manhattan(&polygon.points) {
-            return Err(xy.unsupported("a BOUNDARY with sloped edges that touches or crosses itself"));
+        let (finding, pieces): (_, Vec<_>) = if outline::is_manhattan(&polygon.points) {
+            let rectangles = outline::rectangles(&polygon.points).ok_or_else(degenerate)?;
+            (Finding::Split, rectangles.into_iter().map(Geometry::Rect).collect())
+        } else {
+            let polygons = decompose_contour(&polygon.points).map_err(|refusal| match refusal {
+                Refusal::Invalid { reason, .. } => xy.invalid(format_args!("BOUNDARY with sloped edges: {reason}")),
+                other => other,
+            })?;
+            (Finding::SplitSloped, polygons.into_iter().map(Geometry::Polygon).collect())
+        };
+        if pieces.is_empty() {
+            return Err(degenerate());
         }
-        let rectangles = outline::rectangles(&polygon.points).ok_or_else(degenerate)?;
-        self.note(Finding::Split, element.offset);
-        Ok(rectangles.into_iter().map(Geometry::Rect).collect())
+        self.note(finding, element.offset);
+        Ok(pieces)
     }
 
     fn read_path(&mut self, element: &Record) -> Result<Geometry> {

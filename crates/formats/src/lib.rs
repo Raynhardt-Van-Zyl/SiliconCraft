@@ -5,7 +5,8 @@
 //! - Reuse: Write from the published format specifications only; never read KLayout's readers (GPL, AGENTS.md).
 //!
 //! **Status:** GDSII import and export are implemented for boundaries at any angle, wires, labels, references
-//! and arrays. Reading and writing OASIS, LEF and DEF are planned.
+//! and arrays. Import divides boundaries that touch themselves, such as a ring with a cut line to its hole,
+//! and accepts files padded with null bytes. Reading and writing OASIS, LEF and DEF are planned.
 #![allow(unused_variables)] // Stub parameters. Remove once this crate's functions are implemented.
 
 use std::collections::BTreeMap;

@@ -110,6 +110,16 @@ one is. With `--json` they are in `not_kept`, and changes such as a converted da
 dates that every file has are not kept, and are not in the list. A file with geometry that cannot be
 kept exactly is refused, with the byte offset of the reason.
 
+A native shape does not touch itself, but a ring in a GDSII file is often one boundary with a cut line
+to its hole. The import divides such a boundary into rectangles, or into polygons if it has sloped edges,
+for example a seal ring with chamfered corners. The area stays the same and no corner is added, and
+`warnings` says how many boundaries were divided. A boundary that winds around some area twice, or
+around two areas in opposite ways, is refused, because programs fill it differently. So is one with
+sloped edges that cross.
+
+The file may end with null bytes, which some tools use to fill the last block. The import accepts up to
+64 MiB of them and refuses anything else after the end of the library.
+
 ## Checking design rules
 
 Check a layout cell and its placed hierarchy against the project's installed package:

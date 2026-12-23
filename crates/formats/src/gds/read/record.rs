@@ -7,6 +7,10 @@ use super::WHAT;
 use crate::gds::*;
 use crate::{Refusal, Result};
 
+/// The most null bytes read after `ENDLIB`: 64 MiB, so that a stream without an end is refused. A tool that
+/// fills the last block of a file adds less than one block, which has 2048 bytes on tape.
+pub(super) const MAX_PADDING: u64 = 64 << 20;
+
 const RECORD_NAMES: &[(u16, &str)] = &[
     (HEADER, "HEADER"),
     (BGNLIB, "BGNLIB"),
@@ -103,15 +107,27 @@ impl<R: Read> Stream<R> {
         })
     }
 
+    /// Read to the end of the stream, where only null bytes may follow. They are not kept.
     pub(super) fn finish(&mut self) -> Result<()> {
-        loop {
-            match self.input.read(&mut [0]) {
+        let start = self.offset;
+        let mut buffer = [0; 8192];
+        while self.offset - start <= MAX_PADDING {
+            let bytes = match self.input.read(&mut buffer) {
                 Ok(0) => return Ok(()),
-                Ok(_) => return Err(Refusal::invalid(WHAT, format!("at byte {}, trailing data after ENDLIB", self.offset))),
-                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Ok(count) => &buffer[..count.min(buffer.len())],
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
                 Err(error) => return Err(Refusal::io(WHAT, format!("at byte {}, checking the end of the stream failed ({error})", self.offset))),
+            };
+            let nulls = bytes.iter().take_while(|&&byte| byte == 0).count();
+            self.offset = self.offset.checked_add(nulls as u64).ok_or(Refusal::overflow(WHAT))?;
+            if let Some(byte) = bytes.get(nulls) {
+                return Err(Refusal::invalid(
+                    WHAT,
+                    format!("at byte {}, trailing data after ENDLIB: {byte:#04x} where only null bytes may follow", self.offset),
+                ));
             }
         }
+        Err(Refusal::unsupported(WHAT, format!("at byte {start}, more than {MAX_PADDING} null bytes after ENDLIB")))
     }
 }
 
