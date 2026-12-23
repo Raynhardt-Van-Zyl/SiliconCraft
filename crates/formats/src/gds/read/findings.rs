@@ -16,8 +16,10 @@ pub(super) enum Finding {
     NotKept { record: &'static str, element: Option<&'static str> },
     /// A `BOUNDARY` lost repeated points or zero-width spikes.
     Cleaned,
-    /// A `BOUNDARY` that touches itself became rectangles.
+    /// An axis-parallel `BOUNDARY` that touches itself became rectangles.
     Split,
+    /// A `BOUNDARY` with sloped edges that touches itself became simple polygons.
+    SplitSloped,
     /// A `BOX` became a rectangle.
     BoxAsRectangle,
 }
@@ -65,6 +67,9 @@ impl Findings {
                 }),
                 Finding::Cleaned => warn("BOUNDARY elements that lost repeated points or zero-width spikes, with the same area"),
                 Finding::Split => warn("BOUNDARY elements that touch themselves and became rectangles, with the same area"),
+                Finding::SplitSloped => {
+                    warn("BOUNDARY elements with sloped edges that touch themselves and became simple polygons, with the same area")
+                }
                 Finding::BoxAsRectangle => warn("BOX elements that became rectangles, which an export writes as BOUNDARY elements"),
             }
         }

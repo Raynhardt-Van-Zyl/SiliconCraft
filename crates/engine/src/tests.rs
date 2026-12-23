@@ -585,6 +585,52 @@ fn gds_import_reports_what_it_did_not_keep_and_exports_the_rest() -> std::result
     Ok(())
 }
 
+#[test]
+fn gds_import_splits_a_sloped_ring_in_a_padded_file() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let scratch = Scratch::new()?;
+    let mut session = Session::create(&scratch.0, "Import", None)?;
+    let changes = session.execute(transaction(Revision(0), vec![create_library("analog"), create_library("again")]))?;
+    let (mut stream, layer_map) = gds_import_fixture()?;
+    // Put a triangle with a triangular hole before the ENDSTR and ENDLIB of the last cell, in one boundary
+    // with a cut line from the top. Then fill the last block.
+    stream.truncate(stream.len() - 8);
+    let ring_at = stream.len();
+    let points = [(0i32, 0i32), (30, 0), (15, 30), (15, 20), (20, 10), (10, 10), (15, 20), (15, 30), (0, 0)];
+    let xy: Vec<u8> = points.iter().flat_map(|&(x, y)| [x.to_be_bytes(), y.to_be_bytes()].concat()).collect();
+    let records: [(u16, &[u8]); 7] =
+        [(0x0800, &[]), (0x0d02, &[0, 5]), (0x0e02, &[0, 2]), (0x1003, &xy), (0x1100, &[]), (0x0700, &[]), (0x0400, &[])];
+    for (code, payload) in records {
+        stream.extend_from_slice(&(payload.len() as u16 + 4).to_be_bytes());
+        stream.extend_from_slice(&code.to_be_bytes());
+        stream.extend_from_slice(payload);
+    }
+    stream.resize(stream.len().next_multiple_of(2048), 0);
+
+    let import = session.import_gds("analog", stream.as_slice(), &layer_map, changes.revision, Origin::Person)?;
+    assert!(import.not_kept.is_empty());
+    let warning = "BOUNDARY elements with sloped edges that touch themselves and became simple polygons, with the same area: 1";
+    assert_eq!(import.warnings, [format!("{warning}, first at byte {ring_at} in structure \"AMP\"")]);
+    let shapes = |session: &Session, library: &str| -> Result<Vec<Geometry>> {
+        let view = session.find_layout(library, "AMP")?;
+        Ok(session.database()?.view(view)?.shapes.values().map(|shape| shape.geometry.clone()).collect())
+    };
+    let polygon = |points: &[(i64, i64)]| Geometry::Polygon(Polygon { points: points.iter().map(|&(x, y)| Point { x, y }).collect() });
+    let expected = [polygon(&[(0, 0), (30, 0), (20, 10), (10, 10), (15, 20), (15, 30)]), polygon(&[(30, 0), (15, 30), (15, 20), (20, 10)])];
+    assert_eq!(shapes(&session, "analog")?, expected);
+
+    // Exported and imported again, the shapes are the same, and there is nothing left to report.
+    let outgoing = layer_map.iter().map(|(&gds, &native)| (native, gds)).collect();
+    let exported = session.export_gds("analog", "AMP", "SOURCE", outgoing, GdsLimits::default())?;
+    let again = session.import_gds("again", exported.as_slice(), &layer_map, import.changes.revision, Origin::Person)?;
+    assert_eq!((again.warnings, again.not_kept), (vec![], vec![]));
+    assert_eq!(shapes(&session, "again")?, expected);
+
+    session.undo()?.ok_or("import should be undoable")?;
+    session.undo()?.ok_or("import should be undoable")?;
+    assert!(session.find_layout("analog", "AMP").is_err());
+    Ok(())
+}
+
 struct FailedGdsRead;
 
 impl Read for FailedGdsRead {

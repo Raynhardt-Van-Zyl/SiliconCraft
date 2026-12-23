@@ -5,6 +5,8 @@ use siliconcraft_database::Revision;
 use super::*;
 use crate::{GdsLimits, GdsOptions, UnsupportedRecord, write_gds};
 
+mod sloped;
+
 const METAL: LayerId = LayerId(14);
 const PIN: LayerId = LayerId(31);
 const METAL_PAIR: GdsLayer = GdsLayer { layer: 5, datatype: 0 };
@@ -288,7 +290,6 @@ fn rejects_malformed_boundaries_and_unrepresentable_geometry() -> Result<()> {
     for (points, expected) in [
         (&[(0, 0), (3, 0), (0, 0)][..], "at least four complete coordinate pairs"),
         (&RECT[..4], "missing its closing coordinate"),
-        (&[(0, 0), (3, 3), (0, 3), (3, 0), (0, 0)], "degenerate or non-simple"),
         (&[(4, 4), (4, 4), (4, 4), (4, 4)], "degenerate or non-simple"),
         (&[(0, 0), (4, 4), (9, 9), (0, 0)], "degenerate or non-simple"),
         (&[(0, 0), (4, 0), (4, 8), (8, 8), (8, 4), (0, 4), (0, 0)], "degenerate or non-simple"),
@@ -302,16 +303,6 @@ fn rejects_malformed_boundaries_and_unrepresentable_geometry() -> Result<()> {
     begin_boundary(&mut stream, METAL_PAIR);
     append_record(&mut stream, [0x10, 0x03], &[0; 34]);
     invalid(&complete(stream), "complete coordinate pairs")?;
-
-    // A sloped ring that reaches its hole along a cut line, and two triangles that share a point.
-    for points in [
-        &[(0, 0), (30, 0), (15, 30), (15, 20), (20, 10), (10, 10), (15, 20), (15, 30), (0, 0)][..],
-        &[(0, 0), (6, 0), (3, 4), (6, 8), (0, 8), (3, 4), (0, 0)],
-    ] {
-        let mut stream = header(&CONVENTIONAL_UNITS);
-        append_boundary(&mut stream, METAL_PAIR, points);
-        unsupported(&complete(stream), "a BOUNDARY with sloped edges that touches or crosses itself")?;
-    }
 
     let mut stream = header(&CONVENTIONAL_UNITS);
     begin_boundary(&mut stream, METAL_PAIR);
@@ -364,9 +355,60 @@ fn late_unsupported_records_truncation_and_trailing_data_are_atomic() -> Result<
     let mut truncated = stream;
     truncated.extend_from_slice(&[0, 6, 0x05, 0x02, 0]);
     invalid(&truncated, "truncated record payload")?;
-    let mut padded = one_boundary();
-    padded.extend_from_slice(&[0, 0]);
-    invalid(&padded, "trailing data after ENDLIB")?;
+    let mut followed = one_boundary();
+    followed.extend_from_slice(b"\x07 ");
+    invalid(&followed, &format!("at byte {}, trailing data after ENDLIB: 0x07 where only null bytes may follow", followed.len() - 2))?;
+    Ok(())
+}
+
+#[test]
+fn null_bytes_after_the_library_are_read_and_anything_else_is_named() -> Result<()> {
+    let plain = one_boundary();
+    let (mut database, library) = destination()?;
+    let report = read_gds(plain.as_slice(), &mut database, library, &mapping())?;
+    let block = plain.len().next_multiple_of(2048) - plain.len();
+    for padding in [1, 2, 3, block, block + 2048, 8191, 8192, 8193, 100_000] {
+        // In one piece and byte by byte.
+        let padded = [plain.clone(), vec![0; padding]].concat();
+        for one_by_one in [false, true] {
+            let (mut again, library) = destination()?;
+            let input: Box<dyn Read> =
+                if one_by_one { Box::new(OneByOne { bytes: &padded, interrupted: false }) } else { Box::new(padded.as_slice()) };
+            assert_eq!(read_gds(input, &mut again, library, &mapping())?, report, "{padding} null bytes");
+            assert_eq!(again, database);
+        }
+        let mut followed = padded;
+        followed.extend_from_slice(&[4, 0]);
+        invalid(&followed, &format!("at byte {}, trailing data after ENDLIB: 0x04", plain.len() + padding))?;
+    }
+    // The nulls have to come after ENDLIB.
+    invalid(&[&plain[..plain.len() - 4], &[0; 2048]].concat(), "has invalid length 0")?;
+    Ok(())
+}
+
+/// Input that comes byte by byte, with an interruption before each.
+struct OneByOne<'a> {
+    bytes: &'a [u8],
+    interrupted: bool,
+}
+
+impl Read for OneByOne<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.interrupted = !self.interrupted;
+        if self.interrupted { Err(ErrorKind::Interrupted.into()) } else { self.bytes.read(&mut buffer[..1]) }
+    }
+}
+
+#[test]
+fn null_bytes_without_an_end_are_refused_at_the_limit() -> Result<()> {
+    let bytes = one_boundary();
+    let (mut database, library) = destination()?;
+    // A byte more than the limit, so that a missing limit fails here instead of reading for ever.
+    let input = bytes.chain(io::repeat(0).take(record::MAX_PADDING + 1));
+    let failure = assert_atomic_refusal(input, &mut database, library, &mapping())?;
+    let expected = format!("at byte {}, more than 67108864 null bytes after ENDLIB", bytes.len());
+    assert_eq!(failure, Refusal::unsupported(WHAT, expected));
+    read_gds(bytes.chain(io::repeat(0).take(record::MAX_PADDING)), &mut database, library, &mapping())?;
     Ok(())
 }
 
@@ -969,7 +1011,12 @@ fn a_boundary_with_an_area_beyond_i128_is_refused_where_it_occurs() -> Result<()
         if turns == 1 {
             read_gds(complete(stream).as_slice(), &mut destination()?.0, LibraryId(1), &mapping())?;
         } else {
-            invalid(&complete(stream), "at byte 118, BOUNDARY is a degenerate or non-simple polygon")?;
+            let reason = if slope {
+                "BOUNDARY with sloped edges: the contour winds more than once around an area"
+            } else {
+                "BOUNDARY is a degenerate or non-simple polygon"
+            };
+            invalid(&complete(stream), &format!("at byte 118, {reason}"))?;
         }
     }
     Ok(())
