@@ -61,7 +61,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `drc` | §4.4 | M3 | 1 | database, geometry, layout, pdk | Native width, spacing, enclosure, extension, area and density checks, the one implementation of what a declared rule means, rule coverage and report comparison. Antenna checks are planned. |
 | `lvs` | §4.4 | M3-M5 | 1 | database, netlist, pdk, connectivity | Comparison of netlists, with parameterised hierarchies on either side and a checked mapping of devices and nets, and reduction of parallel and series devices. Device extraction from a layout is planned. |
 | `pex` | §4.4, §12.1 | M3-M5 | 1 | database, netlist, pdk, connectivity, units | SPEF reading and writing, back-annotation of a netlist with parasitics. Extraction from layout is planned. |
-| `spice` | §10 | M3-M5 | 2 | netlist, waveform | Operating point, AC and transient analysis of linear circuits with a sparse solver, and diagnosis of circuits it refuses. DC sweeps, noise and semiconductor models are planned. |
+| `spice` | §10 | M3-M5 | 7 | netlist, waveform | Analyses and the native simulator |
 | `optimisation` | §4.3, §11.2 | M5 | done | | Full-factorial sweeps, seeded search against objectives and constraints, Monte Carlo seeds and Pareto fronts over a caller's evaluation |
 | `synthesis` | §4.5 | M6 | 7 | | Verilog, synthesis, Liberty, mapping |
 | `floorplan` | §11.1 | M6 | 3 | geometry, pdk, synthesis, database | Die, rows, IO, power grid |
@@ -74,7 +74,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `apps/desktop` | §13 | M1 | 1 | engine, rendering | `siliconcraft` |
 | `apps/web` | §13.3 | M1 | 1 | engine, rendering | Browser build |
 
-62 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
+67 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
 dependency graph above is declared before code uses it; set it back to `warn` once the crates are
 implemented.
 
