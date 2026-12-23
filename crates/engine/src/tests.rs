@@ -10,6 +10,7 @@ use siliconcraft_pcell::{GeneratedCell, MosParams};
 use super::*;
 
 mod nets;
+mod schematics;
 mod shapes;
 
 struct Scratch(PathBuf);
@@ -649,6 +650,29 @@ fn write_documented_pdk(dir: &Path) -> std::result::Result<(), Box<dyn std::erro
     Ok(())
 }
 
+#[test]
+fn a_session_says_what_drc_would_check_before_there_is_a_layout() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let scratch = Scratch::new()?;
+    let (package, project) = (scratch.0.join("package"), scratch.0.join("empty"));
+    write_documented_pdk(&package)?;
+    let session = Session::create(&project, "Empty", Some(&package))?;
+    let coverage = session.drc_coverage()?;
+    let [landing] = &coverage.unsupported[..] else { return Err(format!("{:?}", coverage.unsupported).into()) };
+    assert_eq!((landing.rule_id.as_str(), landing.reason.as_str()), ("contact.landing", "Every contact lies on exactly one of active and gate"));
+    assert_eq!(coverage.checked.len() + 1, session.technology()?.rules.len());
+    let gate = Exemption { rule_id: "gate.active_space".into(), what: "area that layers 2 and 1 share is not judged".into() };
+    let contact =
+        Exemption { rule_id: "contact.in_active".into(), what: "a shape of layer 10 that shares no area with layer 1 is not judged".into() };
+    assert_eq!((coverage.exempt.len(), &coverage.exempt[0], &coverage.exempt[3]), (11, &gate, &contact));
+
+    // Without the package, both refuse for the same reason.
+    let closed = Session::open(&project)?;
+    let refused = closed.drc_coverage().unwrap_err();
+    assert_eq!(closed.run_drc(ViewId(0)).unwrap_err(), refused);
+    assert!(matches!(&refused, Refusal::Unsupported { reason, .. } if reason.contains("open the project with its installed PDK")), "{refused}");
+    Ok(())
+}
+
 /// The devices of a CMOS inverter, from an empty project to a saved layout and a GDSII file.
 #[test]
 fn generated_transistors_become_cells_that_can_be_placed_saved_and_exported() -> std::result::Result<(), Box<dyn std::error::Error>> {
@@ -697,7 +721,10 @@ fn generated_transistors_become_cells_that_can_be_placed_saved_and_exported() ->
     let view = reopened.find_layout("analog", "INV")?;
     assert_eq!(reopened.database()?.flatten(view)?.len(), first.shapes.len() + second.shapes.len());
     let report = reopened.run_drc(view)?;
-    assert_eq!((report.status(), report.coverage.native.as_slice()), (DrcStatus::PassedCoveredRules, &["M1.area".to_owned()][..]));
+    assert_eq!((report.status(), &report.violations[..]), (DrcStatus::PassedCoveredRules, &[][..]));
+    assert_eq!(report.coverage, reopened.drc_coverage()?);
+    let declared = reopened.technology()?.rules.iter().map(|rule| rule.id.as_str());
+    assert!(report.coverage.checked.iter().map(String::as_str).eq(declared.filter(|&id| id != "contact.landing")));
     let layer_map: BTreeMap<_, _> = reopened.technology()?.layers.iter().map(|layer| (layer.id, layer.gds)).collect();
     assert!(!reopened.export_gds("analog", "INV", "INVERTER", layer_map, GdsLimits::default())?.is_empty());
     Ok(())

@@ -75,6 +75,19 @@ pub struct Device {
     pub parameters: Vec<DeviceParameter>,
 }
 
+/// The letter of a line that uses a subcircuit.
+pub(crate) const CIRCUIT_LETTER: char = 'X';
+
+impl Device {
+    /// The letter that the name of its line starts with.
+    pub(crate) fn letter(&self) -> char {
+        match &self.line {
+            DeviceLine::Element { element, .. } => element.letter(),
+            DeviceLine::Subcircuit { .. } => CIRCUIT_LETTER,
+        }
+    }
+}
+
 /// The netlist of a cell's schematic and every schematic under it. `devices` says how to write the
 /// placed cells that have no schematic.
 ///
@@ -155,6 +168,16 @@ struct Cells<'a> {
     circuits: Vec<(&'a str, &'a CellView)>,
     kinds: HashMap<CellId, Kind<'a>>,
     masters: Masters,
+}
+
+/// The name of the line of an instance, which starts with the letter of its element.
+pub(crate) fn element_name(letter: char, instance: &str) -> String {
+    if instance.starts_with([letter, letter.to_ascii_lowercase()]) { instance.to_owned() } else { format!("{letter}{instance}") }
+}
+
+/// Why two instances cannot be in one netlist, each with the name of its line.
+pub(crate) fn one_element((first, first_line): (&str, &str), (second, second_line): (&str, &str)) -> String {
+    format!("instances {first:?} and {second:?} would be elements {first_line:?} and {second_line:?}, one name in SPICE")
 }
 
 impl<'a> Cells<'a> {
@@ -291,14 +314,12 @@ fn subcircuit(name: &str, sheet: &Sheet<'_>, nets: &Nets, kinds: &HashMap<CellId
             return Err(Refusal::invalid(WHAT, format!("instance {:?} places {:?}, which is not in the hierarchy", instance.name, instance.master)));
         };
         let letter = match kind {
-            Kind::Device(Device { line: DeviceLine::Element { element, .. }, .. }) => element.letter(),
-            Kind::Circuit(..) | Kind::Device(_) => 'X',
+            Kind::Device(device) => device.letter(),
+            Kind::Circuit(..) => CIRCUIT_LETTER,
         };
-        let starts_with_letter = instance.name.starts_with([letter, letter.to_ascii_lowercase()]);
-        let element = if starts_with_letter { instance.name.clone() } else { format!("{letter}{}", instance.name) };
+        let element = element_name(letter, &instance.name);
         if let Some((other, spelling)) = elements.insert(folded(&element), (&instance.name, element.clone())) {
-            let reason = format!("instances {other:?} and {:?} would be elements {spelling:?} and {element:?}, one name in SPICE", instance.name);
-            return Err(Refusal::invalid(WHAT, reason));
+            return Err(Refusal::invalid(WHAT, one_element((other, &spelling), (&instance.name, &element))));
         }
         match kind {
             Kind::Circuit(subcircuit, ports) => {
@@ -388,7 +409,9 @@ type Parameters = (Option<String>, Vec<(String, String)>);
 fn device_parameters(device: &Device, instance: &Instance) -> Result<Parameters> {
     let mut set: BTreeMap<&str, &str> = instance.parameters.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
     let mut take = |name: &str, required: bool| match set.remove(name) {
-        Some(value) => check_value(value).map(|()| Some(value.to_owned())).map_err(|refusal| locate(refusal, format_args!("parameter {name:?}"))),
+        Some(value) => {
+            check_value(value, WHAT).map(|()| Some(value.to_owned())).map_err(|refusal| locate(refusal, format_args!("parameter {name:?}")))
+        }
         None if required => Err(Refusal::invalid(WHAT, format!("parameter {name:?} is not set, and device {:?} needs it", device.cell))),
         None => Ok(None),
     };
@@ -401,23 +424,30 @@ fn device_parameters(device: &Device, instance: &Instance) -> Result<Parameters>
         parameters.extend(take(name, *required)?.map(|value| (name.clone(), value)));
     }
     if let Some(name) = set.keys().next() {
-        return Err(Refusal::invalid(WHAT, format!("device {:?} has no parameter {name:?}", device.cell)));
+        return Err(undeclared(device, name, WHAT));
     }
     Ok((value, parameters))
 }
 
+/// The refusal of a parameter that the device does not declare, with those it does.
+pub(crate) fn undeclared(device: &Device, name: &str, what: &'static str) -> Refusal {
+    let names: Vec<&str> = device.parameter_names().collect();
+    let has = if names.is_empty() { "none".to_owned() } else { format!("only {names:?}") };
+    Refusal::invalid(what, format!("device {:?} has no parameter {name:?}, {has}", device.cell))
+}
+
 /// A value must be a number that SPICE and SI read alike, or one of them would be wrong by a factor of up
 /// to 10^27 with nothing to show it.
-fn check_value(value: &str) -> Result<()> {
+pub(crate) fn check_value(value: &str, what: &'static str) -> Result<()> {
     if value.starts_with(['{', '\'']) {
-        return Err(Refusal::unsupported(WHAT, format!("{value:?} is an expression, and an instance parameter must be a number")));
+        return Err(Refusal::unsupported(what, format!("{value:?} is an expression, and an instance parameter must be a number")));
     }
     if let Err(refusal) = parse_spice_number(value) {
         let reason = match refusal {
             Refusal::Unsupported { reason, .. } | Refusal::Invalid { reason, .. } => reason,
             other => other.to_string(),
         };
-        return Err(Refusal::unsupported(WHAT, reason));
+        return Err(Refusal::unsupported(what, reason));
     }
     // What follows the digits and the exponent. No scale factor or unit starts with an E.
     let suffix = value.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | 'e' | 'E'));
@@ -428,7 +458,7 @@ fn check_value(value: &str) -> Result<()> {
         Some('F') => ("femto and SI as farad", "f, or no unit"),
         _ => return Ok(()),
     };
-    Err(Refusal::unsupported(WHAT, format!("SPICE reads the capital in {value:?} as {spice}; write {instead}")))
+    Err(Refusal::unsupported(what, format!("SPICE reads the capital in {value:?} as {spice}; write {instead}")))
 }
 
 #[cfg(test)]

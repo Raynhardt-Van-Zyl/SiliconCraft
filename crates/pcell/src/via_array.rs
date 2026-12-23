@@ -36,7 +36,7 @@ pub(crate) fn draw(what: &'static str, technology: &Technology, source: CellSour
     let mut needs = Needs::new(&rules);
     needs.width(via.bottom);
     needs.width(via.top);
-    let margin = needs.enclosure(via.cut, via.bottom).max(needs.enclosure(via.cut, via.top));
+    let margin = needs.enclosure(via.cut, via.bottom, false).max(needs.enclosure(via.cut, via.top, false));
     let gap = needs.cut_gap(via.cut);
     needs.finish()?;
 

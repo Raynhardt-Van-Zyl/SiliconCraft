@@ -12,6 +12,8 @@ use siliconcraft_geometry::{Path as WirePath, PathEnd, Point, Polygon, Rect, Rot
 
 #[path = "project/nets.rs"]
 mod nets;
+#[path = "project/schematic.rs"]
+mod schematic;
 
 struct Sandbox(PathBuf);
 
@@ -732,14 +734,17 @@ fn binds_and_verifies_an_installed_package_from_the_cli() {
 }
 
 /// A project bound to a package with the given rules. `AMP` places two 50 nm by 40 nm `LEAF`
-/// squares on layer 11, and `SLANTED` holds a diagonal polygon on the same layer.
+/// squares on layer 11, and `SLANTED` holds a diagonal polygon on the same layer. In `CROSS`, a bar on layer 12
+/// crosses a square on layer 11 and a second bar lies beside it.
 fn project_with_rules(sandbox: &Sandbox, rules: &str) {
     let package = sandbox.0.join("process");
     fs::create_dir(&package).unwrap();
     let metadata = "schema = 1\nname = 'example'\nversion = '1.0'\nprocess = 'Test process'\ngrid_nm = 5\nrules_file = 'rules.toml'\n";
     fs::write(package.join("pdk.toml"), metadata).unwrap();
-    let layers = "[[layers]]\nid = 11\nname = 'metal1'\ngds_layer = 5\ngds_datatype = 0\npurpose = 'drawing'\nconducting = true\n";
-    fs::write(package.join("layers.toml"), layers).unwrap();
+    let layer = |id, name, gds| {
+        format!("[[layers]]\nid = {id}\nname = '{name}'\ngds_layer = {gds}\ngds_datatype = 0\npurpose = 'drawing'\nconducting = true\n")
+    };
+    fs::write(package.join("layers.toml"), layer(11, "metal1", 5) + &layer(12, "metal2", 6)).unwrap();
     fs::write(package.join("rules.toml"), rules).unwrap();
     stdout(&sandbox.cli().args(["new", "amplifier", "--pdk", "process"]).output().unwrap());
 
@@ -750,6 +755,11 @@ fn project_with_rules(sandbox: &Sandbox, rules: &str) {
         (cell, database.add_view(cell, ViewKind::Layout).unwrap())
     };
     let ((leaf, leaf_view), (_, top_view), (_, slanted_view)) = (layout("LEAF"), layout("AMP"), layout("SLANTED"));
+    let (_, cross_view) = layout("CROSS");
+    for (layer, x0, y0, x1, y1) in [(11, 0, 0, 100, 60), (12, 40, -20, 50, 80), (12, 130, 0, 140, 60)] {
+        let bar = Rect { min: Point { x: x0, y: y0 }, max: Point { x: x1, y: y1 } };
+        database.insert_shape(cross_view, LayerId(layer), Geometry::Rect(bar)).unwrap();
+    }
     let square = Rect { min: Point { x: 0, y: 0 }, max: Point { x: 50, y: 40 } };
     database.insert_shape(leaf_view, LayerId(11), Geometry::Rect(square)).unwrap();
     let array = ArraySpec { columns: 2, rows: 1, column_pitch: Point { x: 100, y: 0 }, row_pitch: Point { x: 0, y: 0 } };
@@ -763,10 +773,14 @@ fn drc(sandbox: &Sandbox, cell: &str, extra: &[&str]) -> Output {
     sandbox.cli().args(["drc", "amplifier", cell, "--library", "analog", "--pdk", "process"]).args(extra).output().unwrap()
 }
 
+/// A width rule that `AMP` passes, a density rule that no run can check, and an area rule.
 fn area_rules(area: u32) -> String {
-    let width = "[[rules]]\nid = 'M1.width'\nkind = 'min_width'\nlayer = 11\nwidth_nm = 30\n";
-    format!("{width}[[rules]]\nid = 'M1.area'\nkind = 'min_area'\nlayer = 11\narea_nm2 = {area}\n")
+    let width = "[[rules]]\nid = 'M1.width'\nkind = 'min_width'\nlayer = 11\nwidth_nm = 40\n";
+    let density = "[[rules]]\nid = 'M1.density'\nkind = 'density'\nlayer = 11\nmin_percent = 20\nmax_percent = 80\nwindow_nm = 100\n";
+    format!("{width}{density}[[rules]]\nid = 'M1.area'\nkind = 'min_area'\nlayer = 11\narea_nm2 = {area}\n")
 }
+
+const DENSITY_REASON: &str = "the rule declares a density window, but neither the step between windows nor the chip area they must cover";
 
 #[test]
 fn drc_reports_each_violation_with_markers_coverage_and_provenance() {
@@ -791,8 +805,11 @@ fn drc_reports_each_violation_with_markers_coverage_and_provenance() {
             "library": "analog",
             "cell": "AMP",
             "status": "failed",
-            "checked_rules": ["M1.area"],
-            "unsupported_rules": ["M1.width"],
+            "checked_rules": ["M1.width", "M1.area"],
+            "exemptions": {},
+            "unsupported_rules": ["M1.density"],
+            "unsupported_reasons": {"M1.density": DENSITY_REASON},
+            "truncated_rules": [],
             "violations": [violation(0), violation(100)],
             "revision": info["revision"],
             "technology": info["technology"],
@@ -803,7 +820,8 @@ fn drc_reports_each_violation_with_markers_coverage_and_provenance() {
     let text = drc(&sandbox, "AMP", &[]);
     assert_eq!(text.status.code(), Some(2));
     let text = String::from_utf8(text.stdout).unwrap();
-    for expected in ["Failed: 2 violation(s)", "Unsupported rules M1.width", "marker (100, 0) (150, 0) (150, 40) (100, 40) nm"] {
+    let reason = format!("  M1.density: {DENSITY_REASON}");
+    for expected in ["Failed: 2 violation(s)", "Unsupported rules M1.density", &reason, "marker (100, 0) (150, 0) (150, 40) (100, 40) nm"] {
         assert!(text.contains(expected), "{text}");
     }
     assert_eq!(siliconcraft_storage::load(&sandbox.0.join("amplifier")).unwrap().1, before);
@@ -815,7 +833,8 @@ fn drc_passes_only_the_rules_it_checked() {
     project_with_rules(&sandbox, &area_rules(2000));
     let text = drc(&sandbox, "AMP", &[]);
     let text = stdout(&text);
-    assert!(text.contains("Passed the checked rules only") && text.contains("Unsupported rules M1.width"), "{text}");
+    assert!(text.contains("Passed the checked rules only") && text.contains("Unsupported rules M1.density"), "{text}");
+    assert!(!text.contains("Not all violations"), "{text}");
     assert_eq!(summary(&drc(&sandbox, "AMP", &["--json"]))["status"], "passed_covered_rules");
 
     let unchecked = Sandbox::new();
@@ -825,13 +844,83 @@ fn drc_passes_only_the_rules_it_checked() {
     assert_eq!(serde_json::from_slice::<Value>(&output.stdout).unwrap()["status"], "not_verified");
 }
 
+/// The same layout with and without the permissions of the package.
+#[test]
+fn drc_passes_an_overlap_only_if_the_package_allows_it_and_says_so() {
+    let rules = |overlap: &str, beside: &str| {
+        let space = format!("[[rules]]\nid = 'M2.M1.space'\nkind = 'min_spacing'\nlayer = 12\nother = 11\n{overlap}spacing_nm = 30\n");
+        format!("{space}[[rules]]\nid = 'M2.on.M1'\nkind = 'min_enclosure'\ninner = 12\nouter = 11\n{beside}enclosure_nm = 0\n")
+    };
+    let sandbox = Sandbox::new();
+    project_with_rules(&sandbox, &rules("overlap = 'allowed'\n", "inner_beside_outer = 'allowed'\n"));
+    let output = drc(&sandbox, "CROSS", &["--json"]);
+    assert_eq!(output.status.code(), Some(2), "the bar that crosses is only partly on layer 11");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let exemptions = json!({
+        "M2.M1.space": "area that layers 12 and 11 share is not judged",
+        "M2.on.M1": "a shape of layer 12 that shares no area with layer 11 is not judged",
+    });
+    assert_eq!((&report["exemptions"], &report["checked_rules"]), (&exemptions, &json!(["M2.M1.space", "M2.on.M1"])));
+    let partly = "layer 12 is only partly covered by layer 11, which must enclose it by 0 nm where the two meet";
+    let broken: Vec<_> = report["violations"].as_array().unwrap().iter().map(|violation| (&violation["rule"], &violation["message"])).collect();
+    assert_eq!(broken, [(&json!("M2.on.M1"), &json!(partly)); 2]);
+
+    let spacing_only = |overlap: &str| rules(overlap, "").split("[[rules]]").nth(1).map(|rule| format!("[[rules]]{rule}")).unwrap();
+    let allowed = Sandbox::new();
+    project_with_rules(&allowed, &spacing_only("overlap = 'allowed'\n"));
+    let output = drc(&allowed, "CROSS", &[]);
+    let text = stdout(&output);
+    let expected = "Checked rules M2.M1.space\n  M2.M1.space: area that layers 12 and 11 share is not judged\nUnsupported rules none\n";
+    assert!(text.contains("Passed the checked rules only") && text.contains(expected), "{text}");
+
+    let silent = Sandbox::new();
+    project_with_rules(&silent, &spacing_only(""));
+    let output = drc(&silent, "CROSS", &[]);
+    assert_eq!(output.status.code(), Some(2));
+    let text = String::from_utf8(output.stdout).unwrap();
+    let overlap = "M2.M1.space: layers 12 and 11 overlap, which this rule forbids; they must be 30 nm apart";
+    assert!(text.contains("Failed: 1 violation(s)") && text.contains(overlap) && !text.contains("not judged"), "{text}");
+}
+
+#[test]
+fn drc_measures_distances_and_says_when_it_lists_only_part_of_the_violations() {
+    let sandbox = Sandbox::new();
+    let space = "[[rules]]\nid = 'M1.space'\nkind = 'min_spacing'\nlayer = 11\nspacing_nm = 60\n";
+    let note = "[[rules]]\nid = 'M1.antenna'\nkind = 'unsupported'\ndescription = \"needs\\u001b[2J\\nthe nets\"\n";
+    project_with_rules(&sandbox, &format!("{space}{note}"));
+    let text = String::from_utf8(drc(&sandbox, "AMP", &[]).stdout).unwrap();
+    let expected = ["Failed: 1 violation(s)", "M1.space: spacing 50 nm is below the minimum 60 nm", "marker (50, 0) (100, 0) (100, 40) (50, 40) nm"];
+    assert!(expected.iter().all(|line| text.contains(line)) && text.contains("  M1.antenna: needs [2J the nets\n"), "{text}");
+    assert!(!text.contains(|character: char| character.is_control() && character != '\n'), "{text:?}");
+
+    // An array with more gaps than a rule lists.
+    let mut database = siliconcraft_storage::load(&sandbox.0.join("amplifier")).unwrap().1;
+    let library = database.libraries().next().unwrap().id;
+    let leaf = database.find_cell(library, "LEAF").unwrap();
+    let cell = database.create_cell(library, "ROWS").unwrap();
+    let view = database.add_view(cell, ViewKind::Layout).unwrap();
+    let array = ArraySpec { columns: 102, rows: 100, column_pitch: Point { x: 100, y: 0 }, row_pitch: Point { x: 0, y: 200 } };
+    database.place_array_instance(view, leaf, "rows", Transform::default(), array).unwrap();
+    siliconcraft_storage::save(&sandbox.0.join("amplifier"), &database).unwrap();
+    let text = String::from_utf8(drc(&sandbox, "ROWS", &[]).stdout).unwrap();
+    assert!(
+        text.contains("Failed: 10000 violation(s) of the checked rules listed, and the list is not complete")
+            && text.contains("Not all violations are listed for M1.space")
+    );
+    let output = drc(&sandbox, "ROWS", &["--json"]);
+    assert_eq!(output.status.code(), Some(2));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["truncated_rules"], json!(["M1.space"]));
+    assert_eq!(report["violations"].as_array().unwrap().len(), 10_000);
+}
+
 #[test]
 fn drc_refusals_exit_with_an_error_instead_of_a_report() {
     let sandbox = Sandbox::new();
     project_with_rules(&sandbox, &area_rules(1));
     let slanted = drc(&sandbox, "SLANTED", &["--json"]);
     assert_eq!(slanted.status.code(), Some(1));
-    assert!(stderr(&slanted).contains("M1.area") && stderr(&slanted).contains("non-Manhattan"), "{}", stderr(&slanted));
+    assert!(stderr(&slanted).contains("M1.width") && stderr(&slanted).contains("non-Manhattan"), "{}", stderr(&slanted));
     assert!(stderr(&drc(&sandbox, "MISSING", &[])).contains("MISSING"));
     let no_pdk = sandbox.cli().args(["drc", "amplifier", "AMP", "--library", "analog"]).output().unwrap();
     assert!(stderr(&no_pdk).contains("--pdk is required"));
@@ -1109,6 +1198,8 @@ fn shows_help_and_refuses_invalid_usage() {
     assert!(stdout(&help).contains("siliconcraft-cli shapes <dir> <cell> --library <name>"));
     assert!(stdout(&help).contains("siliconcraft-cli off-grid <dir> <cell> --library <name> --pdk <dir>"));
     assert!(stdout(&help).contains("siliconcraft-cli snap <dir> <cell> --library <name> --pdk <dir>"));
+    assert!(stdout(&help).contains("DRC checks width, spacing, enclosure, extension and area rules, and names every declared rule"));
+    assert!(stdout(&help).contains("can allow its two layers to overlap or to\nlie apart"));
 
     let missing_path = sandbox.cli().args(["info", "--json"]).output().unwrap();
     assert!(stderr(&missing_path).contains("a project folder is required"));

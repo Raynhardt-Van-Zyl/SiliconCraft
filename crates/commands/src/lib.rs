@@ -13,7 +13,8 @@
 //! leaves the revision, the history and the audit log as they were. [`History`] keeps undo and redo as
 //! snapshots of the whole database, which is simple and exact. Snapshots share the cells and views that
 //! did not change between them, and an edited view is copied whole. So many edits of a very large view can
-//! undo fewer transactions than [`UNDO_LIMIT`].
+//! undo fewer transactions than [`UNDO_LIMIT`]. A [`Draft`] tries commands on a copy as a transaction
+//! grows, so that a later command can name what an earlier one created.
 
 use std::collections::BTreeSet;
 
@@ -25,8 +26,11 @@ use siliconcraft_geometry::{Point, Transform};
 use siliconcraft_pdk::LayerId;
 pub use siliconcraft_refusal::{Refusal, Result};
 
+mod draft;
 #[cfg(test)]
 mod tests;
+
+pub use draft::Draft;
 
 /// How many transactions [`History`] can undo. Older ones are dropped.
 pub const UNDO_LIMIT: usize = 200;
@@ -99,8 +103,8 @@ pub enum Permission {
 /// Commands applied together or not at all. `base` is the revision they were written against;
 /// committing onto a newer revision is a concurrent modification and is refused.
 ///
-/// A command cannot yet refer to an object created earlier in the same transaction: create it in one
-/// transaction and use the id from [`ChangeSet::created`] in the next.
+/// A command names objects by id, so to use an object that the same transaction creates, build it with a
+/// [`Draft`], which hands out the ids that the commit will create.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Transaction {
     pub label: String,

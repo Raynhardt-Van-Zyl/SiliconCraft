@@ -387,7 +387,7 @@ fn reachable<'a>(netlist: &'a Netlist, top: &str, main: &Circuit<'a>) -> Result<
         let mut children = Vec::new();
         for instance in &circuit.instances {
             let place = format!("instance {:?} in {:?}", instance.name, circuit.name);
-            let child = find(&instance.subcircuit)?;
+            let child = find(&instance.subcircuit).map_err(|refusal| locate(refusal, WHAT, &place))?;
             if child.ports.len() != instance.connections.len() {
                 let (connections, ports) = (instance.connections.len(), child.ports.len());
                 return Err(Refusal::invalid(WHAT, format!("{place} has {connections} connections, but {:?} has {ports} ports", child.name)));

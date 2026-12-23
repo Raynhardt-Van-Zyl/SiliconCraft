@@ -18,10 +18,20 @@ fn layout_of(shapes: impl IntoIterator<Item = Geometry>) -> (Database, CellId, V
     (database, cell, view)
 }
 
+/// A package with an area rule, a rule that leaves something out, and two that cannot be checked.
+fn declare_few_rules(scratch: &Scratch) {
+    let rules = "[[rules]]\nid = 'M1.A'\nkind = 'min_area'\nlayer = 11\narea_nm2 = 1000\n\
+                 [[rules]]\nid = 'M1.E'\nkind = 'min_enclosure'\ninner = 11\nouter = 12\ninner_beside_outer = 'allowed'\nenclosure_nm = 5\n\
+                 [[rules]]\nid = 'M2.D'\nkind = 'density'\nlayer = 12\nmin_percent = 20\nmax_percent = 80\nwindow_nm = 50000\n\
+                 [[rules]]\nid = 'ANT'\nkind = 'unsupported'\ndescription = 'antenna ratio'\n";
+    fs::write(scratch.0.join("package/rules.toml"), rules).unwrap();
+}
+
 /// A result names the rules it covered and the revision it is about, and is stale after any edit.
 #[test]
 fn a_check_reports_markers_and_coverage_and_goes_stale() {
     let scratch = Scratch::new();
+    declare_few_rules(&scratch);
     let (database, _, view) = layout_of([rect(0, 0, 10, 10), rect(100, 0, 200, 100)]);
     scratch.save(&database);
     let client = scratch.serve(Permission::Edit);
@@ -32,12 +42,14 @@ fn a_check_reports_markers_and_coverage_and_goes_stale() {
 
     let report = client.call("verification.run_drc", of_view.clone());
     let revision = client.revision();
-    let expected = [("status", json!("failed")), ("revision", json!(revision)), ("view_id", json!(view.0)), ("checked_rule_count", json!(1))];
+    let expected = [("status", json!("failed")), ("revision", json!(revision)), ("view_id", json!(view.0)), ("checked_rule_count", json!(2))];
     for (key, value) in expected {
         assert_eq!(report[key], value, "{report}");
     }
-    assert_eq!((&report["checked_rules"], &report["unsupported_rule_count"]), (&json!([{"rule_id": "M1.A"}]), &json!(7)));
-    assert_eq!(report["unsupported_rules"][6], json!({"rule_id": "ANT"}));
+    let beside = json!({"rule_id": "M1.E", "not_judged": "a shape of layer 11 that shares no area with layer 12 is not judged"});
+    assert_eq!((&report["checked_rules"], &report["unsupported_rule_count"]), (&json!([{"rule_id": "M1.A"}, beside]), &json!(2)));
+    assert_eq!(report["unsupported_rules"][1], json!({"rule_id": "ANT", "reason": "antenna ratio"}));
+    assert_eq!((&report["violations_complete"], &report["truncated_rules"]), (&json!(true), &json!([])));
     let violation = json!({
         "rule_id": "M1.A", "message": "area 100 nm^2 is below the minimum 1000 nm^2", "bounds": {"min_nm": [0, 0], "max_nm": [10, 10]},
         "marker_count": 1, "markers_nm": [[[0, 0], [10, 0], [10, 10], [0, 10]]],
@@ -47,9 +59,12 @@ fn a_check_reports_markers_and_coverage_and_goes_stale() {
 
     let coverage = client.call("verification.get_coverage", of_view.clone());
     assert_eq!((&coverage["status"], &coverage["checked_revision"], &coverage["violation_count"]), (&json!("failed"), &json!(revision), &json!(1)));
-    let rules = pages(&client, "verification.get_coverage", &json!({"view_id": view.0, "limit": 5}), "rules").concat();
-    assert_eq!(rules.len(), 8);
-    assert_eq!(rules[..2], [json!({"rule_id": "M1.A", "checked": true}), json!({"rule_id": "M1.W", "checked": false})]);
+    let rules = pages(&client, "verification.get_coverage", &json!({"view_id": view.0, "limit": 3}), "rules").concat();
+    assert_eq!(rules.len(), 4);
+    assert_eq!(rules[0], json!({"rule_id": "M1.A", "checked": true}));
+    assert_eq!(rules[1], json!({"rule_id": "M1.E", "checked": true, "not_judged": beside["not_judged"]}));
+    assert_eq!(rules[3], json!({"rule_id": "ANT", "checked": false, "reason": "antenna ratio"}));
+    assert_eq!(coverage["violations_complete"], true);
 
     // Any edit makes the result stale, and undoing it does not bring the result back.
     let small = client.design(|database| *database.view(view).unwrap().shapes.keys().next().unwrap()).0;
@@ -89,6 +104,7 @@ fn an_agent_cannot_mark_a_design_as_verified() {
 #[test]
 fn each_view_has_its_own_result() {
     let scratch = Scratch::new();
+    declare_few_rules(&scratch);
     let (mut database, _, good) = layout_of([rect(0, 0, 100, 100)]);
     let library = database.libraries().next().unwrap().id;
     let cell = database.create_cell(library, "BAD").unwrap();
@@ -107,6 +123,7 @@ fn each_view_has_its_own_result() {
 #[test]
 fn many_violations_and_markers_come_in_pages() {
     let scratch = Scratch::new();
+    declare_few_rules(&scratch);
     // 300 dots, then one staircase of 40 steps that is a single small island of 40 rectangles.
     let dots = (0..300).map(|index| rect(100 * index, 0, 100 * index + 5, 5));
     let steps = (0..40).map(|step| rect(step, 1000 + step, step + 2, 1001 + step));
@@ -121,6 +138,29 @@ fn many_violations_and_markers_come_in_pages() {
     let island = &found[300];
     assert_eq!((&island["marker_count"], island["markers_nm"].as_array().unwrap().len()), (&json!(40), 32));
     assert_eq!(island["bounds"], json!({"min_nm": [0, 1000], "max_nm": [41, 1040]}), "the bounds cover the markers that are not listed");
+}
+
+/// One small cell in an array can break a rule more often than a report lists. The answer says that the list is not
+/// complete, and so does the coverage later.
+#[test]
+fn a_list_of_violations_that_was_cut_off_says_so() {
+    let scratch = Scratch::new();
+    declare_few_rules(&scratch);
+    let (mut database, dot, _) = layout_of([rect(0, 0, 5, 5)]);
+    let library = database.libraries().next().unwrap().id;
+    let cell = database.create_cell(library, "FIELD").unwrap();
+    let view = database.add_view(cell, ViewKind::Layout).unwrap();
+    let (column_pitch, row_pitch) = (Point { x: 10, y: 0 }, Point { x: 0, y: 10 });
+    let array = ArraySpec { columns: 600, rows: 500, column_pitch, row_pitch };
+    database.place_array_instance(view, dot, "dots", Transform::default(), array).unwrap();
+    scratch.save(&database);
+    let client = scratch.serve(Permission::ReadOnly);
+    let report = client.call("verification.run_drc", json!({"view_id": view.0, "limit": 1}));
+    assert_eq!((&report["status"], &report["violations_complete"]), (&json!("failed"), &json!(false)));
+    assert_eq!((&report["truncated_rule_count"], &report["truncated_rules"]), (&json!(1), &json!([{"rule_id": "M1.A"}])));
+    assert!(report["violation_count"].as_u64().unwrap() < 600 * 500, "{report}");
+    let coverage = client.call("verification.get_coverage", json!({"view_id": view.0}));
+    assert_eq!((&coverage["violation_count"], &coverage["violations_complete"]), (&report["violation_count"], &json!(false)));
 }
 
 /// The names of very many rules do not take the room of the violations. The coverage has them all.
@@ -147,7 +187,7 @@ fn violations_are_shown_beside_very_many_rules() {
     let rules = pages(&client, "verification.get_coverage", &json!({"view_id": view.0}), "rules").concat();
     assert_eq!(
         (rules.len(), &rules[299], &rules[300]),
-        (600, &json!({"rule_id": id("A", 299), "checked": true}), &json!({"rule_id": id("U", 0), "checked": false}))
+        (600, &json!({"rule_id": id("A", 299), "checked": true}), &json!({"rule_id": id("U", 0), "checked": false, "reason": "later"}))
     );
 }
 

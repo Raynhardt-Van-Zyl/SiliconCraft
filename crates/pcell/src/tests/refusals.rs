@@ -2,18 +2,18 @@
 
 use std::path::{Path, PathBuf};
 
+use siliconcraft_drc::Status;
 use siliconcraft_geometry::Rect;
-use siliconcraft_pdk::{DesignRule, LayerId, LayerPurpose, Rule, Technology};
+use siliconcraft_pdk::{DesignRule, LayerId, LayerPurpose, Permission, Rule, Technology};
 
-use super::checker::faults;
 use super::deck::*;
-use super::{TestResult, invalid, on_layer, rect, rectangles, unsupported};
+use super::{TestResult, drc, faults, invalid, on_layer, rect, rectangles, unsupported};
 use crate::measure::{self, Shape};
 use crate::mos::least_shapes;
 use crate::place::{Area, Block, Span, count};
 use crate::rules::Rules;
 use crate::write::{Channels, check_size};
-use crate::{MAX_SHAPES, MosParams, Refusal, guard_ring, nmos, pmos, via_array};
+use crate::{GeneratedCell, MAX_SHAPES, MosParams, Refusal, guard_ring, nmos, pmos, via_array};
 
 /// The rules that a refusal lists as missing.
 fn missing(reason: &str) -> Vec<&str> {
@@ -33,9 +33,10 @@ fn a_package_without_rules_is_refused_with_everything_it_lacks() {
     assert_eq!(missing(&reason).iter().collect::<std::collections::BTreeSet<_>>().len(), 19, "each rule is named once");
     for name in [
         "min_width of \"gate\" (ID 2)",
-        "min_spacing of \"active\" (ID 1) to \"gate\" (ID 2)",
+        "min_spacing of \"active\" (ID 1) to \"gate\" (ID 2) with overlap = \"allowed\"",
         "min_spacing of \"metal1\" (ID 11)",
-        "min_enclosure of \"active\" (ID 1) in \"pplus\" (ID 4)",
+        "min_enclosure of \"active\" (ID 1) in \"pplus\" (ID 4) with inner_beside_outer = \"allowed\"",
+        "min_enclosure of \"contact\" (ID 10) in \"metal1\" (ID 11)",
         "min_extension of \"gate\" (ID 2) over \"active\" (ID 1)",
     ] {
         assert!(missing(&reason).contains(&name), "{name}: {reason}");
@@ -56,7 +57,7 @@ fn each_needed_rule_is_missed_by_name() -> TestResult {
             DesignRule::MinSpacing { layer, other, .. } => vec!["min_spacing".to_owned(), name(layer), name(other.unwrap_or(layer))],
             DesignRule::MinEnclosure { inner, outer, .. } => vec!["min_enclosure".to_owned(), name(inner), name(outer)],
             DesignRule::MinExtension { layer, over, .. } => vec!["min_extension".to_owned(), name(layer), name(over)],
-            _ => vec!["min_area".to_owned()],
+            DesignRule::MinArea { .. } | DesignRule::Density { .. } | DesignRule::Unsupported { .. } => Vec::new(),
         };
         let mut needed = false;
         for cell in [nmos(&partial, &nmos_params(300, 100, 2, 1, true)), pmos(&partial, &pmos_params(300, 150))] {
@@ -74,7 +75,7 @@ fn each_needed_rule_is_missed_by_name() -> TestResult {
             optional.push(removed.id.as_str());
         }
     }
-    assert_eq!(optional, ["M1.area", "active.over_gate", "nplus.space", "pplus.space"]);
+    assert_eq!(optional, ["M1.area", "active.over_gate", "contact.landing", "nplus.space", "pplus.space"]);
 
     let mut partial = technology.clone();
     partial.rules.retain(|rule| !["gate.end_cap", "contact.in_active", "nplus.width"].contains(&rule.id.as_str()));
@@ -133,8 +134,8 @@ fn zero_is_accepted_between_implants_but_not_between_conductors() -> TestResult 
         let reason = unsupported(nmos(&zero, &params));
         assert!(reason.contains("the package declares 0 for"), "{id}: {reason}");
     }
-    let mut zero = with_rule(technology, "nplus.active_space", spacing(NPLUS, ACTIVE, 0));
-    zero = with_rule(zero, "pplus.active_space", spacing(PPLUS, ACTIVE, 0));
+    let mut zero = with_rule(technology, "nplus.active_space", allowed(spacing(NPLUS, ACTIVE, 0)));
+    zero = with_rule(zero, "pplus.active_space", allowed(spacing(PPLUS, ACTIVE, 0)));
     let cell = nmos(&zero, &params)?;
     assert_eq!(faults(&zero, &rectangles(&cell)), Vec::<String>::new());
     Ok(())
@@ -144,14 +145,167 @@ fn zero_is_accepted_between_implants_but_not_between_conductors() -> TestResult 
 #[test]
 fn a_cell_that_breaks_a_rule_is_refused_with_the_rule_and_both_values() {
     let mut technology = page_deck();
-    technology.rules.push(rule("M1.gate_space", spacing(METAL1, GATE, 40)));
-    assert!(nmos(&technology, &nmos_params(300, 100, 1, 1, true)).is_ok(), "metal keeps 45 nm to the gate here anyway");
+    technology.rules.push(rule("M1.gate_space", allowed(spacing(METAL1, GATE, 35))));
+    assert!(nmos(&technology, &nmos_params(300, 100, 1, 1, true)).is_ok(), "metal keeps 35 nm to the gate here anyway");
     technology.rules.push(rule("M1.over_active", extension(METAL1, ACTIVE, 1)));
     let reason = unsupported(nmos(&technology, &nmos_params(300, 100, 1, 1, true)));
     assert!(reason.contains("rule \"M1.over_active\" on \"metal1\" (ID 11) and \"active\" (ID 1)"), "{reason}");
     let technology = with_rule(page_deck(), "active.area", area(ACTIVE, 200_000));
     let reason = unsupported(nmos(&technology, &nmos_params(300, 100, 1, 1, true)));
-    assert!(reason.contains("rule \"active.area\"") && reason.contains("114000 nm^2, less than 200000 nm^2"), "{reason}");
+    assert!(reason.contains("rule \"active.area\"") && reason.contains("area 114000 nm^2 is below the minimum 200000 nm^2"), "{reason}");
+}
+
+fn page_cells(technology: &Technology) -> [(&'static str, crate::Result<GeneratedCell>); 7] {
+    let around = rect(0, 0, 1000, 600);
+    [
+        ("nmos", nmos(technology, &nmos_params(300, 100, 2, 1, true))),
+        ("nmos without a tap", nmos(technology, &nmos_params(300, 100, 1, 1, false))),
+        ("pmos", pmos(technology, &pmos_params(300, 150))),
+        ("active contacts", via_array(technology, "active_contact", around)),
+        ("gate contacts", via_array(technology, "gate_contact", around)),
+        ("nmos ring", guard_ring(technology, "nmos_core", around, 100)),
+        ("pmos ring", guard_ring(technology, "pmos_low_vt", around, 100)),
+    ]
+}
+
+/// The page's rules without the permission of the ones that `take` picks, and their IDs.
+fn silenced(take: impl Fn(&str) -> bool) -> (Technology, Vec<String>) {
+    let mut technology = page_deck();
+    let mut silenced = Vec::new();
+    for rule in technology.rules.iter_mut().filter(|rule| take(&rule.id)) {
+        if let Some(permission) = permission(&mut rule.rule).filter(|permission| **permission == Permission::Allowed) {
+            *permission = Permission::Forbidden;
+            silenced.push(rule.id.clone());
+        }
+    }
+    (technology, silenced)
+}
+
+/// Take away each permission of the page in turn. Either a cell is still drawn and DRC still passes it, or the
+/// refusal names the rule, both layers and the field.
+#[test]
+fn a_rule_that_forbids_what_a_cell_needs_is_named_with_the_field() {
+    let (_, ids) = silenced(|_| true);
+    assert_eq!(ids.len(), 11);
+    for id in &ids {
+        let (technology, _) = silenced(|other| other == id);
+        let changed = technology.rules.iter().find(|rule| rule.id == *id).unwrap();
+        let (layers, field) = match changed.rule {
+            DesignRule::MinSpacing { layer, other: Some(other), .. } => ([layer, other], "overlap = \"allowed\""),
+            DesignRule::MinEnclosure { inner, outer, .. } => ([inner, outer], "inner_beside_outer = \"allowed\""),
+            ref other => panic!("{other:?}"),
+        };
+        // The cells that are refused before anything is drawn, and those that native DRC stops.
+        let (mut before, mut after) = (Vec::new(), Vec::new());
+        for (name, cell) in page_cells(&technology) {
+            match cell {
+                Ok(cell) => assert_eq!(faults(&technology, &rectangles(&cell)), Vec::<String>::new(), "{id}: {name}"),
+                Err(refusal) => {
+                    let (reason, rule) = (refusal.to_string(), format!("rule {id:?}"));
+                    let layers = layers.map(|layer| format!("(ID {})", layer.0));
+                    assert!([&rule, field, &layers[0], &layers[1]].iter().all(|text| reason.contains(*text)), "{name}: {reason}");
+                    if reason.contains("the cell would break") { &mut after } else { &mut before }.push(name);
+                }
+            }
+        }
+        // Worked out by hand. The refusals after drawing come from layers that a cell has for another reason than the
+        // rule, or doesn't have at all: an array has only its two conductors, a ring no gate, no implant and no marker
+        // of the device, and only a transistor with a bulk contact has a second implant.
+        let expected: (&[&str], &[&str]) = match id.as_str() {
+            "gate.active_space" => (&["nmos", "nmos without a tap", "pmos"], &[]),
+            "contact.gate_space" => (&["nmos", "nmos without a tap", "pmos"], &["gate contacts"]),
+            "contact.active_space" => (&["nmos", "nmos without a tap", "pmos"], &["active contacts", "nmos ring", "pmos ring"]),
+            "contact.in_active" => (&["nmos", "nmos without a tap", "pmos"], &["gate contacts"]),
+            "contact.in_gate" => (&["nmos", "nmos without a tap", "pmos"], &["active contacts", "nmos ring", "pmos ring"]),
+            "nplus.active_space" => (&["nmos", "pmos", "pmos ring"], &["nmos without a tap"]),
+            "pplus.active_space" => (&["nmos", "pmos", "nmos ring"], &[]),
+            "nplus.of_active" => (&["nmos", "pmos"], &["active contacts", "nmos ring"]),
+            "pplus.of_active" => (&["nmos", "pmos"], &["nmos without a tap", "active contacts", "pmos ring"]),
+            "nwell.of_active" => (&[], &["nmos", "nmos without a tap", "active contacts", "nmos ring"]),
+            "low_vt.of_active" => (&[], &["nmos", "nmos without a tap", "active contacts", "nmos ring", "pmos ring"]),
+            other => panic!("{other} is new"),
+        };
+        assert_eq!((&before[..], &after[..]), expected, "{id}");
+    }
+}
+
+/// One refusal lists everything that has to change in the package, before anything is drawn.
+#[test]
+fn missing_rules_and_wrong_meanings_are_refused_together() {
+    let (technology, _) = silenced(|_| true);
+    let reason = unsupported(nmos(&technology, &nmos_params(300, 100, 2, 1, true)));
+    let listed = |reason: &str| {
+        technology.rules.iter().filter(|rule| reason.contains(&format!("rule {:?}", rule.id))).map(|rule| rule.id.clone()).collect::<Vec<_>>()
+    };
+    let needed = [
+        "gate.active_space",
+        "contact.gate_space",
+        "contact.active_space",
+        "contact.in_active",
+        "contact.in_gate",
+        "nplus.active_space",
+        "nplus.of_active",
+        "pplus.active_space",
+        "pplus.of_active",
+    ];
+    assert_eq!(listed(&reason), needed, "{reason}");
+    let gate = "rule \"gate.active_space\" doesn't say overlap = \"allowed\", but the cell needs \"gate\" (ID 2) to overlap \"active\" (ID 1)";
+    let contact = "rule \"contact.in_active\" doesn't say inner_beside_outer = \"allowed\", but the cell also needs \"contact\" (ID 10) beside \"active\" (ID 1)";
+    assert!([gate, contact].iter().all(|text| reason.contains(text)), "{reason}");
+
+    let (mut mixed, _) = silenced(|id| ["gate.active_space", "contact.in_gate"].contains(&id));
+    mixed.rules.retain(|rule| !["contact.in_active", "nplus.width"].contains(&rule.id.as_str()));
+    let reason = unsupported(nmos(&mixed, &nmos_params(300, 100, 1, 1, true)));
+    let lacking =
+        ["min_width of \"nplus\" (ID 3)", "min_enclosure of \"contact\" (ID 10) in \"active\" (ID 1) with inner_beside_outer = \"allowed\""];
+    assert_eq!((missing(&reason), listed(&reason)), (lacking.into(), vec!["gate.active_space".to_owned(), "contact.in_gate".to_owned()]), "{reason}");
+
+    // Every rule for a pair has to hold, so one of them without the permission is enough.
+    let mut both = page_deck();
+    both.rules.push(rule("gate.silent", spacing(ACTIVE, GATE, 5)));
+    both.rules.push(rule("contact.silent", enclosure(CONTACT, GATE, 5)));
+    let reason = unsupported(nmos(&both, &nmos_params(300, 100, 1, 1, true)));
+    assert!(["rule \"gate.silent\"", "rule \"contact.silent\""].iter().all(|text| reason.contains(text)), "{reason}");
+    assert_eq!(listed(&reason), Vec::<String>::new());
+}
+
+/// Rules that the generator doesn't ask about are only seen once the cell is drawn.
+#[test]
+fn a_finished_cell_says_which_permission_would_let_it_pass() {
+    let refused = |id: &str, declared: DesignRule| {
+        let technology = with_rule(page_deck(), id, declared);
+        unsupported(nmos(&technology, &nmos_params(300, 100, 1, 1, true)))
+    };
+    let reason = refused("nplus.gate_space", spacing(NPLUS, GATE, 10));
+    let overlap = "layers 3 and 2 overlap, which this rule forbids; they must be 10 nm apart";
+    let hint = "Only overlap = \"allowed\" in that rule lets this cell pass";
+    assert!(
+        ["rule \"nplus.gate_space\" on \"nplus\" (ID 3) and \"gate\" (ID 2) at (", overlap, hint].iter().all(|text| reason.contains(text)),
+        "{reason}"
+    );
+    // This cell has no well at all.
+    let reason = refused("nwell.of_active", enclosure(ACTIVE, NWELL, 100));
+    let uncovered = "layer 1 is not covered by layer 5, which must enclose it by 100 nm";
+    assert!([uncovered, "Only inner_beside_outer = \"allowed\" in that rule"].iter().all(|text| reason.contains(text)), "{reason}");
+    // The metal on active is 5 nm from its edge, so a permission alone would not help.
+    let reason = refused("M1.in_active", enclosure(METAL1, ACTIVE, 10));
+    assert!(reason.contains("rule \"M1.in_active\"") && !reason.contains("lets this cell pass"), "{reason}");
+}
+
+/// One refusal of a finished cell is enough to correct the package: it names every rule that the cell breaks, and the
+/// cell is drawn once each of them has its field.
+#[test]
+fn a_finished_cell_names_every_rule_that_it_breaks() -> TestResult {
+    let (silent, ids) = silenced(|_| true);
+    let array = |technology: &Technology| via_array(technology, "active_contact", rect(0, 0, 1000, 600));
+    let reason = unsupported(array(&silent));
+    let named = |id: &str| reason.contains(&format!("rule {id:?}"));
+    let expected = ["contact.active_space", "contact.in_gate", "nplus.of_active", "pplus.of_active", "nwell.of_active", "low_vt.of_active"];
+    assert_eq!(ids.iter().filter(|id| named(id)).collect::<Vec<_>>(), expected, "{reason}");
+    assert_eq!(reason.matches(" = \"allowed\" in that rule lets this cell pass it").count(), expected.len(), "{reason}");
+    let (corrected, _) = silenced(|id| !named(id));
+    assert_eq!(array(&corrected)?.shapes, array(&page_deck())?.shapes);
+    Ok(())
 }
 
 #[test]
@@ -233,11 +387,11 @@ fn huge_rule_values_never_wrap() -> TestResult {
     };
     for (id, declared) in [
         ("gate.end_cap", extension(GATE, ACTIVE, i64::MAX)),
-        ("nplus.of_active", enclosure(ACTIVE, NPLUS, i64::MAX)),
+        ("nplus.of_active", allowed(enclosure(ACTIVE, NPLUS, i64::MAX))),
         ("pplus.area", area(PPLUS, i128::MAX)),
         ("M1.area", area(METAL1, i128::MAX)),
         ("M1.space", spacing(METAL1, METAL1, i64::MAX)),
-        ("contact.gate_space", spacing(CONTACT, GATE, i64::MAX)),
+        ("contact.gate_space", allowed(spacing(CONTACT, GATE, i64::MAX))),
     ] {
         assert_eq!(draw(id, declared).err(), Some(Refusal::overflow("pcell::nmos")), "{id}");
     }
@@ -280,7 +434,7 @@ fn the_final_measurement_sees_what_the_declared_rules_do_not() {
         let cut = find(shapes, CONTACT, -95, 180);
         shapes[cut].rect = rect(-95, 175, -45, 225);
     });
-    assert!(reason.contains("cut spacing of the via \"active_contact\"") && reason.contains("55 nm apart, less than 60 nm"), "{reason}");
+    assert!(reason.contains("cut spacing of the via \"active_contact\"") && reason.contains("spacing 55 nm is below the minimum 60 nm"), "{reason}");
     // Two cuts that abut merge into one, so there is no gap left to measure.
     let reason = measure_changed(|shapes| {
         let cut = find(shapes, CONTACT, -95, 180);
@@ -382,6 +536,29 @@ fn the_documented_package_generates_its_own_devices() -> TestResult {
         assert_eq!(faults(&technology, &rectangles(cell)), Vec::<String>::new());
         assert_eq!(cell.source.pdk, technology.lock);
     }
+    // Each transistor inside its own ring, where the two wells become one.
+    for (transistor, device) in cells.iter().zip(["nmos_core", "pmos_low_vt"]) {
+        let ring = guard_ring(&technology, device, transistor.bounding_box()?, 100)?;
+        let report = drc(&technology, &[rectangles(transistor), rectangles(&ring)].concat())?;
+        assert_eq!((report.status(), &report.violations[..]), (Status::PassedCoveredRules, &[][..]), "{device}");
+        let unsupported: Vec<_> = report.coverage.unsupported.iter().map(|rule| rule.rule_id.as_str()).collect();
+        assert_eq!(unsupported, ["contact.landing"]);
+    }
+
+    // The pass isn't empty: small mistakes break the rules that forbid them, and no others.
+    let broken_by = |from: (LayerId, Rect), to: Rect| -> Result<Vec<String>, Refusal> {
+        let mut shapes = rectangles(&cells[0]);
+        let index = shapes.iter().position(|&shape| shape == from).unwrap();
+        shapes[index].1 = to;
+        let mut broken: Vec<_> = drc(&technology, &shapes)?.violations.into_iter().map(|violation| violation.rule_id).collect();
+        broken.dedup();
+        Ok(broken)
+    };
+    let contact = (CONTACT, rect(-95, 70, -45, 120));
+    assert_eq!(broken_by(contact, rect(-145, 70, -95, 120))?, ["contact.in_active", "contact.in_metal1"]);
+    let finger = on_layer(&cells[0], GATE)[0];
+    assert_eq!((finger.min.x, finger.min.y), (0, -65));
+    assert_eq!(broken_by((GATE, finger), Rect { min: siliconcraft_geometry::Point { x: 0, y: -60 }, ..finger })?, ["gate.end_cap"]);
     assert_eq!(cells[0].shapes, nmos(&deck, &nmos_params(300, 100, 2, 1, true))?.shapes);
     assert_eq!(on_layer(&cells[1], NWELL), [rect(-240, -320, 390, 400)]);
     Ok(())

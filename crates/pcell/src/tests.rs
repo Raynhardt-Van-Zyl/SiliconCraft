@@ -11,9 +11,10 @@ mod refusals;
 mod ring;
 mod vias;
 
-use siliconcraft_database::Geometry;
+use siliconcraft_database::{Database, Geometry, ViewKind};
+use siliconcraft_drc::{DrcReport, Engine, Status};
 use siliconcraft_geometry::{Coord, Point, Rect};
-use siliconcraft_pdk::LayerId;
+use siliconcraft_pdk::{DesignRule, LayerId, Technology};
 
 use crate::{GeneratedCell, Refusal, Result};
 
@@ -32,6 +33,39 @@ fn rectangles(cell: &GeneratedCell) -> Vec<(LayerId, Rect)> {
             other => panic!("{other:?} is not a rectangle"),
         })
         .collect()
+}
+
+/// What native DRC reports about these shapes in a cell of a design database.
+fn drc(technology: &Technology, shapes: &[(LayerId, Rect)]) -> Result<DrcReport> {
+    let mut database = Database::new()?;
+    let library = database.create_library("generated")?;
+    let cell = database.create_cell(library, "cell")?;
+    let view = database.add_view(cell, ViewKind::Layout)?;
+    for &(layer, rect) in shapes {
+        database.insert_shape(view, layer, Geometry::Rect(rect))?;
+    }
+    siliconcraft_drc::run(&database, view, technology, Engine::Native)
+}
+
+/// Everything that the independent checker or native DRC has against a set of shapes. DRC has to check every rule
+/// but density and the ones that the package only describes, so a rule that it leaves out is a fault as well.
+fn faults(technology: &Technology, shapes: &[(LayerId, Rect)]) -> Vec<String> {
+    let mut faults = checker::faults(technology, shapes);
+    let report = match drc(technology, shapes) {
+        Ok(report) => report,
+        Err(refusal) => return vec![refusal.to_string()],
+    };
+    faults.extend(report.violations.iter().map(|violation| format!("DRC {}: {}", violation.rule_id, violation.message)));
+    let checkable = technology.rules.iter().filter(|rule| !matches!(rule.rule, DesignRule::Density { .. } | DesignRule::Unsupported { .. }));
+    let checkable: Vec<_> = checkable.map(|rule| &rule.id).collect();
+    if report.coverage.checked.iter().ne(checkable.iter().copied()) {
+        faults.push(format!("DRC checks {:?} and not {checkable:?}", report.coverage.checked));
+    }
+    let expected = if checkable.is_empty() { Status::NotVerified } else { Status::PassedCoveredRules };
+    if faults.is_empty() && report.status() != expected {
+        faults.push(format!("DRC says {:?}", report.status()));
+    }
+    faults
 }
 
 fn on_layer(cell: &GeneratedCell, layer: LayerId) -> Vec<Rect> {

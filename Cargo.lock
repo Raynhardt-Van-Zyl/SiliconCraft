@@ -312,6 +312,7 @@ dependencies = [
  "siliconcraft-formats",
  "siliconcraft-geometry",
  "siliconcraft-lvs",
+ "siliconcraft-netlist",
  "siliconcraft-refusal",
  "siliconcraft-storage",
 ]
@@ -362,6 +363,7 @@ dependencies = [
 name = "siliconcraft-drc"
 version = "0.0.1"
 dependencies = [
+ "proptest",
  "siliconcraft-database",
  "siliconcraft-geometry",
  "siliconcraft-layout",
@@ -447,6 +449,7 @@ dependencies = [
 name = "siliconcraft-lvs"
 version = "0.0.1"
 dependencies = [
+ "proptest",
  "siliconcraft-connectivity",
  "siliconcraft-database",
  "siliconcraft-netlist",
@@ -495,6 +498,7 @@ version = "0.0.1"
 dependencies = [
  "proptest",
  "siliconcraft-database",
+ "siliconcraft-drc",
  "siliconcraft-geometry",
  "siliconcraft-pdk",
  "siliconcraft-refusal",
@@ -598,6 +602,7 @@ dependencies = [
 name = "siliconcraft-spice"
 version = "0.0.1"
 dependencies = [
+ "proptest",
  "siliconcraft-netlist",
  "siliconcraft-refusal",
  "siliconcraft-waveform",

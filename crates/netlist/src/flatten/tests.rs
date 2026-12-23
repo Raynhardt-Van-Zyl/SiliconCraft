@@ -81,7 +81,7 @@ fn one_net_on_two_ports_is_one_net() -> Result<()> {
 fn hierarchies_that_do_not_resolve_are_refused() {
     let leaf = ".subckt s p\nR1 p 0 1\n.ends\n";
     assert!(flatten(&Netlist::default(), "top").is_err_and(|refusal| refusal.to_string().contains("\"top\" is not defined")));
-    refused(".subckt top\nX1 a b\n.ends", "\"b\" is not defined");
+    refused(".subckt top\nX1 a b\n.ends", "instance \"X1\" in \"top\": subcircuit \"b\" is not defined");
     refused(".include b.sp\n.subckt top\nX1 a b\n.ends", "the files the netlist includes are not read");
     refused(&format!("{leaf}.subckt top\nX1 a b s\n.ends"), "\"X1\" in \"top\" has 2 connections, but \"s\" has 1 ports");
     refused(&format!("{leaf}.subckt top\nX1 s\n.ends"), "has 0 connections");
