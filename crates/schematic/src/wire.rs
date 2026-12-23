@@ -75,6 +75,13 @@ impl Runs {
         [find(&self.horizontal, at.y, at.x).map(|(index, _)| index), vertical]
     }
 
+    /// Whether wires already lie all along this one, which is horizontal or vertical.
+    pub(crate) fn cover(&self, wire: Wire) -> bool {
+        let Wire { from, to } = wire;
+        let (runs, line, a, b) = if from.y == to.y { (&self.horizontal, from.y, from.x, to.x) } else { (&self.vertical, from.x, from.y, to.y) };
+        find(runs, line, a.min(b)).is_some_and(|(_, run)| a.max(b) <= run.high)
+    }
+
     /// In how many directions, 0 to 4, wires leave a point.
     pub(crate) fn arms(&self, at: Point) -> usize {
         let along = |found: Option<(usize, Run)>, at: Coord| found.map_or(0, |(_, run)| usize::from(run.low < at) + usize::from(at < run.high));

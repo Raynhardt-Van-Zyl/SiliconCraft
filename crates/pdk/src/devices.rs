@@ -1,6 +1,6 @@
 //! Native device declarations from an installed technology package.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
 use siliconcraft_geometry::{Coord, Point, is_on_grid};
@@ -24,6 +24,8 @@ struct DeviceRecord {
     spice_definition: SpiceDefinition,
     terminals: Vec<String>,
     parameters: Vec<String>,
+    #[serde(default)]
+    optional_parameters: Vec<String>,
     layout: Option<toml::Table>,
 }
 
@@ -125,6 +127,22 @@ impl Device<'_> {
             return Err(self.invalid(format!("has invalid parameter {name:?}: use ASCII letters, digits and underscores, with no digit first")));
         }
         self.check_distinct("parameter", parameters)
+    }
+
+    /// An entry that names no parameter would leave the one it means required, so it is refused.
+    fn check_optional_parameters(&self, parameters: &[String], optional: &[String]) -> Result<()> {
+        let mut seen = BTreeSet::new();
+        for name in optional {
+            if !parameters.contains(name) {
+                let spelling = parameters.iter().find(|parameter| parameter.eq_ignore_ascii_case(name));
+                let hint = spelling.map(|parameter| format!(", only {parameter:?}")).unwrap_or_default();
+                return Err(self.invalid(format!("has optional parameter {name:?}, which is not in its parameters{hint}")));
+            }
+            if !seen.insert(name) {
+                return Err(self.invalid(format!("lists the optional parameter {name:?} twice")));
+            }
+        }
+        Ok(())
     }
 
     fn size_limits(&self, dimension: &str, min: Coord, max: Option<Coord>, grid: Coord) -> Result<SizeLimits> {
@@ -279,6 +297,7 @@ pub(super) fn parse_devices(what: &'static str, text: &str, grid: Coord, layers:
             check_model(&device, &record.spice_model, &mut models)?;
             device.check_terminals(&record.terminals)?;
             device.check_parameters(&record.parameters)?;
+            device.check_optional_parameters(&record.parameters, &record.optional_parameters)?;
             let layout = record.layout.map(|layout| read_layout(&process, &device, layout)).transpose()?;
             if let Some(layout) = &layout {
                 check_doping(&device, layout, &mut dopings)?;
@@ -289,6 +308,7 @@ pub(super) fn parse_devices(what: &'static str, text: &str, grid: Coord, layers:
                 spice_definition: record.spice_definition,
                 terminals: record.terminals,
                 parameters: record.parameters,
+                optional_parameters: record.optional_parameters,
                 layout,
                 name,
             })

@@ -170,12 +170,22 @@ pub struct DeviceDef {
     /// anode and cathode for a diode.
     pub terminals: Vec<String>,
     pub parameters: Vec<String>,
+    /// Parameters an instance may leave out, so that the default of the model applies. Each is spelled as in
+    /// `parameters`. Use [`DeviceDef::requires`], which also knows `m`.
+    pub optional_parameters: Vec<String>,
     /// How the device is drawn. Without it the device can be netlisted, but not generated or
     /// recognised in a layout. Use [`DeviceDef::mos_layout`] to get a refusal that says so.
     pub layout: Option<MosLayout>,
 }
 
 impl DeviceDef {
+    /// Whether an instance must set this one of [`DeviceDef::parameters`]. All are required unless the package
+    /// lists them as optional, so a package that says nothing cannot give a transistor of the size its model
+    /// happens to default to. `m`, in any case, is never required: SPICE takes a device without it as one.
+    pub fn requires(&self, parameter: &str) -> bool {
+        !parameter.eq_ignore_ascii_case("m") && !self.optional_parameters.iter().any(|optional| optional == parameter)
+    }
+
     /// The layer roles and size limits a generator needs. Refuses a device declared without them.
     pub fn mos_layout(&self) -> Result<&MosLayout> {
         self.layout.as_ref().ok_or_else(|| {

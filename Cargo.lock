@@ -312,6 +312,7 @@ dependencies = [
  "siliconcraft-formats",
  "siliconcraft-geometry",
  "siliconcraft-lvs",
+ "siliconcraft-netlist",
  "siliconcraft-refusal",
  "siliconcraft-storage",
 ]

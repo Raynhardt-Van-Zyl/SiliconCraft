@@ -2,13 +2,15 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use siliconcraft_database::{Database, InstanceId, PortDirection, PortId, Revision, ShapeId, ViewId, ViewKind};
+use siliconcraft_database::{CellId, Database, InstanceId, PortDirection, PortId, Revision, ShapeId, ViewId, ViewKind};
 use siliconcraft_geometry::Point;
 
 use crate::nets::{Source, Sources, trace};
 use crate::read::{Label, Masters, Sheet};
 use crate::wire::Runs;
-use crate::{LooseReason, MAX_PINS_PER_VIEW, NetName, Nets, PinRef, Result, SchematicNet, folded, is_ground};
+use crate::{
+    Device, LooseReason, MAX_CONNECTIONS, MAX_PINS_PER_VIEW, NetName, Nets, PinRef, Refusal, Result, SchematicNet, folded, is_ground, locate,
+};
 
 /// An electrical rule.
 ///
@@ -102,6 +104,12 @@ impl ErcRule {
             Self::StaleSymbol => "stale_symbol",
         }
     }
+
+    /// Whether [`to_netlist`](crate::to_netlist) refuses a schematic with such a violation, because a net or
+    /// an instance would have no name that is certain.
+    pub(crate) const fn stops_netlist(self) -> bool {
+        matches!(self, Self::NameConflict | Self::NameCase | Self::GlobalName | Self::LooseLabel | Self::LooseJunction)
+    }
 }
 
 /// Something a violation is about.
@@ -163,15 +171,109 @@ pub fn erc(database: &Database, view: ViewId) -> Result<ErcReport> {
     let mut masters = Masters::default();
     let sheet = Sheet::read(database, view, &mut masters, MAX_PINS_PER_VIEW, "schematic::erc")?;
     let nets = trace(&sheet, database.revision()?);
-    let mut report = Report { sheet: &sheet, sources: Sources::new(&sheet, &nets), violations: Vec::new() };
+    let violations = examine(database, &sheet, &nets, &masters)?;
+    Ok(ErcReport { view, revision: nets.revision, checked: ErcRule::ALL.to_vec(), violations })
+}
+
+/// The violations of a view that has been read, in the order of [`ErcReport::violations`]. `nets` are those of
+/// the sheet, and `masters` has every symbol it shows.
+pub(crate) fn examine(database: &Database, sheet: &Sheet<'_>, nets: &Nets, masters: &Masters) -> Result<Vec<ErcViolation>> {
+    let mut report = Report { sheet, sources: Sources::new(sheet, nets), violations: Vec::new() };
     nets.nets.iter().for_each(|net| report.net(net));
-    report.names(&nets);
-    report.drawing(&nets);
+    report.names(nets);
+    report.drawing(nets);
     report.stacked_instances();
-    report.stale_symbols(database, &masters)?;
+    report.stale_symbols(database, masters)?;
     let mut violations = report.violations;
     violations.sort_by_key(|found| (found.rule, found.objects.iter().map(ErcObject::id).min(), found.at));
-    Ok(ErcReport { view, revision: nets.revision, checked: ErcRule::ALL.to_vec(), violations })
+    Ok(violations)
+}
+
+/// How far the electrical rules hold in a hierarchy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErcStatus {
+    /// No violation was found, but a schematic is empty or missing, so nothing is known about it.
+    NotVerified,
+    /// At least one view has a violation.
+    Failed,
+    /// Every schematic passed the rules of [`ErcRule`]. The documentation of [`erc`] lists what they leave
+    /// out.
+    PassedCheckedRules,
+}
+
+/// The result of checking a schematic and every schematic under it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ErcHierarchy {
+    /// One report for each schematic: the top first, and the others in the order of
+    /// [`Database::hierarchy`].
+    pub reports: Vec<ErcReport>,
+    /// The cells whose schematic places no instance, in the order of the reports.
+    pub empty: Vec<CellId>,
+    /// The placed cells that have no schematic and are not in the device table.
+    pub undrawn: Vec<CellId>,
+}
+
+impl ErcHierarchy {
+    /// The status of the hierarchy as a whole. A violation counts for more than a schematic that is missing.
+    pub fn status(&self) -> ErcStatus {
+        if self.reports.iter().any(|report| !report.violations.is_empty()) {
+            ErcStatus::Failed
+        } else if self.empty.is_empty() && self.undrawn.is_empty() {
+            ErcStatus::PassedCheckedRules
+        } else {
+            ErcStatus::NotVerified
+        }
+    }
+}
+
+/// Check the electrical rules in a schematic and in every schematic under it, each view by itself as
+/// [`erc`] does. `devices` names the cells that need no schematic.
+///
+/// A view that cannot be read is refused with the name of its cell, and so is a hierarchy with more than
+/// [`MAX_CONNECTIONS`] instance pins. Nothing is then reported about the other views.
+pub fn erc_hierarchy(database: &Database, top: ViewId, devices: &[Device]) -> Result<ErcHierarchy> {
+    erc_hierarchy_within(database, top, devices, MAX_CONNECTIONS)
+}
+
+fn erc_hierarchy_within(database: &Database, top: ViewId, devices: &[Device], limit: usize) -> Result<ErcHierarchy> {
+    const WHAT: &str = "schematic::erc_hierarchy";
+    let top_view = database.view(top)?;
+    if top_view.kind != ViewKind::Schematic {
+        return Err(Refusal::invalid(WHAT, format!("{top:?} is a {:?} view, expected a schematic", top_view.kind)));
+    }
+    let table: HashSet<&str> = devices.iter().map(|device| device.cell.as_str()).collect();
+    let mut found = ErcHierarchy { reports: Vec::new(), empty: Vec::new(), undrawn: Vec::new() };
+    let mut masters = Masters::default();
+    let mut views = Vec::new();
+    let mut pins = 0_usize;
+    for (id, _) in database.hierarchy(top)? {
+        let name = &database.cell(id)?.name;
+        let Some(view) = database.find_view(id, ViewKind::Schematic)? else {
+            if !table.contains(name.as_str()) {
+                found.undrawn.push(id);
+            }
+            continue;
+        };
+        let instances = database.view(view)?;
+        if instances.instances.is_empty() {
+            found.empty.push(id);
+        }
+        let count = masters.read(database, instances, WHAT).map_err(|refusal| locate(refusal, format_args!("cell {name:?}")))?;
+        pins = pins.saturating_add(count);
+        views.push((name, view));
+    }
+    if pins > limit {
+        return Err(Refusal::unsupported(WHAT, format!("the hierarchy has {pins} instance pins, more than the limit of {limit}")));
+    }
+    for (name, view) in views {
+        let report = Sheet::read(database, view, &mut masters, MAX_PINS_PER_VIEW, WHAT).and_then(|sheet| {
+            let nets = trace(&sheet, database.revision()?);
+            let violations = examine(database, &sheet, &nets, &masters)?;
+            Ok(ErcReport { view, revision: nets.revision, checked: ErcRule::ALL.to_vec(), violations })
+        });
+        found.reports.push(report.map_err(|refusal| locate(refusal, format_args!("cell {name:?}")))?);
+    }
+    Ok(found)
 }
 
 struct Report<'a> {
