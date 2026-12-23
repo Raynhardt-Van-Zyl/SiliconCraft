@@ -1,7 +1,9 @@
 //! Hierarchy queries: walking, flattening and bounding a view without changing it (DB-001).
 //!
 //! An instance in a view of one kind refers to the master cell's view of the same kind: a layout
-//! instance places the master's layout. Array pitches are in the parent's coordinates, as in GDSII.
+//! instance places the master's layout. A schematic instance also descends into the master's
+//! schematic, but what it draws is the master's symbol, so flattening and bounding boxes use that
+//! (ADR 0003). Array pitches are in the parent's coordinates, as in GDSII.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -77,8 +79,10 @@ fn grow(acc: Option<Rect>, next: Rect) -> Result<Option<Rect>> {
 }
 
 impl Database {
-    /// The master's view of the same kind, refusing a master that has none.
+    /// The view an instance in a view of this kind draws: the master's symbol in a schematic, and the
+    /// view of the same kind elsewhere. Refuses a master that has none.
     fn master_view(&self, what: &'static str, master: CellId, kind: ViewKind) -> Result<ViewId> {
+        let kind = if kind == ViewKind::Schematic { ViewKind::Symbol } else { kind };
         self.find_view(master, kind)?.ok_or_else(|| {
             let name = self.cell(master).map(|c| c.name.clone()).unwrap_or_default();
             Refusal::invalid(what, format!("cell {name:?} is placed but has no {kind:?} view"))
@@ -138,7 +142,9 @@ impl Database {
     }
 
     /// All shapes of a view with instances expanded, in the view's coordinates. Explicit and costly:
-    /// prefer hierarchical queries. Refuses a placed cell that has no view of this view's kind.
+    /// prefer hierarchical queries. A schematic is expanded into the symbols it places, not into the
+    /// circuits behind them. Refuses a placed cell without the view that is drawn: a symbol in a
+    /// schematic, or else a view of this view's kind.
     pub fn flatten(&self, view: ViewId) -> Result<Vec<FlatShape>> {
         let mut out = Vec::new();
         self.flatten_into(view, &Transform::default(), &mut Vec::new(), &mut out)?;
@@ -164,7 +170,8 @@ impl Database {
     }
 
     /// Bounding box of a view including its instances, computed per master rather than by flattening.
-    /// A view with nothing in it has no bounding box and is refused.
+    /// An instance in a schematic has the bounds of its symbol. A view with nothing in it has no
+    /// bounding box and is refused.
     pub fn bounding_box(&self, view: ViewId) -> Result<Rect> {
         const WHAT: &str = "database::Database::bounding_box";
         self.view_box(view, &mut BTreeMap::new())?.ok_or_else(|| Refusal::invalid(WHAT, "the view and everything under it is empty"))
