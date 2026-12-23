@@ -77,7 +77,9 @@ fn a_short_and_a_loose_label_say_where_the_name_comes_from() {
     assert_eq!(section(&text, "Shorts")[0], "  net 0 has the names \"A\" (from metal1_label), \"B\". 1 shape(s) from \"A\" to \"B\":");
     let [loose] = section(&text, "Labels on no net")[..] else { panic!("{text}") };
     assert!(loose.starts_with("  \"C\" at (300, 300) nm, shape ") && loose.ends_with(" on metal1_label: no conductor of metal1 is there"), "{loose}");
+    assert!(!text.contains(NO_CONDUCTOR), "the layer has a conductor, so there is nothing to declare: {text}");
     let report = nets_json(&sandbox, "INV", 2);
+    assert_eq!(report.get("layers_without_conductor"), None);
     let label = &report["labels_on_no_net"][0];
     assert_eq!((&label["reason"], &label["layer"]), (&json!("no_conductor"), &json!(15)));
     assert_eq!((&label["conductor"], &label["conductor_name"]), (&json!(11), &json!("metal1")));
@@ -129,14 +131,16 @@ fn a_match_says_which_names_come_from_another_layer() {
     let (shapes, labels) = inverter_on_the_label_layer();
     let (sandbox, ..) = project(&shapes, &labels);
     let text = lvs(&sandbox, &[], 0);
-    let names = "  Net names from labels on another layer than their conductor: 4 on \"metal1_label\" for \"metal1\"";
+    let names = "  Net names from labels on \"metal1_label\" for \"metal1\": \"IN\", \"OUT\", \"VDD\", \"VSS\"";
     has_lines(&text, &["Matched: 2 device(s) and 4 net(s) correspond", names, "  Labels on layers that do not conduct: 0"]);
     let above = text.split("The verdict does not cover this").next().unwrap();
     assert!(above.contains(names), "the verdict depends on it: {text}");
     let report = lvs_json(&sandbox, 0);
     assert_eq!(
         report["names_from_other_layers"],
-        json!([{ "layer": 15, "layer_name": "metal1_label", "conductor": 11, "conductor_name": "metal1", "labels": 4 }])
+        json!([{
+            "layer": 15, "layer_name": "metal1_label", "conductor": 11, "conductor_name": "metal1", "names": ["IN", "OUT", "VDD", "VSS"],
+        }])
     );
     assert_eq!(report.get("layers_without_conductor"), None);
 
@@ -144,6 +148,31 @@ fn a_match_says_which_names_come_from_another_layer() {
     let (sandbox, ..) = project(&shapes, &labels);
     assert!(!lvs(&sandbox, &[], 0).contains("Net names from labels"));
     assert_eq!(lvs_json(&sandbox, 0).get("names_from_other_layers"), None);
+}
+
+/// The text has up to 20 entries of each kind, and the JSON all of them.
+#[test]
+fn many_label_layers_of_one_metal_are_cut_short_in_the_text_only() {
+    const LAYERS: std::ops::Range<u32> = 100..122;
+    let layer = |id: u32| {
+        format!(
+            "\n[[layers]]\nid = {id}\nname = \"text{id}\"\ngds_layer = {id}\ngds_datatype = 0\npurpose = \"label\"\nconducting = false\nconductor = 11\n"
+        )
+    };
+    let edit = |text: &str| {
+        if text.starts_with("# layers.toml") { LAYERS.map(layer).fold(text.to_owned(), |text, layer| text + &layer) } else { text.to_owned() }
+    };
+    let labels = LAYERS.map(|id| (id, [10, 10], "A")).collect();
+    let (sandbox, ..) = project_with(&vec![(METAL1, [0, 0, 100, 100])], &labels, edit);
+    let text = lvs(&sandbox, &[], 2);
+    assert_eq!(text.matches("  Net names from labels on \"text").count(), 20, "{text}");
+    has_lines(&text, &["  2 more layers give net names. Use --json to list them"]);
+    let report = lvs_json(&sandbox, 2);
+    let listed: Vec<_> = report["names_from_other_layers"].as_array().unwrap().iter().map(|entry| (&entry["layer"], &entry["names"])).collect();
+    assert_eq!(
+        listed,
+        LAYERS.map(|id| (json!(id), json!(["A"]))).collect::<Vec<_>>().iter().map(|(layer, names)| (layer, names)).collect::<Vec<_>>()
+    );
 }
 
 #[test]

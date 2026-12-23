@@ -3,12 +3,13 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
 
-use siliconcraft_connectivity::{Connectivity, ExtractedNet, PlacedLabel, UnattachedReason};
+use siliconcraft_connectivity::{Connectivity, PlacedLabel, UnattachedReason};
 use siliconcraft_database::CellView;
 use siliconcraft_geometry::Rect;
 use siliconcraft_netlist::is_name;
+use siliconcraft_pdk::LayerId;
 
-use super::{Finding, LinkedLabels, Place, Problem};
+use super::{Finding, LinkedNames, Place, Problem};
 use crate::circuit::folded;
 
 /// Where the ports of an extracted circuit came from.
@@ -167,13 +168,25 @@ pub(super) fn loose_labels(connectivity: &Connectivity, findings: &mut Vec<Findi
     not_read
 }
 
-/// The labels of the view that are on a net through the conductor of their layer.
-pub(super) fn linked_labels(connectivity: &Connectivity) -> Vec<LinkedLabels> {
-    let mut layers: BTreeMap<_, LinkedLabels> = BTreeMap::new();
-    let labels = connectivity.nets().iter().flat_map(ExtractedNet::naming_labels).filter(|label| label.is_linked());
-    for label in labels {
-        let layer = label.placed.layer;
-        layers.entry(layer).or_insert(LinkedLabels { layer, conductor: label.target, labels: 0 }).labels += 1;
+/// The names that nets would lose without the labels on the pin and label layers of a conductor. As for the nets,
+/// names that differ only in case are one, and the first spelling in byte order stands for it.
+pub(super) fn linked_names(connectivity: &Connectivity) -> Vec<LinkedNames> {
+    let mut layers: BTreeMap<LayerId, (LayerId, BTreeMap<String, &str>)> = BTreeMap::new();
+    for net in connectivity.nets() {
+        let (linked, own): (Vec<_>, Vec<_>) = net.naming_labels().filter(|label| is_name(&label.text)).partition(|label| label.is_linked());
+        if linked.is_empty() {
+            continue;
+        }
+        let own: HashSet<String> = own.into_iter().map(|label| folded(&label.text)).collect();
+        for label in linked {
+            let name = folded(&label.text);
+            if !own.contains(&name) {
+                let (_, names) = layers.entry(label.placed.layer).or_insert_with(|| (label.target, BTreeMap::new()));
+                let spelled = names.entry(name).or_insert(&label.text);
+                *spelled = (*spelled).min(&label.text);
+            }
+        }
     }
-    layers.into_values().collect()
+    let listed = |names: BTreeMap<String, &str>| names.into_values().map(str::to_owned).collect();
+    layers.into_iter().map(|(layer, (conductor, names))| LinkedNames { layer, conductor, names: listed(names) }).collect()
 }

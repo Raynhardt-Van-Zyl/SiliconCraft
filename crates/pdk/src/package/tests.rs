@@ -397,7 +397,7 @@ fn load_refuses_a_conductor_that_is_or_names_a_cut_layer() -> std::result::Resul
     assert_eq!((vias.matches("cut = 12").count(), layers.matches("name = \"via1\"").count()), (1, 1));
     fs::write(root.join("vias.toml"), vias.replace("cut = 12", "cut = 15"))?;
     let refused = |reason: &str| Err(Refusal::invalid("pdk::load", reason));
-    assert_eq!(load(root), refused("layer \"metal1_label\" (ID 15) has conductor 11, but a via has its cuts on it"));
+    assert_eq!(load(root), refused("layer \"metal1_label\" (ID 15) has conductor 11, but a via has its cuts on \"metal1_label\""));
 
     fs::write(root.join("vias.toml"), vias)?;
     let conducting = layers.replace(

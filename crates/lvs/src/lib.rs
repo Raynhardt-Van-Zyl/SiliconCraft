@@ -34,8 +34,8 @@
 //! - Nets are those of [`extract_separated`](siliconcraft_connectivity::extract_separated) with every active layer
 //!   cut under every gate. Only labels of the extracted view name them, and never join them.
 //! - A label is on the layer of its conductor, or on a pin or label layer that belongs to it. The technology says
-//!   so with [`LayerDef::conductor`](siliconcraft_pdk::LayerDef), and [`LayoutScope::linked_labels`] says which such
-//!   layers a result rests on. Shapes there mark pins. They connect nothing and have to lie on the conductor.
+//!   so with [`LayerDef::conductor`](siliconcraft_pdk::LayerDef), and [`LayoutScope::linked_names`] says which names
+//!   a result has from such layers. Shapes there mark pins. They connect nothing and have to lie on the conductor.
 //! - The ports are those of the layout view, each on the net with a label of its name. If the view has none, every
 //!   labelled net is a port.
 //! - The bulk of a device in a declared well is that connected well, and of any other device the substrate, which
@@ -144,7 +144,7 @@ use siliconcraft_netlist::Netlist;
 
 pub use compare::compare;
 pub use extract::{
-    Body, BodyKind, ExtractedDevice, Extraction, Finding, LayoutScope, LinkedLabels, NetPlace, Place, PortSource, Problem, Unrecognised,
+    Body, BodyKind, ExtractedDevice, Extraction, Finding, LayoutScope, LinkedNames, NetPlace, Place, PortSource, Problem, Unrecognised,
     extract_netlist,
 };
 pub use layout::compare_layout;

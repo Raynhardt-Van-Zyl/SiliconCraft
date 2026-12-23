@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 use siliconcraft_engine::{CompareOptions, Extraction, LayerId, LvsReport, LvsSource, Session};
 use siliconcraft_geometry::Rect;
-use siliconcraft_lvs::{Check, Finding, LinkedLabels, Merge, Mismatch, ParallelTransistors, Place, PortSource, Reduction, Side, Verdict};
+use siliconcraft_lvs::{Check, Finding, LinkedNames, Merge, Mismatch, ParallelTransistors, Place, PortSource, Reduction, Side, Verdict};
 use siliconcraft_netlist::{Dialect, Netlist, parse};
 
 use crate::nets::{
@@ -194,12 +194,13 @@ impl Printer<'_> {
             PortSource::ViewPorts => format!("Ports: the {here} of the layout view, and {there} in the netlist"),
             PortSource::Labels => format!("Ports: the layout view has none, so its {here} labelled net(s) are taken. The netlist has {there}"),
         });
-        let linked = &layout.scope().linked_labels;
-        if !linked.is_empty() {
-            let layers = linked
-                .iter()
-                .map(|LinkedLabels { layer, conductor, labels }| format!("{labels} on {} for {}", self.layer(*layer), self.layer(*conductor)));
-            item(format!("Net names from labels on another layer than their conductor: {}", listing(layers)));
+        let linked = &layout.scope().linked_names;
+        for LinkedNames { layer, conductor, names } in linked.iter().take(LISTED) {
+            let (layer, conductor) = (self.layer(*layer), self.layer(*conductor));
+            item(format!("Net names from labels on {layer} for {conductor}: {}", listing(names.iter().map(|name| quoted(name)))));
+        }
+        if linked.len() > LISTED {
+            item(format!("{} more layers give net names. Use --json to list them", linked.len() - LISTED));
         }
         if here == 0 && there == 0 {
             item("Neither side has ports, so only the connections decide which net is which".to_owned());
@@ -283,7 +284,7 @@ impl Printer<'_> {
         let merges = |lists: &mut Lists, kind, merges: &[Merge]| {
             lists.array(kind, merges, |_, merge| Ok(json!({ "device": merge.device, "from": merge.from }).to_string()))
         };
-        let arrays = [
+        let mut arrays = vec![
             (
                 "findings",
                 lists.array("findings", layout.findings(), |_, finding| {
@@ -314,6 +315,15 @@ impl Printer<'_> {
             ("netlist_merges", merges(&mut lists, "netlist_merges", &report.schematic_merges)?),
         ];
         let (scope, provenance) = (layout.scope(), layout.provenance());
+        if !scope.linked_names.is_empty() {
+            let layers = scope.linked_names.iter().map(|LinkedNames { layer, conductor, names }| {
+                let name = |layer| self.layers.get(layer);
+                let members = json!({ "layer": layer.0, "layer_name": name(layer), "conductor": conductor.0, "conductor_name": name(conductor) });
+                let names = lists.array("names_from_other_layers", names, |_, name| Ok(json!(name).to_string()))?;
+                Ok(object(&members, &[("names", names)]))
+            });
+            arrays.push(("names_from_other_layers", format!("[{}]", layers.collect::<Result<Vec<_>>>()?.join(","))));
+        }
         let [layout_ports, netlist_ports] = self.port_counts();
         let undecided = if let Verdict::Undecided { reason } = self.found() { Some(reason) } else { None };
         let rules = report.options.parameters.iter().map(|rule| {
@@ -381,18 +391,6 @@ impl Printer<'_> {
             "technology": provenance.pdk,
             "tool": report.provenance.as_ref().map(|provenance| json!({ "name": provenance.tool, "version": provenance.tool_version })),
         });
-        if !scope.linked_labels.is_empty() {
-            members["names_from_other_layers"] = scope
-                .linked_labels
-                .iter()
-                .map(|LinkedLabels { layer, conductor, labels }| {
-                    let name = |layer| self.layers.get(layer);
-                    json!({
-                        "layer": layer.0, "layer_name": name(layer), "conductor": conductor.0, "conductor_name": name(conductor), "labels": labels,
-                    })
-                })
-                .collect();
-        }
         if !self.without_conductor.is_empty() {
             members["layers_without_conductor"] = layers_json(&self.layers, self.without_conductor.iter());
         }

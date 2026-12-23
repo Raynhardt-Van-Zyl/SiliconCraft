@@ -5,8 +5,8 @@ use siliconcraft_database::PortDirection;
 use super::matches::{Drawing, inverter, inverter_netlist};
 use super::*;
 
-fn linked(layer: LayerId, conductor: LayerId, labels: usize) -> LinkedLabels {
-    LinkedLabels { layer, conductor, labels }
+fn linked(layer: LayerId, conductor: LayerId, names: &[&str]) -> LinkedNames {
+    LinkedNames { layer, conductor, names: names.iter().map(|&name| name.to_owned()).collect() }
 }
 
 fn place(layer: LayerId, area: Rect) -> Vec<Place> {
@@ -32,23 +32,46 @@ fn an_inverter_with_its_names_on_the_text_layer_matches() -> Result<()> {
     assert_eq!(compared(&own, &inverter_netlist('X'), &CompareOptions::default())?.verdict, report.verdict);
 
     // The scope says where the names came from, and nothing else about it changes.
-    assert_eq!(text.scope().linked_labels, [linked(METAL1_TEXT, METAL1, 4)]);
-    let scope = LayoutScope { linked_labels: vec![], ..text.scope().clone() };
+    assert_eq!(text.scope().linked_names, [linked(METAL1_TEXT, METAL1, &["IN", "OUT", "VDD", "VSS"])]);
+    let scope = LayoutScope { linked_names: vec![], ..text.scope().clone() };
     assert_eq!((&scope, scope.labels_not_read), (own.scope(), 0));
     Ok(())
 }
 
-/// Half of the names on each layer, and one on both.
+/// Half of the names on each layer, and one on both. That one does not rest on the text layer.
 #[test]
-fn names_of_several_layers_are_counted_by_layer() -> Result<()> {
+fn names_of_several_layers_are_listed_by_layer() -> Result<()> {
     let mut drawing = labelled_on(METAL1);
     drawing.labels[0].0 = METAL1_TEXT;
     drawing.labels[1].0 = METAL1_PIN;
     drawing.labels.extend([(METAL1_TEXT, p(270, 450), "OUT"), (METAL1_TEXT, p(5000, 5000), "nowhere")]);
     let extraction = drawing.extract()?;
-    assert_eq!(extraction.scope().linked_labels, [linked(METAL1_PIN, METAL1, 1), linked(METAL1_TEXT, METAL1, 2)]);
+    assert_eq!(extraction.scope().linked_names, [linked(METAL1_PIN, METAL1, &["VDD"]), linked(METAL1_TEXT, METAL1, &["VSS"])]);
     let loose = Problem::LooseLabel { text: "nowhere".into(), conductor: Some(METAL1) };
     assert_eq!(extraction.findings(), [Finding { problem: loose, places: place(METAL1_TEXT, rect(5000, 5000, 5000, 5000)) }]);
+    Ok(())
+}
+
+/// LVS takes names without regard to case, so this list does as well.
+#[test]
+fn a_name_from_another_layer_is_listed_once_in_any_spelling() -> Result<()> {
+    let shapes = [(METAL1, rect(0, 0, 10, 10)), (METAL1, rect(20, 0, 30, 10))];
+    for (labels, expected) in [
+        // The metal gives the first name in upper case. The second comes from both layers, and one spelling stands for it.
+        (
+            &[(METAL1, 1, "OUT"), (METAL1_TEXT, 2, "Out"), (METAL1_TEXT, 21, "in"), (METAL1_TEXT, 22, "In"), (METAL1_PIN, 23, "in")][..],
+            vec![linked(METAL1_PIN, METAL1, &["in"]), linked(METAL1_TEXT, METAL1, &["In"])],
+        ),
+        // The label on the metal is on the other net, so the first one has its name from the text layer.
+        (&[(METAL1_TEXT, 1, "a"), (METAL1, 21, "a")], vec![linked(METAL1_TEXT, METAL1, &["a"])]),
+        (&[(METAL1_TEXT, 1, "b"), (METAL1_TEXT, 2, "C"), (METAL1_TEXT, 21, "a")], vec![linked(METAL1_TEXT, METAL1, &["a", "b", "C"])]),
+        // What cannot be a name is a finding, and names no net.
+        (&[(METAL1_TEXT, 1, "a b"), (METAL1, 21, "c")], vec![]),
+    ] {
+        let labels: Vec<_> = labels.iter().map(|&(layer, x, text)| (layer, p(x, 5), text)).collect();
+        let (bench, view) = drawn(documented(), &shapes, &labels)?;
+        assert_eq!(bench.extract(view)?.scope().linked_names, expected, "{labels:?}");
+    }
     Ok(())
 }
 
@@ -62,7 +85,10 @@ fn a_text_label_one_nanometre_off_its_metal_makes_the_result_incomplete() -> Res
     let extraction = drawing.extract()?;
     let problem = Problem::LooseLabel { text: "IN".into(), conductor: Some(METAL1) };
     assert_eq!(extraction.findings(), [Finding { problem, places: place(METAL1_TEXT, rect(176, 410, 176, 410)) }]);
-    assert_eq!((extraction.scope().labels_not_read, &extraction.scope().linked_labels[..]), (0, &[linked(METAL1_TEXT, METAL1, 3)][..]));
+    assert_eq!(
+        (extraction.scope().labels_not_read, &extraction.scope().linked_names[..]),
+        (0, &[linked(METAL1_TEXT, METAL1, &["OUT", "VDD", "VSS"])][..])
+    );
     let report = compared(&extraction, &inverter_netlist('X'), &CompareOptions::default())?;
     assert!(matches!(report.verdict, Verdict::Incomplete { findings: 1, .. }), "{:?}", report.verdict);
     Ok(())
@@ -134,7 +160,7 @@ fn a_covered_pin_is_neither_a_finding_nor_unread() -> Result<()> {
     let (bench, view) = drawn(silent, &drawing.shapes, &drawing.labels)?;
     let unread = bench.extract(view)?;
     assert_eq!(unread.scope().unread_layers, [METAL1_PIN, METAL1_TEXT]);
-    assert_eq!((unread.scope().labels_not_read, &unread.scope().linked_labels[..]), (4, &[][..]));
+    assert_eq!((unread.scope().labels_not_read, &unread.scope().linked_names[..]), (4, &[][..]));
     Ok(())
 }
 
@@ -164,7 +190,7 @@ fn a_tap_whose_only_label_is_on_a_text_layer_counts() -> Result<()> {
     let (extraction, expected) = (bench.extract(view)?, base()?);
     assert_eq!((extraction.findings(), extraction.bodies()), (&[][..], expected.bodies()));
     assert_eq!((extraction.bodies()[0].taps, extraction.netlist()?), (1, expected.netlist()?));
-    assert_eq!(extraction.scope().linked_labels, [linked(METAL1_TEXT, ACTIVE, 3)]);
+    assert_eq!(extraction.scope().linked_names, [linked(METAL1_TEXT, ACTIVE, &["B", "D", "S"])]);
 
     // Linked to metal, the three name nothing, and the tap is no more connected than fill.
     let (bench, view) = drawn(documented(), &NMOS, &moved("S"))?;
@@ -176,7 +202,7 @@ fn a_tap_whose_only_label_is_on_a_text_layer_counts() -> Result<()> {
 }
 
 #[test]
-fn text_labels_in_placed_cells_name_nothing_and_are_not_counted() -> Result<()> {
+fn text_labels_in_placed_cells_name_nothing_and_are_not_listed() -> Result<()> {
     let mut bench = Bench::new()?;
     let (cell, inner) = bench.cell("inner")?;
     bench.draw(inner, &[(METAL1, rect(0, 0, 10, 10))])?;
@@ -186,6 +212,6 @@ fn text_labels_in_placed_cells_name_nothing_and_are_not_counted() -> Result<()> 
     bench.database.place_instance(view, cell, "inner", Transform::default())?;
     let extraction = bench.extract(view)?;
     assert_eq!((extraction.findings(), extraction.net("local")), (&[][..], None));
-    assert_eq!((extraction.scope().labels_not_read, &extraction.scope().linked_labels[..]), (0, &[][..]));
+    assert_eq!((extraction.scope().labels_not_read, &extraction.scope().linked_names[..]), (0, &[][..]));
     Ok(())
 }

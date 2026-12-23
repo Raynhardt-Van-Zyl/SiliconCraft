@@ -253,7 +253,7 @@ impl Report<'_> {
         let (shorts, opens) = (found.shorts()?, found.opens()?);
         let (labels, cuts, without_area) = (found.unattached_labels(), found.dangling_cuts(), found.without_area());
         let mut lists = Lists { room: limit, left_out: BTreeMap::new() };
-        let net = |_: &mut Lists, (number, net): (usize, &ExtractedNet)| self.net_json(number, net);
+        let net = |lists: &mut Lists, (number, net): (usize, &ExtractedNet)| self.net_json(lists, number, net);
         let named = named_nets(found);
         let unnamed = found.nets().iter().enumerate().filter(|(_, net)| net.names.is_empty());
         let mut arrays = vec![
@@ -305,15 +305,11 @@ impl Report<'_> {
         Ok(object(&members, &arrays))
     }
 
-    fn net_json(&self, number: usize, net: &ExtractedNet) -> Result<String> {
+    fn net_json(&self, lists: &mut Lists, number: usize, net: &ExtractedNet) -> Result<String> {
         let first = net.shapes.first().map(|shape| self.shape_json(shape)).transpose()?;
-        let mut entry = json!({ "net": number, "names": net.names, "shape_count": net.shapes.len(), "first_shape": first });
-        let linked = net.linked_names();
-        if !linked.is_empty() {
-            let names = linked.iter().map(|(name, layers)| json!({ "name": name, "layers": layers_json(&self.layers, layers.iter()) }));
-            entry["names_from_other_layers"] = names.collect();
-        }
-        Ok(entry.to_string())
+        let members = json!({ "net": number, "names": net.names, "shape_count": net.shapes.len(), "first_shape": first });
+        let linked = linked_names_json(lists, &self.layers, net)?;
+        Ok(object(&members, &linked.map(|names| ("names_from_other_layers", names)).into_iter().collect::<Vec<_>>()))
     }
 
     fn short_json(&self, lists: &mut Lists, short: &Short) -> Result<String> {
@@ -423,6 +419,18 @@ pub(crate) fn no_conductor_text(layers: impl ExactSizeIterator<Item = String>) -
     )
 }
 
+/// The names that only labels on other layers than their conductor give the net, each with these layers. A plate under
+/// a large text layer can have very many, so they are written one by one like every other list.
+fn linked_names_json(lists: &mut Lists, layers: &BTreeMap<LayerId, &str>, net: &ExtractedNet) -> Result<Option<String>> {
+    let linked = net.linked_names();
+    if linked.is_empty() {
+        return Ok(None);
+    }
+    let name =
+        |_: &mut Lists, (name, on): (&str, BTreeSet<LayerId>)| Ok(json!({ "name": name, "layers": layers_json(layers, on.iter()) }).to_string());
+    lists.array("names_from_other_layers", linked, name).map(Some)
+}
+
 pub(crate) fn layers_json<'a>(names: &BTreeMap<LayerId, &str>, layers: impl Iterator<Item = &'a LayerId>) -> Value {
     layers.map(|layer| json!({ "layer": layer.0, "layer_name": names.get(layer) })).collect()
 }
@@ -519,6 +527,9 @@ pub(crate) fn object(members: &Value, arrays: &[(&str, String)]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use siliconcraft_engine::ShapeId;
+    use siliconcraft_geometry::Point;
+
     use super::*;
 
     #[test]
@@ -530,6 +541,31 @@ mod tests {
         assert_eq!(outer, "[{\"n\":[0,1,2]},{\"n\":[0,1,2,3,4,5,6]}]");
         assert_eq!(lists.array("late", 0..4, number)?, "[]");
         assert_eq!(lists.left_out, BTreeMap::from([("inner", 2), ("outer", 1), ("late", 4)]));
+        Ok(())
+    }
+
+    /// The names of one net are a list of their own, so a net with very many cannot go past the limit.
+    #[test]
+    fn names_from_another_layer_stop_at_the_limit_too() -> Result<()> {
+        let [metal, text] = [LayerId(11), LayerId(15)];
+        let label = |number: usize, layer| {
+            let placed = PlacedShape { path: vec![], shape: ShapeId(number as u64), layer };
+            PlacedLabel { placed, at: Point { x: 0, y: 0 }, text: format!("n{number}").into(), target: metal }
+        };
+        let net = |layer| {
+            let labels: Vec<_> = (0..9).map(|number| label(number, layer)).collect();
+            ExtractedNet { names: labels.iter().map(|label| label.text.to_string()).collect(), labels, shapes: vec![] }
+        };
+        let layers = BTreeMap::from([(text, "text")]);
+        let entry = |number: usize| json!({ "name": format!("n{number}"), "layers": [{ "layer": 15, "layer_name": "text" }] });
+        for (room, listed) in [(1000, 9), (2 * entry(0).to_string().len(), 2), (1, 1), (0, 0)] {
+            let mut lists = Lists { room, left_out: BTreeMap::new() };
+            let names = linked_names_json(&mut lists, &layers, &net(text))?.unwrap_or_default();
+            assert_eq!(serde_json::from_str::<Value>(&names).ok(), Some((0..listed).map(entry).collect()), "{room}");
+            assert_eq!(lists.left_out.get("names_from_other_layers").copied().unwrap_or(0), 9 - listed);
+        }
+        let mut lists = Lists { room: 0, left_out: BTreeMap::new() };
+        assert_eq!((linked_names_json(&mut lists, &layers, &net(metal))?, lists.left_out), (None, BTreeMap::new()));
         Ok(())
     }
 

@@ -103,8 +103,10 @@ fn labels_on_the_layer_of_a_conductor_give_nets_and_netlist_the_same_names() -> 
     assert_eq!((names(&nets), names(extraction.connectivity())), (names(&nets_before), names(extraction_before.connectivity())));
     assert_eq!((extraction.netlist()?, all(&nets)), (extraction_before.netlist()?, all(extraction.connectivity())));
     assert_eq!(nets.nets().iter().map(|net| net.linked_names().len()).sum::<usize>(), moved);
-    let [linked] = &extraction.scope().linked_labels[..] else { return Err("expected one label layer".into()) };
-    assert_eq!((linked.layer, linked.conductor, linked.labels), (METAL1_LABEL, METAL1, moved));
+    let [linked] = &extraction.scope().linked_names[..] else { return Err("expected one label layer".into()) };
+    let expected: BTreeSet<_> = nets.nets().iter().flat_map(|net| net.linked_names().into_keys()).map(str::to_owned).collect();
+    assert_eq!((linked.layer, linked.conductor, linked.names.len()), (METAL1_LABEL, METAL1, moved));
+    assert_eq!(linked.names.iter().cloned().collect::<BTreeSet<_>>(), expected);
     assert!(session.run_lvs(view, LvsSource { netlist: &netlist, top: "fet" }, &CompareOptions::default())?.1.matched());
 
     // A pin beside the metal is reported by both.

@@ -184,20 +184,23 @@ fn limited(design: &Design, view: ViewId, limits: Limits) -> Result<Connectivity
 
 #[test]
 fn lookups_of_all_pins_together_are_limited() -> Result<()> {
+    // The result, and the ID of the last pin.
     let run = |metal: &[Rect], pins: &[Rect], most: u64| {
         let (mut design, view, []) = flat([])?;
+        let mut last = ShapeId(0);
         for (layer, rects) in [(METAL1, metal), (METAL1_PIN, pins)] {
             for &rect in rects {
-                design.add(view, layer, rect)?;
+                last = design.add(view, layer, rect)?;
             }
         }
-        limited(&design, view, Limits { lookups: most, ..LIMITS })
+        Ok::<_, Refusal>((limited(&design, view, Limits { lookups: most, ..LIMITS }), last.0))
     };
     let quarters = [rect(0, 0, 5, 5), rect(5, 0, 10, 5), rect(0, 5, 5, 10), rect(5, 5, 10, 10)];
     let square = rect(0, 0, 10, 10);
-    let expected = |most: u64| {
+    let expected = |most: u64, pin: u64| {
         format!(
-            "connectivity::extract does not support this: checking that every pin lies on its conductor takes more than the limit of {most} lookups"
+            "connectivity::extract does not support this: checking that every pin lies on its conductor takes more than the limit of {most} lookups, \
+             reached at shape {pin} on layer 8"
         )
     };
     for (metal, pins, needed) in [
@@ -208,11 +211,11 @@ fn lookups_of_all_pins_together_are_limited() -> Result<()> {
         (&quarters, &[rect(-1, 0, 10, 10), rect(4, 4, 11, 6)], 1 + 3),
         (&[], &[square], 1),
     ] {
-        assert!(run(metal, pins, needed).is_ok(), "{pins:?}");
-        let refusal = run(metal, pins, needed - 1).map(|found| found.nets().len()).unwrap_err();
-        assert_eq!(refusal.to_string(), expected(needed - 1));
+        assert!(run(metal, pins, needed)?.0.is_ok(), "{pins:?}");
+        let (refused, pin) = run(metal, pins, needed - 1)?;
+        assert_eq!(refused.map(|found| found.nets().len()).unwrap_err().to_string(), expected(needed - 1, pin));
     }
-    assert!(run(&quarters, &[], 0).is_ok(), "nothing is looked up without pins");
+    assert!(run(&quarters, &[], 0)?.0.is_ok(), "nothing is looked up without pins");
     Ok(())
 }
 

@@ -116,7 +116,7 @@ fn pointing(layer: LayerDef, to: LayerId) -> LayerDef {
 #[test]
 fn neither_layer_may_hold_the_cuts_of_a_via() {
     let found = reason(check_conductors("test", &layers(), &vias(TEXT)), "test");
-    assert_eq!(found, "layer \"metal_text\" (ID 15) has conductor 11, but a via has its cuts on it");
+    assert_eq!(found, "layer \"metal_text\" (ID 15) has conductor 11, but a via has its cuts on \"metal_text\"");
     let on_plug = changed(TEXT, |layer| layer.conductor = Some(PLUG));
     assert_eq!(check_conductors("test", &on_plug, &vias(CUT)), Ok(()));
     let found = reason(check_conductors("test", &on_plug, &vias(PLUG)), "test");

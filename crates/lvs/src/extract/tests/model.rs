@@ -490,11 +490,20 @@ fn check(case: &Case, technology: &Technology, seen: &mut BTreeMap<String, usize
     prop_assert_eq!(linked.findings().iter().map(own).collect::<Vec<_>>(), extraction.findings());
     prop_assert_eq!((linked.partial_netlist(), linked.devices()), (extraction.partial_netlist(), extraction.devices()));
     prop_assert_eq!((linked.bodies(), &linked.net_names), (extraction.bodies(), &extraction.net_names));
-    let named = extraction.connectivity().nets().iter().flat_map(|net| &net.labels).filter(|label| label.placed.layer == METAL1).count();
-    let expected = (named > 0).then_some(LinkedLabels { layer: METAL1_TEXT, conductor: METAL1, labels: named });
-    prop_assert_eq!(&linked.scope().linked_labels, &Vec::from_iter(expected));
-    prop_assert_eq!(&extraction.scope().linked_labels, &vec![]);
-    if named > 0 {
+    // It lists the names that no label on another conductor gives the same net.
+    let mut names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for net in extraction.connectivity().nets() {
+        let elsewhere = |name: &str| net.labels.iter().any(|label| label.placed.layer != METAL1 && label.text.eq_ignore_ascii_case(name));
+        for label in net.labels.iter().filter(|label| !elsewhere(&label.text)) {
+            names.entry(label.text.to_lowercase()).or_default().insert(label.text.to_string());
+        }
+    }
+    let names: Vec<_> = names.into_values().filter_map(|spellings| spellings.into_iter().next()).collect();
+    let named = !names.is_empty();
+    let expected = named.then_some(LinkedNames { layer: METAL1_TEXT, conductor: METAL1, names });
+    prop_assert_eq!(&linked.scope().linked_names, &Vec::from_iter(expected));
+    prop_assert_eq!(&extraction.scope().linked_names, &vec![]);
+    if named {
         *seen.entry("linked".to_owned()).or_default() += 1;
     }
 

@@ -50,7 +50,7 @@ fn check(layer: &LayerDef, id: LayerId, layers: &BTreeMap<LayerId, &LayerDef>, c
         return Err(format!("but {name:?} is not for drawing: name the layer that the metal is drawn on"));
     }
     if cuts.contains(&layer.id) {
-        return Err("but a via has its cuts on it".into());
+        return Err(format!("but a via has its cuts on {:?}", layer.name));
     }
     if cuts.contains(&id) {
         return Err(format!("but a via has its cuts on {name:?}"));

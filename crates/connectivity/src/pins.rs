@@ -8,7 +8,7 @@ use siliconcraft_pdk::LayerId;
 
 use crate::expand::{Placed, PlacedPin};
 use crate::tree::{Tree, around, covers_beside};
-use crate::{Refusal, Result, UncoveredPin};
+use crate::{PlacedShape, Refusal, Result, UncoveredPin};
 
 /// The pins that the shapes placed on their conductors do not cover whole, in the order of `pins`.
 ///
@@ -31,20 +31,24 @@ pub(crate) fn uncovered(what: &'static str, pins: Vec<PlacedPin>, placed: &Place
     let sheets: BTreeMap<LayerId, Tree> = on.into_iter().map(|(layer, items)| (layer, Tree::new(items))).collect();
 
     let mut lookups = 0;
-    let mut spend = |count: u64| {
-        lookups += count;
-        if lookups > limit {
-            let reason = format!("checking that every pin lies on its conductor takes more than the limit of {limit} lookups");
-            return Err(Refusal::unsupported(what, reason));
-        }
-        Ok(())
-    };
     let find = |layer: LayerId, corner: Point| {
         let piece = sheets.get(&layer).and_then(|sheet| sheet.find(|rect| covers_beside(rect, corner, true, true)));
         piece.map(|piece| placed.pieces[piece])
     };
     let mut found = Vec::new();
     for PlacedPin { placed: pin, conductor, pieces } in pins {
+        let mut spend = |count: u64| {
+            lookups += count;
+            if lookups > limit {
+                let PlacedShape { shape, layer, .. } = &pin;
+                let reason = format!(
+                    "checking that every pin lies on its conductor takes more than the limit of {limit} lookups, reached at shape {} on layer {}",
+                    shape.0, layer.0
+                );
+                return Err(Refusal::unsupported(what, reason));
+            }
+            Ok(())
+        };
         let mut gap: Option<Point> = None;
         for piece in &pieces {
             if let Some(other) = first_gap(piece, |corner| find(conductor, corner), &mut spend)? {

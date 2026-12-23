@@ -210,7 +210,7 @@ fn a_technology_with_a_wrong_conductor_is_refused() -> Result<()> {
         &["\"layer8\" (ID 8) has conductor 1", "not for drawing"],
     );
     let marked = ViaDef { name: "marked".into(), bottom: METAL1, cut: METAL1_TEXT, top: METAL2, cut_size: 1, cut_spacing: 1 };
-    refuse(&|technology| technology.vias.push(marked.clone()), &["\"layer9\" (ID 9)", "a via has its cuts on it"]);
+    refuse(&|technology| technology.vias.push(marked.clone()), &["\"layer9\" (ID 9)", "a via has its cuts on \"layer9\""]);
     refuse(
         &|technology| {
             technology.layers[via].conducting = true;

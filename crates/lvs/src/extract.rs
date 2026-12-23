@@ -17,7 +17,7 @@ pub use bodies::{Body, BodyKind};
 use diffusion::{Channel, Divided, Shape, divide};
 pub use finding::{Finding, Place, Problem};
 pub use names::PortSource;
-use names::{Names, compare_folded, linked_labels, loose_labels};
+use names::{Names, compare_folded, linked_names, loose_labels};
 use roles::Roles;
 
 mod bodies;
@@ -125,14 +125,15 @@ pub struct Unrecognised {
     pub kind: DeviceKind,
 }
 
-/// Labels of the view on `layer` that name nets of another layer, because the technology says that `layer` belongs
-/// to `conductor`.
+/// Names that nets have from labels of the view on `layer`, because the technology says that `layer` belongs to
+/// `conductor`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LinkedLabels {
+pub struct LinkedNames {
     pub layer: LayerId,
     pub conductor: LayerId,
-    /// How many of them are on a net.
-    pub labels: usize,
+    /// Each name once, in the order of its lower case. A name that a label on a conductor's own layer gives the same
+    /// net is not here, in whatever letter case.
+    pub names: Vec<String>,
 }
 
 /// What a verdict about this layout does not cover, and what it rests on. None of it prevents a match.
@@ -161,7 +162,7 @@ pub struct LayoutScope {
     pub labels_not_read: usize,
     /// The layers other than a conductor's own that names came from, by layer. If the technology links one of them
     /// to the wrong conductor, those names are wrong.
-    pub linked_labels: Vec<LinkedLabels>,
+    pub linked_names: Vec<LinkedNames>,
 }
 
 /// The transistors of one layout view and everything placed under it, as a netlist.
@@ -421,7 +422,7 @@ fn extract_within(database: &Database, view: ViewId, technology: &Technology, li
         idle_diffusion,
         idle_wells: bodies.iter().filter(|body| body.kind != BodyKind::Substrate && body.taps == 0 && body.devices == 0).count(),
         labels_not_read,
-        linked_labels: linked_labels(&connectivity),
+        linked_names: linked_names(&connectivity),
     };
     let mut net_order: Vec<usize> = (0..names.nets.len()).collect();
     net_order.sort_unstable_by(|&a, &b| compare_folded(&names.nets[a], &names.nets[b]));
