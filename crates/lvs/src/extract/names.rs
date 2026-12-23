@@ -3,12 +3,12 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
 
-use siliconcraft_connectivity::{Connectivity, PlacedLabel, UnattachedReason};
+use siliconcraft_connectivity::{Connectivity, ExtractedNet, PlacedLabel, UnattachedReason};
 use siliconcraft_database::CellView;
 use siliconcraft_geometry::Rect;
 use siliconcraft_netlist::is_name;
 
-use super::{Finding, Place, Problem};
+use super::{Finding, LinkedLabels, Place, Problem};
 use crate::circuit::folded;
 
 /// Where the ports of an extracted circuit came from.
@@ -151,16 +151,29 @@ impl Names {
     }
 }
 
-/// Labels that are on no net although their layer conducts, and how many are on other layers.
+/// Report the labels of the view that are on no net although their layer conducts or belongs to a conductor, and
+/// count those on other layers.
 pub(super) fn loose_labels(connectivity: &Connectivity, findings: &mut Vec<Finding>) -> usize {
     let mut not_read = 0;
     for label in connectivity.unattached_labels().iter().filter(|label| label.label.placed.path.is_empty()) {
         if label.reason == UnattachedReason::LayerNotConducting {
             not_read += 1;
         } else {
-            let problem = Problem::LooseLabel { text: label.label.text.to_string() };
+            let conductor = label.label.is_linked().then_some(label.label.target);
+            let problem = Problem::LooseLabel { text: label.label.text.to_string(), conductor };
             findings.push(Finding { problem, places: vec![anchor(&label.label)] });
         }
     }
     not_read
+}
+
+/// The labels of the view that are on a net through the conductor of their layer.
+pub(super) fn linked_labels(connectivity: &Connectivity) -> Vec<LinkedLabels> {
+    let mut layers: BTreeMap<_, LinkedLabels> = BTreeMap::new();
+    let labels = connectivity.nets().iter().flat_map(ExtractedNet::naming_labels).filter(|label| label.is_linked());
+    for label in labels {
+        let layer = label.placed.layer;
+        layers.entry(layer).or_insert(LinkedLabels { layer, conductor: label.target, labels: 0 }).labels += 1;
+    }
+    layers.into_values().collect()
 }

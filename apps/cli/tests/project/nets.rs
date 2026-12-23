@@ -80,19 +80,19 @@ fn write_package(sandbox: &Sandbox) {
 }
 
 /// Run `nets` and check its exit code. Its output is a report, so nothing goes to standard error.
-fn nets(sandbox: &Sandbox, cell: &str, extra: &[&str], code: i32) -> String {
+pub(super) fn nets(sandbox: &Sandbox, cell: &str, extra: &[&str], code: i32) -> String {
     let output = on_cell(sandbox, "nets", cell, &[&PDK[..], extra].concat());
     assert_eq!(output.status.code(), Some(code), "{}", String::from_utf8_lossy(&output.stderr));
     assert!(output.stderr.is_empty());
     String::from_utf8(output.stdout).unwrap()
 }
 
-fn nets_json(sandbox: &Sandbox, cell: &str, code: i32) -> Value {
+pub(super) fn nets_json(sandbox: &Sandbox, cell: &str, code: i32) -> Value {
     serde_json::from_str(&nets(sandbox, cell, &["--json"], code)).unwrap()
 }
 
 /// The lines after a title that are indented.
-fn section<'a>(text: &'a str, title: &str) -> Vec<&'a str> {
+pub(super) fn section<'a>(text: &'a str, title: &str) -> Vec<&'a str> {
     text.lines().skip_while(|line| *line != title).skip(1).take_while(|line| line.starts_with("  ")).collect()
 }
 

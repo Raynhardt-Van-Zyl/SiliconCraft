@@ -166,8 +166,10 @@ fn model(shapes: &[Shape], labels: &[(LayerId, Point, &str)], technology: &Techn
         if nets.len() == 1 {
             names.entry(*nets.first().unwrap()).or_default().entry(text.to_lowercase()).or_default().push(text);
         } else {
-            findings
-                .push(Finding { problem: Problem::LooseLabel { text: text.into() }, places: vec![Place { layer, area: Rect { min: at, max: at } }] });
+            findings.push(Finding {
+                problem: Problem::LooseLabel { text: text.into(), conductor: None },
+                places: vec![Place { layer, area: Rect { min: at, max: at } }],
+            });
         }
     }
     let is_connected = |net: Net| layers_of[&net].len() > 1 || names.contains_key(&net);
@@ -404,10 +406,10 @@ fn check(case: &Case, technology: &Technology, seen: &mut BTreeMap<String, usize
         bench.draw(if *inside { child } else { top }, &[if *inside { (*layer, *area) } else { placed }])?;
         shapes.push(placed);
     }
-    let mut labels = Vec::new();
+    let (mut labels, mut ids) = (Vec::new(), Vec::new());
     for (layer, at, text) in &case.labels {
         labels.push((*layer, case.to_top.apply(*at)?, *text));
-        bench.label(top, *layer, case.to_top.apply(*at)?, text)?;
+        ids.push(bench.label(top, *layer, case.to_top.apply(*at)?, text)?);
     }
     let expected = model(&shapes, &labels, technology);
     let extraction = bench.extract(top)?;
@@ -470,6 +472,30 @@ fn check(case: &Case, technology: &Technology, seen: &mut BTreeMap<String, usize
         let devices = extraction.devices().iter().filter(|device| (device.active, device.channel) == (channel.layer, channel.area)).count();
         let findings = extraction.findings().iter().filter(|finding| finding.places.first() == Some(channel) && !is_about_size(finding)).count();
         prop_assert_eq!(devices + findings, 1, "{:?}", channel);
+    }
+
+    // The names of the metal say the same from its text layer.
+    for (id, _) in ids.iter().zip(&case.labels).filter(|(_, (layer, ..))| *layer == METAL1) {
+        bench.database.set_shape_layer(top, *id, METAL1_TEXT)?;
+    }
+    let linked = bench.extract(top)?;
+    let own = |finding: &Finding| {
+        let mut finding = finding.clone();
+        finding.places.iter_mut().filter(|place| place.layer == METAL1_TEXT).for_each(|place| place.layer = METAL1);
+        if let Problem::LooseLabel { conductor, .. } = &mut finding.problem {
+            *conductor = None;
+        }
+        finding
+    };
+    prop_assert_eq!(linked.findings().iter().map(own).collect::<Vec<_>>(), extraction.findings());
+    prop_assert_eq!((linked.partial_netlist(), linked.devices()), (extraction.partial_netlist(), extraction.devices()));
+    prop_assert_eq!((linked.bodies(), &linked.net_names), (extraction.bodies(), &extraction.net_names));
+    let named = extraction.connectivity().nets().iter().flat_map(|net| &net.labels).filter(|label| label.placed.layer == METAL1).count();
+    let expected = (named > 0).then_some(LinkedLabels { layer: METAL1_TEXT, conductor: METAL1, labels: named });
+    prop_assert_eq!(&linked.scope().linked_labels, &Vec::from_iter(expected));
+    prop_assert_eq!(&extraction.scope().linked_labels, &vec![]);
+    if named > 0 {
+        *seen.entry("linked".to_owned()).or_default() += 1;
     }
 
     // Against its own netlist, a layout matches as far as it was understood. Without a device there is nothing to
@@ -637,7 +663,7 @@ fn random_layouts_agree_with_a_model_of_unit_squares() {
         "DanglingCut",
     ];
     let devices = ["nmos_core", "pmos_low_vt", "pmos_deep", "nmos_tap", "nmos_thick", "nmos_in_well"];
-    for kind in kinds.into_iter().chain(devices).chain(["clean", "ring"]) {
+    for kind in kinds.into_iter().chain(devices).chain(["clean", "ring", "linked"]) {
         let count = seen.get(kind).copied().unwrap_or(0);
         assert!(count >= 5, "{kind} was seen {count} times: {seen:?}");
     }

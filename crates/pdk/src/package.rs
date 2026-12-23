@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use siliconcraft_geometry::Coord;
 
+use super::conductors::check_conductors;
 use super::corners::parse_corners;
 use super::declarations::{parse_rules, parse_vias, validate_rule_layers};
 use super::devices::parse_devices;
@@ -88,6 +89,7 @@ struct LayerRecord {
     gds_datatype: u16,
     purpose: LayerPurpose,
     conducting: bool,
+    conductor: Option<LayerId>,
 }
 
 /// Load an installed package and identify the exact contents used for this technology.
@@ -104,6 +106,8 @@ pub fn load(dir: &Path) -> Result<Technology> {
     let rules = declared(WHAT, &package, manifest.rules_file.as_deref(), |text| parse_rules(WHAT, text))?;
     validate_rule_layers(WHAT, &rules, &layers)?;
     let vias = declared(WHAT, &package, manifest.vias_file.as_deref(), |text| parse_vias(WHAT, text, &layers))?;
+    // The layer map was checked without the vias.
+    check_conductors(WHAT, &layers, &vias)?;
     let devices = declared(WHAT, &package, manifest.devices_file.as_deref(), |text| parse_devices(WHAT, text, manifest.grid_nm, &layers, &vias))?;
     let corners = declared(WHAT, &package, manifest.corners_file.as_deref(), |text| parse_corners(WHAT, text, &package.members))?;
     Ok(Technology {
@@ -204,8 +208,17 @@ fn parse_layer_map(what: &'static str, text: &str) -> Result<Vec<LayerDef>> {
         if !pairs.insert(pair) {
             return Err(Refusal::invalid(what, format!("duplicate GDS mapping {}/{}", pair.layer, pair.datatype)));
         }
-        layers.push(LayerDef { id: record.id, name: record.name.clone(), gds: pair, purpose: record.purpose, conducting: record.conducting });
+        layers.push(LayerDef {
+            id: record.id,
+            name: record.name.clone(),
+            gds: pair,
+            purpose: record.purpose,
+            conducting: record.conducting,
+            conductor: record.conductor,
+        });
     }
+    // A layer may name one that comes after it.
+    check_conductors(what, &layers, &[])?;
     Ok(layers)
 }
 

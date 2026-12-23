@@ -16,6 +16,13 @@ type Square = (Coord, Coord);
 type Site = (LayerId, Square);
 
 const CONDUCTORS: [LayerId; 4] = [POLY, DIFFUSION, METAL1, METAL2];
+/// The layers that belong to the first metal.
+const LINKED: [LayerId; 2] = [METAL1_PIN, METAL1_TEXT];
+
+/// The layer whose conductors a label names.
+fn target(placed: &PlacedShape) -> LayerId {
+    if LINKED.contains(&placed.layer) { METAL1 } else { placed.layer }
+}
 
 /// The unit squares inside a Manhattan boundary: those with an odd number of upright edges to
 /// their left.
@@ -55,6 +62,8 @@ struct Model {
     islands: BTreeMap<Site, usize>,
     /// The conductors with no part left.
     covered: Vec<PlacedShape>,
+    /// The shapes on linked layers with a square that no metal has, as drawn: the lowest, then leftmost.
+    uncovered: Vec<(PlacedShape, Rect, Point)>,
 }
 
 fn placed(flat: &FlatShape) -> PlacedShape {
@@ -94,6 +103,15 @@ impl Model {
                 shapes.push(Shape { placed: placed(shape), squares: squares(&shape.shape.geometry) });
             }
         }
+        let (pins, shapes): (Vec<_>, Vec<_>) = shapes.into_iter().partition(|shape: &Shape| LINKED.contains(&shape.placed.layer));
+        let metal: BTreeSet<Square> = shapes.iter().filter(|shape| shape.placed.layer == METAL1).flat_map(|shape| shape.squares.clone()).collect();
+        let uncovered = pins.into_iter().filter_map(|pin| {
+            let gap = pin.squares.difference(&metal).copied().min_by_key(|&(x, y)| (y, x))?;
+            let side = |of: fn(&Square) -> Coord| (pin.squares.iter().map(of).min(), pin.squares.iter().map(of).max());
+            let ((Some(left), Some(right)), (Some(bottom), Some(top))) = (side(|square| square.0), side(|square| square.1)) else { return None };
+            Some((pin.placed, rect(left, bottom, right + 1, top + 1), p(gap.0, gap.1)))
+        });
+        let uncovered = uncovered.collect();
         let on = |layer| shapes.iter().filter(move |shape: &&Shape| shape.placed.layer == layer).flat_map(|shape| shape.squares.iter().copied());
         let mut away: BTreeMap<LayerId, BTreeSet<Square>> = BTreeMap::new();
         for separation in separations {
@@ -152,7 +170,7 @@ impl Model {
                 pending.extend(links.get(&site).into_iter().flatten());
             }
         }
-        Ok(Self { shapes, labels, joins, islands, covered: gone })
+        Ok(Self { shapes, labels, joins, islands, covered: gone, uncovered })
     }
 
     /// The island of a shape. A cut has the island of what it joins.
@@ -218,6 +236,9 @@ fn check_separated(design: &Design, view: ViewId, separations: &[Separation]) ->
     let extracted = extract_separated(&design.database, view, &design.technology, separations)?;
     let model = Model::new(design, view, separations)?;
     prop_assert_eq!(extracted.covered(), &model.covered[..]);
+    let pins = extracted.uncovered_pins().iter().map(|pin| (pin.pin.clone(), pin.bounds, pin.gap));
+    prop_assert_eq!(pins.collect::<Vec<_>>(), &model.uncovered[..]);
+    prop_assert!(extracted.uncovered_pins().iter().all(|pin| pin.conductor == METAL1));
 
     // The same shapes in the same nets, numbered by first shape.
     let mut numbers = BTreeMap::new();
@@ -294,7 +315,7 @@ fn check_separated(design: &Design, view: ViewId, separations: &[Separation]) ->
     let mut names = vec![BTreeSet::new(); extracted.nets().len()];
     let mut unattached = Vec::new();
     for (placed, at, text) in &model.labels {
-        let islands: Vec<_> = model.islands_at(placed.layer, *at).into_iter().map(|island| numbers[&island]).collect();
+        let islands: Vec<_> = model.islands_at(target(placed), *at).into_iter().map(|island| numbers[&island]).collect();
         match islands[..] {
             [net] => {
                 labels[net].push(placed);
@@ -303,7 +324,7 @@ fn check_separated(design: &Design, view: ViewId, separations: &[Separation]) ->
                 }
             }
             [a, b] => unattached.push((placed, UnattachedReason::BetweenNets([a.min(b), a.max(b)]))),
-            _ if CONDUCTORS.contains(&placed.layer) => unattached.push((placed, UnattachedReason::NoConductor)),
+            _ if CONDUCTORS.contains(&target(placed)) => unattached.push((placed, UnattachedReason::NoConductor)),
             _ => unattached.push((placed, UnattachedReason::LayerNotConducting)),
         }
     }
@@ -346,11 +367,11 @@ fn check_separated(design: &Design, view: ViewId, separations: &[Separation]) ->
         let first = names.first().cloned().unwrap_or_default();
         // The name that a shape carries besides the first one.
         let other = |index: usize| {
-            let on = |(placed, at, _): &&&(PlacedShape, Point, String)| placed.layer == model.shapes[index].placed.layer && model.under(index, *at);
+            let on = |(placed, at, _): &&&(PlacedShape, Point, String)| target(placed) == model.shapes[index].placed.layer && model.under(index, *at);
             naming.iter().filter(on).map(|(_, _, text)| text).filter(|text| **text != first).min()
         };
         let starts = |index: &usize| {
-            naming.iter().any(|(placed, at, text)| *text == first && placed.layer == model.shapes[*index].placed.layer && model.under(*index, *at))
+            naming.iter().any(|(placed, at, text)| *text == first && target(placed) == model.shapes[*index].placed.layer && model.under(*index, *at))
         };
         let distances = model.distances((0..model.shapes.len()).filter(starts).collect());
         let ends = distances.iter().filter(|&(&index, _)| other(index).is_some());
@@ -373,8 +394,8 @@ fn check_separated(design: &Design, view: ViewId, separations: &[Separation]) ->
 
 /// A rectangle or an L on the grid. Metal is more common, so that nets grow large enough to
 /// have long chains.
-fn area() -> impl Strategy<Value = (LayerId, Geometry)> {
-    let layer = prop::sample::select(vec![POLY, DIFFUSION, CONTACT, METAL1, METAL1, METAL1, METAL1, VIA1, METAL2, METAL2]);
+pub(super) fn area() -> impl Strategy<Value = (LayerId, Geometry)> {
+    let layer = prop::sample::select(vec![POLY, DIFFUSION, CONTACT, METAL1, METAL1, METAL1, METAL1, VIA1, METAL2, METAL2, METAL1_PIN, METAL1_TEXT]);
     (layer, 0i64..6, 0i64..6, 1i64..4, 1i64..4, any::<bool>()).prop_map(|(layer, x, y, width, height, notch)| {
         let (right, top) = (x + width, y + height);
         if notch && width > 1 && height > 1 {
@@ -386,13 +407,13 @@ fn area() -> impl Strategy<Value = (LayerId, Geometry)> {
     })
 }
 
-fn label() -> impl Strategy<Value = (LayerId, Geometry)> {
-    let layer = prop::sample::select(vec![METAL1, METAL1, METAL1, METAL2, METAL2, POLY, VIA1, TEXT]);
+pub(super) fn label() -> impl Strategy<Value = (LayerId, Geometry)> {
+    let layer = prop::sample::select(vec![METAL1, METAL1, METAL1, METAL2, METAL2, POLY, VIA1, TEXT, METAL1_PIN, METAL1_TEXT, METAL1_TEXT]);
     let text = prop::sample::select(vec!["a", "b", "c"]);
     (layer, 0i64..8, 0i64..8, text).prop_map(|(layer, x, y, text)| (layer, Geometry::Label { at: p(x, y), text: text.into() }))
 }
 
-fn placement() -> impl Strategy<Value = (Transform, ArraySpec)> {
+pub(super) fn placement() -> impl Strategy<Value = (Transform, ArraySpec)> {
     let transform = (any::<bool>(), 0u8..4, -2i64..6, -2i64..6).prop_map(|(mirror_x, turns, x, y)| Transform {
         mirror_x,
         rotation: Rotation::from_quarter_turns(turns),
@@ -474,7 +495,7 @@ proptest! {
 }
 
 /// An area on the grid, with many long wires on the layers that separate and are separated.
-fn wire() -> impl Strategy<Value = (LayerId, Geometry)> {
+pub(super) fn wire() -> impl Strategy<Value = (LayerId, Geometry)> {
     let layer = prop::sample::select(vec![POLY, DIFFUSION, METAL1, METAL2]);
     let long = (layer, 0i64..7, 1i64..8, any::<bool>()).prop_map(|(layer, track, length, upright)| {
         let wire = if upright { rect(track, 0, track + 1, length) } else { rect(0, track, length, track + 1) };

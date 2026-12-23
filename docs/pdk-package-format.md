@@ -112,6 +112,24 @@ gds_layer = 13
 gds_datatype = 0
 purpose = "drawing"
 conducting = true
+
+[[layers]]
+id = 14
+name = "metal1_pin"
+gds_layer = 11
+gds_datatype = 1
+purpose = "pin"
+conducting = false
+conductor = 11
+
+[[layers]]
+id = 15
+name = "metal1_label"
+gds_layer = 11
+gds_datatype = 2
+purpose = "label"
+conducting = false
+conductor = 11
 ```
 
 Each `[[layers]]` entry has a unique native ID, exact name and GDS layer and datatype pair. Purpose
@@ -120,6 +138,54 @@ or GDS pair. The list retains the authored order.
 GDS layer and datatype numbers are 0 to 65535, the 16 bits that a GDSII record holds. For labels, the
 datatype is the text type. An export that keeps to the limits of the Release 6 manual
 (`--gds-limits release-6`) accepts only 0 to 63.
+
+### Labels and pins on their own layers
+
+Many processes put net names on a text layer and pin shapes on a pin layer, apart from the layer that the metal is
+drawn on. `conductor` says which metal such a layer belongs to, as for `metal1_pin` and `metal1_label` above. The
+field is optional. Its value is the native ID of one layer. Several layers may name the same metal, and their order
+in the file doesn't matter. No link is ever guessed from layer names or GDS numbers.
+
+**Labels.** A label on the layer names the net of its `conductor` at the label's position, exactly as if it stood on
+the metal's own layer. Labels on both layers count the same. Metal that is only near the label, or on another layer at
+the same place, gets no name from it.
+
+**Pin shapes.** A shape with area on the layer, whichever of the two purposes the layer has, marks metal that is
+drawn on `conductor`. It has to lie wholly on that metal, which may be several shapes, also of other cells. It is
+**never read as metal itself**: it joins nothing and gives no name. Where the metal is missing, `nets` and `lvs`
+report the pin with the lowest, then leftmost place without metal. There can be more such places. If the process
+makes metal from pin shapes too, draw them on the metal's layer as well. Like metal, a pin shape has to be Manhattan,
+or both commands stop with an error that names it.
+
+With metal1 `[0, 0, 10, 10]` and `[20, 0, 30, 10]`:
+
+| Pin on `metal1_pin` | Result |
+| --- | --- |
+| `[2, 2, 8, 8]` or `[0, 0, 10, 10]` | on metal |
+| `[0, 0, 11, 10]` | no metal at (10, 0) |
+| `[0, 0, 30, 10]` | no metal at (10, 0), and the two pieces of metal stay two nets |
+| `[10, 0, 20, 10]`, which only touches metal | no metal at (10, 0) |
+
+**A wrong link gives wrong names, and nothing can report that.** Leave the field out for a text layer that holds
+names for several metals, or if you don't know which metal it belongs to. Labels there are then reported as naming
+nothing, which is safe.
+
+A package is refused if a layer with `conductor`
+
+- has a purpose other than `pin` or `label`, or has `conducting = true`. Shapes on a conducting pin layer are
+  conductors of their own, on nets apart from the metal's.
+- names itself, an unknown layer, or a layer that has a `conductor` itself.
+- names a layer that doesn't conduct, or whose purpose isn't `drawing`.
+- is the cut layer of a via, or names one.
+
+DRC, the generators, display and GDSII import and export don't use the field. Declare a rule if pins need a margin of
+metal around them. A GDSII import or export needs a mapping for each of these layers, as for any other.
+
+A package without the field loads as before and keeps its digest, and its layouts give the same nets. Labels on its
+pin and label layers go on naming nothing, and `nets` and `lvs` say which layers lack the field. Adding the field
+changes the digest, so give the package a new version. **It can change results:** labels that were ignored now name
+nets, which can show shorts, opens and pins without metal in a layout that passed before. A SiliconCraft from before
+the field refuses a package that has it.
 
 ## Native rules and vias
 

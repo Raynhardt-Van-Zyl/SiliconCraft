@@ -10,7 +10,7 @@ use crate::layers::Layer;
 use crate::tree::{Tree, around, overlap};
 use crate::{PlacedShape, Refusal, Result, Separation};
 
-/// How much one extraction may cut.
+/// How much one extraction may cut and look up.
 #[derive(Clone, Copy)]
 pub(crate) struct Limits {
     /// Pairs of a conductor's rectangle and a rectangle of the merged separating layers over it.
@@ -19,9 +19,11 @@ pub(crate) struct Limits {
     pub(crate) placed: u128,
     /// Path steps of the parts, which each name the whole path to their shape.
     pub(crate) steps: u128,
+    /// Lookups of a conductor under a pin, for all pins together.
+    pub(crate) lookups: u64,
 }
 
-pub(crate) const LIMITS: Limits = Limits { pairs: 1 << 22, placed: MAX_PLACED, steps: MAX_PATH_STEPS };
+pub(crate) const LIMITS: Limits = Limits { pairs: 1 << 22, placed: MAX_PLACED, steps: MAX_PATH_STEPS, lookups: 1 << 24 };
 
 /// The separating layers of each conductor. A layer that extraction does not place cannot separate.
 fn by_conductor(what: &'static str, layers: &BTreeMap<LayerId, Layer>, separations: &[Separation]) -> Result<BTreeMap<LayerId, BTreeSet<LayerId>>> {
@@ -37,7 +39,7 @@ fn by_conductor(what: &'static str, layers: &BTreeMap<LayerId, Layer>, separatio
             _ => return refuse("the separated layer does not conduct"),
         }
         if !layers.get(&by).is_some_and(|layer| layer.conducting || layer.is_cut()) {
-            return refuse("the separating layer neither conducts nor holds the cuts of a via, so its shapes are not read");
+            return refuse("the separating layer neither conducts nor holds the cuts of a via");
         }
         separating.entry(conductor).or_default().insert(by);
     }
