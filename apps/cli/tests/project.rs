@@ -12,6 +12,8 @@ use siliconcraft_geometry::{Path as WirePath, PathEnd, Point, Polygon, Rect, Rot
 
 #[path = "project/nets.rs"]
 mod nets;
+#[path = "project/schematic.rs"]
+mod schematic;
 
 struct Sandbox(PathBuf);
 

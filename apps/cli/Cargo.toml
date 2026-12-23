@@ -28,3 +28,4 @@ siliconcraft-adapters = { workspace = true }
 [dev-dependencies]
 siliconcraft-database = { workspace = true }
 siliconcraft-geometry = { workspace = true }
+siliconcraft-netlist = { workspace = true }

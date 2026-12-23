@@ -133,6 +133,7 @@ fn reads_devices_in_authored_order_with_every_field() -> Result<()> {
         spice_definition: SpiceDefinition::Model,
         terminals: strings(&["d", "g", "s", "b"]),
         parameters: Vec::new(),
+        optional_parameters: Vec::new(),
         layout: Some(MosLayout {
             active: LayerId(1),
             gate: LayerId(2),
@@ -153,6 +154,7 @@ fn reads_devices_in_authored_order_with_every_field() -> Result<()> {
         spice_definition: SpiceDefinition::Subcircuit,
         terminals: strings(&["D", "gate", "s", "bulk"]),
         parameters: strings(&["w", "l", "nf", "m"]),
+        optional_parameters: Vec::new(),
         layout: Some(MosLayout {
             active: LayerId(1),
             gate: LayerId(2),
@@ -168,6 +170,38 @@ fn reads_devices_in_authored_order_with_every_field() -> Result<()> {
     };
     assert_eq!(devices, [pmos, nmos]);
     assert!(parse("devices = []")?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_device_requires_every_parameter_that_the_package_does_not_call_optional() -> Result<()> {
+    const LIST: &str = "parameters = [\"w\", \"l\", \"nf\", \"m\"]\n";
+    let with = |optional: &str| NMOS.replace(LIST, &format!("{LIST}{optional}\n"));
+    assert_ne!(with("# none"), NMOS);
+    for (optional, listed, required) in [
+        ("", &[][..], &["w", "l", "nf"][..]),
+        ("optional_parameters = []", &[], &["w", "l", "nf"]),
+        ("optional_parameters = [\"nf\"]", &["nf"], &["w", "l"]),
+        ("optional_parameters = [\"m\", \"nf\"]", &["m", "nf"], &["w", "l"]),
+        ("optional_parameters = [\"w\", \"l\", \"nf\"]", &["w", "l", "nf"], &[]),
+    ] {
+        let devices = parse(&with(optional))?;
+        assert_eq!(devices[0].optional_parameters, listed, "{optional}");
+        let needs: Vec<_> = devices[0].parameters.iter().filter(|name| devices[0].requires(name)).collect();
+        assert_eq!(needs, required, "{optional}");
+    }
+    let upper = parse(&with("").replace("\"m\"]", "\"M\"]"))?;
+    assert_eq!(upper[0].parameters.last().map(String::as_str), Some("M"));
+    assert!(!upper[0].requires("M") && !upper[0].requires("m"));
+    for (optional, reason) in [
+        ("[\"x\"]", "optional parameter \"x\", which is not in its parameters"),
+        ("[\"NF\"]", "optional parameter \"NF\", which is not in its parameters, only \"nf\""),
+        ("[\"M\"]", "optional parameter \"M\", which is not in its parameters, only \"m\""),
+        ("[\"nf\", \"nf\"]", "lists the optional parameter \"nf\" twice"),
+        ("\"nf\"", "optional_parameters"),
+    ] {
+        assert_invalid(&with(&format!("optional_parameters = {optional}")), &["nmos_thick", reason]);
+    }
     Ok(())
 }
 

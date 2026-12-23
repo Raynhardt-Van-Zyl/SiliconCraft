@@ -10,6 +10,7 @@ use siliconcraft_pcell::{GeneratedCell, MosParams};
 use super::*;
 
 mod nets;
+mod schematics;
 mod shapes;
 
 struct Scratch(PathBuf);

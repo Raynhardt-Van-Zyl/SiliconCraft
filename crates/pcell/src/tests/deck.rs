@@ -120,6 +120,7 @@ fn device(name: &str, kind: DeviceKind, layout: Option<MosLayout>) -> DeviceDef 
         spice_definition: SpiceDefinition::Model,
         terminals: terminals.iter().map(|&name| name.to_owned()).collect(),
         parameters: Vec::new(),
+        optional_parameters: Vec::new(),
         layout,
     }
 }

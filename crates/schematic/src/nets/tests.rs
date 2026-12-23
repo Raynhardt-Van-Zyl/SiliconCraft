@@ -17,23 +17,24 @@ type Case<'a> = (Wires<'a>, &'a [End], &'a [End], &'a [&'a str]);
 
 /// A drawing with one-pin cells for pins.
 #[derive(Debug, Clone, Default)]
-struct Drawing {
-    wires: Vec<Wire>,
-    dots: Vec<Point>,
-    pins: Vec<Point>,
-    labels: Vec<(Point, &'static str)>,
-    ports: Vec<&'static str>,
+pub(crate) struct Drawing {
+    pub(crate) wires: Vec<Wire>,
+    pub(crate) dots: Vec<Point>,
+    pub(crate) pins: Vec<Point>,
+    pub(crate) labels: Vec<(Point, &'static str)>,
+    pub(crate) ports: Vec<&'static str>,
 }
 
 /// The ids of a stored drawing, in the order of its lists.
-struct Stored {
-    bench: Bench,
-    view: ViewId,
-    wires: Vec<ShapeId>,
-    dots: Vec<ShapeId>,
-    pins: Vec<InstanceId>,
-    labels: Vec<ShapeId>,
-    ports: Vec<PortId>,
+#[derive(Clone)]
+pub(crate) struct Stored {
+    pub(crate) bench: Bench,
+    pub(crate) view: ViewId,
+    pub(crate) wires: Vec<ShapeId>,
+    pub(crate) dots: Vec<ShapeId>,
+    pub(crate) pins: Vec<InstanceId>,
+    pub(crate) labels: Vec<ShapeId>,
+    pub(crate) ports: Vec<PortId>,
 }
 
 impl Drawing {
@@ -47,7 +48,7 @@ impl Drawing {
         }
     }
 
-    fn store(&self) -> Result<Stored> {
+    pub(crate) fn store(&self) -> Result<Stored> {
         let mut bench = Bench::new()?;
         let cell = bench.device("one", &[("p", (0, 0), InOut)])?;
         let (_, view) = bench.schematic("top")?;
@@ -342,7 +343,7 @@ fn only_schematics_have_nets() -> Result<()> {
 }
 
 /// The connection rule applied to every pair of objects, with no runs and no sorting.
-fn model(drawing: &Drawing, stored: &Stored) -> (Vec<(BTreeSet<u64>, NetName)>, Vec<Loose>) {
+pub(crate) fn model(drawing: &Drawing, stored: &Stored) -> (Vec<(BTreeSet<u64>, NetName)>, Vec<Loose>) {
     let Drawing { wires, dots, pins, labels, ports } = drawing;
     let on = |wire: &Wire, at: Point| {
         let between = |a: i64, b: i64, c: i64| (a <= b && b <= c) || (c <= b && b <= a);
