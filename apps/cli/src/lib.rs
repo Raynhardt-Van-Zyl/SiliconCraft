@@ -14,6 +14,8 @@ use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod shapes;
+
 const HELP: &str = "\
 Usage
   siliconcraft-cli new <dir> [--name <name>] [--pdk <dir>] [--json]
@@ -25,6 +27,9 @@ Usage
       [--gds-library <name>] [--gds-limits <release-6|current|long-records>]
       [--layer-map <native-id>=<layer>/<datatype>]... [--json]
   siliconcraft-cli drc <dir> <cell> --library <name> --pdk <dir> [--json]
+  siliconcraft-cli shapes <dir> <cell> --library <name> [--layer <native-id>] [--json]
+  siliconcraft-cli off-grid <dir> <cell> --library <name> --pdk <dir> [--json]
+  siliconcraft-cli snap <dir> <cell> --library <name> --pdk <dir> [--shape <id>]... [--json]
   siliconcraft-cli --help
 
 The directory name is used as the project name unless --name is supplied.
@@ -41,6 +46,11 @@ Use --library=<name> for a native library name that starts with --.
 DRC checks minimum-area rules and names every declared rule it could not check.
 DRC exits with 0 when all checked rules pass, 2 when a rule is broken or no rule could be checked,
 and 1 when the check could not run.
+shapes, off-grid and snap cover the cell's own shapes, not the cells placed in it.
+off-grid exits with 0 when no shape is off the manufacturing grid, 2 when one is, and 1 when the
+check could not run. It does not check labels.
+snap moves the given shapes, or every shape off the grid, to the grid and saves the project.
+It changes nothing when one of the shapes cannot be snapped.
 ";
 
 /// A CLI command.
@@ -91,6 +101,29 @@ pub enum CliCommand {
         pdk: PathBuf,
         json: bool,
     },
+    Shapes {
+        dir: PathBuf,
+        cell: String,
+        library: String,
+        layer: Option<LayerId>,
+        json: bool,
+    },
+    OffGrid {
+        dir: PathBuf,
+        cell: String,
+        library: String,
+        pdk: PathBuf,
+        json: bool,
+    },
+    /// Without selected shapes, snaps every shape off the grid.
+    Snap {
+        dir: PathBuf,
+        cell: String,
+        library: String,
+        pdk: PathBuf,
+        selected: Vec<siliconcraft_engine::ShapeId>,
+        json: bool,
+    },
     Lvs {
         dir: PathBuf,
         cell: String,
@@ -110,6 +143,9 @@ enum Subcommand {
     ImportGds,
     ExportGds,
     Drc,
+    Shapes,
+    OffGrid,
+    Snap,
 }
 
 /// Parse arguments, excluding the executable name.
@@ -130,6 +166,9 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
         Some("import-gds") => Subcommand::ImportGds,
         Some("export-gds") => Subcommand::ExportGds,
         Some("drc") => Subcommand::Drc,
+        Some("shapes") => Subcommand::Shapes,
+        Some("off-grid") => Subcommand::OffGrid,
+        Some("snap") => Subcommand::Snap,
         Some("help" | "--help" | "-h") => return Ok(CliCommand::Help),
         Some("lvs" | "simulate" | "tools") => {
             return Err(Refusal::unsupported(WHAT, format!("{command:?} is planned")));
@@ -138,7 +177,9 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
     };
 
     let is_gds = matches!(subcommand, Subcommand::ImportGds | Subcommand::ExportGds);
-    let takes_library = is_gds || subcommand == Subcommand::Drc;
+    let takes_pdk = matches!(subcommand, Subcommand::New | Subcommand::Info | Subcommand::Drc | Subcommand::OffGrid | Subcommand::Snap);
+    let takes_cell = matches!(subcommand, Subcommand::ExportGds | Subcommand::Drc | Subcommand::Shapes | Subcommand::OffGrid | Subcommand::Snap);
+    let takes_library = takes_cell || subcommand == Subcommand::ImportGds;
     let mut dir = None;
     let mut name = None;
     let mut pdk = None;
@@ -147,6 +188,8 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
     let mut gds_library = None;
     let mut gds_limits = None;
     let mut layer_map = BTreeMap::new();
+    let mut layer = None;
+    let mut selected = Vec::new();
     let mut json = false;
     let mut positional_only = false;
 
@@ -157,7 +200,7 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
             Some("--help" | "-h") => return Ok(CliCommand::Help),
             Some("--json") => json = true,
             Some("--name") if subcommand == Subcommand::New && name.is_none() => name = Some(text_option(&mut args, "--name")?.to_owned()),
-            Some("--pdk") if matches!(subcommand, Subcommand::New | Subcommand::Info | Subcommand::Drc) && pdk.is_none() => {
+            Some("--pdk") if takes_pdk && pdk.is_none() => {
                 pdk = Some(PathBuf::from(option_value(&mut args, "--pdk")?));
             }
             Some("--library") if takes_library && library.is_none() => {
@@ -178,6 +221,16 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
                     return Err(Refusal::invalid(WHAT, format!("native layer {} is mapped more than once", native.0)));
                 }
             }
+            Some("--layer") if subcommand == Subcommand::Shapes && layer.is_none() => {
+                layer = Some(shapes::parse_layer(text_option(&mut args, "--layer")?)?);
+            }
+            Some("--shape") if subcommand == Subcommand::Snap => {
+                let shape = shapes::parse_shape(text_option(&mut args, "--shape")?)?;
+                if selected.contains(&shape) {
+                    return Err(Refusal::invalid(WHAT, format!("shape {} is selected more than once", shape.0)));
+                }
+                selected.push(shape);
+            }
             _ if !positional_only && arg.as_encoded_bytes().starts_with(b"-") => {
                 return Err(Refusal::invalid(WHAT, format!("unexpected option {arg:?}. Use --help for usage.")));
             }
@@ -185,7 +238,7 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
             _ if subcommand == Subcommand::AddLibrary && name.is_none() => {
                 name = Some(arg.to_str().ok_or_else(|| Refusal::invalid(WHAT, "the library name must be valid UTF-8"))?.to_owned());
             }
-            _ if matches!(subcommand, Subcommand::ExportGds | Subcommand::Drc) && name.is_none() => {
+            _ if takes_cell && name.is_none() => {
                 name = Some(arg.to_str().ok_or_else(|| Refusal::invalid(WHAT, "the cell name must be valid UTF-8"))?.to_owned());
             }
             _ if is_gds && file.is_none() => file = Some(PathBuf::from(arg)),
@@ -226,6 +279,18 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
             let library = library.ok_or_else(|| Refusal::invalid(WHAT, "--library is required to select a cell's library"))?;
             let pdk = pdk.ok_or_else(|| Refusal::invalid(WHAT, "--pdk is required to load the project's design rules"))?;
             Ok(CliCommand::Drc { dir, cell, library, pdk, json })
+        }
+        Subcommand::Shapes | Subcommand::OffGrid | Subcommand::Snap => {
+            let cell = name.ok_or_else(|| Refusal::invalid(WHAT, "a cell name is required. Use --help for usage."))?;
+            let library = library.ok_or_else(|| Refusal::invalid(WHAT, "--library is required to select a cell's library"))?;
+            if subcommand == Subcommand::Shapes {
+                return Ok(CliCommand::Shapes { dir, cell, library, layer, json });
+            }
+            let pdk = pdk.ok_or_else(|| Refusal::invalid(WHAT, "--pdk is required to load the project's manufacturing grid"))?;
+            Ok(match subcommand {
+                Subcommand::OffGrid => CliCommand::OffGrid { dir, cell, library, pdk, json },
+                _ => CliCommand::Snap { dir, cell, library, pdk, selected, json },
+            })
         }
     }
 }
@@ -443,6 +508,15 @@ pub fn execute(command: &CliCommand) -> Result<ExitCode> {
             }
             if *json { drc_json(library, cell, &report) } else { drc_text(library, cell, &report) }
         }
+        CliCommand::Shapes { dir, cell, library, layer, json } => shapes::list(dir, library, cell, *layer, *json)?,
+        CliCommand::OffGrid { dir, cell, library, pdk, json } => {
+            let (report, any_off_grid) = shapes::off_grid(dir, library, cell, pdk, *json)?;
+            if any_off_grid {
+                exit = ExitCode::from(2);
+            }
+            report
+        }
+        CliCommand::Snap { dir, cell, library, pdk, selected, json } => shapes::snap(dir, library, cell, pdk, selected, *json)?,
         CliCommand::Help => HELP.trim_end().to_owned(),
         _ => return Err(Refusal::unsupported("cli::execute", "this workflow is planned")),
     };

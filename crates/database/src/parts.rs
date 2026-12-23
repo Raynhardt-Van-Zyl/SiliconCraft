@@ -140,6 +140,13 @@ impl Database {
                     return Err(duplicate("nets in one view", &net.name));
                 }
             }
+            let mut ports = BTreeSet::new();
+            for port in view.ports.values() {
+                check_name(what, &port.name).map_err(|error| with_record_context(error, format_args!("port {:?} in view {:?}", port.id, view.id)))?;
+                if !ports.insert(port.name.as_str()) {
+                    return Err(duplicate("ports in one view", &port.name));
+                }
+            }
             let mut instances = BTreeSet::new();
             for instance in view.instances.values() {
                 check_name(what, &instance.name)
@@ -180,7 +187,8 @@ mod tests {
         let top_view = db.add_view(top, ViewKind::Layout)?;
         let instance = db.place_instance(top_view, leaf, "l0", Transform::default())?;
         db.set_parameter(top_view, instance, "w", "2u")?;
-        db.create_net(top_view, "vdd")?;
+        let net = db.create_net(top_view, "vdd")?;
+        db.create_port(top_view, "vdd", net, PortDirection::Supply)?;
         Ok(db)
     }
 
@@ -239,6 +247,12 @@ mod tests {
         instance.parameters[0].0 = " w".into();
         let context = format!("parameter name on instance {:?} in view {view_id:?}", instance.id);
         assert_refused(parts, &[&context, invalid]);
+
+        let mut parts = db.to_parts();
+        let port = parts.views[1].ports.values_mut().next().ok_or_else(|| Refusal::invalid("test", "missing sample port"))?;
+        port.name = "vdd ".into();
+        let context = format!("port {:?} in view {view_id:?}", port.id);
+        assert_refused(parts, &[&context, invalid]);
         Ok(())
     }
 
@@ -275,6 +289,13 @@ mod tests {
         let mut parts = db.to_parts();
         sample_instance(&mut parts)?.parameters.push(("w".into(), "3u".into()));
         assert_refused(parts, &["lists parameter \"w\" twice"]);
+
+        let mut parts = db.to_parts();
+        let port = parts.views[1].ports.values().next().cloned().ok_or_else(|| Refusal::invalid("test", "missing sample port"))?;
+        let twin = Port { id: PortId(parts.next_id), ..port };
+        parts.next_id += 1;
+        parts.views[1].ports.insert(twin.id, twin);
+        assert_refused(parts, &["two ports in one view are named \"vdd\""]);
         Ok(())
     }
 
