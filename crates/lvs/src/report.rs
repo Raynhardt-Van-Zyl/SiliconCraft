@@ -1,0 +1,245 @@
+//! What a comparison is asked and what it answers.
+
+use std::fmt;
+
+use siliconcraft_database::{Provenance, Revision};
+use siliconcraft_pdk::PdkLock;
+
+use crate::{Merge, Reduction};
+
+/// How to compare. The default is exact and merges nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CompareOptions {
+    /// How to check single parameters. A parameter without a rule has to be equal.
+    pub parameters: Vec<ParameterRule>,
+    /// What to merge on both sides before comparing them. This goes by exact values, whatever tolerance
+    /// `parameters` gives. A parameter that it ignores does not count here either: devices merge as if they did
+    /// not have it. If it is one that adds up, such as `w`, they merge whatever it is, and a multiplier that is
+    /// turned into it is ignored too.
+    pub reduction: Reduction,
+    /// The design that both netlists were made from, for [`LvsReport::provenance`]. A netlist does not
+    /// name its origin, so only the caller can know it. It stays `None` for netlist files.
+    pub design: Option<DesignRevision>,
+}
+
+/// A committed state of a design and the technology it is bound to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesignRevision {
+    pub revision: Revision,
+    pub pdk: PdkLock,
+}
+
+/// How to check one parameter of one kind of element.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParameterRule {
+    /// `M`, `Q`, `R`, `C`, `D` or `L`.
+    pub element: char,
+    /// The name, in any case. `r`, `c`, `l` and `area` also stand for the value given by position. The two
+    /// ends of a transistor share a rule: one for `ad` also covers `as`.
+    pub parameter: String,
+    pub check: Check,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Check {
+    /// The layout may differ from the schematic by this many millionths of the schematic value. Less
+    /// than 1,000,000. Words still have to be equal.
+    Within { ppm: u32 },
+    /// The parameter is not read, so its value may even be an expression with an undefined name. A match then
+    /// says nothing about it. This is about parameters of devices, and `m` includes what the instances around a
+    /// device multiply it by. A value that an instance gives to a parameter
+    /// of its subcircuit has to be valid, even if only ignored parameters use it.
+    Ignored,
+}
+
+/// The two sides of a comparison.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Side {
+    Layout,
+    Schematic,
+}
+
+/// The result of an LVS comparison.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LvsReport {
+    /// The subcircuits compared, as each netlist spells them.
+    pub tops: Pair,
+    pub verdict: Verdict,
+    /// The parameters on the `.subckt` card of the layout top, with their default values as they are written. The
+    /// verdict holds for these values, and says nothing about an instance that sets others.
+    pub layout_defaults: Vec<(String, String)>,
+    /// The same for the schematic top.
+    pub schematic_defaults: Vec<(String, String)>,
+    /// The options the verdict depends on, with every tolerance and ignored parameter.
+    pub options: CompareOptions,
+    /// The parameters that could not be read as numbers on some device, and were compared as text there.
+    pub text_parameters: Vec<TextParameter>,
+    /// What [`CompareOptions::reduction`] merged in the layout netlist. The verdict names merged devices.
+    pub layout_merges: Vec<Merge>,
+    /// The same for the schematic netlist.
+    pub schematic_merges: Vec<Merge>,
+    /// Present when the caller named the design in [`CompareOptions::design`].
+    pub provenance: Option<Provenance>,
+}
+
+impl LvsReport {
+    /// Whether a complete mapping was found and checked. `false` also covers [`Verdict::Undecided`].
+    pub fn matched(&self) -> bool {
+        matches!(self.verdict, Verdict::Matched(_))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    /// The circuits are the same within the options and with the default parameters of both tops, and this is
+    /// how they correspond.
+    Matched(Mapping),
+    /// No mapping exists. The mismatches describe one way to line the circuits up, which is not always
+    /// the one with the fewest differences.
+    Mismatched {
+        mismatches: Vec<Mismatch>,
+        /// How many further entries were left out of `mismatches`, which holds at most 100.
+        omitted: usize,
+    },
+    /// Neither a mapping nor a proof that there is none was found.
+    Undecided { reason: String },
+}
+
+/// Which device and which net of the schematic each one of the layout is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mapping {
+    /// Every device once, in layout order.
+    pub devices: Vec<Pair>,
+    /// Every net once: the layout's ports, then its other nets in order of use.
+    pub nets: Vec<Pair>,
+}
+
+/// Two names that belong together.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Pair {
+    pub layout: String,
+    pub schematic: String,
+}
+
+/// A parameter that was compared as text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextParameter {
+    pub element: char,
+    pub parameter: String,
+    /// The number of devices it is text on, over both sides.
+    pub devices: usize,
+}
+
+/// One difference between layout and schematic. Differences with one cause share an entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mismatch {
+    /// Ports that only one side has, and nets with a global name that only one side uses or that are a
+    /// port on one side only.
+    Ports { layout: Vec<NetRef>, schematic: Vec<NetRef> },
+    /// Ports of the layout whose connections are those of a schematic net with another name.
+    MisplacedPorts { ports: Vec<NetRef> },
+    /// Devices of one side that correspond to none on the other, for one element and model.
+    Devices { side: Side, element: char, model: Option<String>, names: Vec<String> },
+    /// Terminals on two nets that do not correspond.
+    Connection { layout: NetRef, schematic: NetRef, terminals: Vec<(Terminal, Terminal)> },
+    /// Corresponding devices with different models.
+    Model { layout: Option<String>, schematic: Option<String>, devices: Vec<Pair> },
+    /// Corresponding devices with different values for a parameter, as they are after flattening: an expression
+    /// is its result. `None` is a parameter that side does not give.
+    Parameter {
+        element: char,
+        /// The name in lower case. If the drain of one transistor corresponds to the source of the other, this
+        /// is the name on each side, such as `ad = as`.
+        parameter: String,
+        layout: Option<String>,
+        schematic: Option<String>,
+        /// Whether a value could not be read as a number, so that the texts were compared.
+        as_text: bool,
+        devices: Vec<Pair>,
+    },
+}
+
+/// A net, and what it corresponds to on the other side.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct NetRef {
+    pub net: String,
+    pub counterpart: Option<String>,
+}
+
+/// One terminal of a device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Terminal {
+    pub device: String,
+    /// The role of the terminal, such as `gate`. The ends of `R`, `C` and `L` are `first` and `second`.
+    pub terminal: &'static str,
+}
+
+impl fmt::Display for Side {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Layout => "layout",
+            Self::Schematic => "schematic",
+        })
+    }
+}
+
+impl fmt::Display for Pair {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} = {}", self.layout, self.schematic)
+    }
+}
+
+impl fmt::Display for Terminal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.device, self.terminal)
+    }
+}
+
+impl fmt::Display for NetRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.counterpart {
+            Some(counterpart) => write!(f, "{} (= {counterpart})", self.net),
+            None => write!(f, "{} (no counterpart)", self.net),
+        }
+    }
+}
+
+/// The first few of a list, and how many more there are.
+fn few<T>(items: &[T], show: impl Fn(&T) -> String) -> String {
+    const SHOWN: usize = 4;
+    let shown: Vec<_> = items.iter().take(SHOWN).map(show).collect();
+    let more = if items.len() > SHOWN { format!(" and {} more", items.len() - SHOWN) } else { String::new() };
+    format!("{}{more}", shown.join(", "))
+}
+
+/// One line, with layout names before schematic names. Long lists are cut short.
+impl fmt::Display for Mismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let or_none = |text: &Option<String>| text.clone().unwrap_or_else(|| "none".to_owned());
+        match self {
+            Self::Ports { layout, schematic } => {
+                let sides = [(Side::Layout, layout), (Side::Schematic, schematic)];
+                let lists = sides.iter().filter(|(_, ports)| !ports.is_empty());
+                let lists: Vec<_> = lists.map(|(side, ports)| format!("only in the {side}: {}", few(ports, NetRef::to_string))).collect();
+                write!(f, "ports or global nets {}", lists.join("; "))
+            }
+            Self::MisplacedPorts { ports } => write!(f, "layout ports connected like other schematic nets: {}", few(ports, NetRef::to_string)),
+            Self::Devices { side, element, model, names } => {
+                let model = model.as_deref().map(|model| format!(" {model}")).unwrap_or_default();
+                write!(f, "{} {element}{model} only in the {side}: {}", names.len(), few(names, String::clone))
+            }
+            Self::Connection { layout, schematic, terminals } => {
+                let terminals = few(terminals, |(layout, schematic)| format!("{layout} = {schematic}"));
+                write!(f, "connected to layout net {layout} but schematic net {schematic}: {terminals}")
+            }
+            Self::Model { layout, schematic, devices } => {
+                write!(f, "model {} in the layout, {} in the schematic: {}", or_none(layout), or_none(schematic), few(devices, Pair::to_string))
+            }
+            Self::Parameter { parameter, layout, schematic, as_text, devices, .. } => {
+                let note = if *as_text { " (compared as text)" } else { "" };
+                let (layout, schematic) = (or_none(layout), or_none(schematic));
+                write!(f, "{parameter} is {layout} in the layout, {schematic} in the schematic{note}: {}", few(devices, Pair::to_string))
+            }
+        }
+    }
+}
