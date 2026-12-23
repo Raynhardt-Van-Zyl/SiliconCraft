@@ -161,21 +161,25 @@ impl Patience {
     /// Remove something that only this call uses. What cannot be removed is left behind. This uses at
     /// most half of the waiting that is left, so that the steps after it can still wait.
     pub(crate) fn discard(&mut self, path: &Path, run: impl FnMut() -> io::Result<()>) {
+        let _ = self.sparing(|patience| patience.retry(Step::Discard, path, run));
+    }
+
+    /// Do something that a call can go on without, with at most half of the waiting that is left.
+    pub(crate) fn sparing<R>(&mut self, work: impl FnOnce(&mut Self) -> R) -> R {
         let kept = self.remaining / 2;
         self.remaining -= kept;
-        let _ = self.retry(Step::Discard, path, run);
+        let result = work(self);
         self.remaining += kept;
+        result
     }
 
     /// Remove files as [`Self::discard`] removes one. A file that is not there is as good as removed.
     pub(crate) fn discard_each(&mut self, paths: &[PathBuf], remove: impl Fn(&Path) -> io::Result<()> + Sync) {
-        let kept = self.remaining / 2;
-        self.remaining -= kept;
-        let _ = self.each(paths, |patience, path| match patience.retry(Step::Discard, path, || remove(path)) {
+        let remove = |patience: &mut Self, path: &PathBuf| match patience.retry(Step::Discard, path, || remove(path)) {
             Err(error) if patience.denied => Err(error),
             _ => Ok(()),
-        });
-        self.remaining += kept;
+        };
+        let _ = self.sparing(|patience| patience.each(paths, remove));
     }
 
     /// Do `work` for each item, on a few threads, and return the results in the order of the items.

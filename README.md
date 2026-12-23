@@ -374,7 +374,8 @@ MP Y A VDD VDD pmos_core_model w=2u l=130n
 .ends INV
 ```
 
-Each command opens the project, makes one edit and saves. A refused edit changes nothing and says why.
+Each command opens the project, makes one edit and saves. A refused edit changes nothing and says why. If a
+file error stops the save, the message says whether the edit is saved all the same.
 `schematic --help` lists every action, `schematic list` prints what is in a schematic with its nets and IDs,
 and `--json` works for all of them.
 

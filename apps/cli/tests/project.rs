@@ -18,6 +18,8 @@ mod lef;
 mod lvs;
 #[path = "project/nets.rs"]
 mod nets;
+#[path = "project/saves.rs"]
+mod saves;
 #[path = "project/schematic.rs"]
 mod schematic;
 #[path = "project/simulate.rs"]

@@ -161,7 +161,7 @@ fn unsaved_edits_are_lost_when_the_client_disconnects() {
     agent.initialize();
     let answer = agent.call("library.create", json!({"name": "draft", "base_revision": 0}));
     assert_eq!(answer["unsaved_changes"], true);
-    assert!(agent.disconnect().contains("unsaved changes are lost"));
+    assert!(agent.disconnect().contains("What is not saved is lost"));
     assert!(sandbox.saved_libraries().is_empty());
 }
 
