@@ -26,28 +26,51 @@ fn transistor() -> (Scratch, Session, ViewId) {
     (scratch, session, view)
 }
 
-fn with_text(session: &Session, view: ViewId, circuits: &str, top: &str, limit: usize) -> Result<Compared> {
+fn with_text(session: &Session, view: ViewId, circuits: &str, top: &str, limits: Limits) -> Result<Compared> {
     let other = Other::Netlist { text: format!("title\n{circuits}"), top: top.to_owned() };
-    compare(session, view, other, ParallelTransistors::Keep, limit)
+    compare(session, view, other, ParallelTransistors::Keep, limits)
+}
+
+/// Limits of which only that on the devices, or only that on the names and values, can be reached.
+fn devices(devices: usize) -> Limits {
+    Limits { devices, text: usize::MAX }
+}
+
+fn characters(text: usize) -> Limits {
+    Limits { devices: usize::MAX, text }
 }
 
 /// The transistor compared with one that has the same size.
 fn compared() -> (Scratch, Session, Compared) {
     let (scratch, session, view) = transistor();
     let same = ".subckt fet\nM1 d g s b nmos_core_model w=240n l=100n\n.ends";
-    let compared = with_text(&session, view, same, "fet", 1).unwrap();
+    let compared = with_text(&session, view, same, "fet", LIMITS).unwrap();
     (scratch, session, compared)
 }
 
-/// The limit is lower here, so that the test stays small if the check is missing.
+/// The limits are lower here, so that the tests stay small if a check is missing.
 #[test]
 fn a_circuit_of_too_many_devices_is_not_compared() {
-    assert_eq!((MAX_DEVICES, MAX_NETLIST), (1 << 18, 1 << 18));
+    assert_eq!((LIMITS.devices, MAX_NETLIST), (1 << 18, 1 << 18));
     let (_scratch, session, view) = transistor();
     let pair = ".subckt one\nM1 d g s b n w=1u l=1u\n.ends\n.subckt two\nX1 one\nX2 one\n.ends";
-    assert!(with_text(&session, view, pair, "two", 2).is_ok());
-    let refusal = with_text(&session, view, pair, "two", 1).err().unwrap();
+    assert!(with_text(&session, view, pair, "two", devices(2)).is_ok());
+    let refusal = with_text(&session, view, pair, "two", devices(1)).err().unwrap();
     assert_eq!(refusal.to_string().split(": ").nth(1), Some("\"two\" stands for more than 1 devices, which is more than a layout can have"));
+}
+
+/// One long name of an instance is in front of every name below it, so few devices can take all the memory.
+#[test]
+fn a_circuit_that_repeats_long_names_is_not_compared() {
+    assert_eq!(LIMITS.text, 1 << 28);
+    let (_scratch, session, view) = transistor();
+    let ten: String = (0..10).map(|i| format!("M{i} a n{i} a a n\n")).collect();
+    let named = |name: &str| format!(".subckt top a\nX{name} a low\n.ends\n.subckt low a\n{ten}.ends");
+    assert!(with_text(&session, view, &named("1"), "top", characters(10_000)).is_ok());
+    let refusal = with_text(&session, view, &named(&"x".repeat(1000)), "top", characters(10_000)).err().unwrap();
+    let reason = "the names and values in \"top\" have more than 10000 characters once its subcircuits are written out, with 32 more for each; \
+                  use shorter names";
+    assert_eq!(refusal.to_string().split(": ").nth(1), Some(reason));
 }
 
 #[test]
@@ -143,9 +166,9 @@ proptest! {
             devices + parts.iter().map(|part| if at == 0 { 1 } else { walk(circuits, part.index(at)).max(1) }).sum::<usize>()
         }
         let mut text = "title\n".to_owned();
-        for (at, (devices, parts)) in circuits.iter().enumerate() {
+        for (at, (own, parts)) in circuits.iter().enumerate() {
             text += &format!(".subckt c{at} a\n");
-            (0..*devices).for_each(|i| text += &format!("M{i} a a a a n\n"));
+            (0..*own).for_each(|i| text += &format!("M{i} a a a a n\n"));
             for (i, part) in parts.iter().enumerate() {
                 let name = if at == 0 { "unknown".to_owned() } else { format!("c{}", part.index(at)) };
                 text += &format!("X{i} a {name}\n");
@@ -154,15 +177,15 @@ proptest! {
         }
         let netlist = parse(&text, Dialect::Ngspice).unwrap();
         let (top, size) = (format!("c{}", circuits.len() - 1), walk(&circuits, circuits.len() - 1));
-        prop_assert!(check_size(&netlist, &top, size).is_ok());
-        prop_assert!(size == 0 || check_size(&netlist, &top, size - 1).is_err());
+        prop_assert!(check_size(&netlist, &top, devices(size)).is_ok());
+        prop_assert!(size == 0 || check_size(&netlist, &top, devices(size - 1)).is_err());
     }
 }
 
 #[test]
 fn a_circuit_is_counted_before_it_is_written_out() {
     let netlist = tower(30);
-    let count = |top: &str, limit: usize| check_size(&netlist, top, limit).is_ok();
+    let count = |top: &str, limit: usize| check_size(&netlist, top, devices(limit)).is_ok();
     assert!(count("c2", 100) && !count("c2", 99));
     assert!(count("C0", 1) && !count("c0", 0));
     // Ten to the thirtieth is beyond any counter.
@@ -172,14 +195,14 @@ fn a_circuit_is_counted_before_it_is_written_out() {
 
     // An empty circuit is counted too: a million of them take as much time to walk.
     let empty = parse("title\n.subckt e a\n.ends\n.subckt p a\nX1 a e\nX2 a e\nX3 a model\n.ends", Dialect::Ngspice).unwrap();
-    assert!(check_size(&empty, "p", 3).is_ok() && check_size(&empty, "p", 2).is_err());
+    assert!(check_size(&empty, "p", devices(3)).is_ok() && check_size(&empty, "p", devices(2)).is_err());
     // A circuit inside itself ends the count, and the comparison refuses it.
     let endless = parse("title\n.subckt p a\nX1 a q\nX2 a q\n.ends\n.subckt q a\nX1 a p\nM1 a a a a n\n.ends", Dialect::Ngspice).unwrap();
-    assert!(check_size(&endless, "p", 100).is_ok());
+    assert!(check_size(&endless, "p", LIMITS).is_ok());
     // A chain of very many levels does not take the stack.
     let deep: String = (0..5000).map(|i| format!(".subckt d{i} a\nX1 a d{}\n.ends\n", i + 1)).collect();
     let deep = parse(&format!("title\n{deep}.subckt d5000 a\nM1 a a a a n\n.ends"), Dialect::Ngspice).unwrap();
-    assert!(check_size(&deep, "d0", 1).is_ok() && check_size(&deep, "d0", 0).is_err());
+    assert!(check_size(&deep, "d0", devices(1)).is_ok() && check_size(&deep, "d0", devices(0)).is_err());
 }
 
 /// Counting takes no longer than reading the text did, however often a circuit is used.
@@ -191,7 +214,81 @@ fn a_circuit_that_is_used_very_often_is_counted_once() {
     let netlist = parse(&text, Dialect::Ngspice).unwrap();
     let reading = started.elapsed();
     let started = std::time::Instant::now();
-    assert!(check_size(&netlist, "top", 9_000_000).is_ok() && check_size(&netlist, "top", 8_999_999).is_err());
+    assert!(check_size(&netlist, "top", devices(9_000_000)).is_ok() && check_size(&netlist, "top", devices(8_999_999)).is_err());
     let counting = started.elapsed();
     assert!(counting < 4 * reading, "{counting:?} to count, {reading:?} to read");
+}
+
+/// The comparison refuses a source, but only once it has written all of them out.
+#[test]
+fn the_values_of_a_source_are_counted() {
+    let is_within = |given: &str, points: &str| {
+        let text = format!("title\n.subckt low a p={given}\nV1 a 0 PWL(0 {{p}}{points})\n.ends\n.subckt top a\nX1 a low\nX2 a low\n.ends");
+        check_size(&parse(&text, Dialect::Ngspice).unwrap(), "top", characters(2000)).is_ok()
+    };
+    assert!(is_within("1", " 1 2"));
+    assert!(!is_within(&"1".repeat(1000), " 1 2"));
+    assert!(!is_within("1", &" 1 2".repeat(300)));
+}
+
+/// The largest circuits with names as tools write them are not refused.
+#[test]
+fn a_circuit_of_as_many_devices_as_a_layout_can_have_is_within_the_limits() {
+    let mut text = "title\n.subckt level_0 in out vdd vss\n".to_owned();
+    (0..4).for_each(|i| text += &format!("MN{i} out in net_{i} vss nmos_core_model w={{2*wn}} l=0.1u m=2\n"));
+    text += ".param wn=1u\n.ends\n";
+    for level in 1..=8 {
+        let parts: String = (0..4).map(|i| format!("XI{i} in net_{i} vdd vss level_{}\n", level - 1)).collect();
+        text += &format!(".subckt level_{level} in out vdd vss\n{parts}.ends\n");
+    }
+    let netlist = parse(&text, Dialect::Ngspice).unwrap();
+    assert!(check_size(&netlist, "level_8", LIMITS).is_ok());
+    assert!(check_size(&netlist, "level_8", Limits { devices: LIMITS.devices - 1, ..LIMITS }).is_err());
+}
+
+proptest! {
+    /// The characters that are counted are those of the circuit once it is written out, or a few more. So a long name
+    /// or value counts wherever it comes from: an instance, a net outside or inside, a port, a model or a parameter.
+    #[test]
+    fn the_characters_of_a_written_out_circuit_are_counted(
+        lengths in proptest::array::uniform12(prop_oneof![4 => 0..8_usize, 1 => 200..300_usize]),
+        parts in proptest::collection::vec((0..4_usize, 1..4_usize), 1..5),
+    ) {
+        let long = |at: usize| "x".repeat(lengths[at]);
+        let mut text = format!("title\n.global glob{}\n.param outer=2\n", long(0));
+        text += &format!(".subckt c0 port{} other p=word{} q=1\n.param local={{2*q}}\n", long(2), long(3));
+        text += &format!(".model own{} nmos version=ver{}\n", long(4), long(5));
+        text += &format!("M1 port{} in{} glob{} 0 own{} w={{local}} kind={{p}} type={{p}}\n", long(2), long(6), long(0), long(4));
+        text += &format!("M2{} other in{} other other own{} name{}={{outer}}\n.ends\n", long(7), long(6), long(4), long(9));
+        for (at, &(own, instances)) in parts.iter().enumerate() {
+            text += &format!(".subckt c{} port other p=word\n", at + 1);
+            (0..own).for_each(|i| text += &format!("M{i} port other n{i} n0 nch{}\n", long(8)));
+            (0..instances).for_each(|i| text += &format!("X{i}{} port net{i}{} c{at} p=given{}\n", long(10), long(11), long(3)));
+            text += ".ends\n";
+        }
+        let top = format!("c{}", parts.len());
+        let netlist = parse(&text, Dialect::Ngspice).unwrap();
+        let flat = siliconcraft_netlist::flatten(&netlist, &top).unwrap();
+        let mut words: Vec<&str> = Vec::new();
+        for device in &flat.devices {
+            words.push(&device.name);
+            words.extend(device.terminals.iter().chain(&device.model).map(String::as_str));
+        }
+        for model in &flat.models {
+            words.extend([model.name.as_str(), &model.kind]);
+        }
+        let given = flat.devices.iter().map(|device| &device.parameters).chain(flat.models.iter().map(|model| &model.parameters));
+        words.extend(given.flatten().flat_map(|(name, value)| [name.as_str(), value]));
+        let nets: BTreeSet<&str> = flat.devices.iter().flat_map(|device| &device.terminals).map(String::as_str).collect();
+        words.extend(nets);
+        // Every instance has its place too, and what it is given.
+        let inside = flat.devices.iter().filter_map(|device| device.name.split_once('.'));
+        let places: BTreeSet<&str> = inside.flat_map(|(_, name)| name.match_indices('.').map(|(end, _)| &name[..=end])).collect();
+        let given = format!("given{}", long(3));
+        words.extend(places.iter().flat_map(|place| [place, "p", given.as_str()]));
+        let written: usize = words.iter().map(|word| word.len() + 32).sum();
+        prop_assert!(check_size(&netlist, &top, characters(written - 1)).is_err());
+        // A value can be shorter than the longest one it could be.
+        prop_assert!(check_size(&netlist, &top, characters(3 * written)).is_ok());
+    }
 }

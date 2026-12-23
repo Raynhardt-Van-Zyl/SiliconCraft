@@ -10,7 +10,7 @@ use siliconcraft_database::{Database, ViewId};
 use siliconcraft_engine::{CompareOptions, Extraction, LayerId, LvsReport, LvsSource, Refusal, Result, Session};
 use siliconcraft_geometry::Rect;
 use siliconcraft_lvs::{Finding, Mismatch, NetPlace, NetRef, Pair, ParallelTransistors, PortSource, Reduction, Side, Verdict};
-use siliconcraft_netlist::{Dialect, Netlist, Subcircuit, parse};
+use siliconcraft_netlist::{Dialect, Netlist, parse};
 
 use super::super::args::Args;
 use super::super::queries::list_by_position;
@@ -18,14 +18,14 @@ use super::super::reply::{Reply, put_list, put_text, rect, text};
 use super::super::schematics::{erc_status_name, schematic_view};
 use super::nets::{labels_in_placed_cells, placed_shape};
 use super::{Check, Project};
+use size::{LIMITS, Limits, check_size};
+
+mod size;
 
 const WHAT: &str = "mcp::run_lvs";
 /// The longest netlist that a call can have, in characters. A message holds four times as many bytes, and parsing
 /// takes about forty times the memory of the text.
 pub(in super::super) const MAX_NETLIST: usize = 256 * 1024;
-/// The most devices that the circuit to compare with may stand for once its subcircuits are written out. No layout
-/// has more transistors than that, and a short text can stand for billions.
-const MAX_DEVICES: usize = 1 << 18;
 /// The most bytes of a list in the part of an answer that every page has, and in an entry.
 const PART: usize = 1024;
 
@@ -63,7 +63,7 @@ pub(super) fn run(project: &mut Project, args: Args) -> Result<Reply> {
     };
     let same = |last: &Compared| (last.view, last.merge, last.layout.provenance().revision) == (view, merge, revision) && last.other == other;
     if !project.checks.lvs.as_ref().is_some_and(same) {
-        let compared = compare(&project.session, view, other, merge, MAX_DEVICES)?;
+        let compared = compare(&project.session, view, other, merge, LIMITS)?;
         let (mismatches, omitted) = differences(&compared.report.verdict);
         let results = vec![
             ("compared_with", compared.described.clone()),
@@ -100,8 +100,8 @@ fn other_side(args: Args) -> Result<Other> {
     }
 }
 
-/// The other side may stand for `limit` devices.
-fn compare(session: &Session, view: ViewId, other: Other, merge: ParallelTransistors, limit: usize) -> Result<Compared> {
+/// `limits` are for the other side.
+fn compare(session: &Session, view: ViewId, other: Other, merge: ParallelTransistors, limits: Limits) -> Result<Compared> {
     let written;
     let parsed;
     let (netlist, top, described) = match &other {
@@ -121,7 +121,7 @@ fn compare(session: &Session, view: ViewId, other: Other, merge: ParallelTransis
             (&parsed, top.as_str(), json!({"netlist_title": text(&parsed.title), "top": text(top)}))
         }
     };
-    check_size(netlist, top, limit)?;
+    check_size(netlist, top, limits)?;
     let options = CompareOptions { reduction: Reduction { parallel_transistors: merge, ..Reduction::default() }, ..CompareOptions::default() };
     let (layout, report) = session.run_lvs(view, LvsSource { netlist, top }, &options)?;
     let ports = port_count(netlist, top);
@@ -134,41 +134,6 @@ fn cell_name(database: &Database, schematic: ViewId) -> Result<&str> {
 
 fn port_count(netlist: &Netlist, top: &str) -> usize {
     netlist.subcircuits.iter().find(|circuit| circuit.name.eq_ignore_ascii_case(top)).map_or(0, |circuit| circuit.ports.len())
-}
-
-/// Refuse a circuit that stands for more than `limit` devices, before they are written out.
-fn check_size(netlist: &Netlist, top: &str, limit: usize) -> Result<()> {
-    let circuits: BTreeMap<String, &Subcircuit> = netlist.subcircuits.iter().map(|circuit| (circuit.name.to_ascii_lowercase(), circuit)).collect();
-    // The devices of each circuit, and one for each part that has none. A circuit whose parts are being counted has
-    // no number yet, so the count ends for one that contains itself too, and the comparison refuses it.
-    let mut sizes: BTreeMap<String, Option<usize>> = BTreeMap::new();
-    let mut open = vec![top.to_ascii_lowercase()];
-    while let Some(name) = open.last() {
-        // What the netlist does not define is one device of a model library, or refused later.
-        let Some(circuit) = circuits.get(name) else {
-            sizes.insert(open.pop().unwrap_or_default(), Some(1));
-            continue;
-        };
-        let parts = circuit.instances.iter().map(|part| part.subcircuit.to_ascii_lowercase());
-        match sizes.get(name) {
-            // It waits once for each of its instances, and is counted for the first.
-            Some(Some(_)) => drop(open.pop()),
-            Some(None) => {
-                let size_of = |part| sizes.get(&part).copied().flatten().unwrap_or_default().max(1);
-                let size = parts.fold(circuit.devices.len(), |size, part| size.saturating_add(size_of(part)));
-                sizes.insert(open.pop().unwrap_or_default(), Some(size));
-            }
-            None => {
-                sizes.insert(name.clone(), None);
-                let parts: Vec<String> = parts.filter(|part| !sizes.contains_key(part)).collect();
-                open.extend(parts);
-            }
-        }
-    }
-    if sizes.into_values().flatten().any(|size| size > limit) {
-        return Err(Refusal::unsupported(WHAT, format!("{top:?} stands for more than {limit} devices, which is more than a layout can have")));
-    }
-    Ok(())
 }
 
 fn status_name(verdict: &Verdict) -> &'static str {

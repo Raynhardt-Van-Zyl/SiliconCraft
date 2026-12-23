@@ -518,6 +518,11 @@ fn the_electrical_check_places_each_violation_and_goes_stale() {
     let repaired = client.call("verification.run_erc", json!({"view_id": top}));
     assert!(repaired["violation_count"].as_u64() < whole["violation_count"].as_u64(), "{repaired}");
     assert!(repaired["violations"].as_array().unwrap().iter().all(|violation| violation["cell"] == "TOP"), "{repaired}");
+    // The same check of another schematic at the same revision is about that one.
+    let inside = client.call("verification.run_erc", json!({"view_id": inverter}));
+    assert_eq!((&inside["view_id"], &inside["status"], &inside["violations"]), (&json!(inverter), &json!("passed_checked_rules"), &json!([])));
+    let netlist = client.call("schematic.get_netlist", json!({"view_id": top}));
+    assert_eq!((&netlist["subcircuit_count"], &netlist["models_needed"]), (&json!(2), &json!(["nmos_core_model", "pmos_core_model"])), "{netlist}");
 
     // An empty schematic was not checked.
     let empty = client.sheet(library, "EMPTY");
@@ -782,6 +787,13 @@ fn the_nets_of_a_layout_show_shorts_opens_and_loose_ends() {
     assert_eq!((&shape["inside"][0]["name"], &shape["bounds"]["min_nm"]), (&json!("X1"), &json!([7, 0])));
     let status = client.call("verification.get_status", json!({"view_id": layout}));
     assert_eq!(status["checks"][1]["status"], "stale");
+    // The same check of another layout at the same revision is about that one.
+    let inside = client.call("verification.extract_nets", json!({"view_id": layout}));
+    assert_eq!((&inside["labels_in_placed_cells"], &inside["problems"]), (&json!(0), problems));
+    // One name can show no short.
+    client.draw_layout(outer, &[], &[(11, [17, 10], "in")]);
+    let answer = client.call("verification.extract_nets", json!({"view_id": outer}));
+    assert_eq!((&answer["names"], &answer["shorts_checked"], &answer["opens_checked"]), (&json!(1), &json!(false), &json!(false)), "{answer}");
 }
 
 /// Whatever the design holds is data in the answers of the new tools too, and a schematic that other tools broke

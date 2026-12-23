@@ -987,6 +987,10 @@ fn a_draft_goes_on_after_a_refused_edit_as_if_it_had_not_been_asked() -> TestRes
     assert_eq!((transaction.base, transaction.label.as_str()), (base, "Make 3 edits of a schematic"));
     assert_eq!(transaction, clean.into_transaction(None, origin())?);
 
+    let mut single = session.draft_schematic(view, base)?;
+    single.add_device("nmos_core", &[], &placement("M1", 0, 0))?;
+    assert_eq!(single.into_transaction(None, origin())?.label, "Place device \"M1\" of \"nmos_core\"");
+
     let empty = session.draft_schematic(view, base)?.into_transaction(None, origin())?;
     assert_eq!(session.execute(empty)?.revision, base, "a draft without edits is no step");
     let layout = session.execute(transaction_of_a_layout(&session.database, view)?)?;
