@@ -8,7 +8,8 @@ what, what it depends on, and how much of it is still a stub.
 Every crate in DESIGN_SPEC.md §5.2 exists. Functions awaiting implementation return
 `Refusal::NotImplemented` and name their section in the design spec. The shared engine now connects
 the design database, transaction history and project folders. The CLI uses the engine to create and
-inspect projects and add libraries. The implemented features are listed in [CAPABILITIES.md](CAPABILITIES.md).
+inspect projects and add libraries, and the MCP server lets an AI agent work on a layout. The implemented
+features are listed in [CAPABILITIES.md](CAPABILITIES.md).
 
 The types are a starting point, not a contract. Change them in the PR that implements them, and say
 why in the PR.
@@ -69,11 +70,11 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `timing` | §11.1 | M6 | 3 | synthesis, pex | Static timing analysis |
 | `plugins` | §14.2 | M7 | 3 | | Plugin manifests and permissions |
 | `apps/cli` | §19 | M0-M1 | done | engine, storage, formats, drc, lvs, adapters | Project creation, library creation, inspection, shape listing, grid checks and snapping, hierarchical GDSII import and export, native DRC, and nets with shorts and opens. |
-| `apps/mcp` | §14 | M2 | 4 | engine, commands | `siliconcraft-mcp` |
+| `apps/mcp` | §14 | M2 | done | engine, commands, database, geometry, layout, pdk | `siliconcraft-mcp`: one project's inspection, layout edits, native DRC and GDSII export as tools for AI agents over stdio |
 | `apps/desktop` | §13 | M1 | 1 | engine, rendering | `siliconcraft` |
 | `apps/web` | §13.3 | M1 | 1 | engine, rendering | Browser build |
 
-80 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
+76 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
 dependency graph above is declared before code uses it; set it back to `warn` once the crates are
 implemented.
 
@@ -84,8 +85,9 @@ Each crate's header names what it reuses. In short (DESIGN_SPEC.md §5.4):
 - **Ported from PCBCraft, with attribution:** `units` (done); the designs of `commands` and the
   `storage` crash-safe save (done, no code copied); planned for `engine`. The camera in `rendering`
   and the model in `schematic` are SiliconCraft's own.
+- **Ported from SolidCraft, with attribution:** the protocol part of `apps/mcp`, from
+  `solidcraft-mcp-server` (done).
 - **Git dependencies on SolidCraft's shared crates:** UI kit, theme, text and viewport crates for
-  `apps/desktop` and `apps/web`; `solidcraft-mcp-server` and `solidcraft-control` for `apps/mcp`;
-  `craft-script` for scripted PCells; `craft-plugin` for `plugins`.
+  `apps/desktop` and `apps/web`; `craft-script` for scripted PCells; `craft-plugin` for `plugins`.
 - **Not used:** `solidcraft-look` (brand-licensed icon artwork), and solidcore for 2D layout geometry,
   which needs exact integer booleans rather than a B-rep kernel.

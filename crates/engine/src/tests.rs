@@ -108,6 +108,26 @@ fn events_and_audit_follow_successful_history_operations() -> std::result::Resul
 }
 
 #[test]
+fn undo_and_redo_record_who_asked_and_the_saved_revision_follows_saves() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let scratch = Scratch::new()?;
+    let mut session = Session::create(&scratch.0, "Amplifier", None)?;
+    let agent = Origin::Agent { client: "layout agent".into() };
+    assert_eq!(session.undo_as(agent.clone())?, None);
+    session.execute(transaction(Revision(0), vec![create_library("analog")]))?;
+    let undone = session.undo_as(agent.clone())?.ok_or("missing undo")?;
+    let redone = session.redo_as(agent.clone())?.ok_or("missing redo")?;
+    session.undo()?.ok_or("missing undo")?;
+    let origins: Vec<_> = session.audit_log()?.into_iter().map(|entry| entry.origin).collect();
+    assert_eq!(origins, [Origin::Script { name: "engine test".into() }, agent.clone(), agent, Origin::Person]);
+
+    assert!(undone.revision < redone.revision);
+    assert_eq!(session.saved_revision()?, Revision(0));
+    let saved = session.save()?;
+    assert_eq!((session.saved_revision()?, saved), (saved, session.database()?.revision()?));
+    Ok(())
+}
+
+#[test]
 fn a_stale_session_cannot_overwrite_saved_edits() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let scratch = Scratch::new()?;
     let mut first = Session::create(&scratch.0, "Amplifier", None)?;
@@ -316,6 +336,21 @@ fn layer_boolean_appends_one_undoable_transaction_and_persists() -> std::result:
 
     assert_eq!(session.save()?, redone.revision);
     assert_eq!(Session::open(&scratch.0)?.database()?, session.database()?);
+    Ok(())
+}
+
+/// A few crossing wires can make very many rectangles, and each would become a shape.
+#[test]
+fn a_layer_boolean_of_too_many_rectangles_adds_nothing() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let scratch = Scratch::new()?;
+    let (mut session, edit) = boolean_project(&scratch.0, false)?;
+    let before = session.database()?.clone();
+    let base = before.revision()?;
+    let refused = session.apply_layer_boolean_within(3, edit, base, Origin::Person);
+    assert!(matches!(&refused, Err(Refusal::Unsupported { reason, .. }) if reason.contains("4 rectangles, more than the limit of 3")), "{refused:?}");
+    assert_eq!(session.database()?, &before);
+    assert!(session.audit_log()?.is_empty());
+    assert_eq!(session.apply_layer_boolean_within(4, edit, base, Origin::Person)?.created.len(), 4);
     Ok(())
 }
 
