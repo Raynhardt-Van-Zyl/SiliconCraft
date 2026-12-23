@@ -68,8 +68,9 @@
 //!
 //! ngspice took at least 20,000 steps, with a relative tolerance of 1e-7 but for one circuit that it only
 //! solves with its default tolerances. Its own results moved by at most 2.2e-5 with twice the step or with
-//! another integration rule, and by 7.7e-5 for signals that can jump. In one circuit two AC results differed by
-//! 1.1e-9. A solution in 60 digits shows that ngspice is the one that is off there. In the circuits made by hand,
+//! another integration rule. Signals that can jump moved by 1.5e-4 with twice the step and by 7.7e-5 with the other
+//! rule, so up to 7.7e-5 of their differences comes from ngspice. In one circuit three AC results differed by up to
+//! 1.6e-9. A solution in 60 digits shows that ngspice is the one that is off there. In the circuits made by hand,
 //! each of 274 planted faults, such as an element, a source or its times wrong by 1%, was noticed.
 //!
 //! Not compared: larger circuits, runs of hundreds of clock cycles, other versions of ngspice, and anything
@@ -87,8 +88,9 @@
 //! - A DC value beside a waveform sets the operating point there, but not the start of a transient. Here
 //!   both use the waveform at time 0.
 //! - With `uic`, elements without an initial value start at 0 there. Here they start at their DC value.
-//! - A decade grid that does not end on a whole step gets slightly longer steps there, and an octave grid ends
-//!   before the stop frequency. Here the last step is shorter.
+//! - A decade grid that does not end on a whole step gets fewer and longer steps there: one point for each decade
+//!   from 1 kHz to 90 kHz gives the two ends only. A decade grid shorter than one step does not end there until the
+//!   memory is full. An octave grid ends before the stop frequency there. Here the last step is shorter.
 //! - A circuit without a single answer, such as a net between two capacitors, gives numbers and warnings
 //!   there. Here it is refused.
 //! - Where a sine source starts late across a capacitor, the default trapezoidal rule of ngspice gives a

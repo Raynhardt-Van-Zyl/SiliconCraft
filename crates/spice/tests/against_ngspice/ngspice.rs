@@ -31,6 +31,10 @@ pub struct Results {
 impl Batch {
     pub fn new(name: &str) -> Self {
         let directory = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("against-ngspice-{name}-{}", std::process::id()));
+        // A failed run keeps its files, and a later process can get the same number.
+        if directory.exists() {
+            fs::remove_dir_all(&directory).expect("the files of an older run are removed");
+        }
         fs::create_dir_all(&directory).expect("a directory for the files of ngspice");
         Self { directory, commands: String::new(), decks: 0 }
     }
@@ -100,6 +104,18 @@ impl Results {
         }
         panic!("the files of ngspice in {} could not be removed", self.directory.display());
     }
+}
+
+/// ngspice adds its results to a file that is there already.
+#[test]
+fn a_batch_starts_without_the_results_of_an_older_one() {
+    let older = Batch::new("older").directory;
+    fs::write(older.join("0.raw"), "results of a run that failed").expect("a file");
+    let directory = Batch::new("older").directory;
+    assert_eq!(directory, older);
+    let left = fs::read_dir(&directory).expect("a directory").count();
+    fs::remove_dir_all(directory).expect("the directory is removed");
+    assert_eq!(left, 0);
 }
 
 const ADVICE: &str = "This comparison needs an installed ngspice, such as the package `ngspice` of Ubuntu: on Linux \

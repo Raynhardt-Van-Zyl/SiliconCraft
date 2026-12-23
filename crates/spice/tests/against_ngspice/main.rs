@@ -19,19 +19,21 @@
 //!   those of [`FrequencyGrid`](siliconcraft_spice::FrequencyGrid) within 1e-9. [`STILL`] is allowed.
 //! - **Transient at the default accuracy**, within the tolerance that the documentation promises, [`DEFAULT`]. The
 //!   straight lines between the native samples are compared at every sample of ngspice, and those between the samples
-//!   of ngspice at every native sample.
+//!   of ngspice at every native sample, there without the signals that can jump. ngspice takes at least 20,000 steps,
+//!   so its lines add an error of less than 1e-5 of the peak.
 //! - **Transient at a relative accuracy of 1e-5**, within [`STRICT`], at every sample of ngspice. That is the native
 //!   tolerance plus as much again for the error of ngspice.
-//! - **ngspice with itself**, within [`SPREAD`]: with twice the step and ten times the tolerances, and with the Gear
-//!   rule. The method is of second order, so the reference is about three times closer to the true waveform than to
-//!   the run with twice the step.
+//! - **ngspice with itself**: with twice the step and ten times the tolerances, within [`COARSER_SPREAD`], and with the
+//!   Gear rule, within [`SPREAD`]. The method is of second order, so for signals that cannot jump the reference is about
+//!   three times closer to the true waveform than to the run with twice the step.
 //!
 //! In a transient, a tolerance is a part of the largest magnitude of the signal plus a small fixed amount. The native
 //! tolerance does not cover the currents of voltage sources and the few voltages that can jump. They have limits of
 //! their own, `jumping`, which are not promised anywhere. Those of ngspice are less exact too: its step after a corner
 //! has an error in the current of a capacitor, and where a voltage source sets the voltage of that capacitor, the
-//! trapezoidal rule carries it on with changing sign and never loses it. That error grows with the step, so for these
-//! signals only the Gear rule is compared, which does lose it.
+//! trapezoidal rule carries it on with changing sign and never loses it. That error is in proportion to the step: in
+//! `random 36` it is 7.7e-5 of the peak in the reference, 1.5e-4 with twice the step and 1.9e-5 with a quarter of it. The
+//! Gear rule loses it. So these signals may move further with twice the step.
 //!
 //! # What is left out
 //!
@@ -61,6 +63,7 @@ const STILL: [f64; 2] = [1e-11, 1e-12];
 const DEFAULT: Allowance = Allowance { relative: 1e-3, voltage: 1e-6, current: 1e-12, jumping: 2e-3 };
 const STRICT: Allowance = Allowance { relative: 2e-5, voltage: 2e-8, current: 2e-14, jumping: 2e-4 };
 const SPREAD: Allowance = Allowance { relative: 3e-5, voltage: 3e-8, current: 3e-14, jumping: 1e-4 };
+const COARSER_SPREAD: Allowance = Allowance { jumping: 2e-4, ..SPREAD };
 const STRICT_ACCURACY: Accuracy = Accuracy { relative: 1e-5, voltage: 1e-8, current: 1e-14 };
 /// A circuit in which ngspice loses digits in the AC analysis, and what is allowed there instead of [`STILL`].
 /// `the_ac_values_are_exact_where_ngspice_loses_digits` shows that the native values are the right ones.
@@ -134,11 +137,11 @@ fn jumps(circuit: &Circuit) -> impl Fn(&str) -> bool + '_ {
 }
 
 /// How far another run of ngspice lies from the reference.
-fn spread(circuit: &Circuit, reference: &WaveformSet, other: &WaveformSet) -> Vec<Distance> {
+fn spread(circuit: &Circuit, reference: &WaveformSet, other: &WaveformSet, allowance: Allowance) -> Vec<Distance> {
     let stop = circuit.stop.expect("the circuit has a transient analysis");
     let corners = corners(&circuit.sources, stop);
     let step = stop / Settings::COARSER.steps;
-    moving(reference, other, SPREAD, jumps(circuit), &|_, at, _| corners.iter().any(|corner| (at - corner).abs() <= step))
+    moving(reference, other, allowance, jumps(circuit), &|_, at, _| corners.iter().any(|corner| (at - corner).abs() <= step))
 }
 
 /// The same circuit with one mistake in it, and what the mistake is.
@@ -204,14 +207,15 @@ fn worst(found: &[Distance]) -> f64 {
 /// How many faults a circuit was given, and those that the comparison does not notice.
 ///
 /// A transient must notice each one by itself, but for those of the AC values. An AC analysis must notice those and
-/// each wrong element.
+/// each wrong element. Without a transient, the operating point and the AC analysis must notice every fault.
 fn unnoticed(circuit: &Circuit, reference: &Reference, accuracy: Accuracy, allowance: Allowance) -> (usize, Vec<String>) {
     let mut missed = Vec::new();
     let faults = faults(circuit);
     let count = faults.len();
     for Fault { what, circuit: wrong, ac } in faults {
         let element = what.starts_with(['R', 'C', 'L']);
-        if (ac || element || circuit.stop.is_none()) && circuit.ac.is_some() && worst(&reference.still(&wrong)) <= 1.0 {
+        let without_time = ac || circuit.stop.is_none() || (element && circuit.ac.is_some());
+        if without_time && worst(&reference.still(&wrong)) <= 1.0 {
             missed.push(format!("{}: AC and operating point with a wrong {what}", circuit.name));
         }
         if !ac && circuit.stop.is_some() {
@@ -243,7 +247,7 @@ fn the_native_solver_agrees_with_ngspice() {
         results.version(),
         circuits.len()
     );
-    println!("{:42} {:>9} {:>14} {:>15} {:>15} {:>15} {:>9}", "", "op and AC", "twice the step", "Gear", "default", "strict", "backwards");
+    println!("{:42} {:>9} {:>15} {:>15} {:>15} {:>15} {:>9}", "", "op and AC", "twice the step", "Gear", "default", "strict", "backwards");
     let mut problems: Vec<String> = results.complaints().into_iter().map(|line| format!("ngspice says: {line}")).collect();
     let mut planted = 0;
     for (index, circuit) in circuits.iter().enumerate() {
@@ -261,11 +265,9 @@ fn the_native_solver_agrees_with_ngspice() {
         }
         if let Some(theirs) = &reference.transient {
             let [ours, strict] = [Accuracy::default(), STRICT_ACCURACY].map(|accuracy| native_transient(circuit, accuracy));
-            let mut others = transients.map(|other| spread(circuit, theirs, &other));
-            let mut coarser = others.next().expect("a second run");
-            coarser.retain(|distance| !jumps(circuit)(&distance.signal));
-            row.push(("ngspice with twice the step", coarser));
-            row.push(("ngspice with the Gear rule", others.next().expect("a third run")));
+            for (what, allowance) in [("ngspice with twice the step", COARSER_SPREAD), ("ngspice with the Gear rule", SPREAD)] {
+                row.push((what, spread(circuit, theirs, &transients.next().expect("three runs"), allowance)));
+            }
             row.push(("default accuracy", reference.at_its_samples(circuit, &ours, DEFAULT)));
             row.push(("strict accuracy", reference.at_its_samples(circuit, &strict, STRICT)));
             row.push(("default accuracy at the native samples", reference.at_our_samples(circuit, &ours, DEFAULT)));
@@ -275,7 +277,6 @@ fn the_native_solver_agrees_with_ngspice() {
             let (jumping, others): (Vec<_>, Vec<_>) = found.iter().cloned().partition(|distance| jumps(circuit)(&distance.signal));
             text += &match column {
                 0 | 5 => format!(" {:9.3}", worst(found)),
-                1 => format!(" {:14.3}", worst(found)),
                 _ => format!(" {:7.3} {:7.3}", worst(&others), worst(&jumping)),
             };
             problems.extend(
@@ -359,7 +360,7 @@ fn ngspice_defines_some_things_in_another_way() {
 
     // The points of a grid that does not end on a whole step.
     let resistor = "a grid\nV1 a 0 AC 1\nR1 a 0 1k\n.end\n";
-    batch.add(resistor, ["ac dec 10 1e3 2e5".into(), "ac oct 3 1e3 1.1e4".into()], "grid.raw");
+    batch.add(resistor, ["ac dec 10 1e3 2e5".into(), "ac dec 1 1e3 9e4".into(), "ac oct 3 1e3 1.1e4".into()], "grid.raw");
 
     // A thousandth of an ohm before a million.
     let far_apart = Circuit::new(
@@ -423,12 +424,15 @@ fn ngspice_defines_some_things_in_another_way() {
     );
     assert!(errors[0] > 0.1 && errors[1] < 1e-4 && errors[2] < 2e-4, "{errors:?}");
 
-    // ngspice makes the steps of a decade grid a little longer to end at the stop, and stops an octave grid before it.
-    let [decades, octaves] = &results.read("grid.raw")[..] else { panic!("two results") };
+    // ngspice makes the steps of a decade grid longer to end at the stop, and stops an octave grid before it.
+    let [decades, coarse, octaves] = &results.read("grid.raw")[..] else { panic!("three results") };
     let ours = |grid: FrequencyGrid| grid.frequencies().expect("a valid grid");
     let native = ours(FrequencyGrid::Decade { points_per_decade: 10, start_hz: 1e3, stop_hz: 2e5 });
     assert_eq!((sweep(decades).len() + 1, native.last()), (native.len(), Some(&2e5)));
     assert!((sweep(decades)[23] - 2e5).abs() < 1e-6 && sweep(decades)[1] > 1.0001 * native[1]);
+    // One step of 90 times, where 10 times was asked for.
+    assert!(sweep(coarse).len() == 2 && (sweep(coarse)[1] - 9e4).abs() < 1e-6, "{:?}", sweep(coarse));
+    assert_eq!(ours(FrequencyGrid::Decade { points_per_decade: 1, start_hz: 1e3, stop_hz: 9e4 }), [1e3, 1e4, 9e4]);
     let native = ours(FrequencyGrid::Octave { points_per_octave: 3, start_hz: 1e3, stop_hz: 1.1e4 });
     assert_eq!((sweep(octaves).len() + 1, native.last()), (native.len(), Some(&1.1e4)));
 
@@ -500,7 +504,18 @@ fn every_circuit_is_solved_and_faults_are_noticed() {
     }
 }
 
-/// Solved by elimination in 60 digits, outside this program. ngspice 42 is off by 1.1e-9 of the first two.
+/// `C1` has no effect on an operating point, and that is the only analysis here.
+#[test]
+fn a_fault_that_no_analysis_shows_is_reported() {
+    let circuit = Circuit::new("no effect", "R1 a 0 1k\nC1 a 0 1n", vec![circuits::dc("V1", "a", "0", 1.0)]);
+    let reference = Reference { still: native_still(&circuit, &[]), transient: None };
+    let (count, missed) = unnoticed(&circuit, &reference, STRICT_ACCURACY, STRICT);
+    assert_eq!(count, 4);
+    assert!(missed.len() == 1 && missed[0].contains("C1"), "{missed:?}");
+}
+
+/// Solved by elimination in 60 digits, outside this program. ngspice 42 is off by 1.1e-9 of the first two, and by
+/// 1.6e-9 of the third, which is far smaller than the other voltages.
 #[test]
 fn the_ac_values_are_exact_where_ngspice_loses_digits() {
     let circuit = random(40, 1).into_iter().find(|circuit| circuit.name == INEXACT.0).expect("the circuit");

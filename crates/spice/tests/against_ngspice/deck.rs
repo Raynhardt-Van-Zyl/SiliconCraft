@@ -21,7 +21,7 @@ impl Settings {
     /// What the native solver is compared with.
     pub const REFERENCE: Self = Self { method: "trap", steps: 20_000.0, looser: 1.0 };
     /// Twice the step and ten times the tolerances. The method is of second order, so the error of the
-    /// reference is about a third of its distance from this run.
+    /// reference is about a third of its distance from this run, but for signals that can jump.
     pub const COARSER: Self = Self { steps: 10_000.0, looser: 10.0, ..Self::REFERENCE };
     /// Another formula, whose error is four times as large at the same step.
     pub const GEAR: Self = Self { method: "gear", ..Self::REFERENCE };
