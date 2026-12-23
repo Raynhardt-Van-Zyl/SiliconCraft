@@ -196,7 +196,7 @@ V1 a 0 1
 
 /// Values that are refused because ngspice reads them differently: the cards of `s`, those of `top` and of the main
 /// circuit, a part of the reason with both readings, and the voltage that 1 A gives by the reading of ngspice.
-const REFUSED: [(&str, &str, &str, f64); 17] = [
+const REFUSED: [(&str, &str, &str, f64); 19] = [
     (
         " x=1 wn=1\nR1 p 0 {x}",
         " wn=5\nX1 p s x={2*wn}\n.ends",
@@ -219,15 +219,14 @@ const REFUSED: [(&str, &str, &str, f64); 17] = [
     ("\nR1 p 0 6 m=2", "\nX1 p s\nX2 q s m=5\n.ends", "its m is 2 or 1", 6.0),
     ("\nR1 p 0 6", "\nX1 p mid m=3\n.ends\n.subckt mid p\nX2 p s m=2\n.ends", "its m is 6 or 3", 2.0),
     (" m=2\nR1 p 0 {m}", "\nX1 p mid m=3\n.ends\n.subckt mid p\nX2 p s\n.ends", "ngspice 42 sets it to 3", 3.0),
+    // The card of X2 is before that of X1, and the `m` of X1 is lost.
+    (" k=1\nR1 p 0 {6*k}\n.ends\n.subckt mid p\nX2 p s", "\nX1 p mid m=3\n.ends", "its m is 3 or 1", 6.0),
+    // Here the `m` of an instance beside X1 gets to X3 and from there to every instance of `s`.
+    (" k=1\nR1 p 0 {6*k} m=2", "\nX1 p s\nX2 q mid m=5\n.ends\n.subckt mid p\nX3 p s\n.ends", "its m is 2 or 1", 6.0),
 ];
 
 /// The voltages ngspice gives for a testbench, each by its name.
 fn simulate(text: &str) -> Vec<WaveformSet> {
-    try_simulate(text).unwrap_or_else(|log| panic!("{text}\n{log}"))
-}
-
-/// The same, or what ngspice prints if it finds an error.
-fn try_simulate(text: &str) -> std::result::Result<Vec<WaveformSet>, String> {
     let command = std::env::var("NGSPICE_COMMAND").expect("NGSPICE_COMMAND is not set");
     let mut words = command.split_whitespace();
     static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -247,7 +246,7 @@ fn try_simulate(text: &str) -> std::result::Result<Vec<WaveformSet>, String> {
     let output = run.expect("ngspice starts");
     let log = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
     if !output.status.success() || log.to_lowercase().contains("error") {
-        return Err(log.into_owned());
+        panic!("{text}\n{log}");
     }
     let mut sets = read_ngspice_raw(&raw.expect("a result")).expect("a result that can be read");
     for set in &mut sets {
@@ -255,7 +254,7 @@ fn try_simulate(text: &str) -> std::result::Result<Vec<WaveformSet>, String> {
         set.signals.sort_by(|a, b| a.name.cmp(&b.name));
         assert!(!set.signals.is_empty(), "{log}");
     }
-    Ok(sets)
+    sets
 }
 
 fn numbers(values: &Values) -> Vec<f64> {
@@ -344,12 +343,14 @@ impl Random {
         }
     }
 
-    /// Up to four subcircuits below each other that use the same names, in different orders.
+    /// Up to four subcircuits below each other that use the same names, in different orders. ngspice can treat an `m`
+    /// differently if the subcircuits themselves are in another order, so they are in any.
     fn hierarchy(&mut self) -> String {
         const LEVELS: usize = 4;
         let has_multipliers = self.below(2) == 0;
-        let mut text = String::new();
+        let mut circuits = Vec::new();
         for level in 0..LEVELS {
+            let mut text = String::new();
             let (a, b) = (format!("a={}", self.value(&["g"])), format!("b={}", self.value(&["a", "g"])));
             let parameters = if self.below(2) == 0 { format!("{a} {b}") } else { format!("{b} {a}") };
             let name = if level == 0 { "top".to_owned() } else { format!("s{level}") };
@@ -374,8 +375,9 @@ impl Random {
             }
             text += if is_first { "" } else { &local };
             text += ".ends\n";
+            circuits.insert(self.below(circuits.len() + 1), text);
         }
-        text
+        circuits.concat()
     }
 }
 
@@ -385,7 +387,7 @@ impl Random {
 #[ignore = "needs an installed ngspice"]
 fn random_hierarchies_mean_the_same_to_ngspice() -> Result<()> {
     let mut random = Random(0x5EED_CAFE);
-    let (mut compared, mut refused, mut failed) = (0, 0, 0);
+    let (mut compared, mut refused) = (0, 0);
     while compared < 60 {
         let text = format!("random\n.param g={}\n{}X0 p top\nR0 p 0 1\n.op\n.end\n", 1 + random.below(3), random.hierarchy());
         let netlist = parse(&text, Dialect::Ngspice)?;
@@ -393,15 +395,7 @@ fn random_hierarchies_mean_the_same_to_ngspice() -> Result<()> {
             refused += 1;
             continue;
         };
-        // It cannot load an instance without an `m` inside one with an `m`, if no instance of the inner circuit has one.
-        let expected = match try_simulate(&text) {
-            Ok(expected) => expected,
-            Err(log) if log.contains("Mismatch") => {
-                failed += 1;
-                continue;
-            }
-            Err(log) => panic!("{text}\n{log}"),
-        };
+        let expected = simulate(&text);
         let written = write(&flat, Dialect::Ngspice)?;
         let voltages =
             |sets: &[WaveformSet]| -> Vec<_> { sets[0].signals.iter().map(|signal| (signal.name.clone(), numbers(&signal.values)[0])).collect() };
@@ -411,7 +405,7 @@ fn random_hierarchies_mean_the_same_to_ngspice() -> Result<()> {
         assert!(found.len() == expected.len() && found.iter().zip(&expected).all(is_equal), "{text}\n{written}\n{found:?}\n{expected:?}");
         compared += 1;
     }
-    println!("{compared} are equal, {refused} are refused, and ngspice cannot load {failed}");
+    println!("{compared} are equal, and {refused} are refused");
     Ok(())
 }
 

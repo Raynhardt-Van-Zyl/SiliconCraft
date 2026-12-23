@@ -475,8 +475,8 @@ struct Walk<'l> {
     levels: &'l [Level],
     given: [&'l [&'l str]; 2],
     global: i128,
-    /// The levels that have an instance with an `m`, under the top.
-    multiplied: BTreeSet<usize>,
+    /// The levels with an `m` in ngspice 42, for each order of the cards that gives others.
+    multiplied: BTreeSet<BTreeSet<usize>>,
     /// The value and the multiplier of every capacitor, as the crate documentation has them.
     found: BTreeMap<String, [i128; 2]>,
     /// Whether some value on an instance, and some multiplier, has another reading.
@@ -486,18 +486,40 @@ struct Walk<'l> {
 impl Walk<'_> {
     /// Flatten this level.
     fn from<'l>(levels: &'l [Level], given: [&'l [&'l str]; 2], global: i128, top: usize) -> Walk<'l> {
-        let mut multiplied = BTreeSet::new();
+        let inside = |at: usize| levels[at].instances.iter().filter_map(move |(step, .., m)| Some((at + step, *m)).filter(|(at, _)| *at < LEVELS));
         let mut used = BTreeSet::from([top]);
-        for (at, level) in levels.iter().enumerate().skip(top) {
-            let instances = if used.contains(&at) { &level.instances[..] } else { &[] };
-            for (step, .., m) in instances.iter().filter(|(step, ..)| at + step < LEVELS) {
-                used.insert(at + step);
-                multiplied.extend(m.map(|_| at + step));
+        for at in top..LEVELS {
+            if used.contains(&at) {
+                used.extend(inside(at).map(|(at, _)| at));
             }
         }
+        // ngspice reads the instances in the order of the cards. One with an `m` gives an `m` to its circuit, and that to
+        // all the instances in there. Those it has already read do not count any more.
+        let mut orders = vec![Vec::new()];
+        for at in used {
+            orders = orders
+                .iter()
+                .flat_map(|order| (0..=order.len()).map(move |place| (order, place)))
+                .map(|(order, place)| {
+                    let mut order: Vec<usize> = order.clone();
+                    order.insert(place, at);
+                    order
+                })
+                .collect();
+        }
+        let read = |order: Vec<usize>| {
+            let mut multiplied = BTreeSet::new();
+            for at in order {
+                let is_multiplied = multiplied.contains(&at);
+                multiplied.extend(inside(at).filter(|(_, m)| is_multiplied || m.is_some()).map(|(at, _)| at));
+            }
+            multiplied
+        };
+        let multiplied: BTreeSet<_> = orders.into_iter().map(read).collect();
+        let kept = vec![None; multiplied.len()];
         let mut walk = Walk { levels, given, global, multiplied, found: BTreeMap::new(), is_ambiguous: [false; 2] };
         let values = walk.values(top, [None, None]);
-        walk.place(top, &values, 1, None, "");
+        walk.place(top, &values, 1, &kept, "");
         walk
     }
 
@@ -510,11 +532,11 @@ impl Walk<'_> {
         values
     }
 
-    fn place(&mut self, at: usize, values: &BTreeMap<&'static str, i128>, copies: i128, replacement: Option<i128>, path: &str) {
+    fn place(&mut self, at: usize, values: &BTreeMap<&'static str, i128>, copies: i128, replacements: &[Option<i128>], path: &str) {
         let levels = self.levels;
         let Level { value, multiplier, instances, .. } = &levels[at];
         let own = multiplier.as_ref().map_or(1, |m| m.value(SEEN, values));
-        self.is_ambiguous[1] |= own * copies != replacement.unwrap_or(own);
+        self.is_ambiguous[1] |= replacements.iter().any(|replacement| own * copies != replacement.unwrap_or(own));
         self.found.insert(format!("C.{path}C1").replace("C.C1", "C1"), [value.value(SEEN, values), own * copies]);
         for (number, (step, a, b, m)) in instances.iter().enumerate().filter(|(_, (step, ..))| at + step < LEVELS) {
             let names = self.given;
@@ -530,8 +552,11 @@ impl Walk<'_> {
                 }
             }
             let m = m.map(i128::from);
-            let replacement = replacement.or(m).or(self.multiplied.contains(&(at + step)).then_some(1));
-            self.place(at + step, &inner, copies * m.unwrap_or(1), replacement, &format!("{path}X{number}."));
+            let replace = |(replacement, multiplied): (&Option<i128>, &BTreeSet<usize>)| {
+                multiplied.contains(&(at + step)).then(|| replacement.or(m).unwrap_or(1))
+            };
+            let replacements: Vec<_> = replacements.iter().zip(&self.multiplied).map(replace).collect();
+            self.place(at + step, &inner, copies * m.unwrap_or(1), &replacements, &format!("{path}X{number}."));
         }
     }
 }

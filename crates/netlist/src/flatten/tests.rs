@@ -315,7 +315,7 @@ fn a_multiplier_that_another_one_would_replace_is_refused() {
         (format!("{two}{}{}", around("X2 p c m=5"), top("X1 p c")), None),
         (format!("{plain}{}", top("X1 p c\nX2 p c m=5")), None),
         // Outer multipliers replace inner ones.
-        (format!("{plain}{}{}", around("X2 p c"), top("X1 p o m=3")), None),
+        (format!("{plain}{}{}", around("X2 p c"), top("X1 p o m=3\nX3 p c m=1")), None),
         (format!("{plain}{}{}", around("X2 p c m=2"), top("X1 p o m=3")), Some(("6", "3"))),
         (format!("{plain}{}{}", around("X2 p c m=2"), top("X1 p o m=1")), Some(("2", "1"))),
         (format!("{plain}{}{}", around("X2 p c m=1"), top("X1 p o m=3")), None),
@@ -351,6 +351,56 @@ fn a_multiplier_that_another_one_would_replace_is_refused() {
     // A voltage source has no multiplier, so nothing can replace it.
     let source = format!("{}{}{}", cell("V1 p 0 1"), around("X2 p c m=2"), top("X1 p o m=3"));
     assert!(flatten(&netlist(&source), "top").is_ok());
+}
+
+/// ngspice 42 gives an `m` to the subcircuits of the instances it reads after the one that has it. Those it has read
+/// before get none, and then each device in them keeps its own. A netlist does not have the order, so both count.
+#[test]
+fn an_instance_without_a_multiplier_can_hide_the_one_above_it() {
+    let inner = |parameters: &str, device: &str| format!(".subckt c p{parameters}\n{device}\n.ends\n");
+    let mid = |given: &str| format!(".subckt mid p\nX2 p c{given}\n.ends\n");
+    let top = |cards: &str| format!(".subckt top p\n{cards}\n.ends\n");
+    let outer = top("X1 p mid m=4");
+    let hidden = "\"R.X1.X2.R1\": an instance without an m is inside one with an m, and by the order of the cards ngspice 42 can ignore that m \
+        here, so its m is 4 or 1; write m=1 on each instance that is inside one with an m";
+    refused(&(inner(" k=1", "R1 p 0 1") + &mid("") + &outer), &format!("instance \"X1.X2\": {hidden}"));
+    refused(&(inner(" k=1", "R1 p 0 {k} m={k}") + &mid(" k=1") + &outer), hidden);
+    refused(&(inner("\n.param k=1", "R1 p 0 1") + &mid("") + &outer), hidden);
+    let deeper = inner(" k=1", "X3 p d m=1") + ".subckt d p k=1\nX4 p e\n.ends\n.subckt e p k=1\nR1 p 0 1\n.ends\n";
+    refused(&(deeper.clone() + &mid(" m=1") + &outer), "instance \"X1.X2.X3.X4\": \"R.X1.X2.X3.X4.R1\": an instance without an m");
+    // Below the instance that hides one, another `m` can take over. The advice is still right.
+    let both = deeper.replace("X4 p e", "X4 p e m=1");
+    refused(&(both.clone() + &mid("") + &outer), "instance \"X1.X2.X3.X4\": \"R.X1.X2.X3.X4.R1\": an instance without an m");
+    for accepted in [
+        // The advice.
+        inner(" k=1", "R1 p 0 1") + &mid(" m=1") + &outer,
+        both + &mid(" m=1") + &outer,
+        // Any other instance with an `m` does the same.
+        inner(" k=1", "R1 p 0 1") + &mid("") + &top("X1 p mid m=4\nX9 p c m=1"),
+        // ngspice 42 stops with an error if it would ignore the `m` of a subcircuit without parameters.
+        inner("", "R1 p 0 1") + &mid("") + &outer,
+        // Nothing to ignore.
+        inner(" k=1", "R1 p 0 1 m=2") + &mid("") + &top("X1 p mid"),
+        inner(" k=1", "V1 p 0 1") + &mid("") + &outer,
+    ] {
+        assert!(flatten(&netlist(&accepted), "top").is_ok(), "{accepted}");
+    }
+
+    // An `m` that comes from the instance around another one replaces those of the device too.
+    let elsewhere = |parameters: &str| inner(parameters, "R1 p 0 1 m=2") + &mid("") + &top("X1 p c") + "X9 p mid m=5\n";
+    for parameters in [" k=1", ""] {
+        refused(
+            &elsewhere(parameters),
+            "\"R.X1.R1\": multipliers multiply here, and in ngspice 42 the m of an instance replaces every m below it, so its m is 2 or 1;",
+        );
+    }
+    // It gets through several levels, but not to a parameter `m`.
+    let far = "X9 p far m=5\n.subckt far p\nX1 p mid\n.ends\n";
+    refused(&(inner(" k=1", "R1 p 0 1 m=2") + &mid("") + &top("X1 p c") + far), "\"R.X1.R1\": multipliers multiply here");
+    assert!(flatten(&netlist(&(inner(" m=2", "R1 p 0 {m}") + &mid("") + &top("X1 p c") + far)), "top").is_ok());
+    let named = inner(" k=1", "R1 p 0 {k}") + &mid("") + ".subckt top p m=2\nX1 p c k={m}\n.ends\n";
+    assert!(flatten(&netlist(&named), "top").is_ok());
+    refused(&(named + "X9 p mid m=5\n"), "has \"m\" too, as the multiplier of its instance, and ngspice 42 may take that, so the value is 2 or 1;");
 }
 
 /// The circuit `inv` has the parameters `wn`, `wp` and `kind`, and `.param` definitions of `low` and `own`. The

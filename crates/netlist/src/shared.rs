@@ -8,12 +8,65 @@ use std::collections::{HashMap, HashSet};
 
 use crate::rational::Rational;
 use crate::scope::{Circuit, Found, Meaning, Symbol, Value};
-use crate::{Refusal, Result, brief, folded};
+use crate::{Refusal, Result, Subcircuit, SubcircuitInstance, brief, folded};
 
 const WHAT: &str = "netlist::resolve_parameters";
 
 /// The most names of one value that can mean two different things. Each of them doubles the readings.
 const MAX_NAMES: usize = 8;
+
+/// Whether a subcircuit has an `m` in ngspice 42 that is only the multiplier of its instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Multiplied {
+    /// It has none, or a parameter `m`.
+    No,
+    /// That depends on the order of the cards, which a [`Netlist`](crate::Netlist) does not have.
+    Perhaps,
+    Yes,
+}
+
+/// The subcircuits that have an `m` in ngspice 42, by their names in lower case. `used` has the instances that count,
+/// besides those of the subcircuits they place. `find` looks a subcircuit up by its name in lower case.
+///
+/// ngspice 42 reads the instances one after the other. An `m` on one gives the subcircuit an `m`, and all devices and
+/// instances in the subcircuit get that. An instance it has already read then does not pass its new `m` on: the subcircuit
+/// of that one gets no `m`, and ignores the one it is given. If it has no parameters at all, ngspice 42 stops with an error.
+pub(crate) fn multiplied<'n>(
+    used: impl IntoIterator<Item = &'n [SubcircuitInstance]>,
+    find: impl Fn(&str) -> Option<&'n Subcircuit>,
+) -> HashMap<String, Multiplied> {
+    let is_multiplier = |(name, _): &(String, String)| name.eq_ignore_ascii_case("m");
+    let parameters = |circuit: &'n Subcircuit| circuit.parameters.iter().chain(&circuit.local_parameters);
+    let mut multiplied = HashMap::new();
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    let mut pending: Vec<_> = used.into_iter().collect();
+    while let Some(instances) = pending.pop() {
+        for instance in instances {
+            let name = folded(&instance.subcircuit);
+            let circuit = find(&name);
+            let has_parameter = circuit.is_some_and(|circuit| parameters(circuit).any(is_multiplier));
+            if instance.parameters.iter().any(is_multiplier) && !has_parameter && multiplied.insert(name.clone(), Multiplied::Yes).is_none() {
+                found.extend(circuit);
+            }
+            if seen.insert(name) {
+                pending.extend(circuit.map(|circuit| &circuit.instances[..]));
+            }
+        }
+    }
+    while let Some(circuit) = found.pop() {
+        for name in circuit.instances.iter().map(|instance| folded(&instance.subcircuit)).collect::<HashSet<_>>() {
+            let inner = find(&name);
+            if multiplied.contains_key(&name) || inner.is_some_and(|inner| parameters(inner).any(is_multiplier)) {
+                continue;
+            }
+            let has_parameters = inner.is_none_or(|inner| parameters(inner).next().is_some());
+            multiplied.insert(name, if has_parameters { Multiplied::Perhaps } else { Multiplied::Yes });
+            found.extend(inner);
+        }
+    }
+    multiplied
+}
 
 /// What a name on an instance means in the subcircuit.
 #[derive(Debug, Clone, Copy)]

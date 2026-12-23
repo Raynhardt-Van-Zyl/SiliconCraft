@@ -159,17 +159,17 @@
 //!
 //! # Values that ngspice 42 reads differently
 //!
-//! Three rules above are not those of ngspice 42. A value is worked out by both, and **refused if they differ**. Then
+//! Some rules above are not those of ngspice 42. A value is worked out by both, and **refused if they differ**. Then
 //! the refusal has the two values and a way to write it that means the same everywhere. What this says of ngspice 42
 //! was measured with it.
 //!
 //! - **A name on an instance that the subcircuit has too.** In `X1 a y inv wp={2*wn}` the `wn` is that of the circuit
-//!   with the instance. If `inv` has a parameter `wn` as well, ngspice 42 can take that one, by the order in which
-//!   `inv` declares them. So each such name is tried with both meanings, in every combination. That includes the names
-//!   on the `.param` cards of the subcircuit, a word such as `kind=w`, and `m`, which in ngspice 42 every subcircuit
-//!   has that some instance gives one. A parameter that the instance sets is no such name in its own value, so
-//!   `wn={wn}` and `wn={2*wn}` are fine. Otherwise use another name: `.param wn_outer={wn}` and `wp={2*wn_outer}`. A
-//!   value with more than 8 names whose meanings differ is refused.
+//!   with the instance. If `inv` has a parameter `wn` as well, ngspice 42 can take that one, by the order in which it
+//!   works out the parameters of `inv`. So each such name is tried with both meanings, in every combination. That
+//!   includes the names on the `.param` cards of the subcircuit, a word such as `kind=w`, and `m`. In ngspice 42 a
+//!   subcircuit can have an `m` as soon as some instance of it, or one around that, gives one. A parameter that the
+//!   instance sets is no such name in its own value, so `wn={wn}` and `wn={2*wn}` are fine. Otherwise use another name:
+//!   `.param wn_outer={wn}` and `wp={2*wn_outer}`. A value with more than 8 names whose meanings differ is refused.
 //! - **`MIL` in an expression or a parameter.** It is 25.4e-6, and there it is a thousandth to ngspice 42. So `{5mil}`,
 //!   `.param l=5mil` and `X1 a y inv l=5mil` are refused, and `{5mil/1mil}` is 5. As a plain number on a device, a
 //!   model or a directive it is 25.4e-6 to both. Otherwise write the number without `MIL`.
@@ -179,6 +179,12 @@
 //!   subcircuit with a parameter `m` below an instance with an `m` gets that value there, and is refused too. Otherwise
 //!   pass the number of copies as a parameter: `k=1` on the `.subckt` card, `m={2*k}` on the device, and `k=3` on the
 //!   instance.
+//! - **An instance without an `m` inside one with an `m`.** ngspice 42 hands the `m` down only if it reads the outer
+//!   instance first. If the subcircuits stand before the instances that use them, as is usual, it ignores the `m` for
+//!   everything in the inner one. A [`Netlist`] does not have the order of its subcircuits and instances, and
+//!   [`write`](fn@write) puts the subcircuits first, so both readings count and [`flatten`](fn@flatten) refuses it if
+//!   they differ. Otherwise write `m=1` on the inner instance. An inner subcircuit without any parameters is accepted:
+//!   there ngspice 42 hands the `m` down or stops with an error.
 //!
 //! [`resolve_parameters`] keeps the hierarchy and its multipliers, so it refuses only the first two. Of a subcircuit
 //! that is not in the netlist it knows only the parameters that the instance gives.

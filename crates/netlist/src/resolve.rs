@@ -1,11 +1,11 @@
 //! Values that are the same for every instance, worked out in place.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::directive::refuse_options;
 use crate::scope::{Circuit, Found, Meaning, Source, Symbol, Target, Value, dependencies_first, find, refuse_captured, texts_mut};
-use crate::shared::{Given, shared};
+use crate::shared::{Given, Multiplied, multiplied, shared};
 use crate::{DeviceInstance, Directive, Model, Netlist, Refusal, Result, Subcircuit, SubcircuitInstance, folded};
 
 const WHAT: &str = "netlist::resolve_parameters";
@@ -79,9 +79,8 @@ fn resolve_within(netlist: &Netlist, budget: usize) -> Result<Netlist> {
 
     let globals = main.evaluate(&[], |_, defined| defined);
     // Any subcircuit may be the one that is flattened later, so all instances count.
-    let all_instances = instances.iter().chain(subcircuits.iter().flat_map(|circuit| &circuit.instances));
-    let has_multiplier = |instance: &&SubcircuitInstance| instance.parameters.iter().any(|(name, _)| name.eq_ignore_ascii_case("m"));
-    let multiplied = all_instances.filter(has_multiplier).map(|instance| folded(&instance.subcircuit)).collect();
+    let all_instances = subcircuits.iter().map(|circuit| &circuit.instances[..]).chain([&instances[..]]);
+    let multiplied = multiplied(all_instances, |name| by_name.get(name).map(|&at| &subcircuits[at]));
     let given = subcircuits.iter().map(|circuit| vec![None; circuit.parameters.len()]).collect();
     let mut library = Library { main: &main, circuits: &circuits, by_name: &by_name, globals: &globals, multiplied, given, budget };
 
@@ -111,8 +110,8 @@ struct Library<'n, 'a> {
     circuits: &'n [Circuit<'a>],
     by_name: &'n HashMap<String, usize>,
     globals: &'n [Found<'a>],
-    /// The subcircuits that some instance gives an `m`, by their names in lower case.
-    multiplied: HashSet<String>,
+    /// The subcircuits that may have an `m` in ngspice 42, by their names in lower case.
+    multiplied: HashMap<String, Multiplied>,
     /// For each parameter of each circuit nothing, one meaning, or several.
     given: Vec<Vec<Option<Meaning<'a>>>>,
     /// The work that is left for comparisons.
@@ -146,7 +145,7 @@ impl<'a> Library<'_, 'a> {
                 }
             }
             let child = child.map(|child| &circuits[child]);
-            let shared = shared(values, circuit, main, child, multiplied.contains(&name));
+            let shared = shared(values, circuit, main, child, multiplied.contains_key(&name));
             let given = Given { values, meanings: &meanings, name: &instance.subcircuit, child, find: &find, globals };
             let undecided = given.refuse_ambiguous(&shared, |work| {
                 let too_much = || Refusal::unsupported(WHAT, "comparing what the names on instances can mean takes too much work");
