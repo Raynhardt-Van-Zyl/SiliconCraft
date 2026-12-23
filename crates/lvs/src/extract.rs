@@ -17,7 +17,7 @@ pub use bodies::{Body, BodyKind};
 use diffusion::{Channel, Divided, Shape, divide};
 pub use finding::{Finding, Place, Problem};
 pub use names::PortSource;
-use names::{Names, compare_folded, loose_labels};
+use names::{Names, compare_folded, linked_names, loose_labels};
 use roles::Roles;
 
 mod bodies;
@@ -125,6 +125,17 @@ pub struct Unrecognised {
     pub kind: DeviceKind,
 }
 
+/// Names that nets have from labels of the view on `layer`, because the technology says that `layer` belongs to
+/// `conductor`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkedNames {
+    pub layer: LayerId,
+    pub conductor: LayerId,
+    /// Each name once, in the order of its lower case. A name that a label on a conductor's own layer gives the same
+    /// net is not here, in whatever letter case.
+    pub names: Vec<String>,
+}
+
 /// What a verdict about this layout does not cover, and what it rests on. None of it prevents a match.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LayoutScope {
@@ -139,15 +150,19 @@ pub struct LayoutScope {
     /// Each model of a device that was found and that several declared devices use, with all of them. The
     /// netlist only has the model, so a comparison cannot tell these devices apart.
     pub shared_models: Vec<(String, Vec<String>)>,
-    /// Declared layers with a shape on them that took no part. One of them can change what a device is.
+    /// Declared layers with a shape on them that took no part. One of them can change what a device is. A pin or
+    /// label layer that belongs to a conductor is not here: its shapes were compared with that conductor.
     pub unread_layers: Vec<LayerId>,
     /// Pieces of diffusion that nothing connects to and that are beside no channel, such as fill.
     pub idle_diffusion: usize,
     /// Wells with no transistor and no connected tap. Nothing says which net they are on. [`Extraction::bodies`]
     /// has their places.
     pub idle_wells: usize,
-    /// Labels of the view on layers that do not conduct. They name nothing.
+    /// Labels of the view on layers that neither conduct nor belong to a conductor. They name nothing.
     pub labels_not_read: usize,
+    /// The layers other than a conductor's own that names came from, by layer. If the technology links one of them
+    /// to the wrong conductor, those names are wrong.
+    pub linked_names: Vec<LinkedNames>,
 }
 
 /// The transistors of one layout view and everything placed under it, as a netlist.
@@ -182,8 +197,9 @@ impl Extraction {
         self.connectivity.provenance()
     }
 
-    /// Everything that was not understood. Channels and diffusion come first, then sizes, bodies, names, labels
-    /// and cuts, each by place.
+    /// Everything that was not understood. Channels and diffusion come first, by place, then sizes, bodies, names,
+    /// labels, cuts, rectangles without area and pins. The last four are in path and shape order, as in
+    /// [`Self::connectivity`].
     pub fn findings(&self) -> &[Finding] {
         &self.findings
     }
@@ -293,8 +309,8 @@ struct Found<'a> {
 /// # Refusals
 ///
 /// - What [`extract_separated`] refuses: geometry without an exact Manhattan outline on a conducting or
-///   cut layer, and a placed cell without a layout. Such geometry on an implant, well or marker layer is refused
-///   as well. The refusal names the shape.
+///   cut layer or on the pin or label layer of a conductor, and a placed cell without a layout. Such geometry on
+///   an implant, well or marker layer is refused as well. The refusal names the shape.
 /// - A technology in which no device has a layout. An empty netlist would look like a finished extraction.
 /// - A technology in which a layer has two roles over all devices, such as an implant that is a marker
 ///   elsewhere, or in which an active or gate layer does not conduct or an implant, well or marker layer does.
@@ -343,6 +359,10 @@ fn extract_within(database: &Database, view: ViewId, technology: &Technology, li
     for shape in connectivity.without_area() {
         let area = placed_box(database, view, shape)?;
         findings.push(Finding { problem: Problem::WithoutArea, places: vec![Place { layer: shape.layer, area }] });
+    }
+    for pin in connectivity.uncovered_pins() {
+        let problem = Problem::UncoveredPin { conductor: pin.conductor, gap: pin.gap };
+        findings.push(Finding { problem, places: vec![Place { layer: pin.pin.layer, area: pin.bounds }] });
     }
 
     let cell = database.cell(top.cell)?.name.clone();
@@ -402,6 +422,7 @@ fn extract_within(database: &Database, view: ViewId, technology: &Technology, li
         idle_diffusion,
         idle_wells: bodies.iter().filter(|body| body.kind != BodyKind::Substrate && body.taps == 0 && body.devices == 0).count(),
         labels_not_read,
+        linked_names: linked_names(&connectivity),
     };
     let mut net_order: Vec<usize> = (0..names.nets.len()).collect();
     net_order.sort_unstable_by(|&a, &b| compare_folded(&names.nets[a], &names.nets[b]));
@@ -632,8 +653,8 @@ fn shared_models(technology: &Technology, recognised: &BTreeSet<&str>) -> Vec<(S
 /// connectivity nor recognition reads.
 fn unread_layers(database: &Database, view: ViewId, technology: &Technology, roles: &Roles<'_>) -> Result<Vec<LayerId>> {
     let is_read = |layer: LayerId| {
-        let conducts = technology.layers.iter().any(|declared| declared.id == layer && declared.conducting);
-        conducts || roles.has_role(layer) || technology.vias.iter().any(|via| via.cut == layer)
+        let is_wiring = technology.layers.iter().any(|declared| declared.id == layer && (declared.conducting || declared.conductor.is_some()));
+        is_wiring || roles.has_role(layer) || technology.vias.iter().any(|via| via.cut == layer)
     };
     let mut drawn = BTreeSet::new();
     let hierarchy = database.hierarchy(view)?;

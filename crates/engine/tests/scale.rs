@@ -1,5 +1,5 @@
-//! Large and deeply nested layouts in a session, and how long it takes to import, edit, undo, export and
-//! save them.
+//! Large and deeply nested layouts and large LEF files in a session, and how long it takes to import, edit,
+//! undo, export and save them.
 //!
 //! The ignored tests print times. Run them in one thread and by hand:
 //!
@@ -12,11 +12,11 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use siliconcraft_database::{CellId, Database, Revision, ViewId, ViewKind};
-use siliconcraft_engine::{Command, GdsLayer, GdsLimits, Geometry, LayerId, Origin, Refusal, Result, Session, Transaction};
-use siliconcraft_formats::read_gds;
+use siliconcraft_engine::{Command, GdsLayer, GdsLimits, Geometry, LayerId, LefLayer, Origin, Refusal, Result, Session, Transaction};
+use siliconcraft_formats::{read_gds, read_lef};
 use siliconcraft_geometry::{Point, Rect};
 use siliconcraft_layout::{merged_layer, shapes_on_layer};
-use siliconcraft_pdk::{DesignRule, LayerDef, LayerPurpose, PdkLock, Qualification, Rule, Technology};
+use siliconcraft_pdk::{DesignRule, LayerDef, LayerPurpose, PdkLock, Permission, Qualification, Rule, Technology};
 
 const METAL: LayerId = LayerId(1);
 const GDS_METAL: GdsLayer = GdsLayer { layer: 1, datatype: 0 };
@@ -118,6 +118,23 @@ fn edit(session: &mut Session, commands: Vec<Command>) -> Result<Revision> {
     Ok(session.execute(Transaction { label: "edit".into(), origin: Origin::Person, base, commands })?.revision)
 }
 
+/// A technology with one metal layer and these rules.
+fn metal_technology(rules: Vec<Rule>) -> Technology {
+    let metal = LayerDef { id: METAL, name: "metal".into(), gds: GDS_METAL, purpose: LayerPurpose::Drawing, conducting: true, conductor: None };
+    Technology {
+        name: "synthetic".into(),
+        process: "synthetic".into(),
+        lock: PdkLock { name: "synthetic".into(), version: "1".into(), sha256: "0".repeat(64) },
+        qualification: Qualification::Experimental,
+        grid: 1,
+        layers: vec![metal],
+        vias: Vec::new(),
+        rules,
+        devices: Vec::new(),
+        corners: Vec::new(),
+    }
+}
+
 type Outcome = std::result::Result<(), Box<dyn std::error::Error>>;
 
 /// Import a stream, edit its first cell, undo the edits and export the cell named `top`.
@@ -152,6 +169,31 @@ fn work_on(name: &str, bytes: &[u8], top: &str) -> Outcome {
 #[ignore = "prints times"]
 fn one_cell_full_of_squares() -> Outcome {
     work_on("one_cell_full_of_squares", &stream([(0, scale(), vec![])].into_iter()), "cell_0")
+}
+
+/// The checks of width, spacing and area on one cell of squares.
+#[test]
+#[ignore = "prints times"]
+fn checking_one_cell_full_of_squares() -> Outcome {
+    let count = scale();
+    println!("DRC of {count} squares");
+    let mut database = Database::new()?;
+    let library = database.create_library("lib")?;
+    let bytes = stream([(0, count, vec![])].into_iter());
+    read_gds(bytes.as_slice(), &mut database, library, &BTreeMap::from([(GDS_METAL, METAL)]))?;
+    let (_, view) = first_layout(&database)?;
+    let rules = [
+        DesignRule::MinWidth { layer: METAL, width: 10 },
+        DesignRule::MinSpacing { layer: METAL, other: None, overlap: Permission::Allowed, spacing: 10 },
+        DesignRule::MinArea { layer: METAL, area_nm2: 100 },
+    ];
+    let rules = rules.into_iter().enumerate().map(|(index, rule)| Rule { id: format!("rule {index}"), rule }).collect();
+    let technology = metal_technology(rules);
+    for _ in 0..3 {
+        let report = timed("DRC", || siliconcraft_drc::run(&database, view, &technology, siliconcraft_drc::Engine::Native))?;
+        assert!(report.violations.is_empty());
+    }
+    Ok(())
 }
 
 #[test]
@@ -269,19 +311,7 @@ fn a_layout_nested_30_000_deep_is_queried_checked_and_exported() -> Outcome {
     let hits = session.layout_hierarchy_spatial_index(view)?.query(&square)?;
     assert_eq!(hits.iter().map(|hit| hit.path.len()).collect::<Vec<_>>(), [DEPTH - 1]);
 
-    let metal = LayerDef { id: METAL, name: "metal".into(), gds: GDS_METAL, purpose: LayerPurpose::Drawing, conducting: true };
-    let technology = Technology {
-        name: "synthetic".into(),
-        process: "synthetic".into(),
-        lock: PdkLock { name: "synthetic".into(), version: "1".into(), sha256: "0".repeat(64) },
-        qualification: Qualification::Experimental,
-        grid: 1,
-        layers: vec![metal],
-        vias: Vec::new(),
-        rules: vec![Rule { id: "area".into(), rule: DesignRule::MinArea { layer: METAL, area_nm2: 101 } }],
-        devices: Vec::new(),
-        corners: Vec::new(),
-    };
+    let technology = metal_technology(vec![Rule { id: "area".into(), rule: DesignRule::MinArea { layer: METAL, area_nm2: 101 } }]);
     assert_eq!(siliconcraft_connectivity::extract(database, view, &technology)?.nets().len(), 1);
     assert_eq!(siliconcraft_drc::run(database, view, &technology, siliconcraft_drc::Engine::Native)?.violations.len(), 1);
 
@@ -292,5 +322,75 @@ fn a_layout_nested_30_000_deep_is_queried_checked_and_exported() -> Outcome {
     let library = again.create_library("lib")?;
     let cells = read_gds(exported.as_slice(), &mut again, library, &BTreeMap::from([(GDS_METAL, METAL)]))?.cells;
     assert_eq!(cells.len(), DEPTH);
+    Ok(())
+}
+
+/// A LEF file of cells with 10 pins of 15 rectangles each and 100 blocked rectangles.
+fn abstracts(cells: usize) -> String {
+    let mut text = "VERSION 5.8 ;\n".to_owned();
+    let rects = |text: &mut String, first: usize, count: usize| {
+        for index in first..first + count {
+            let (x, y) = (index % 50, index / 50);
+            text.push_str(&format!("        RECT {x}.125 {y}.005 {x}.875 {y}.995 ;\n"));
+        }
+    };
+    for cell in 0..cells {
+        text.push_str(&format!("MACRO cell_{cell}\n  CLASS CORE ;\n  FOREIGN cell_{cell} 0 0 ;\n  ORIGIN 0 0 ;\n  SIZE 50 BY 5 ;\n  SITE unit ;\n"));
+        for pin in 0..10 {
+            text.push_str(&format!("  PIN p{pin}\n    DIRECTION INPUT ;\n    ANTENNAGATEAREA 0.126 ;\n    PORT\n      LAYER met1 ;\n"));
+            rects(&mut text, 15 * pin, 15);
+            text.push_str(&format!("    END\n  END p{pin}\n"));
+        }
+        text.push_str("  OBS\n    LAYER met1 ;\n");
+        rects(&mut text, 150, 100);
+        text.push_str(&format!("  END\nEND cell_{cell}\n"));
+    }
+    text.push_str("END LIBRARY\n");
+    text
+}
+
+/// The default is a tenth of a large library: `SCALE=1000000` gives 10,000 cells and a file of about 100 MB.
+#[test]
+#[ignore = "prints times"]
+fn abstracts_of_a_large_library() -> Outcome {
+    let cells = scale() / 100;
+    let text = abstracts(cells);
+    println!("{cells} abstracts, {} MB", text.len() / 1_000_000);
+    let layers = BTreeMap::from([("met1".to_owned(), LefLayer::Native(METAL))]);
+    let library = timed("read_lef", || read_lef(text.as_bytes(), &layers))?;
+    assert_eq!((library.macros.len(), library.unsupported[0].count), (cells, 10 * cells as u64));
+    drop(library);
+
+    let (scratch, output) = (Scratch::new("abstracts")?, Scratch::new("abstracts-out")?);
+    let mut session = Session::create(&scratch.0, "scale", None)?;
+    let base = edit(&mut session, vec![Command::CreateLibrary { name: "lib".into() }])?;
+    let import = timed("import into a session", || session.import_lef("lib", text.as_bytes(), &layers, base, Origin::Person))?;
+    assert_eq!((import.new_cells.len(), import.warnings.len()), (cells, 0));
+    assert_eq!(import.changes.created.len(), cells * (2 + 20 + 250));
+    drop((import, text));
+    timed("undo", || session.undo())?;
+    timed("redo", || session.redo())?;
+    let file = output.0.join("out.lef");
+    let layer_names = BTreeMap::from([(METAL, "met1".to_owned())]);
+    let export = timed("export", || session.export_lef_file("lib", &[], layer_names, &file))?;
+    assert_eq!((export.cells.len(), export.without_abstract.len()), (cells, 0));
+    println!("{} MB written", export.bytes / 1_000_000);
+    Ok(())
+}
+
+/// A tenth of the cells of the test above, because each view is a file of its own with its shapes as text.
+#[test]
+#[ignore = "prints times"]
+fn saving_and_opening_abstracts() -> Outcome {
+    let cells = scale() / 1000;
+    println!("{cells} abstracts");
+    let scratch = Scratch::new("save-abstracts")?;
+    let mut session = Session::create(&scratch.0, "scale", None)?;
+    let base = edit(&mut session, vec![Command::CreateLibrary { name: "lib".into() }])?;
+    let layers = BTreeMap::from([("met1".to_owned(), LefLayer::Native(METAL))]);
+    session.import_lef("lib", abstracts(cells).as_bytes(), &layers, base, Origin::Person)?;
+    timed("save", || session.save())?;
+    let opened = timed("open", || Session::open(&scratch.0))?;
+    assert_eq!(opened.database()?, session.database()?);
     Ok(())
 }

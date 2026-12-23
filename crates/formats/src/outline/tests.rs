@@ -150,6 +150,30 @@ fn rectangle_count_stays_linear_for_a_comb() -> Result<()> {
     Ok(())
 }
 
+/// Looking at all open edges at every level made one polygon take more than half a second, and a file can have
+/// thousands of them.
+#[test]
+fn every_edge_is_looked_at_only_where_it_starts_and_ends() -> Result<()> {
+    // Each of these spikes ends at a level of its own, with all the longer ones beside it. The first two points
+    // make the ring touch itself.
+    let spikes = 2000;
+    let mut walk = vec![(-1, 0), (0, 0)];
+    for spike in 0..spikes {
+        let (left, top) = (2 * spike, 10 + spike);
+        walk.extend([(left, top), (left + 1, top), (left + 1, 1), (left + 2, 1)]);
+    }
+    walk.extend([(2 * spikes, 0), (0, 0), (0, -1), (-1, -1)]);
+    let walk = ring(&walk);
+    assert!(!is_simple(&cleaned(WHAT, &walk)?)?);
+    let mut looks = 0;
+    let pieces = sweep(&walk, &mut looks).ok_or_else(|| Refusal::invalid(WHAT, "nothing is covered twice"))?;
+    assert_eq!(pieces.len(), 2 + spikes as usize);
+    assert_eq!(pieces.iter().map(|r| i128::from(r.max.x - r.min.x) * i128::from(r.max.y - r.min.y)).sum::<i128>() * 2, doubled_area(&walk)?.abs());
+    let edges = walk.len() / 2;
+    assert!(looks <= 2 * edges, "{looks} looks for {edges} vertical edges");
+    Ok(())
+}
+
 /// How often the ring winds around the centre of the unit cell at `(x, y)`, by a ray to the right.
 fn winding(points: &[Point], x: i64, y: i64) -> i64 {
     points

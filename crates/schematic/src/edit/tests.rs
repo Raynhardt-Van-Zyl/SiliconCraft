@@ -62,7 +62,9 @@ fn pin_nets(bench: &Bench, view: ViewId) -> Result<Vec<String>> {
         .nets
         .iter()
         .filter(|net| !net.pins.is_empty())
-        .map(|net| net.pins.iter().map(|pin| format!("{}.{}", instances[&pin.pin.instance].name, pin.pin.pin)).collect::<Vec<_>>().join(" "))
+        .map(|net| {
+            net.pins.iter().map(|pin| format!("{}.{}", instances.get(&pin.pin.instance).unwrap().name, pin.pin.pin)).collect::<Vec<_>>().join(" ")
+        })
         .collect();
     lines.sort_unstable();
     Ok(lines)

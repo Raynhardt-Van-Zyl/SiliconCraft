@@ -30,18 +30,18 @@ fn is_wound_once(contour: &[Point]) -> bool {
 }
 
 /// The points that two polygons share, among the vertices of both.
-fn shared_points(a: &Polygon, b: &Polygon) -> Result<BTreeSet<Point>> {
+fn shared_points(a: &Polygon, b: &Polygon) -> BTreeSet<Point> {
     let mut shared = BTreeSet::new();
     for (one, other) in [(a, b), (b, a)] {
         for &point in &one.points {
             for (from, to) in polygon_edges(other) {
-                if on_segment(WHAT, point, from, to)? {
+                if on_segment(point, from, to) {
                     shared.insert(point);
                 }
             }
         }
     }
-    Ok(shared)
+    shared
 }
 
 /// Whether an edge of one polygon runs back along an edge of the other.
@@ -83,7 +83,7 @@ fn expect_cover(contour: &[Point], parts: &[Polygon]) -> TestCaseResult {
     }
     for (index, a) in parts.iter().enumerate() {
         for b in &parts[index + 1..] {
-            prop_assert!(!share_a_line(a, b) || shared_points(a, b)?.len() > 2, "{:?} and {:?} could be one", a, b);
+            prop_assert!(!share_a_line(a, b) || shared_points(a, b).len() > 2, "{:?} and {:?} could be one", a, b);
         }
     }
     Ok(())

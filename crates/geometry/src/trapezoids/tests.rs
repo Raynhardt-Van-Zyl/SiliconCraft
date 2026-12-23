@@ -6,8 +6,8 @@ use crate::arith::on_segment;
 use crate::test_polygons::{manhattan_polygon, p, poly, scaled, simple_45_polygon, simple_polygon};
 use crate::{decompose_rectangles, reference};
 
-fn on_boundary(polygon: &Polygon, point: Point) -> Result<bool> {
-    polygon_edges(polygon).try_fold(false, |found, (a, b)| Ok(found || on_segment(WHAT, point, a, b)?))
+fn on_boundary(polygon: &Polygon, point: Point) -> bool {
+    polygon_edges(polygon).any(|(a, b)| on_segment(point, a, b))
 }
 
 /// The parts are canonical trapezoids or triangles in order, their areas add up to the polygon's, and
@@ -37,7 +37,7 @@ fn expect_cover(polygon: &Polygon, parts: &[Polygon]) -> TestCaseResult {
             for part in &parts {
                 if part.contains(p(x, y))? {
                     touching += 1;
-                    inside += usize::from(!on_boundary(part, p(x, y))?);
+                    inside += usize::from(!on_boundary(part, p(x, y)));
                 }
             }
             prop_assert_eq!(touching > 0, polygon.contains(p(x, y))?, "at {}, {} of {}", x, y, STEPS);
@@ -64,7 +64,7 @@ fn has_fractional_cut(outline: &Polygon) -> Result<bool> {
             };
             let middle = p(corner.x * scale + x, 2 * scale * corner.y);
             let outline = scaled(outline, 2 * scale, 2 * scale);
-            if x % scale != 0 && outline.contains(middle)? && !on_boundary(&outline, middle)? {
+            if x % scale != 0 && outline.contains(middle)? && !on_boundary(&outline, middle) {
                 return Ok(true);
             }
         }

@@ -7,8 +7,9 @@ use siliconcraft_connectivity::{Connectivity, PlacedLabel, UnattachedReason};
 use siliconcraft_database::CellView;
 use siliconcraft_geometry::Rect;
 use siliconcraft_netlist::is_name;
+use siliconcraft_pdk::LayerId;
 
-use super::{Finding, Place, Problem};
+use super::{Finding, LinkedNames, Place, Problem};
 use crate::circuit::folded;
 
 /// Where the ports of an extracted circuit came from.
@@ -151,16 +152,41 @@ impl Names {
     }
 }
 
-/// Labels that are on no net although their layer conducts, and how many are on other layers.
+/// Report the labels of the view that are on no net although their layer conducts or belongs to a conductor, and
+/// count those on other layers.
 pub(super) fn loose_labels(connectivity: &Connectivity, findings: &mut Vec<Finding>) -> usize {
     let mut not_read = 0;
     for label in connectivity.unattached_labels().iter().filter(|label| label.label.placed.path.is_empty()) {
         if label.reason == UnattachedReason::LayerNotConducting {
             not_read += 1;
         } else {
-            let problem = Problem::LooseLabel { text: label.label.text.to_string() };
+            let conductor = label.label.is_linked().then_some(label.label.target);
+            let problem = Problem::LooseLabel { text: label.label.text.to_string(), conductor };
             findings.push(Finding { problem, places: vec![anchor(&label.label)] });
         }
     }
     not_read
+}
+
+/// The names that nets would lose without the labels on the pin and label layers of a conductor. As for the nets,
+/// names that differ only in case are one, and the first spelling in byte order stands for it.
+pub(super) fn linked_names(connectivity: &Connectivity) -> Vec<LinkedNames> {
+    let mut layers: BTreeMap<LayerId, (LayerId, BTreeMap<String, &str>)> = BTreeMap::new();
+    for net in connectivity.nets() {
+        let (linked, own): (Vec<_>, Vec<_>) = net.naming_labels().filter(|label| is_name(&label.text)).partition(|label| label.is_linked());
+        if linked.is_empty() {
+            continue;
+        }
+        let own: HashSet<String> = own.into_iter().map(|label| folded(&label.text)).collect();
+        for label in linked {
+            let name = folded(&label.text);
+            if !own.contains(&name) {
+                let (_, names) = layers.entry(label.placed.layer).or_insert_with(|| (label.target, BTreeMap::new()));
+                let spelled = names.entry(name).or_insert(&label.text);
+                *spelled = (*spelled).min(&label.text);
+            }
+        }
+    }
+    let listed = |names: BTreeMap<String, &str>| names.into_values().map(str::to_owned).collect();
+    layers.into_iter().map(|(layer, (conductor, names))| LinkedNames { layer, conductor, names: listed(names) }).collect()
 }

@@ -8,11 +8,12 @@
 //! created and queried. Shapes and instances can be changed under the same id, and shapes, instances
 //! and ports can be removed. Hierarchy, flattening and bounding boxes work without flattening the
 //! stored design, however deep it is nested. Edits take about logarithmic time. Copies share what they
-//! have in common, and the first change to a shared view copies that view. The representation is recorded in
+//! have in common: an edit copies a few small nodes of the view that it changes, however large that is
+//! ([`shared_map`]). An abstract view is added whole, to a cell that exists or a new one, and read back as a
+//! definition without identifiers (`docs/adr/0005-abstract-views.md`). The representation is recorded in
 //! `docs/adr/0001-design-database-representation.md`. Serialisation lives in `siliconcraft-storage`;
 //! transactions, undo and redo in `siliconcraft-commands`.
 
-use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -20,15 +21,21 @@ use siliconcraft_geometry::{Path, Point, Polygon, Rect, Transform};
 use siliconcraft_pdk::{LayerId, PdkLock};
 pub use siliconcraft_refusal::{Refusal, Result};
 
+mod abstracts;
 mod hierarchy;
 mod parts;
+pub mod shared_map;
 mod store;
 mod tables;
 #[cfg(test)]
 mod tests;
 
+pub use abstracts::{
+    AbstractDefinition, AbstractInfo, AbstractPin, CellClass, LaterPort, PinAttributes, PinDefinition, PinDirection, PinShape, PinUse, Symmetry,
+};
 pub use hierarchy::{FlatShape, PathStep};
 pub use parts::DatabaseParts;
+pub use shared_map::SharedMap;
 use tables::Tables;
 
 macro_rules! ids {
@@ -177,10 +184,20 @@ pub struct CellView {
     pub id: ViewId,
     pub cell: CellId,
     pub kind: ViewKind,
-    pub shapes: BTreeMap<ShapeId, Shape>,
-    pub instances: BTreeMap<InstanceId, Instance>,
-    pub nets: BTreeMap<NetId, Net>,
-    pub ports: BTreeMap<PortId, Port>,
+    pub shapes: SharedMap<ShapeId, Shape>,
+    pub instances: SharedMap<InstanceId, Instance>,
+    pub nets: SharedMap<NetId, Net>,
+    pub ports: SharedMap<PortId, Port>,
+    /// Only in an abstract view: what its shapes, nets and ports do not say (ADR 0005).
+    pub abstract_info: Option<AbstractInfo>,
+}
+
+impl CellView {
+    /// A view with nothing in it.
+    pub(crate) fn empty(id: ViewId, cell: CellId, kind: ViewKind) -> Self {
+        let (shapes, instances, nets, ports) = Default::default();
+        Self { id, cell, kind, shapes, instances, nets, ports, abstract_info: None }
+    }
 }
 
 /// A cell: a name in a library, and at most one view of each kind.
@@ -214,12 +231,12 @@ pub struct Provenance {
 
 /// The authoritative design. Owned by the engine and changed only through `siliconcraft-commands`.
 ///
-/// Flat tables keyed by typed identifiers, all `BTreeMap`s so that iteration, and therefore
+/// Flat tables keyed by typed identifiers, all in the order of their keys so that iteration, and therefore
 /// serialisation, is deterministic (DB-009). Every successful change advances the revision (DB-010).
 ///
-/// Copies share every library, cell and view that they have in common, so a copy takes a few machine
-/// words for each of them. The first change to one of them afterwards copies it whole. Two copies never
-/// see each other's edits.
+/// A copy takes a few pointers, whatever the size of the design, and shares everything with the original. An
+/// edit of either then copies what it changes: the record of the cell or view and a few small nodes of its
+/// lists. Two copies never see each other's edits. [`Database::bytes_beside`] measures what they do not share.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Database {
     tables: Tables,

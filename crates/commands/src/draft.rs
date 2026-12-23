@@ -22,8 +22,8 @@ pub struct Draft {
 }
 
 impl Draft {
-    /// An empty draft on the current state of the database. A view is only copied when a command first
-    /// changes it.
+    /// An empty draft on the current state of the database. It shares everything with it, and a command copies
+    /// only what it changes.
     pub fn new(database: &Database) -> Result<Self> {
         Ok(Self { base: database.revision()?, design: database.clone(), commands: Vec::new(), refused: false })
     }

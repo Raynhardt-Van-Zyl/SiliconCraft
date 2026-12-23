@@ -10,6 +10,10 @@ use siliconcraft_database::{ArraySpec, Database, Geometry, ViewKind};
 use siliconcraft_engine::{LayerId, ShapeId};
 use siliconcraft_geometry::{Path as WirePath, PathEnd, Point, Polygon, Rect, Rotation, Transform};
 
+#[path = "project/labels.rs"]
+mod labels;
+#[path = "project/lef.rs"]
+mod lef;
 #[path = "project/lvs.rs"]
 mod lvs;
 #[path = "project/nets.rs"]
@@ -1122,8 +1126,8 @@ fn snap_moves_the_shapes_that_off_grid_reports_and_saves_the_project() {
     assert_eq!(after.revision().unwrap().0, revision + 2);
     let (old, new) = (before.to_parts().views, after.to_parts().views);
     let view = new.iter().find(|view| view.shapes.contains_key(&ids[0])).unwrap();
-    assert_eq!(view.shapes[&ids[0]].geometry, rect(0, 60, 50, 100));
-    assert_eq!(view.shapes[&ids[2]].geometry, vertical_wire(5, 10, PathEnd::Flush));
+    assert_eq!(view.shapes.get(&ids[0]).unwrap().geometry, rect(0, 60, 50, 100));
+    assert_eq!(view.shapes.get(&ids[2]).unwrap().geometry, vertical_wire(5, 10, PathEnd::Flush));
     let untouched = |views: Vec<_>| {
         views
             .into_iter()

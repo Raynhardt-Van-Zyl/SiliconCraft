@@ -270,6 +270,11 @@ proptest! {
             contour.reverse();
         }
 
+        if expected == 0 {
+            // The hole is as large as the outline around it.
+            prop_assert!(import(&CONVENTIONAL_UNITS, &closed(&contour, 1)).is_err());
+            return Ok(());
+        }
         let (shapes, _) = import(&CONVENTIONAL_UNITS, &closed(&contour, 1))?;
         prop_assert_eq!(shapes.iter().map(|shape| doubled_area(shape)).sum::<i128>(), expected);
         prop_assert!(shapes.iter().flatten().all(|point| contour.contains(point)));

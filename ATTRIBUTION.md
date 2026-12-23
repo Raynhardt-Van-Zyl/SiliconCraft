@@ -76,11 +76,19 @@ that covers this code and its MIT licence text.
 `siliconcraft-storage` uses `winapi-util` 0.1.11 (Unlicense OR MIT) to read the file identity of an
 open project manifest on Windows. [Crates.io](https://crates.io/crates/winapi-util/0.1.11)
 
+## Desktop window
+
+`siliconcraft-desktop` uses `eframe` and `egui` 0.38.1 for its window and widgets, and `egui_kittest` 0.38.1
+in tests. All are MIT OR Apache-2.0. The fonts that egui can bring are switched off, so none is
+distributed: the app reads one of the system.
+[Crates.io](https://crates.io/crates/eframe/0.38.1)
+
 ## Geometry and spatial tests
 
-`siliconcraft-geometry`, `siliconcraft-spatial`, `siliconcraft-layout` and `siliconcraft-formats` use
-`proptest` 1.12.0 (MIT OR Apache-2.0) to check geometric invariants, spatial queries and GDSII round trips
-across generated inputs. [Crates.io](https://crates.io/crates/proptest/1.12.0)
+`siliconcraft-geometry`, `siliconcraft-spatial`, `siliconcraft-layout`, `siliconcraft-rendering`,
+`siliconcraft-desktop` and `siliconcraft-formats` use `proptest` 1.12.0 (MIT OR Apache-2.0) to check
+geometric invariants, spatial queries, drawn pixels and GDSII round trips across generated inputs.
+[Crates.io](https://crates.io/crates/proptest/1.12.0)
 
 ## GDSII stream format
 
