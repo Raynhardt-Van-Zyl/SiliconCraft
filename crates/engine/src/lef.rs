@@ -13,7 +13,8 @@ use crate::{
     CellId, Command, Geometry, LayerId, LefLayer, Origin, Point, Refusal, Result, Session, Transaction, UnsupportedRecord, ViewKind, storage,
 };
 
-/// The most pairs of a pin shape and a layout shape that one import compares. One pair takes some nanoseconds.
+/// The most pairs that one import compares: a pin shape with a layout shape, or two segments of one wire to find
+/// its bounds. One pair takes some nanoseconds.
 const MAX_COMPARISONS: u64 = 1 << 26;
 
 /// What a LEF import added to the design, and what the file said that the design does not.
@@ -164,13 +165,13 @@ fn pins_off_layout<'a>(definition: &'a AbstractDefinition, layout: &CellView, co
     }
     let mut drawn: BTreeMap<LayerId, Vec<Rect>> = BTreeMap::new();
     for shape in layout.shapes.values().filter(|shape| !matches!(shape.geometry, Geometry::Label { .. })) {
-        drawn.entry(shape.layer).or_default().push(shape.geometry.bounding_box().ok()?);
+        drawn.entry(shape.layer).or_default().push(bounds(&shape.geometry, comparisons)?);
     }
     let mut missing = Vec::new();
     for pin in definition.pins.iter().filter(|pin| !pin.ports.is_empty()) {
         let mut found = false;
         for (layer, geometry) in pin.ports.iter().flatten() {
-            let bounds = geometry.bounding_box().ok()?;
+            let bounds = bounds(geometry, comparisons)?;
             let shapes = drawn.get(layer).map_or(&[][..], Vec::as_slice);
             let hit = shapes.iter().position(|shape| overlap(shape, &bounds));
             *comparisons = comparisons.checked_sub(hit.map_or(shapes.len(), |index| index + 1) as u64)?;
@@ -184,6 +185,16 @@ fn pins_off_layout<'a>(definition: &'a AbstractDefinition, layout: &CellView, co
         }
     }
     Some(missing)
+}
+
+/// The bounds of a shape, if it has any and `comparisons` is enough to find them. The outline of a wire
+/// compares every two of its segments.
+fn bounds(geometry: &Geometry, comparisons: &mut u64) -> Option<Rect> {
+    if let Geometry::Path(path) = geometry {
+        let points = path.points.len() as u64;
+        *comparisons = comparisons.checked_sub(points.saturating_mul(points) / 2)?;
+    }
+    geometry.bounding_box().ok()
 }
 
 /// Whether two rectangles share some area.

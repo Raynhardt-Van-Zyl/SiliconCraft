@@ -1,7 +1,7 @@
 //! What the points of a GDSII `BOUNDARY` or a LEF `POLYGON` enclose, without changing the enclosed area.
 
 use std::collections::BTreeMap;
-use std::mem;
+use std::ops::Bound;
 
 use siliconcraft_geometry::{Point, Rect};
 
@@ -60,65 +60,65 @@ pub(crate) fn is_manhattan(points: &[Point]) -> bool {
 /// Returns `None` when the ring winds around some area more than once, or around different areas in
 /// different directions. Fill rules disagree on what such a ring covers. The number of rectangles
 /// stays below twice the number of vertical edges, since each one starts where an edge starts or ends.
+///
+/// For n points this takes O(n log n) time, however many edges are beside each other.
 pub(crate) fn rectangles(points: &[Point]) -> Option<Vec<Rect>> {
-    struct Edge {
-        x: i64,
-        low: i64,
-        high: i64,
-        turn: i64,
+    sweep(points, &mut 0)
+}
+
+/// Goes up through the ring and looks only at the vertical edges that start or end at each level. The other
+/// edges can be thousands, at thousands of levels. `looks` counts the ends of edges that it looks at.
+fn sweep(points: &[Point], looks: &mut usize) -> Option<Vec<Rect>> {
+    // Where an edge starts or ends, and by how much that changes the winding number to the right of it.
+    let mut ends: Vec<(i64, i64, i64)> = Vec::with_capacity(2 * points.len());
+    for (a, b) in points.iter().zip(points.iter().cycle().skip(1)).filter(|(a, b)| a.y != b.y) {
+        ends.extend([(a.y, a.x, -1), (b.y, b.x, 1)]);
     }
+    ends.sort_unstable();
 
-    let mut edges: Vec<Edge> = points
-        .iter()
-        .zip(points.iter().cycle().skip(1))
-        .filter(|(a, b)| a.y != b.y)
-        .map(|(a, b)| Edge { x: a.x, low: a.y.min(b.y), high: a.y.max(b.y), turn: if b.y < a.y { 1 } else { -1 } })
-        .collect();
-    edges.sort_unstable_by_key(|edge| edge.low);
-    let mut levels: Vec<i64> = edges.iter().flat_map(|edge| [edge.low, edge.high]).collect();
-    levels.sort_unstable();
-    levels.dedup();
-
-    let mut waiting = edges.into_iter().peekable();
-    let mut active: Vec<Edge> = Vec::new();
-    let mut direction = 0;
-    // Horizontal spans of the slab below, with the height each one started at.
-    let mut open: BTreeMap<(i64, i64), i64> = BTreeMap::new();
+    // By how much the winding number changes at each x between this level and the next. Zeros are left out.
+    let mut borders: BTreeMap<i64, i64> = BTreeMap::new();
+    let mut direction = None;
+    // The covered spans by their left end, with their right end and the height that they started at.
+    let mut open: BTreeMap<i64, (i64, i64)> = BTreeMap::new();
     let mut found = Vec::new();
-    for &level in &levels {
-        active.retain(|edge| edge.high > level);
-        while let Some(edge) = waiting.next_if(|edge| edge.low <= level) {
-            active.push(edge);
+    for ends in ends.chunk_by(|a, b| a.0 == b.0) {
+        let level = ends[0].0;
+        *looks += ends.len();
+        let changed: Vec<(i64, i64)> =
+            ends.chunk_by(|a, b| a.1 == b.1).map(|here| (here[0].1, here.iter().map(|end| end.2).sum())).filter(|&(_, change)| change != 0).collect();
+        for &(x, change) in &changed {
+            let turn = borders.entry(x).or_default();
+            *turn += change;
+            if *turn == 0 {
+                borders.remove(&x);
+            }
+            // A span ends if something changes in it or at its ends. All others go on.
+            let span = open.range(..=x).next_back().map(|(&left, &(right, bottom))| (left, right, bottom));
+            if let Some((left, right, bottom)) = span.filter(|&(_, right, _)| x <= right) {
+                open.remove(&left);
+                found.push(Rect { min: Point { x: left, y: bottom }, max: Point { x: right, y: level } });
+            }
         }
-        // Mostly sorted already, which the stable sort uses.
-        active.sort_by_key(|edge| edge.x);
-
-        let below = mem::take(&mut open);
-        let mut winding = 0;
-        let mut left = None;
-        for (index, edge) in active.iter().enumerate() {
-            winding += edge.turn;
-            if active.get(index + 1).is_some_and(|next| next.x == edge.x) {
-                continue;
-            }
-            if winding == 0 {
-                if let Some(left) = left.take() {
-                    let span = (left, edge.x);
-                    open.insert(span, below.get(&span).copied().unwrap_or(level));
-                }
-                continue;
-            }
-            if direction == 0 {
-                direction = winding;
-            }
-            if winding != direction || winding.abs() != 1 {
+        let Some((_, &first)) = borders.first_key_value() else {
+            continue;
+        };
+        // Covered once and in one direction: the changes are 1 and -1 in turn, and start with the same one at
+        // every level. What did not change was checked at an earlier level.
+        let start = *direction.get_or_insert(first);
+        if first != start {
+            return None;
+        }
+        for &(x, _) in &changed {
+            let before = borders.range(..x).next_back().map(|(&x, &turn)| (x, turn));
+            let here = borders.get(&x).map(|&turn| (x, turn));
+            let after = borders.range((Bound::Excluded(x), Bound::Unbounded)).next().map(|(&x, &turn)| (x, turn));
+            let near: Vec<_> = [before, here, after].into_iter().flatten().collect();
+            if near.iter().any(|(_, turn)| turn.abs() != 1) || near.windows(2).any(|pair| pair[0].1 == pair[1].1) {
                 return None;
             }
-            left.get_or_insert(edge.x);
-        }
-        for ((left, right), bottom) in below {
-            if !open.contains_key(&(left, right)) {
-                found.push(Rect { min: Point { x: left, y: bottom }, max: Point { x: right, y: level } });
+            if let Some(pair) = near.windows(2).find(|pair| pair[0].1 == start) {
+                open.insert(pair[0].0, (pair[1].0, level));
             }
         }
     }

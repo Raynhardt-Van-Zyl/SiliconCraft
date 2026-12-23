@@ -25,7 +25,9 @@ fn abstracts_extend_cells_and_create_the_others() -> Result<()> {
     let (top, layout) = setup(&mut history, &mut database)?;
     let library = database.cell(top)?.library;
     let before = database.clone();
-    let command = Command::AppendAbstracts { library, abstracts: vec![definition("new"), definition("top")] };
+    let mut two_pins = definition("new");
+    two_pins.pins.push(PinDefinition { name: "B".into(), ..two_pins.pins[0].clone() });
+    let command = Command::AppendAbstracts { library, abstracts: vec![two_pins, definition("top")] };
     assert_eq!((command.name()?, command.permission()?), ("abstract.append", Permission::Edit));
     let append = transaction(&database, "abstracts", vec![command])?;
     let preview = history.preview(&database, &append)?;
@@ -37,17 +39,13 @@ fn abstracts_extend_cells_and_create_the_others() -> Result<()> {
     let [of_new, of_top] = [new, top].map(|cell| database.find_view(cell, ViewKind::Abstract));
     let (of_new, of_top) = (of_new?.ok_or(Refusal::overflow("test"))?, of_top?.ok_or(Refusal::overflow("test"))?);
     assert_eq!((&changes.cells[..], &changes.views[..]), (&[top, new][..], &[of_new, of_top][..]));
-    let created = |first: u64| {
-        [
-            Created::View(ViewId(first)),
-            Created::Net(NetId(first + 1)),
-            Created::Port(PortId(first + 2)),
-            Created::Shape(ShapeId(first + 3)),
-            Created::Shape(ShapeId(first + 4)),
-        ]
-    };
-    let mut expected = vec![Created::Cell(new)];
-    expected.extend(created(of_new.0).into_iter().chain(created(of_top.0)));
+    // In the order in which they get their ids.
+    let pin = |first: u64| [Created::Net(NetId(first)), Created::Port(PortId(first + 1)), Created::Shape(ShapeId(first + 2))];
+    let mut expected = vec![Created::Cell(new), Created::View(of_new)];
+    expected.extend(pin(of_new.0 + 1).into_iter().chain(pin(of_new.0 + 4)));
+    expected.extend([Created::Shape(ShapeId(of_new.0 + 7)), Created::View(of_top)]);
+    expected.extend(pin(of_top.0 + 1));
+    expected.push(Created::Shape(ShapeId(of_top.0 + 4)));
     assert_eq!(changes.created, expected);
     assert_eq!(database.view(layout)?, before.view(layout)?);
 

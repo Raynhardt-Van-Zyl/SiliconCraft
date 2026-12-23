@@ -214,6 +214,11 @@ fn pins_that_miss_the_layout_are_warned_about() -> TestResult {
     let more = CELLS.replace("RECT 0.1 0.5 0.3 0.7 ;", "RECT 5 5 6 6 ;\n    END\n    PORT\n      LAYER M1 ;\n      RECT 0.1 0.5 0.3 0.7 ;");
     assert_eq!(warnings(&more)?, Vec::<String>::new());
 
+    // A pin without shapes has none that could miss.
+    let port = "    PORT\n      LAYER M1 ;\n      RECT 0.1 0.5 0.3 0.7 ;\n    END\n";
+    let without = "pins without geometry on a layer that is kept: 1, first at line 6 in macro \"INV\", pin \"A\"";
+    assert_eq!(warnings(&CELLS.replace(port, ""))?, [without]);
+
     let unsaid = "cells whose layout and abstract are taken to share coordinates, because the file has no FOREIGN for them: 1, first cell \"INV\"";
     let bare = CELLS.replace("  FOREIGN INV -0.1 0 ;\n  ORIGIN 0.1 0 ;\n", "");
     assert_eq!(warnings(&bare)?, [unsaid]);
@@ -225,10 +230,16 @@ fn pins_that_miss_the_layout_are_warned_about() -> TestResult {
 
     // The layout has nothing at all on this layer.
     let scratch = Scratch::new()?;
-    let session = with_layouts(&scratch)?;
+    let mut session = with_layouts(&scratch)?;
     let mut macros = read_lef(CELLS.as_bytes(), &layers())?.macros;
     macros[0].pins[0].ports[0][0].0 = LayerId(99);
     let library = session.library_named("test", "cells")?.id;
+    assert_eq!(session.compare_with_layouts(library, &macros, 3), [missing(1, "A")]);
+    // A label is not metal.
+    let layout = view_of(&session, session.database()?.find_cell(library, "INV")?, ViewKind::Layout)?.id;
+    let label = Geometry::Label { at: Point { x: 200, y: 600 }, text: "A".into() };
+    let add = Command::AddShape { view: layout, layer: LayerId(99), geometry: label };
+    session.execute(transaction(session.database()?.revision()?, vec![add]))?;
     assert_eq!(session.compare_with_layouts(library, &macros, 3), [missing(1, "A")]);
     Ok(())
 }
@@ -243,6 +254,32 @@ fn the_comparison_with_layouts_is_bounded() -> TestResult {
     assert_eq!(session.compare_with_layouts(library, &macros, 3), Vec::<String>::new());
     let [warning] = &session.compare_with_layouts(library, &macros, 2)[..] else { return Err("expected one warning".into()) };
     assert!(warning.contains("were not compared") && warning.ends_with("1, first cell \"INV\""), "{warning}");
+    Ok(())
+}
+
+/// The outline of a wire compares its segments with each other, which takes long for thousands of them. So the
+/// bounds of a wire count too, on either side of the comparison.
+#[test]
+fn long_wires_count_in_the_comparison_with_layouts() -> TestResult {
+    let scratch = Scratch::new()?;
+    let mut session = with_layouts(&scratch)?;
+    let library = session.library_named("test", "cells")?.id;
+    // 100 points going up in steps over the pin A, whose shape in the layout is the first one.
+    let points: Vec<_> = (0..100).map(|index| Point { x: 200 + 1000 * (index / 2), y: 600 + 1000 * ((index + 1) / 2) }).collect();
+    let stairs = Geometry::Path(WirePath { points, width: 100, end: PathEnd::HalfWidth });
+    let plain = read_lef(CELLS.as_bytes(), &layers())?.macros;
+    let mut macros = plain.clone();
+    macros[0].pins[0].ports[0][0].1 = stairs.clone();
+    let skipped = |warnings: Vec<String>| warnings.iter().any(|warning| warning.contains("were not compared"));
+    let work = 100 * 100 / 2;
+    assert!(!skipped(session.compare_with_layouts(library, &macros, work + 3)));
+    assert!(skipped(session.compare_with_layouts(library, &macros, work + 2)));
+
+    let inverter = session.database()?.find_cell(library, "INV")?;
+    let layout = view_of(&session, inverter, ViewKind::Layout)?.id;
+    session.execute(transaction(session.database()?.revision()?, vec![Command::AddShape { view: layout, layer: M2, geometry: stairs }]))?;
+    assert!(!skipped(session.compare_with_layouts(library, &plain, work + 3)));
+    assert!(skipped(session.compare_with_layouts(library, &plain, work + 2)));
     Ok(())
 }
 

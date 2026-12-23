@@ -34,7 +34,8 @@ END LIBRARY
   cell and a point, which may be left out if `ORIGIN` is 0 0. Without `FOREIGN` the abstract is only accepted if its
   area starts at 0 0, with a warning.
 - The import warns about pins with no layout shape under them on the same layer. It compares bounds only, so it
-  finds a file of other cells or with other coordinates. It does not prove that the abstract fits the layout.
+  finds a file of other cells or with other coordinates. It does not prove that the abstract fits the layout. A
+  cell whose layout places other cells, or that takes too long to compare, is only counted.
 - All of the file is imported or nothing is.
 
 Lengths are decimal micrometres of any length and form, such as `0.19`, `.5` or `1.5E-1`. One that is not a whole
@@ -85,8 +86,9 @@ Each of these gives a warning, except where it says so.
 - An extension with the word `ENDEXT` inside a string, because a quote without its partner would hide the cells after
   the extension. A string with two backslashes before a quote, because it is not clear whether it ends there.
 - Characters outside printable ASCII, except in comments and strings, and names that contain `;`, `#` or a quote.
-- More than 512 MiB of text, 2^21 macros, pins and sites, 2^22 shapes, 2^24 points of polygons and paths, 8191
-  points in one of them, or 2^20 shapes and points that are made by `ITERATE`.
+- More than 512 MiB of text, 2^21 macros, pins and sites, 64 MiB of their names, 2^22 shapes, 2^24 points of
+  polygons and paths, 8191 points in one of them, or 2^20 shapes and points that are made by `ITERATE`. A word of
+  more than 2048 characters, or a string of more than 1 MiB.
 
 ### Layers
 

@@ -883,10 +883,19 @@ fn the_size_of_a_file_is_limited_before_memory_is_used() {
     assert_eq!(small(Limits { shapes: 1, ..exact }, &text), limit(&format!("{place}PATH: the file has more than 1 shapes")));
     assert_eq!(small(Limits { points: 1, ..exact }, &text), limit(&format!("{place}PATH: the file has more than 1 points of polygons and paths")));
 
+    // Every copy counts.
+    let copies = cell("OBS LAYER M1 ; WIDTH 1 ;\nPATH ITERATE 0 0 1 0 DO 2 BY 3 STEP 5 5 ;\nEND");
+    let exact = Limits { shapes: 6, points: 12, ..LIMITS };
+    assert_eq!(small(exact, &copies), Ok(1));
+    assert_eq!(small(Limits { shapes: 5, ..exact }, &copies), limit("at line 5 in macro \"A\": PATH: the file has more than 5 shapes"));
+    let points = "at line 5 in macro \"A\": PATH: the file has more than 11 points of polygons and paths";
+    assert_eq!(small(Limits { points: 11, ..exact }, &copies), limit(points));
+
     // An input without an end is read no further than the limit.
-    let endless = io::repeat(b' ').take(1 << 20);
-    let result = read_within(endless, &layers(), Limits { text: 1000, ..LIMITS });
+    let mut endless = io::repeat(b' ').take(1 << 20);
+    let result = read_within(&mut endless, &layers(), Limits { text: 1000, ..LIMITS });
     assert!(matches!(&result, Err(Refusal::Unsupported { reason, .. }) if reason == "the file has more than 1000 bytes, which is the limit"));
+    assert_eq!(endless.limit(), (1 << 20) - 1001);
 }
 
 #[test]
