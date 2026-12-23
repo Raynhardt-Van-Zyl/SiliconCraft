@@ -161,6 +161,20 @@ fn a_thousand_levels() -> Result<()> {
 
 #[test]
 #[ignore = "prints times"]
+fn nine_hundred_layers_over_each_other() -> Result<()> {
+    let (mut design, library) = library()?;
+    let (leaf, view) = layout(&mut design, library, "leaf")?;
+    for number in 0..900 {
+        design.insert_shape(view, LayerId(number as u32), square(number % 30 * 100, number / 30 * 100, 50))?;
+    }
+    let (_, top) = layout(&mut design, library, "top")?;
+    let array = ArraySpec { columns: 3000, rows: 3000, column_pitch: p(3000, 0), row_pitch: p(0, 3000) };
+    design.place_array_instance(top, leaf, "X", at(0, 0, 0), array)?;
+    measure("layers", &design, top, 3000)
+}
+
+#[test]
+#[ignore = "prints times"]
 fn shapes_that_all_need_every_edge() -> Result<()> {
     // Wide shapes on top of each other on many layers use up the budget of a frame.
     let (mut design, library) = library()?;

@@ -84,6 +84,8 @@ pub struct Viewer {
     theme: Theme,
     selection: Option<Selection>,
     series: Option<Series>,
+    /// Whether the last click found nothing because its search ended early.
+    gave_up: bool,
     /// The pixels by which the drag in progress has moved the view.
     dragged: (i64, i64),
     /// The part of a wheel notch that has not zoomed yet.
@@ -157,6 +159,7 @@ impl Viewer {
             theme: Theme::default(),
             selection: None,
             series: None,
+            gave_up: false,
             dragged: (0, 0),
             turned: 0.0,
             frame: None,
@@ -270,6 +273,7 @@ impl Viewer {
     fn redraw(&mut self) {
         self.version += 1;
         (self.frame, self.picture, self.labels, self.series) = (None, None, None, None);
+        self.gave_up = false;
     }
 
     fn move_to(&mut self, grid: PixelGrid) {
@@ -408,6 +412,7 @@ impl Viewer {
             None => None,
         };
         self.clear_selection();
+        self.gave_up = selection.is_none() && !series.hits.complete;
         self.selection = selection;
         self.version += 1;
         // An empty series would make the next click look again for nothing.
@@ -420,6 +425,9 @@ impl Viewer {
         if self.selection.take().is_some() {
             self.version += 1;
             self.picture = None;
+        }
+        if std::mem::take(&mut self.gave_up) {
+            self.version += 1;
         }
         self.series = None;
     }
@@ -530,12 +538,16 @@ impl Viewer {
         let Some(index) = &self.index else {
             return sentences;
         };
+        if self.gave_up {
+            sentences.push("The search at the clicked point ended before it found a shape. Zoom in or hide layers, and click again.".into());
+        }
         if let Some(frame) = &self.frame {
             if !frame.is_finished() {
                 sentences.push("Not complete: the striped part holds more than one picture can show. Zoom in or hide layers.".into());
             }
             if frame.layers_left_out > 0 {
-                sentences.push(format!("{} layers are not drawn, because so many are visible. Hide some of them.", frame.layers_left_out));
+                let layers = if frame.layers_left_out == 1 { "1 layer is".into() } else { format!("{} layers are", frame.layers_left_out) };
+                sentences.push(format!("{layers} not drawn, because so many are visible. Hide some of them."));
             }
             let Counts { merged, approximate, .. } = frame.counts;
             if merged > 0 {
@@ -607,7 +619,12 @@ impl Viewer {
         }
         let blank =
             self.frame.as_ref().is_some_and(|frame| frame.is_finished() && frame.layers_left_out == 0 && self.rows.iter().all(|row| !row.on_screen));
-        blank.then(|| "Nothing in this part of the cell. Press F to see all of it.".into())
+        blank.then(|| {
+            let left_out = index.left_out();
+            let drawable = if left_out.shapes == 0 && left_out.cells_without_layout.is_empty() { "" } else { " that can be drawn" };
+            let visible = if self.rows.iter().all(|row| row.style.visible) { "" } else { " on the visible layers" };
+            format!("Nothing{drawable}{visible} in this part of the cell. Press F to see all of it.")
+        })
     }
 
     /// Why the layers have no names, if they have none.

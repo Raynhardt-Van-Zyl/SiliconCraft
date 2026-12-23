@@ -30,6 +30,8 @@ pub struct App {
     texts_for: Option<(u64, u32)>,
     pointer: Option<(i64, i64)>,
     drag_from: Option<Pos2>,
+    /// Whether the canvas has more pixels than a picture can have.
+    cut: bool,
     refusal: Option<String>,
 }
 
@@ -40,6 +42,8 @@ pub(crate) struct CanvasPixels {
     top: f32,
     pub(crate) width: u32,
     pub(crate) height: u32,
+    /// Whether the area has more pixels than a picture can have.
+    pub(crate) cut: bool,
     /// Pixels in a point.
     scale: f32,
 }
@@ -48,10 +52,12 @@ impl CanvasPixels {
     pub(crate) fn new(area: egui::Rect, scale: f32) -> Self {
         let round = |points: f32| (points * scale).round();
         let (left, top) = (round(area.min.x), round(area.min.y));
-        // The most pixels that a picture may have. No screen that is sold today has more along a side.
-        let width = (round(area.max.x) - left).clamp(0.0, MAX_CANVAS_SIDE as f32) as u32;
-        let height = (round(area.max.y) - top).clamp(0.0, MAX_CANVAS_SIDE as f32) as u32;
-        Self { left, top, width, height: height.min(MAX_CANVAS_PIXELS / width.max(1)), scale }
+        // An 8K screen, 7680 x 4320, has more pixels than a picture may have.
+        let across = (round(area.max.x) - left).max(0.0);
+        let down = (round(area.max.y) - top).max(0.0);
+        let width = across.min(MAX_CANVAS_SIDE as f32) as u32;
+        let height = (down.min(MAX_CANVAS_SIDE as f32) as u32).min(MAX_CANVAS_PIXELS / width.max(1));
+        Self { left, top, width, height, cut: across > width as f32 || down > height as f32, scale }
     }
 
     /// The pixel under a position in the window. It can be outside the canvas.
@@ -67,7 +73,18 @@ impl CanvasPixels {
 
 impl App {
     pub fn new(viewer: Viewer, project: String) -> Self {
-        Self { viewer, project, tiles: Vec::new(), uploaded: None, texts: Vec::new(), texts_for: None, pointer: None, drag_from: None, refusal: None }
+        Self {
+            viewer,
+            project,
+            tiles: Vec::new(),
+            uploaded: None,
+            texts: Vec::new(),
+            texts_for: None,
+            pointer: None,
+            drag_from: None,
+            cut: false,
+            refusal: None,
+        }
     }
 
     pub fn viewer(&self) -> &Viewer {
@@ -109,7 +126,7 @@ pub fn show(ui: &mut Ui, app: &mut App) {
         ui.set_style(ui.ctx().style_of(theme));
     }
     keys(ui, app);
-    let before = (app.viewer.version(), app.pointer, app.refusal.clone());
+    let before = (app.viewer.version(), app.pointer, app.cut, app.refusal.clone());
     Panel::top("title").show(ui, |ui| title(ui, app));
     // Its height is fixed, because what it says depends on the size of the canvas.
     let line = ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y;
@@ -118,7 +135,7 @@ pub fn show(ui: &mut Ui, app: &mut App) {
     Panel::right("selection").default_size(290.0).show(ui, |ui| selected(ui, app));
     CentralPanel::no_frame().show(ui, |ui| canvas(ui, app));
     // The panels were filled before the canvas changed what they say.
-    if (app.viewer.version(), app.pointer, app.refusal.clone()) != before {
+    if (app.viewer.version(), app.pointer, app.cut, app.refusal.clone()) != before {
         ui.ctx().request_repaint();
     }
 }
@@ -182,6 +199,9 @@ fn status(ui: &mut Ui, app: &App) {
     ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
         if let Some(refusal) = &app.refusal {
             ui.colored_label(ui.visuals().error_fg_color, sentence(ui, refusal));
+        }
+        if app.cut {
+            ui.label("The window is larger than the largest picture. The drawing ends before the edge of the window.");
         }
         for text in app.viewer.sentences() {
             ui.label(sentence(ui, &text));
@@ -274,9 +294,15 @@ fn describe(ui: &Ui, viewer: &Viewer, selection: &Selection) -> Vec<(&'static st
     lines.push(("Cell", format!("{} / {}", name(ui, &facts.library), name(ui, &facts.cell))));
     lines.push(("Path", if facts.path.is_empty() { "in the open layout itself".into() } else { sentence(ui, &facts.path) }));
     let [min, max] = facts.bounds;
-    lines.push(("From", point(min)));
-    lines.push(("To", point(max)));
-    lines.push(("Size", point([max[0] - min[0], max[1] - min[1]])));
+    if facts.kind == ShapeKind::Wire && facts.approximate.is_some() {
+        // The box of the wire itself is not known exactly.
+        lines.push(("Centreline from", point(min)));
+        lines.push(("Centreline to", point(max)));
+    } else {
+        lines.push(("From", point(min)));
+        lines.push(("To", point(max)));
+        lines.push(("Size", point([max[0] - min[0], max[1] - min[1]])));
+    }
     if let Some(width) = facts.width {
         lines.push(("Width", viewer.length(width.into())));
     }
@@ -298,7 +324,7 @@ fn describe(ui: &Ui, viewer: &Viewer, selection: &Selection) -> Vec<(&'static st
         Some(labels) if labels.is_empty() => "none".into(),
         Some(labels) => labels.iter().map(|label| name(ui, label)).collect::<Vec<_>>().join(", "),
     };
-    lines.push(("Labels on it", if facts.labels_complete { labels } else { format!("{labels} and more") }));
+    lines.push(("Labels of its layer on it", if facts.labels_complete { labels } else { format!("{labels} and more") }));
     lines
 }
 
@@ -332,6 +358,7 @@ fn canvas_id() -> egui::Id {
 
 fn canvas(ui: &mut Ui, app: &mut App) {
     let pixels = CanvasPixels::new(ui.available_rect_before_wrap(), ui.ctx().pixels_per_point());
+    app.cut = pixels.cut;
     app.attempt_quietly(|viewer| viewer.resize(pixels.width, pixels.height));
     let response = ui.interact(ui.available_rect_before_wrap(), canvas_id(), Sense::click_and_drag());
     events(ui, app, &response, pixels);

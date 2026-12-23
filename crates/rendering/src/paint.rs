@@ -134,17 +134,78 @@ fn columns(word: usize, bits: u64) -> impl Iterator<Item = usize> {
         .map(move |bits| word * 64 + bits.trailing_zeros() as usize)
 }
 
+/// After this many layers of at least [`GAP_ALPHA`] over a pixel, what is below them changes a channel by at most
+/// one: each of them halves a difference, 255 at first, and rounds it up.
+const HIDING: usize = 8;
+
+/// The pixels of a word that the layers below can still change.
+struct Open {
+    pixels: u64,
+    /// The pixels with more than 0, 1, 2 and so on layers that hide half or more of what is below.
+    covered: [u64; HIDING],
+}
+
+impl Open {
+    fn new(columns: u32) -> Self {
+        Self { pixels: u64::MAX >> (64 - columns.clamp(1, 64)), covered: [0; HIDING] }
+    }
+
+    fn cover(&mut self, pixels: u64, alpha: u8) {
+        if alpha == u8::MAX {
+            self.pixels &= !pixels;
+        } else if alpha >= GAP_ALPHA {
+            let mut more = pixels;
+            for covered in &mut self.covered {
+                (*covered, more) = (*covered | more, *covered & more);
+            }
+            self.pixels &= !self.covered[HIDING - 1];
+        }
+    }
+}
+
+/// A layer to paint with its colour for the theme.
+type Layer<'a> = (&'a Ink, &'a LayerStyle, [u8; 3]);
+
+/// Columns of a word that get a colour with an alpha.
+type Stroke = (u64, [u8; 3], u8);
+
+/// What the layers paint in a word of a row, from the top layer down until nothing below shows.
+fn strokes(layers: &[Layer<'_>], row: u32, word: usize, mut open: Open, strokes: &mut Vec<Stroke>) {
+    // The two of every four columns where the edge of an approximate shape is faint.
+    let gaps = every(4, (6 - row % 4) % 4) | every(4, (7 - row % 4) % 4);
+    for &(ink, style, colour) in layers.iter().rev() {
+        let lit = ink.ink.row(row)[word] & open.pixels;
+        if lit == 0 {
+            continue;
+        }
+        let edges = Rows::new(&ink.ink, true).edges(row, word) & open.pixels;
+        let faint = edges & gaps & ink.rough.as_ref().map_or(0, |rough| rough.row(row)[word]);
+        for (pixels, alpha) in [(lit & !edges & fill_columns(style.fill, row), style.rgba[3]), (edges & !faint, u8::MAX), (faint, GAP_ALPHA)] {
+            if pixels != 0 {
+                strokes.push((pixels, colour, alpha));
+                open.cover(pixels, alpha);
+            }
+        }
+        if open.pixels == 0 {
+            return;
+        }
+    }
+}
+
 /// Colour a frame, with the first layer at the bottom.
 ///
 /// In each layer the edge of what is lit has the layer's full colour, and the inside has the style's fill. The
 /// edges of shapes that are drawn approximately are dashed. Edges follow the shapes of a layer together, so two
 /// that touch have none between them. `selected` gets an outline of its own on top, and the unfinished part of a
-/// frame gets stripes.
+/// frame gets stripes and an edge.
+///
+/// Layers that are hidden below others are skipped, so the time does not grow with all that is lit. A channel can
+/// then differ by one from what all layers together give.
 pub fn paint(frame: &Frame, styles: &[LayerStyle], theme: Theme, selected: Option<&Mask>) -> Picture {
     let (width, height) = frame.size;
     let mut rgb: Vec<u8> = theme.canvas().repeat(width as usize * height as usize);
     let words = width.div_ceil(64) as usize;
-    let layers: Vec<(&Ink, &LayerStyle, [u8; 3])> = frame
+    let layers: Vec<Layer<'_>> = frame
         .inks
         .iter()
         .filter_map(|ink| {
@@ -154,27 +215,15 @@ pub fn paint(frame: &Frame, styles: &[LayerStyle], theme: Theme, selected: Optio
         })
         .collect();
     let bytes = width as usize * 3;
+    let mut found: Vec<Stroke> = Vec::new();
     for (row, line) in (0..height).zip(rgb.chunks_exact_mut(bytes)) {
-        for &(ink, style, colour) in &layers {
-            let rows = Rows::new(&ink.ink, true);
-            let fill = fill_columns(style.fill, row);
-            // The two of every four columns where the edge of an approximate shape is faint.
-            let gaps = every(4, (6 - row % 4) % 4) | every(4, (7 - row % 4) % 4);
-            for word in 0..words {
-                let lit = ink.ink.row(row)[word];
-                if lit == 0 {
-                    continue;
-                }
-                let edges = rows.edges(row, word);
-                let faint = edges & gaps & ink.rough.as_ref().map_or(0, |rough| rough.row(row)[word]);
-                for (bits, alpha) in [(lit & !edges & fill, style.rgba[3]), (edges & !faint, u8::MAX), (faint, GAP_ALPHA)] {
-                    for column in columns(word, bits) {
-                        blend(&mut line[3 * column..3 * column + 3], colour, alpha);
-                    }
+        for (word, first) in (0..words).zip((0..width).step_by(64)) {
+            strokes(&layers, row, word, Open::new(width - first), &mut found);
+            for (pixels, colour, alpha) in found.drain(..).rev() {
+                for column in columns(word, pixels) {
+                    blend(&mut line[3 * column..3 * column + 3], colour, alpha);
                 }
             }
-        }
-        for word in 0..words {
             if let Some(selected) = selected.filter(|selected| selected.size() == frame.size) {
                 for column in columns(word, Rows::new(selected, false).edges(row, word)) {
                     line[3 * column..3 * column + 3].copy_from_slice(&theme.selection());
@@ -182,7 +231,8 @@ pub fn paint(frame: &Frame, styles: &[LayerStyle], theme: Theme, selected: Optio
             }
             if let Some(unfinished) = &frame.unfinished {
                 let stripes = every(16, 16 - row % 16) | every(16, 17 - row % 16);
-                for column in columns(word, unfinished.row(row)[word] & stripes) {
+                // The edge shows a part that is too small for a stripe.
+                for column in columns(word, unfinished.row(row)[word] & stripes | Rows::new(unfinished, false).edges(row, word)) {
                     line[3 * column..3 * column + 3].copy_from_slice(&theme.stripes());
                 }
             }

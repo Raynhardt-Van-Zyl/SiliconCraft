@@ -64,7 +64,7 @@ fn slowly(frame: &Frame, styles: &[LayerStyle], theme: Theme, selected: Option<&
         if selected.is_some_and(|mask| mask.get(column, row) && has_dark_neighbour(mask, true)) {
             colour = theme.selection();
         }
-        if frame.is_unfinished(column, row) && (column + row) % 16 < 2 {
+        if frame.unfinished.as_ref().is_some_and(|mask| mask.get(column, row) && ((column + row) % 16 < 2 || has_dark_neighbour(mask, true))) {
             colour = theme.stripes();
         }
         rgb.extend(colour);
@@ -129,6 +129,65 @@ fn approximate_edges_are_dashed_and_unfinished_parts_striped() -> Result<()> {
         assert_eq!(striped.iter().filter(|&&striped| striped).count(), 4);
         assert!(striped[0] && striped[1] && !striped[2] && striped[16]);
     }
+    Ok(())
+}
+
+#[test]
+fn an_unfinished_part_of_any_size_can_be_seen() -> Result<()> {
+    // Parts of 1 to 6 pixels fall between two stripes at some places.
+    for (x, side) in (0..16).flat_map(|x| [0, 2, 5].map(|side| (x, side))) {
+        let mut builder = Builder::new()?;
+        let (_, top) = builder.layout("top", &[(1, rect(x, 10, x + side, 10 + side))])?;
+        let (scene, styles) = scene(&builder, top)?;
+        let picture = paint(&scene.draw(&grid(30, 30), &styles, 0)?, &styles, Theme::Dark, None);
+        // The pixel that holds the lower left corner.
+        assert_eq!(pixel(&picture, x as u32, 20), Theme::Dark.stripes(), "{side} nm at {x}");
+        assert_eq!(pixel(&picture, x as u32 + 8, 20), Theme::Dark.canvas());
+    }
+    Ok(())
+}
+
+#[test]
+fn the_layers_below_many_others_change_a_colour_by_at_most_one() -> Result<()> {
+    // Forty solid layers, each a little smaller than the one below it, so that every number of them occurs.
+    let mut builder = Builder::new()?;
+    let shapes: Vec<_> = (0..40).map(|layer| (layer, rect(i64::from(layer) * 2, i64::from(layer) / 2, 100, 40))).collect();
+    let (_, top) = builder.layout("top", &shapes)?;
+    let (scene, mut styles) = scene(&builder, top)?;
+    // Weak colours hide nothing.
+    for (index, style) in styles.iter_mut().enumerate().filter(|(index, _)| index % 5 == 4) {
+        style.rgba[3] = 20 + index as u8;
+    }
+    let frame = scene.draw(&grid(100, 40), &styles, FRAME_STEPS)?;
+    for theme in [Theme::Dark, Theme::Light] {
+        let (fast, slow) = (paint(&frame, &styles, theme, None), slowly(&frame, &styles, theme, None));
+        for (index, (fast, slow)) in fast.rgb.iter().zip(&slow.rgb).enumerate() {
+            assert!(fast.abs_diff(*slow) <= 1, "{fast} and {slow} in byte {index}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn only_the_layers_that_show_are_painted() -> Result<()> {
+    let mut builder = Builder::new()?;
+    let (_, top) = builder.layout("top", &(0..50).map(|layer| (layer, rect(0, 0, 100, 40))).collect::<Vec<_>>())?;
+    let (scene, mut styles) = scene(&builder, top)?;
+    let inside = PixelGrid::fit(Some(&Rect { min: p(40, 10), max: p(60, 20) }), 70, 20)?;
+    let mut count = |fill: Fill, alpha: u8, row: u32| -> Result<usize> {
+        for style in &mut styles {
+            (style.fill, style.rgba[3]) = (fill, alpha);
+        }
+        let frame = scene.draw(&inside, &styles, FRAME_STEPS)?;
+        let layers: Vec<Layer<'_>> = frame.inks.iter().zip(&styles).map(|(ink, style)| (ink, style, [0; 3])).collect();
+        let mut found = Vec::new();
+        strokes(&layers, row, 1, Open::new(6), &mut found);
+        Ok(found.len())
+    };
+    assert_eq!(count(Fill::Solid, 255, 5)?, 1);
+    assert_eq!((count(Fill::Solid, 160, 5)?, count(Fill::Solid, 128, 5)?), (8, 8));
+    assert_eq!(count(Fill::Solid, 127, 5)?, 50, "a weak colour hides too little");
+    assert_eq!((count(Fill::Dotted, 255, 4)?, count(Fill::Dotted, 255, 5)?), (1, 0));
     Ok(())
 }
 

@@ -75,7 +75,7 @@ instead of names. Build with `--release`: a debug build draws many times slower.
 - **Moving.** Drag to move, turn the wheel to zoom at the pointer, and press `F` to see everything. The arrow
   keys move and `+` and `-` zoom.
 - **Selecting.** Click a shape to see its layer, exact coordinates, cell, the path of instances to it, its
-  stored net and the labels on it. Click again for the shape below it. Nothing is extracted for this, so
+  stored net and the labels of its layer on it. Click again for the shape below it. Nothing is extracted for this, so
   shapes that touch are not reported as connected. `siliconcraft-cli nets` does that.
 - **Layers.** Each has a checkbox, and "All" and "None" switch them together.
 
@@ -85,11 +85,12 @@ A pixel is lit where a shape covers any part of it. So a gap narrower than a pix
 wires that are close can look joined: zoom in before you conclude that they touch. Shapes smaller than a pixel
 are drawn merged and never left out. The line at the bottom says how many are merged, and which shapes are
 drawn approximately, such as sloped and round wires. When a view holds more than one picture can show, the
-unfinished part has stripes.
+unfinished part has an edge and stripes.
 
 The work for a picture has a limit, so a large design does not stop the window. On an Intel Core Ultra 7 255H
-laptop the limit is about half a second. There, at 1920 x 1200 pixels, a million rectangles took 0.05 s and a
-million placed cells of 12 shapes 0.4 s.
+laptop the limit is about half a second, or 0.8 s with 900 layers. There, at 1920 x 1200 pixels, a million
+rectangles took 0.05 s and a million placed cells of 12 shapes 0.4 s. A window of more than 2^24 pixels, as on
+an 8K screen, is drawn only in part and says so.
 
 `--picture` writes the same drawing to a PNG file and opens no window. It needs no display:
 

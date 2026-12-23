@@ -297,7 +297,7 @@ fn a_click_selects_the_top_shape_and_the_next_click_the_one_below() -> Result<()
     assert_eq!(line(&window, "To: "), "To: 0.700, 0.200");
     assert_eq!(line(&window, "Size: "), "Size: 0.200, 0.100");
     assert_eq!(line(&window, "Stored net: "), "Stored net: none stored");
-    assert_eq!(line(&window, "Labels on it: "), "Labels on it: none");
+    assert_eq!(line(&window, "Labels of its layer on it: "), "Labels of its layer on it: none");
     assert_eq!(line(&window, "(0.500, 0.100)"), "(0.500, 0.100)   (0.000, 0.000)");
     window.get_by_label("nm").click();
     window.run();
@@ -311,6 +311,41 @@ fn a_click_selects_the_top_shape_and_the_next_click_the_one_below() -> Result<()
     window.key_press(Key::Escape);
     window.run();
     window.get_by_label("Click a shape to select it.");
+    Ok(())
+}
+
+#[test]
+fn the_box_of_an_approximate_wire_is_named_as_that_of_its_centreline() -> Result<()> {
+    let mut design = Database::new()?;
+    let library = design.create_library("lib")?;
+    let points = vec![Point { x: 0, y: 0 }, Point { x: 1000, y: 0 }];
+    let wire = Geometry::Path(siliconcraft_geometry::Path { points, width: 201, end: PathEnd::Flush });
+    let text = Geometry::Label { at: Point { x: 500, y: 0 }, text: "A".into() };
+    cell(&mut design, library, "odd", &[(1, wire), (2, text)])?;
+    let mut window = window(design, 1.0)?;
+    window.get_by_label("nm").click();
+    window.run();
+    click(&mut window, 250, 0);
+    // Its own box is 201 high.
+    window.get_by_label("Centreline from: 0, 0");
+    window.get_by_label("Centreline to: 1000, 0");
+    assert!(window.query_by(|node| node.value().is_some_and(|text| text.starts_with("Size: "))).is_none());
+    window.get_by_label("Labels of its layer on it: not determined, because the outline is approximate");
+    Ok(())
+}
+
+#[test]
+fn a_window_larger_than_a_picture_says_where_the_drawing_ends() -> Result<()> {
+    let note = "The window is larger than the largest picture. The drawing ends before the edge of the window.";
+    let mut window = window(design()?, 1.0)?;
+    assert!(window.query_by_label(note).is_none());
+    window.set_size(vec2(9_000.0, 300.0));
+    window.run();
+    assert_eq!(window.state().viewer.grid().size().0, MAX_CANVAS_SIDE);
+    window.get_by_label(note);
+    window.set_size(vec2(1_000.0, 640.0));
+    window.run();
+    assert!(window.query_by_label(note).is_none());
     Ok(())
 }
 

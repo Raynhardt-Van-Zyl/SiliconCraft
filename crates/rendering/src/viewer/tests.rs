@@ -160,6 +160,33 @@ fn repeated_clicks_go_down_and_start_again() -> Result<()> {
 }
 
 #[test]
+fn a_click_that_gives_up_says_so() -> Result<()> {
+    // Two million outlines whose boxes hold the clicked point and whose sides are far from it, above a square.
+    let mut builder = Builder::new()?;
+    let corner = polygon(&[(0, 0), (900, 0), (900, 10), (10, 10), (10, 900), (0, 900)]);
+    let (leaf, _) = builder.layout("leaf", &[(2, corner)])?;
+    let (_, top) = builder.layout("top", &[(1, rect(400, 400, 600, 600))])?;
+    builder.array(top, leaf, at(0, 0), (2_000, 1_000), p(0, 0), p(0, 0))?;
+    let mut viewer = viewer(&builder, top)?;
+    let gave_up = "The search at the clicked point ended before it found a shape. Zoom in or hide layers, and click again.";
+    viewer.click(50, 40)?;
+    let version = viewer.version();
+    assert!(viewer.selection().is_none() && has(&viewer, gave_up), "{:?}", viewer.sentences());
+    viewer.click(50, 40)?;
+    assert!(has(&viewer, gave_up) && viewer.version() > version);
+    viewer.clear_selection();
+    assert!(!has(&viewer, gave_up));
+    viewer.click(50, 40)?;
+    viewer.set_visible(LayerId(2), false);
+    assert!(!has(&viewer, gave_up), "what is drawn changed");
+    viewer.click(50, 40)?;
+    assert_eq!(viewer.selection().map(|selection| (selection.facts.layer, selection.total, selection.complete)), Some((LayerId(1), 1, true)));
+    viewer.click(0, 0)?;
+    assert!(viewer.selection().is_none() && !has(&viewer, gave_up), "nothing is there");
+    Ok(())
+}
+
+#[test]
 fn a_drag_follows_the_pointer_and_back() -> Result<()> {
     let mut builder = Builder::new()?;
     let (_, top) = builder.layout("top", &[(1, rect(0, 0, 80, 60))])?;
@@ -266,6 +293,27 @@ fn each_reason_for_an_empty_canvas_is_named() -> Result<()> {
     full.picture()?;
     assert_eq!(full.message().as_deref(), Some("Nothing in this part of the cell. Press F to see all of it."));
     assert!(full.shows_everything(), "nothing is missing in this part");
+    // A layer that is hidden can have shapes here.
+    let (_, two) = builder.layout("two", &[(1, rect(0, 0, 80, 60)), (2, rect(9_000, 0, 9_080, 60))])?;
+    let mut two = viewer(&builder, two)?;
+    two.show_area(&Rect { min: p(9_000, 0), max: p(9_080, 60) })?;
+    two.set_visible(LayerId(2), false);
+    two.picture()?;
+    assert_eq!(two.message().as_deref(), Some("Nothing on the visible layers in this part of the cell. Press F to see all of it."));
+    two.set_visible(LayerId(2), true);
+    two.picture()?;
+    assert_eq!(two.message(), None);
+    // Where a shape that cannot be drawn lies is not known.
+    let odd = wire(&[(i64::MAX, 0), (i64::MAX, 9)], 4, PathEnd::Flush);
+    let (_, mixed) = builder.layout("mixed", &[(1, rect(0, 0, 80, 60)), (2, rect(0, 0, 80, 60)), (1, odd)])?;
+    let mut mixed = viewer(&builder, mixed)?;
+    mixed.pan(1_000, 0);
+    mixed.picture()?;
+    assert_eq!(mixed.message().as_deref(), Some("Nothing that can be drawn in this part of the cell. Press F to see all of it."));
+    mixed.set_visible(LayerId(2), false);
+    mixed.picture()?;
+    let both = "Nothing that can be drawn on the visible layers in this part of the cell. Press F to see all of it.";
+    assert_eq!(mixed.message().as_deref(), Some(both));
     let broken = viewer(&builder, broken)?;
     assert_eq!(broken.message().as_deref(), Some("No shape of cell broken can be drawn."));
     assert!(has(&broken, "1 shape is not drawn. The first is shape") && has(&broken, "of cell broken"));
@@ -273,6 +321,21 @@ fn each_reason_for_an_empty_canvas_is_named() -> Result<()> {
     let beyond = viewer(&builder, beyond)?;
     assert_eq!(beyond.message().as_deref(), Some("All of this layout lies outside the coordinate range."));
     assert!(has(&beyond, "outside the coordinate range") && !beyond.shows_everything());
+    Ok(())
+}
+
+#[test]
+fn layers_that_are_left_out_are_counted_in_a_sentence() -> Result<()> {
+    let mut builder = Builder::new()?;
+    let (_, top) = builder.layout("top", &[(1, rect(0, 0, 80, 60))])?;
+    let mut viewer = viewer(&builder, top)?;
+    viewer.picture()?;
+    for (count, start) in [(1, "1 layer is not drawn, "), (3, "3 layers are not drawn, ")] {
+        if let Some(frame) = &mut viewer.frame {
+            frame.layers_left_out = count;
+        }
+        assert!(has(&viewer, start) && !viewer.shows_everything(), "{:?}", viewer.sentences());
+    }
     Ok(())
 }
 
