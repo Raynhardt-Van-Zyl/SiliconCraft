@@ -31,6 +31,11 @@ impl Budget {
         self.used >= self.limit
     }
 
+    /// Go to a group of shapes, whose layers are compared with a set of so many words.
+    pub(crate) fn spend_group(&mut self, steps: u64, set_words: usize) {
+        self.spend(steps + set_words as u64 / 32);
+    }
+
     /// Whether so many steps are left.
     fn allows(&self, steps: u64) -> bool {
         self.used.saturating_add(steps) < self.limit
@@ -64,11 +69,11 @@ impl Pen<'_> {
     /// Draw a placed shape by its own rule. `false` if the budget was spent before the end, and then every
     /// pixel that is lit is still right.
     pub(crate) fn draw(&mut self, outline: &Outline<'_>, placement: &Placement) -> Result<bool> {
-        let corners = outline.corners();
-        if corners > 0 && !self.budget.allows(corners) {
+        let steps = outline.steps();
+        if steps > 0 && !self.budget.allows(steps) {
             return Ok(false);
         }
-        self.budget.spend(corners);
+        self.budget.spend(steps);
         match outline {
             Outline::Box(rect) => self.light(self.grid.covered(&placed(rect, placement)?)),
             Outline::Anchor(at) => {

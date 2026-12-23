@@ -33,11 +33,12 @@ pub fn length_text(nm: i128, unit: LengthUnit) -> String {
     format!("{} {}", length_number(nm, unit), unit.symbol())
 }
 
-/// A name for the screen, where every different name looks different. Control characters, invisible ones and
-/// those without a glyph are written as escapes, and a backslash as two.
+/// The first 200 characters of a name for the screen, with an ellipsis if there are more. Names that differ there
+/// look different: control characters, invisible ones and those without a glyph are written as escapes, and a
+/// backslash as two.
 pub fn shown_text(name: &str, has_glyph: impl FnMut(char) -> bool) -> String {
-    let mut text = String::with_capacity(name.len());
-    for character in name.chars() {
+    let mut text = String::new();
+    for character in shorten(name, NAME_LENGTH).chars() {
         if matches!(character, '\'' | '"') { text.push(character) } else { text.extend(character.escape_debug()) }
     }
     with_glyphs(&text, has_glyph)
@@ -104,6 +105,10 @@ mod tests {
         assert_eq!(shown("x\u{202e}y"), "x\\u{202e}y");
         assert_eq!(shown("a\\nb"), "a\\\\nb", "not the same as a line break");
         assert_eq!(shown("\u{4e2d}"), "\\u{4e2d}");
+        assert_eq!(shown(&"\n".repeat(200)), "\\n".repeat(200));
+        let cut = shown(&"\n".repeat(1_000_000));
+        assert_eq!(cut, "\\n".repeat(200) + "\u{2026}");
+        assert_eq!(shown(&("a".repeat(200) + "\u{2026}")), "a".repeat(200) + "\u{2026}", "a name that was cut before is not cut again");
         assert_eq!(with_glyphs("\"a\\nb\"\u{4e2d}", |character| character.is_ascii()), "\"a\\nb\"\\u{4e2d}");
     }
 

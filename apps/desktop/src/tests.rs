@@ -11,6 +11,12 @@ fn a_window_that_does_not_open_names_the_other_way() {
 }
 
 #[test]
+fn the_title_of_the_window_has_no_control_characters() {
+    assert_eq!(window_title("Chip 1"), "Chip 1 - SiliconCraft");
+    assert_eq!(window_title("a\0b\n"), "a\\0b\\n - SiliconCraft");
+}
+
+#[test]
 fn the_text_of_a_panic_is_kept() {
     assert_eq!(panic_text(&"plain"), "plain");
     assert_eq!(panic_text(&"made".to_owned()), "made");

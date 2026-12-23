@@ -76,7 +76,7 @@ impl Walker for Reader<'_> {
         if self.budget.is_spent() {
             return Ok(Step::Stop);
         }
-        self.budget.spend(1);
+        self.budget.spend_group(1, self.shown.len());
         let wanted = group.labels && group.layers.intersects(LayerSet::from_words(&self.shown)) && self.grid.touched(&group.bounds).is_some();
         let again = wanted && group.place.is_some_and(|place| !self.opened.insert(place));
         Ok(if wanted && !again { Step::Into } else { Step::Past })

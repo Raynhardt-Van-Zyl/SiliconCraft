@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use eframe::egui;
 use siliconcraft_engine::Session;
 pub use siliconcraft_refusal::{Refusal, Result};
-use siliconcraft_rendering::Viewer;
+use siliconcraft_rendering::{Viewer, shown_text};
 
 mod args;
 mod fonts;
@@ -119,7 +119,7 @@ fn open_window(viewer: Viewer, project: String, fonts: egui::FontDefinitions) ->
         ..Default::default()
     };
     let started = AtomicBool::new(false);
-    let title = format!("{project} - SiliconCraft");
+    let title = window_title(&project);
     let create = |context: &eframe::CreationContext<'_>| -> std::result::Result<Box<dyn eframe::App>, Box<dyn std::error::Error + Send + Sync>> {
         context.egui_ctx.set_fonts(fonts);
         started.store(true, Ordering::Relaxed);
@@ -137,6 +137,11 @@ fn open_window(viewer: Viewer, project: String, fonts: egui::FontDefinitions) ->
         Err(panic) => panic_text(panic.as_ref()),
     };
     Err(window_refusal(started.load(Ordering::Relaxed), &reason))
+}
+
+/// The name is escaped, because X11 ends the program for a title with a zero character.
+fn window_title(project: &str) -> String {
+    format!("{} - SiliconCraft", shown_text(project, |_| true))
 }
 
 fn panic_text(panic: &(dyn Any + Send)) -> String {

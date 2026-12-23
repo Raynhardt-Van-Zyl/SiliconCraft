@@ -376,6 +376,8 @@ fn a_set_lists_its_positions() {
     assert_eq!([0, 1, 63, 130, 131, 500].map(|position| set.contains(position)), [true, false, true, true, false, false]);
     assert!(set.intersects(LayerSet::from_words(&[0, 0, 0b100])));
     assert!(!set.intersects(LayerSet::from_words(&[2, u64::MAX, 1])));
+    let shared = |other: &[u64]| set.shared(LayerSet::from_words(other)).collect::<Vec<_>>();
+    assert_eq!((shared(&[u64::MAX; 4]), shared(&[1 << 63, 9, 0b011]), shared(&[1])), (vec![0, 63, 129, 130], vec![63, 129], vec![0]));
 }
 
 #[test]

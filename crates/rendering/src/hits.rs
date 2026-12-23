@@ -151,7 +151,7 @@ impl Walker for Finder<'_> {
         if self.budget.is_spent() {
             return self.stop();
         }
-        self.budget.spend(1);
+        self.budget.spend_group(1, self.layers.len());
         let near = group.layers.intersects(LayerSet::from_words(&self.layers)) && self.window.touched(&group.bounds).is_some();
         Ok(if near { Step::Into } else { Step::Past })
     }

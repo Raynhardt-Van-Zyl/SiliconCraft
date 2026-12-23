@@ -4,6 +4,7 @@ use siliconcraft_pdk::{LayerDef, LayerPurpose, Qualification};
 
 use super::*;
 use crate::designs::{Builder, at, build, designs, label, p, polygon, rect, wire};
+use crate::scene::Limits;
 
 fn lock() -> PdkLock {
     PdkLock { name: "example".into(), version: "1.0.0".into(), sha256: String::new() }
@@ -82,6 +83,34 @@ fn the_layout_that_opens_is_the_first_one_with_something_in_it() -> Result<()> {
 }
 
 #[test]
+fn choosing_among_many_empty_cells_takes_linear_time() -> Result<()> {
+    // 3,000 cells that nothing places, each over the same 3,000 levels without a shape. Looking below each of
+    // them anew takes many seconds, and once takes milliseconds.
+    let mut builder = Builder::new()?;
+    let (mut below, first) = builder.layout("c0", &[])?;
+    for level in 1..3_000 {
+        let (cell, view) = builder.layout(&format!("c{level}"), &[])?;
+        builder.place(view, below, at(0, 0))?;
+        below = cell;
+    }
+    let mut top = first;
+    for number in 0..3_000 {
+        (_, top) = builder.layout(&format!("t{number}"), &[])?;
+        builder.place(top, below, at(0, 0))?;
+    }
+    let viewer = Viewer::new(builder.design.clone(), None, None, 10, 10)?;
+    let start = std::time::Instant::now();
+    assert_eq!(viewer.choose(None, None)?, Some(first), "none has a shape");
+    assert!(start.elapsed().as_secs() < 3, "{:?}", start.elapsed());
+    // A shape below the last one that is not below the others.
+    let (leaf, _) = builder.layout("leaf", &[(1, rect(0, 0, 5, 5))])?;
+    builder.place(top, leaf, at(0, 0))?;
+    let viewer = Viewer::new(builder.design, None, None, 10, 10)?;
+    assert_eq!(viewer.choose(None, None)?, Some(top));
+    Ok(())
+}
+
+#[test]
 fn a_refused_layout_leaves_the_open_one() -> Result<()> {
     let mut builder = Builder::new()?;
     let (_, top) = builder.layout("top", &[(1, rect(0, 0, 50, 50))])?;
@@ -115,7 +144,7 @@ fn layers_have_their_names_and_keep_their_colours_and_visibility() -> Result<()>
     assert_eq!((viewer.layers()[1].style.rgba, viewer.layers()[1].style.visible), (colour, false));
     viewer.set_all_visible(false);
     viewer.picture()?;
-    assert_eq!(viewer.message().as_deref(), Some("All layers of this cell are hidden."));
+    assert_eq!((viewer.message().as_deref(), viewer.is_elsewhere()), (Some("All layers of this cell are hidden."), false));
     viewer.open(first)?;
     assert!(viewer.layers()[0].style.visible, "a layer that the other cell does not use");
     assert_eq!(viewer.pdk_note(), None);
@@ -286,20 +315,21 @@ fn each_reason_for_an_empty_canvas_is_named() -> Result<()> {
     let (end, _) = builder.layout("end", &[(1, rect(far - 5, 0, far, 5))])?;
     let (_, beyond) = builder.layout("beyond", &[])?;
     builder.place(beyond, end, at(100, 0))?;
-    assert_eq!(viewer(&builder, empty)?.message().as_deref(), Some("Cell \"no/thing\" has no shapes."));
+    let nothing = viewer(&builder, empty)?;
+    assert_eq!((nothing.message().as_deref(), nothing.is_elsewhere()), (Some("Cell \"no/thing\" has no shapes."), false));
     let mut full = viewer(&builder, full)?;
-    assert_eq!(full.message(), None);
+    assert_eq!((full.message(), full.is_elsewhere()), (None, false));
     full.pan(1_000, 0);
     full.picture()?;
-    assert_eq!(full.message().as_deref(), Some("Nothing in this part of the cell. Press F to see all of it."));
-    assert!(full.shows_everything(), "nothing is missing in this part");
+    assert_eq!(full.message().as_deref(), Some("Nothing in this part of the cell."));
+    assert!(full.is_elsewhere() && full.shows_everything(), "nothing is missing in this part");
     // A layer that is hidden can have shapes here.
     let (_, two) = builder.layout("two", &[(1, rect(0, 0, 80, 60)), (2, rect(9_000, 0, 9_080, 60))])?;
     let mut two = viewer(&builder, two)?;
     two.show_area(&Rect { min: p(9_000, 0), max: p(9_080, 60) })?;
     two.set_visible(LayerId(2), false);
     two.picture()?;
-    assert_eq!(two.message().as_deref(), Some("Nothing on the visible layers in this part of the cell. Press F to see all of it."));
+    assert_eq!(two.message().as_deref(), Some("Nothing on the visible layers in this part of the cell."));
     two.set_visible(LayerId(2), true);
     two.picture()?;
     assert_eq!(two.message(), None);
@@ -309,17 +339,17 @@ fn each_reason_for_an_empty_canvas_is_named() -> Result<()> {
     let mut mixed = viewer(&builder, mixed)?;
     mixed.pan(1_000, 0);
     mixed.picture()?;
-    assert_eq!(mixed.message().as_deref(), Some("Nothing that can be drawn in this part of the cell. Press F to see all of it."));
+    assert_eq!(mixed.message().as_deref(), Some("Nothing that can be drawn in this part of the cell."));
     mixed.set_visible(LayerId(2), false);
     mixed.picture()?;
-    let both = "Nothing that can be drawn on the visible layers in this part of the cell. Press F to see all of it.";
+    let both = "Nothing that can be drawn on the visible layers in this part of the cell.";
     assert_eq!(mixed.message().as_deref(), Some(both));
     let broken = viewer(&builder, broken)?;
     assert_eq!(broken.message().as_deref(), Some("No shape of cell broken can be drawn."));
     assert!(has(&broken, "1 shape is not drawn. The first is shape") && has(&broken, "of cell broken"));
     assert!(!broken.shows_everything());
     let beyond = viewer(&builder, beyond)?;
-    assert_eq!(beyond.message().as_deref(), Some("All of this layout lies outside the coordinate range."));
+    assert_eq!((beyond.message().as_deref(), beyond.is_elsewhere()), (Some("All of this layout lies outside the coordinate range."), false));
     assert!(has(&beyond, "outside the coordinate range") && !beyond.shows_everything());
     Ok(())
 }
@@ -336,6 +366,52 @@ fn layers_that_are_left_out_are_counted_in_a_sentence() -> Result<()> {
         }
         assert!(has(&viewer, start) && !viewer.shows_everything(), "{:?}", viewer.sentences());
     }
+    Ok(())
+}
+
+#[test]
+fn a_picture_that_is_cut_short_says_so() -> Result<()> {
+    let mut builder = Builder::new()?;
+    let mut shapes = vec![(1, rect(0, 0, 8_000, 6_000))];
+    shapes.extend((0..2_001).map(|index| (1, label(index, 3_000, &format!("n{index}")))));
+    let (_, top) = builder.layout("top", &shapes)?;
+    let mut viewer = viewer(&builder, top)?;
+    let notes = ["Not complete: the striped part", "Not all labels are written.", "The selected shape has too many edges"];
+    assert!(!notes.iter().any(|note| has(&viewer, note)) && viewer.shows_everything());
+    viewer.labels()?;
+    assert_eq!(notes.map(|note| has(&viewer, note)), [false, true, false]);
+    // As if the work for a picture were used up at once.
+    viewer.frame = viewer.index.as_ref().map(|index| index.draw(&viewer.grid, &viewer.styles, 0)).transpose()?;
+    viewer.picture()?;
+    assert_eq!(notes.map(|note| has(&viewer, note)), [true, true, false]);
+    assert!(!viewer.shows_everything() && !viewer.is_elsewhere() && viewer.message().is_none());
+    // Nothing is missing any more after a change that leaves work for all of it.
+    viewer.show_area(&Rect { min: p(5_000, 0), max: p(5_100, 100) })?;
+    viewer.picture()?;
+    viewer.labels()?;
+    assert!(!notes.iter().any(|note| has(&viewer, note)), "{:?}", viewer.sentences());
+    viewer.click(50, 40)?;
+    viewer.picture()?;
+    // As if there were no work left for the outline.
+    if let Some(selection) = &mut viewer.selection {
+        selection.hit.shape = siliconcraft_database::ShapeId(9_999);
+    }
+    viewer.picture = None;
+    viewer.picture()?;
+    assert_eq!(notes.map(|note| has(&viewer, note)), [false, false, true]);
+
+    // A blank view does not say that nothing is there while a layer is left out.
+    viewer.show_area(&Rect { min: p(20_000, 0), max: p(20_100, 100) })?;
+    viewer.picture()?;
+    assert!(viewer.is_elsewhere());
+    let none = Limits { ink_bytes: 0, places: 0 };
+    viewer.frame = viewer.index.as_ref().map(|index| index.draw_within(&viewer.grid, &viewer.styles, FRAME_STEPS, none)).transpose()?;
+    assert!(has(&viewer, "1 layer is not drawn") && !viewer.is_elsewhere() && viewer.message().is_none());
+    // Neither does one that ended before its first shape.
+    viewer.show_area(&Rect { min: p(5_000, 0), max: p(5_100, 100) })?;
+    viewer.frame = viewer.index.as_ref().map(|index| index.draw(&viewer.grid, &viewer.styles, 0)).transpose()?;
+    assert!(viewer.rows.iter().all(|row| !row.on_screen));
+    assert!(!viewer.is_elsewhere() && viewer.message().is_none());
     Ok(())
 }
 

@@ -209,6 +209,28 @@ fn keys_move_zoom_fit_and_clear() -> Result<()> {
 }
 
 #[test]
+fn a_view_beside_the_layout_names_the_key_that_helps() -> Result<()> {
+    let mut window = window(design()?, 1.0)?;
+    let note = "Nothing in this part of the cell. Press F to see all of it.";
+    assert!(!canvas_text(&window).contains("Press F"));
+    for _ in 0..10 {
+        window.key_press(Key::ArrowRight);
+    }
+    window.run();
+    assert!(canvas_text(&window).contains(note), "{}", canvas_text(&window));
+    window.key_press(Key::F);
+    window.run();
+    assert!(!canvas_text(&window).contains("Press F"));
+
+    let mut empty = Database::new()?;
+    let library = empty.create_library("lib")?;
+    cell(&mut empty, library, "bare", &[])?;
+    let text = canvas_text(&self::window(empty, 1.0)?);
+    assert!(text.contains("Cell bare has no shapes.") && !text.contains("Press F"), "{text}");
+    Ok(())
+}
+
+#[test]
 fn a_drag_moves_the_drawing_with_the_pointer_and_selects_nothing() -> Result<()> {
     for scale in [1.0, 1.25, 2.0] {
         let mut window = window(design()?, scale)?;
@@ -474,11 +496,125 @@ fn labels_are_written_where_they_fit() -> Result<()> {
     let text = |x, y, text: &str| (1, Geometry::Label { at: Point { x, y }, text: text.into() });
     let (_, view) =
         cell(&mut design, library, "names", &[(1, rect(0, 0, 1000, 1000)), text(100, 500, "VDD"), text(100, 501, "VSS"), text(500, 500, "a\nb")])?;
-    let window = window(design, 1.0)?;
+    let mut window = window(design, 1.0)?;
     assert_eq!(window.state().viewer.view(), Some(view));
     let written: Vec<usize> = window.state().texts.iter().map(|(index, _)| *index).collect();
     // Two of them are at almost the same place, and one of those is left as a dot.
     assert_eq!(written.len(), 2, "{written:?}");
+    // They move with the drawing.
+    let across = window.state().viewer.grid().size().0.div_ceil(8) as f32;
+    let expected: Vec<_> = window.state().texts.iter().map(|&(index, [left, top])| (index, [left + across, top])).collect();
+    window.key_press(Key::ArrowLeft);
+    window.run();
+    assert_eq!(window.state().texts, expected);
+    Ok(())
+}
+
+#[test]
+fn the_tiles_on_the_graphics_card_are_the_picture() -> Result<()> {
+    // The harness keeps the textures for itself, so this window has none.
+    let mut viewer = Viewer::new(design()?, None, None, 1024, 768)?;
+    if let Some(view) = viewer.choose(None, None)? {
+        viewer.open(view)?;
+    }
+    let mut app = App::new(viewer, "Chip".into());
+    let context = egui::Context::default();
+    context.set_fonts(fonts());
+    let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(3600.0, 2500.0)));
+    let mut images = std::collections::BTreeMap::new();
+    for _ in 0..3 {
+        let mut output = context.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |ui| show(ui, &mut app));
+        for (id, changes) in std::mem::take(&mut output.textures_delta.set) {
+            for change in changes.into_iter().filter(|change| change.pos.is_none()) {
+                let egui::ImageData::Color(image) = change.image;
+                images.insert(id, image);
+            }
+        }
+        output.textures_delta.clear();
+    }
+    let tiles: Vec<_> = app.tiles.iter().map(|(texture, corner)| (texture.id(), *corner)).collect();
+    assert_eq!(tiles.len(), 4);
+    let Some((_, picture)) = app.viewer.picture()? else { return Err(crate::Refusal::overflow("no picture")) };
+    let mut shown = vec![0; picture.rgb.len()];
+    for (id, [column, row]) in tiles {
+        let image = &images[&id];
+        for (index, pixel) in image.pixels().iter().enumerate() {
+            let start = 3 * ((row + index / image.width()) * picture.width as usize + column + index % image.width());
+            shown[start..start + 3].copy_from_slice(&pixel.to_array()[..3]);
+        }
+    }
+    assert!(shown == picture.rgb);
+    Ok(())
+}
+
+#[test]
+fn long_names_are_cut() -> Result<()> {
+    // Nothing limits a name. With one of a million letters every frame of the window took 0.13 s.
+    let long = "n".repeat(5_000);
+    let mut design = Database::new()?;
+    let library = design.create_library(&format!("l{long}"))?;
+    cell(&mut design, library, &long, &[(1, rect(0, 0, 10, 10))])?;
+    let mut viewer = Viewer::new(design, None, None, 1024, 768)?;
+    if let Some(view) = viewer.choose(None, Some(&long))? {
+        viewer.open(view)?;
+    }
+    let mut window = Harness::builder()
+        .with_size([1000.0, 640.0])
+        .with_context_setup(|context| context.set_fonts(fonts()))
+        .build_ui_state(show, App::new(viewer, format!("p{long}")));
+    window.run();
+    let texts = |window: &Window<'_>| -> Vec<String> {
+        window.query_all_by(|_| true).flat_map(|node| [node.accesskit_node().label(), node.accesskit_node().value()]).flatten().collect()
+    };
+    let shown = texts(&window);
+    assert!(shown.iter().all(|text| text.len() < 1_000), "{:?}", shown.iter().map(String::len).max());
+    for start in ["pnnn", "lnnn", "Layout lnnn"] {
+        // The font of the tests has the ellipsis.
+        let found: Vec<&String> = shown.iter().filter(|text| text.starts_with(start)).collect();
+        assert!(found.iter().any(|text| text.contains("n\u{2026}")), "{start}: {found:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn counts_that_ended_early_are_not_given_as_exact() -> Result<()> {
+    // 1,200 rectangles on top of each other, with more labels than the panel lists.
+    let mut design = Database::new()?;
+    let library = design.create_library("lib")?;
+    let mut shapes = vec![(1, rect(0, 0, 900, 900))];
+    shapes.extend((0..20).map(|index| (1, Geometry::Label { at: Point { x: 10 + 40 * index, y: 500 }, text: format!("t{index}") })));
+    let (leaf, _) = cell(&mut design, library, "leaf", &shapes)?;
+    let (_, top) = cell(&mut design, library, "top", &[])?;
+    let array = ArraySpec { columns: 30, rows: 40, column_pitch: Point::default(), row_pitch: Point::default() };
+    design.place_array_instance(top, leaf, "X", at(0, 0), array)?;
+    let mut window = window(design, 1.0)?;
+    click(&mut window, 450, 100);
+    let line = |start: &str| {
+        let found = window.get_by(|node| node.role() == Role::Label && node.value().is_some_and(|text| text.starts_with(start)));
+        found.value().unwrap_or_default()
+    };
+    assert!(line("Shape: ").ends_with(", 1 of at least 1000 here. Zoom in to choose"), "{}", line("Shape: "));
+    let labels = line("Labels of its layer on it: ");
+    assert!(labels.ends_with(", and perhaps more") && labels.matches('t').count() > 16, "{labels}");
+    Ok(())
+}
+
+#[test]
+fn a_search_for_labels_that_ends_early_does_not_say_none() -> Result<()> {
+    // More labels in the box of the shape, and beside it, than a search looks at.
+    let mut design = Database::new()?;
+    let library = design.create_library("lib")?;
+    let points = [(0, 0), (900, 0), (900, 100), (100, 100), (100, 900), (0, 900)].map(|(x, y)| Point { x, y }).to_vec();
+    let corner = Geometry::Polygon(siliconcraft_geometry::Polygon { points });
+    let (mark, _) = cell(&mut design, library, "mark", &[(1, Geometry::Label { at: Point { x: 500, y: 500 }, text: "beside".into() })])?;
+    let (_, top) = cell(&mut design, library, "top", &[(1, corner)])?;
+    let array = ArraySpec { columns: 1 << 11, rows: 1 << 11, column_pitch: Point::default(), row_pitch: Point::default() };
+    design.place_array_instance(top, mark, "X", at(0, 0), array)?;
+    let mut window = window(design, 1.0)?;
+    click(&mut window, 50, 300);
+    let line = window.get_by(|node| node.role() == Role::Label && node.value().is_some_and(|text| text.starts_with("Labels of its layer")));
+    let labels = line.value().unwrap_or_default();
+    assert_eq!(labels, "Labels of its layer on it: not determined, because too many are near it");
     Ok(())
 }
 

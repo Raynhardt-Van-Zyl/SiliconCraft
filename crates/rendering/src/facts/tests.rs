@@ -69,6 +69,13 @@ fn a_label_lists_the_other_labels_at_its_point() -> Result<()> {
     let (_, top) = builder.layout("top", &[(1, label(5, 5, "a")), (1, label(5, 5, "b")), (1, label(6, 5, "c"))])?;
     let facts = facts_at(&builder, top, 5, 5)?;
     assert_eq!((facts.kind, facts.text.as_deref(), facts.labels_on_it), (ShapeKind::Label, Some("a"), Some(vec!["b".into()])));
+
+    // The same label in another placement of its cell is another one.
+    let (mark, _) = builder.layout("mark", &[(1, label(0, 0, "vdd"))])?;
+    let (_, top) = builder.layout("two", &[])?;
+    builder.place(top, mark, at(5, 5))?;
+    builder.place(top, mark, at(5, 5))?;
+    assert_eq!(facts_at(&builder, top, 5, 5)?.labels_on_it, Some(vec!["vdd".into()]));
     Ok(())
 }
 

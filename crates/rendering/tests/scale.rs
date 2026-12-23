@@ -61,10 +61,18 @@ fn fastest<T>(mut step: impl FnMut() -> Result<T>) -> Result<(T, f64)> {
 
 /// Show a layout fitted, with a few pixels for each cell, and close by, and pick in each view.
 fn measure(what: &str, design: &Database, view: ViewId, pitch: i64) -> Result<()> {
+    measure_layers(what, design, view, pitch, |_| true)
+}
+
+/// The same with some of the layers.
+fn measure_layers(what: &str, design: &Database, view: ViewId, pitch: i64, visible: impl Fn(LayerId) -> bool) -> Result<()> {
     let start = Instant::now();
     let index = SceneIndex::build(design, view)?;
     println!("{what}: {} shapes, index {:.1} ms", index.shapes(), start.elapsed().as_secs_f64() * 1e3);
-    let styles = project_styles(None, &index.layers().iter().copied().collect())?;
+    let mut styles = project_styles(None, &index.layers().iter().copied().collect())?;
+    for style in &mut styles {
+        style.visible = visible(style.layer);
+    }
     let Some(bounds) = index.bounds() else { return Ok(()) };
     let middle = p(bounds.min.x / 2 + bounds.max.x / 2, bounds.min.y / 2 + bounds.max.y / 2);
     let around = |width: i64| Rect { min: p(middle.x - width / 2, middle.y - width / 4), max: p(middle.x + width / 2, middle.y + width / 4) };
@@ -73,7 +81,7 @@ fn measure(what: &str, design: &Database, view: ViewId, pitch: i64) -> Result<()
     for (name, area) in views {
         let grid = PixelGrid::fit(Some(&area), SIZE.0, SIZE.1)?;
         let (frame, drawn) = fastest(|| index.draw(&grid, &styles, FRAME_STEPS))?;
-        let (picture, painted) = fastest(|| Ok(paint(&frame, &styles, Theme::Dark, None)))?;
+        let (picture, painted) = fastest(|| paint(&frame, &styles, Theme::Dark, None))?;
         let (hits, picked) = fastest(|| index.hits(&grid, &styles, SIZE.0 / 2, SIZE.1 / 2))?;
         let (labels, written) = fastest(|| index.labels(&grid, &styles))?;
         println!(
@@ -171,6 +179,40 @@ fn nine_hundred_layers_over_each_other() -> Result<()> {
     let array = ArraySpec { columns: 3000, rows: 3000, column_pitch: p(3000, 0), row_pitch: p(0, 3000) };
     design.place_array_instance(top, leaf, "X", at(0, 0, 0), array)?;
     measure("layers", &design, top, 3000)
+}
+
+#[test]
+#[ignore = "prints times"]
+fn one_visible_layer_of_thirty_thousand() -> Result<()> {
+    let (mut design, library) = library()?;
+    let (leaf, view) = layout(&mut design, library, "leaf")?;
+    for number in 0..30_000 {
+        design.insert_shape(view, LayerId(number as u32), square(number % 175 * 100, number / 175 * 100, 50))?;
+    }
+    let (_, top) = layout(&mut design, library, "top")?;
+    let array = ArraySpec { columns: 3000, rows: 3000, column_pitch: p(17_500, 0), row_pitch: p(0, 17_500) };
+    design.place_array_instance(top, leaf, "X", at(0, 0, 0), array)?;
+    // At two and a half pixels for each cell no group is small.
+    measure_layers("hidden layers", &design, top, 10_000, |layer| layer.0 == 29_999)
+}
+
+#[test]
+#[ignore = "prints times"]
+fn wires_around_the_view() -> Result<()> {
+    // The view is inside the box of every wire, and none of their pieces comes near it.
+    let (mut design, library) = library()?;
+    let (leaf, view) = layout(&mut design, library, "leaf")?;
+    let far = 1_000_000_000;
+    let points = vec![p(-far, far), p(-far, -far), p(far, -far), p(far, far), p(-far / 2, far)];
+    design.insert_shape(
+        view,
+        LayerId(1),
+        Geometry::Path(siliconcraft_geometry::Path { points, width: 100, end: siliconcraft_geometry::PathEnd::Flush }),
+    )?;
+    let (_, top) = layout(&mut design, library, "top")?;
+    let array = ArraySpec { columns: 3000, rows: 3000, column_pitch: p(1, 0), row_pitch: p(0, 1) };
+    design.place_array_instance(top, leaf, "X", at(0, 0, 0), array)?;
+    measure("wires", &design, top, 1000)
 }
 
 #[test]

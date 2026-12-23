@@ -284,7 +284,7 @@ fn describe(ui: &Ui, viewer: &Viewer, selection: &Selection) -> Vec<(&'static st
     let which = match (selection.total, selection.complete) {
         (1, true) => "the only one here".into(),
         (total, true) => format!("{} of {total} here. Click again for the next", selection.position),
-        (total, false) => format!("{} of more than {total} here. Zoom in to choose", selection.position),
+        (total, false) => format!("{} of at least {total} here. Zoom in to choose", selection.position),
     };
     let mut lines = vec![("Shape", format!("{kind} {}, {which}", selection.hit.shape.0))];
     if let Some(text) = &facts.text {
@@ -319,12 +319,16 @@ fn describe(ui: &Ui, viewer: &Viewer, selection: &Selection) -> Vec<(&'static st
         lines.push(("Outline", format!("approximate: {reason}")));
     }
     lines.push(("Stored net", facts.stored_net.as_ref().map_or_else(|| "none stored".into(), |net| name(ui, net))));
-    let labels = match &facts.labels_on_it {
-        None => "not determined, because the outline is approximate".into(),
-        Some(labels) if labels.is_empty() => "none".into(),
-        Some(labels) => labels.iter().map(|label| name(ui, label)).collect::<Vec<_>>().join(", "),
+    let labels = match (&facts.labels_on_it, facts.labels_complete) {
+        (None, _) => "not determined, because the outline is approximate".into(),
+        (Some(labels), true) if labels.is_empty() => "none".into(),
+        (Some(labels), false) if labels.is_empty() => "not determined, because too many are near it".into(),
+        (Some(labels), complete) => {
+            let more = if complete { "" } else { ", and perhaps more" };
+            labels.iter().map(|label| name(ui, label)).collect::<Vec<_>>().join(", ") + more
+        }
     };
-    lines.push(("Labels of its layer on it", if facts.labels_complete { labels } else { format!("{labels} and more") }));
+    lines.push(("Labels of its layer on it", labels));
     lines
 }
 
@@ -352,6 +356,12 @@ fn selected(ui: &mut Ui, app: &App) {
     });
 }
 
+/// Why the canvas is blank, if it is, and the key that helps.
+fn blank(viewer: &Viewer) -> Option<String> {
+    let help = if viewer.is_elsewhere() { " Press F to see all of it." } else { "" };
+    viewer.message().map(|message| message + help)
+}
+
 fn canvas_id() -> egui::Id {
     egui::Id::unique("canvas")
 }
@@ -366,7 +376,7 @@ fn canvas(ui: &mut Ui, app: &mut App) {
     let label = {
         let place = app.viewer.open_entry().map(|entry| format!("Layout {} / {}.", name(ui, &entry.library), name(ui, &entry.cell)));
         let sentences = app.viewer.sentences().into_iter().map(|text| sentence(ui, &text));
-        place.into_iter().chain(app.viewer.message().map(|text| sentence(ui, &text))).chain(sentences).collect::<Vec<_>>().join(" ")
+        place.into_iter().chain(blank(&app.viewer).map(|text| sentence(ui, &text))).chain(sentences).collect::<Vec<_>>().join(" ")
     };
     response.widget_info(|| WidgetInfo::labeled(Role::Canvas, true, &label));
 }
@@ -454,7 +464,7 @@ fn draw(ui: &Ui, app: &mut App, pixels: CanvasPixels) {
         let to = pixels.corner((column + width) as f32, (row + height) as f32);
         painter.image(texture.id(), egui::Rect::from_min_max(from, to), whole, Color32::WHITE);
     }
-    if let Some(message) = app.viewer.message() {
+    if let Some(message) = blank(&app.viewer) {
         let font = FontId::proportional(16.0);
         painter.text(ui.max_rect().center(), Align2::CENTER_CENTER, sentence(ui, &message), font, strong);
     }

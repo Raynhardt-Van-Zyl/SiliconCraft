@@ -68,9 +68,9 @@ cargo run -p siliconcraft-cli -- info ./amplifier --pdk ./pdks/example/1.0.0 --j
 cargo run --release -p siliconcraft-desktop -- ./amplifier --cell Amp --library analog --pdk ./pdks/example/1.0.0
 ```
 
-This opens a window with the cell and everything placed in it. Without `--cell`, the first layout that is not
-placed in another one opens, and the list on the left has the others. Without `--pdk` the layers have numbers
-instead of names. Build with `--release`: a debug build draws many times slower.
+This opens a window with the cell and everything placed in it. Without `--cell`, the first layout with shapes
+that is not placed in another one opens, and the list on the left has the others. Without `--pdk` the layers
+have numbers instead of names. Build with `--release`: a debug build draws many times slower.
 
 - **Moving.** Drag to move, turn the wheel to zoom at the pointer, and press `F` to see everything. The arrow
   keys move and `+` and `-` zoom.
@@ -83,9 +83,9 @@ The window shows the project as it was when it was opened, and changes nothing i
 
 A pixel is lit where a shape covers any part of it. So a gap narrower than a pixel can disappear, and two
 wires that are close can look joined: zoom in before you conclude that they touch. Shapes smaller than a pixel
-are drawn merged and never left out. The line at the bottom says how many are merged, and which shapes are
-drawn approximately, such as sloped and round wires. When a view holds more than one picture can show, the
-unfinished part has an edge and stripes.
+are drawn merged and never left out. The lines at the bottom say how many are merged, and how many are drawn
+approximately, such as sloped wires and wires with round ends. Those have dashed edges. When a view holds more
+than one picture can show, the unfinished part has an edge and stripes.
 
 The work for a picture has a limit, so a large design does not stop the window. On an Intel Core Ultra 7 255H
 laptop the limit is about half a second, or 0.8 s with 900 layers. There, at 1920 x 1200 pixels, a million

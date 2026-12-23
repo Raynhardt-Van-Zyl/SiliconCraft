@@ -289,6 +289,60 @@ fn a_dense_array_of_any_size_takes_a_few_steps() -> Result<()> {
 }
 
 #[test]
+fn work_that_is_not_for_a_pixel_is_counted() -> Result<()> {
+    // The same array in a layout of two layers and of 6,400. The others are in a cell beside the canvas, but each
+    // group is compared with a set of all of them.
+    let used = |layers: u32| -> Result<u64> {
+        let mut builder = Builder::new()?;
+        let (leaf, _) = builder.layout("leaf", &[(0, rect(0, 0, 30, 30))])?;
+        let (others, _) = builder.layout("others", &(1..layers).map(|layer| (layer, rect(0, 0, 30, 30))).collect::<Vec<_>>())?;
+        let (_, top) = builder.layout("top", &[])?;
+        builder.array(top, leaf, at(0, 0), (30, 30), p(100, 0), p(0, 100))?;
+        builder.array(top, others, at(1_000_000, 0), (1, 1), p(0, 0), p(0, 0))?;
+        let (scene, styles) = scene(&builder, top)?;
+        let grid = PixelGrid::fit(Some(&Rect { min: p(0, 0), max: p(3_000, 3_000) }), 1000, 1000)?;
+        let frame = scene.draw(&grid, &styles, FRAME_STEPS)?;
+        assert_eq!((frame.is_finished(), frame.counts.drawn), (true, 900));
+        Ok(frame.counts.steps)
+    };
+    let (two, many) = (used(2)?, used(6_400)?);
+    // 900 elements are cut out in 899 steps, and 100 words are read for each of those groups.
+    assert!(many >= two + 899 * (100 / 32), "{two} and {many}");
+
+    // A wire is worked out again for each placement, although nothing of these is on the canvas.
+    let mut builder = Builder::new()?;
+    let corner = wire(&[(0, 0), (9_000, 0), (9_000, 9_000)], 4, PathEnd::Flush);
+    let (leaf, _) = builder.layout("leaf", &[(1, corner)])?;
+    let (_, top) = builder.layout("top", &[])?;
+    builder.array(top, leaf, at(0, 0), (30, 30), p(1, 0), p(0, 1))?;
+    let (scene, styles) = scene(&builder, top)?;
+    let grid = PixelGrid::fit(Some(&Rect { min: p(1_000, 1_000), max: p(2_000, 2_000) }), 100, 100)?;
+    let frame = scene.draw(&grid, &styles, FRAME_STEPS)?;
+    assert_eq!((frame.is_finished(), frame.counts.drawn), (true, 0));
+    assert!(frame.counts.steps >= 900 * (16 + 3 * 2), "{:?}", frame.counts);
+    Ok(())
+}
+
+#[test]
+fn only_what_is_visible_can_be_missing() -> Result<()> {
+    let mut builder = Builder::new()?;
+    let (leaf, _) = builder.layout("leaf", &[(2, rect(0, 0, 30, 30))])?;
+    let (_, top) = builder.layout("top", &[(1, rect(0, 0, 30, 30))])?;
+    builder.array(top, leaf, at(50, 0), (2, 1), p(50, 0), p(0, 0))?;
+    let (scene, mut styles) = scene(&builder, top)?;
+    let grid = PixelGrid::fit(scene.bounds().as_ref(), 200, 100)?;
+    // The fewest steps in which the rectangle is drawn leave none for the array.
+    let enough = |styles: &[LayerStyle]| -> Result<Option<Frame>> {
+        let frames = (0..100).map(|steps| scene.draw(&grid, styles, steps)).collect::<Result<Vec<_>>>()?;
+        Ok(frames.into_iter().find(|frame| frame.counts.drawn == 1))
+    };
+    assert_eq!(enough(&styles)?.map(|frame| frame.is_finished()), Some(false));
+    styles[1].visible = false;
+    assert_eq!(enough(&styles)?.map(|frame| frame.is_finished()), Some(true), "nothing that is visible is missing");
+    Ok(())
+}
+
+#[test]
 fn elements_on_top_of_each_other_are_drawn_once() -> Result<()> {
     for (columns, rows) in [(p(0, 0), p(0, 0)), (p(7, 0), p(-7, 0))] {
         let mut builder = Builder::new()?;

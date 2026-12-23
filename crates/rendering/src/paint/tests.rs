@@ -90,7 +90,7 @@ proptest! {
         let hit = scene.hits(&grid, &styles, wide / 2, grid.height / 2)?.hits.into_iter().next();
         let selected = hit.map(|hit| scene.silhouette(&hit, &grid)).transpose()?;
         let theme = if light { Theme::Light } else { Theme::Dark };
-        prop_assert!(paint(&frame, &styles, theme, selected.as_ref()) == slowly(&frame, &styles, theme, selected.as_ref()));
+        prop_assert!(paint(&frame, &styles, theme, selected.as_ref())? == slowly(&frame, &styles, theme, selected.as_ref()));
     }
 }
 
@@ -100,11 +100,11 @@ fn a_solid_rectangle_has_a_full_edge_and_a_mixed_inside() -> Result<()> {
     let (_, top) = builder.layout("top", &[(1, rect(2, 2, 8, 8))])?;
     let (scene, styles) = scene(&builder, top)?;
     assert_eq!(styles[0].rgba[..3], RED);
-    let picture = paint(&scene.draw(&grid(10, 10), &styles, FRAME_STEPS)?, &styles, Theme::Dark, None);
+    let picture = paint(&scene.draw(&grid(10, 10), &styles, FRAME_STEPS)?, &styles, Theme::Dark, None)?;
     assert_eq!((pixel(&picture, 1, 5), pixel(&picture, 2, 5), pixel(&picture, 3, 5)), ([16, 16, 20], [245, 105, 105], [160, 72, 73]));
     // An area that fills the canvas has no edge at its border.
     let inside = PixelGrid::fit(Some(&Rect { min: p(4, 4), max: p(6, 6) }), 9, 9)?;
-    let picture = paint(&scene.draw(&inside, &styles, FRAME_STEPS)?, &styles, Theme::Dark, None);
+    let picture = paint(&scene.draw(&inside, &styles, FRAME_STEPS)?, &styles, Theme::Dark, None)?;
     assert_eq!(pixel(&picture, 0, 0), [160, 72, 73]);
     Ok(())
 }
@@ -115,7 +115,7 @@ fn approximate_edges_are_dashed_and_unfinished_parts_striped() -> Result<()> {
     let (_, top) = builder.layout("top", &[(1, wire(&[(5, 10), (55, 10)], 10, PathEnd::Round))])?;
     let (scene, styles) = scene(&builder, top)?;
     let frame = scene.draw(&grid(60, 20), &styles, FRAME_STEPS)?;
-    let picture = paint(&frame, &styles, Theme::Dark, None);
+    let picture = paint(&frame, &styles, Theme::Dark, None)?;
     // The upper edge of the wire is in row 5.
     let edge: Vec<[u8; 3]> = (20..28).map(|column| pixel(&picture, column, 5)).collect();
     let (full, faint) = ([245, 105, 105], [131, 61, 63]);
@@ -123,7 +123,7 @@ fn approximate_edges_are_dashed_and_unfinished_parts_striped() -> Result<()> {
 
     let cut = scene.draw(&grid(60, 20), &styles, 0)?;
     for (theme, stripe) in [(Theme::Dark, [255, 200, 0]), (Theme::Light, [176, 64, 0])] {
-        let picture = paint(&cut, &styles, theme, None);
+        let picture = paint(&cut, &styles, theme, None)?;
         assert_eq!((16..20).map(|column| pixel(&picture, column, 0) == stripe).collect::<Vec<_>>(), [false; 4], "above the wire");
         let striped: Vec<bool> = (24..42).map(|column| pixel(&picture, column, 8) == stripe).collect();
         assert_eq!(striped.iter().filter(|&&striped| striped).count(), 4);
@@ -139,7 +139,7 @@ fn an_unfinished_part_of_any_size_can_be_seen() -> Result<()> {
         let mut builder = Builder::new()?;
         let (_, top) = builder.layout("top", &[(1, rect(x, 10, x + side, 10 + side))])?;
         let (scene, styles) = scene(&builder, top)?;
-        let picture = paint(&scene.draw(&grid(30, 30), &styles, 0)?, &styles, Theme::Dark, None);
+        let picture = paint(&scene.draw(&grid(30, 30), &styles, 0)?, &styles, Theme::Dark, None)?;
         // The pixel that holds the lower left corner.
         assert_eq!(pixel(&picture, x as u32, 20), Theme::Dark.stripes(), "{side} nm at {x}");
         assert_eq!(pixel(&picture, x as u32 + 8, 20), Theme::Dark.canvas());
@@ -160,11 +160,24 @@ fn the_layers_below_many_others_change_a_colour_by_at_most_one() -> Result<()> {
     }
     let frame = scene.draw(&grid(100, 40), &styles, FRAME_STEPS)?;
     for theme in [Theme::Dark, Theme::Light] {
-        let (fast, slow) = (paint(&frame, &styles, theme, None), slowly(&frame, &styles, theme, None));
+        let (fast, slow) = (paint(&frame, &styles, theme, None)?, slowly(&frame, &styles, theme, None));
         for (index, (fast, slow)) in fast.rgb.iter().zip(&slow.rgb).enumerate() {
             assert!(fast.abs_diff(*slow) <= 1, "{fast} and {slow} in byte {index}");
         }
     }
+    Ok(())
+}
+
+#[test]
+fn what_cannot_be_painted_is_refused_and_not_left_out() -> Result<()> {
+    let mut builder = Builder::new()?;
+    let (_, top) = builder.layout("top", &[(1, rect(0, 0, 5, 5)), (2, rect(0, 0, 5, 5))])?;
+    let (scene, styles) = scene(&builder, top)?;
+    let frame = scene.draw(&grid(10, 10), &styles, FRAME_STEPS)?;
+    let refusal = paint(&frame, &styles[..1], Theme::Dark, None).err().map(|refusal| refusal.to_string()).unwrap_or_default();
+    assert!(refusal.contains("no style for layer 2"), "{refusal}");
+    let other = Mask::new(&grid(10, 11));
+    assert!(matches!(paint(&frame, &styles, Theme::Dark, Some(&other)), Err(Refusal::Invalid { .. })));
     Ok(())
 }
 

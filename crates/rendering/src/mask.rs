@@ -19,6 +19,9 @@ pub(crate) fn mask_bytes(grid: &PixelGrid) -> u64 {
     u64::from(width.div_ceil(64)) * u64::from(height) * 8
 }
 
+/// Going to the next row takes as long as this many words of one row, because it is elsewhere in memory.
+const ROW_WORDS: u64 = 3;
+
 /// The bits of a word from `first` to `last`.
 fn bits(first: u32, last: u32) -> u64 {
     (u64::MAX << first) & (u64::MAX >> (63 - last))
@@ -64,7 +67,7 @@ impl Mask {
         })
     }
 
-    /// Light a box. Returns how many words it took.
+    /// Light a box. Returns how many words it took, with [`ROW_WORDS`] for each row.
     pub(crate) fn fill(&mut self, pixels: &PixelBox) -> u64 {
         if self.is_full() {
             return 0;
@@ -72,6 +75,7 @@ impl Mask {
         let mut words = 0;
         for row in pixels.rows[0]..=pixels.rows[1] {
             let start = row as usize * self.stride;
+            words += ROW_WORDS;
             for (word, bits) in Self::spans(pixels) {
                 let old = &mut self.words[start + word];
                 self.count += u64::from((bits & !*old).count_ones());
@@ -90,6 +94,7 @@ impl Mask {
         let mut words = 0;
         for row in pixels.rows[0]..=pixels.rows[1] {
             let line = self.row(row);
+            words += ROW_WORDS;
             for (word, bits) in Self::spans(pixels) {
                 words += 1;
                 if line[word] & bits != bits {
@@ -193,9 +198,20 @@ mod tests {
         let grid = PixelGrid::fit(None, 130, 4)?;
         let mut mask = Mask::new(&grid);
         let all = PixelBox { columns: [0, 129], rows: [0, 3] };
-        assert_eq!(mask.fill(&all), 12);
+        assert_eq!(mask.fill(&all), 4 * (3 + ROW_WORDS));
         assert_eq!((mask.fill(&all), mask.covers(&all)), (0, (true, 0)));
         assert!(!mask.get(130, 0) && !mask.get(0, 4) && mask.get(129, 3));
+        Ok(())
+    }
+
+    #[test]
+    fn a_column_takes_more_than_as_many_words_of_a_row() -> Result<()> {
+        // Lines of one pixel over the height of the canvas took three times as long as was counted.
+        let grid = PixelGrid::fit(None, 6_400, 100)?;
+        let mut mask = Mask::new(&grid);
+        let (row, column) = (PixelBox { columns: [0, 6_399], rows: [0, 0] }, PixelBox { columns: [7, 7], rows: [0, 99] });
+        assert!(mask.fill(&column) >= 3 * mask.fill(&row));
+        assert!(mask.covers(&column).1 >= 3 * mask.covers(&row).1);
         Ok(())
     }
 }

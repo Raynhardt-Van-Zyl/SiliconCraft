@@ -207,23 +207,32 @@ impl Viewer {
         if let (Some(library), true) = (library, found.is_empty()) {
             return refuse(format!("library {} has no layout", quoted(library)));
         }
-        for entry in found.iter().filter(|entry| entry.top) {
-            if self.has_shapes(entry.view)? {
-                return Ok(Some(entry.view));
-            }
-        }
-        Ok(found.first().map(|entry| entry.view))
+        let full = self.first_with_shapes(found.iter().filter(|entry| entry.top).map(|entry| entry.view))?;
+        Ok(full.or(found.first().map(|entry| entry.view)))
     }
 
-    fn has_shapes(&self, view: ViewId) -> Result<bool> {
-        for (cell, _) in self.design.hierarchy(view)? {
-            if let Some(view) = self.design.find_view(cell, ViewKind::Layout)?
-                && !self.design.view(view)?.shapes.is_empty()
-            {
-                return Ok(true);
+    /// The first of some layouts that has a shape in it or below it. A layout is looked at once, however many of
+    /// them place it.
+    fn first_with_shapes(&self, views: impl Iterator<Item = ViewId>) -> Result<Option<ViewId>> {
+        // None of these has a shape, or the search would have ended.
+        let mut seen: BTreeSet<ViewId> = BTreeSet::new();
+        for top in views {
+            let mut waiting = vec![top];
+            while let Some(view) = waiting.pop() {
+                if !seen.insert(view) {
+                    continue;
+                }
+                let layout = self.design.view(view)?;
+                if !layout.shapes.is_empty() {
+                    return Ok(Some(top));
+                }
+                let masters: BTreeSet<CellId> = layout.instances.values().map(|instance| instance.master).collect();
+                for master in masters {
+                    waiting.extend(self.design.find_view(master, ViewKind::Layout)?);
+                }
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
     /// Open a layout and show all of it. Layers that were hidden stay hidden. If it is refused, the layout that
@@ -466,8 +475,9 @@ impl Viewer {
             Some(frame) => frame,
             None => {
                 let frame = index.draw(&self.grid, &self.styles, FRAME_STEPS)?;
+                let inked: BTreeSet<LayerId> = frame.layers().collect();
                 for row in &mut self.rows {
-                    row.on_screen = frame.has_ink(row.style.layer);
+                    row.on_screen = inked.contains(&row.style.layer);
                 }
                 self.picture = None;
                 frame
@@ -480,7 +490,7 @@ impl Viewer {
                 self.outlined = !matches!(outline, Some(Err(_)));
                 self.version += 1;
                 self.painted += 1;
-                paint(&frame, &self.styles, self.theme, outline.and_then(Result::ok).as_ref())
+                paint(&frame, &self.styles, self.theme, outline.and_then(Result::ok).as_ref())?
             }
         };
         Ok(Some((self.frame.insert(frame), self.picture.insert(picture))))
@@ -600,6 +610,13 @@ impl Viewer {
         cell.map(|cell| plain(&cell.name)).unwrap_or_default()
     }
 
+    /// Whether the canvas is blank only because of where it is, so that [`Viewer::fit`] shows something else.
+    pub fn is_elsewhere(&self) -> bool {
+        let inside = self.index.as_ref().is_some_and(|index| index.bounds().is_some());
+        let finished = self.frame.as_ref().is_some_and(|frame| frame.is_finished() && frame.layers_left_out == 0);
+        inside && finished && self.rows.iter().any(|row| row.style.visible) && self.rows.iter().all(|row| !row.on_screen)
+    }
+
     /// Why the canvas is blank, if it is.
     pub fn message(&self) -> Option<String> {
         if self.layouts.is_empty() {
@@ -617,13 +634,11 @@ impl Viewer {
         if self.rows.iter().all(|row| !row.style.visible) {
             return Some("All layers of this cell are hidden.".into());
         }
-        let blank =
-            self.frame.as_ref().is_some_and(|frame| frame.is_finished() && frame.layers_left_out == 0 && self.rows.iter().all(|row| !row.on_screen));
-        blank.then(|| {
+        self.is_elsewhere().then(|| {
             let left_out = index.left_out();
             let drawable = if left_out.shapes == 0 && left_out.cells_without_layout.is_empty() { "" } else { " that can be drawn" };
             let visible = if self.rows.iter().all(|row| row.style.visible) { "" } else { " on the visible layers" };
-            format!("Nothing{drawable}{visible} in this part of the cell. Press F to see all of it.")
+            format!("Nothing{drawable}{visible} in this part of the cell.")
         })
     }
 

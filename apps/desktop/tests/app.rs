@@ -162,6 +162,10 @@ fn a_picture_shows_the_layout_and_leaves_the_project_alone() {
     assert!(error(&again).contains("exists already"), "{}", error(&again));
     assert_eq!(fs::read(sandbox.0.join("chip.png")).unwrap(), bytes);
 
+    let beside = sandbox.run(&["chip", "--picture", "beside.png", "--area", "5000,5000,6000,6000"]);
+    let said = answer(&beside, 0);
+    assert!(said.contains("Nothing in this part of the cell.") && !said.contains("Press"), "there are no keys here: {said}");
+
     let light = sandbox.run(&["chip", "--picture", "light.png", "--cell=pad", "--theme=light"]);
     assert!(answer(&light, 0).contains("1024 x 768 pixels"));
     let light = from_png_bytes(&fs::read(sandbox.0.join("light.png")).unwrap()).unwrap();

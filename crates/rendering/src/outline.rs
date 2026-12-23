@@ -51,6 +51,8 @@ impl<'a> Outline<'a> {
     pub(crate) fn detail(&self) -> Detail {
         match self {
             Self::Box(_) => Detail::Box,
+            // A straight wire needs no more work than a rectangle.
+            Self::Strips(strips) if strips.len() == 1 => Detail::Box,
             Self::Anchor(_) => Detail::Anchor,
             Self::Polygon(_) | Self::Strips(_) => Detail::Exact,
             Self::RoughPolygon(_) | Self::RoughWire(_) => Detail::Approximate,
@@ -70,13 +72,22 @@ impl<'a> Outline<'a> {
         Ok(Cover { bounds, detail: self.detail() })
     }
 
-    /// How many corners there are to look at before the first pixel.
+    /// How many corners or rectangles there are to look at.
     pub(crate) fn corners(&self) -> u64 {
         match self {
             Self::Box(_) | Self::Anchor(_) => 0,
             Self::Polygon(polygon) | Self::RoughPolygon(polygon) => polygon.points.len() as u64,
             Self::Strips(strips) => strips.len() as u64,
             Self::RoughWire(pieces) => 4 * pieces.len() as u64,
+        }
+    }
+
+    /// The work before the first pixel. The parts of a wire are made again for each place it is drawn at.
+    pub(crate) fn steps(&self) -> u64 {
+        match self {
+            Self::Box(_) | Self::Anchor(_) | Self::Polygon(_) | Self::RoughPolygon(_) => self.corners(),
+            Self::Strips(_) => 16 + 3 * self.corners(),
+            Self::RoughWire(_) => 16 + 2 * self.corners(),
         }
     }
 
@@ -302,6 +313,8 @@ mod tests {
         let outline = Outline::of(&bent)?;
         assert_eq!(outline.cover()?, Cover { bounds: Rect { min: p(0, -2), max: p(12, 8) }, detail: Detail::Exact });
         assert_eq!((outline.contains(p(12, 8))?, outline.contains(p(0, 8))?), (Some(true), Some(false)));
+        let straight = wire(&[(0, 0), (4, 0), (10, 0)], 4, PathEnd::HalfWidth);
+        assert_eq!(Outline::of(&straight)?.cover()?, Cover { bounds: Rect { min: p(-2, -2), max: p(12, 2) }, detail: Detail::Box });
         let triangle = Geometry::Polygon(Polygon { points: vec![p(0, 0), p(20, 0), p(0, 20)] });
         let outline = Outline::of(&triangle)?;
         assert_eq!((outline.contains(p(10, 10))?, outline.contains(p(11, 10))?), (Some(true), Some(false)));

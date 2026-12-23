@@ -137,11 +137,19 @@ impl<'a> LayerSet<'a> {
 
     /// The positions, ascending.
     pub fn positions(self) -> impl Iterator<Item = usize> + 'a {
-        self.0.iter().enumerate().flat_map(|(index, &word)| {
-            std::iter::successors((word != 0).then_some(word), |word| Some(word & (word - 1)).filter(|&word| word != 0))
-                .map(move |word| index * 64 + word.trailing_zeros() as usize)
-        })
+        self.0.iter().enumerate().flat_map(|(index, &word)| ones(index, word))
     }
+
+    /// The positions that are in both sets, ascending. The others cost no more than reading the words.
+    pub fn shared(self, other: LayerSet<'a>) -> impl Iterator<Item = usize> + 'a {
+        self.0.iter().zip(other.0).enumerate().flat_map(|(index, (&a, &b))| ones(index, a & b))
+    }
+}
+
+/// The positions of the set bits in the word at an index.
+fn ones(index: usize, word: u64) -> impl Iterator<Item = usize> {
+    std::iter::successors((word != 0).then_some(word), |word| Some(word & (word - 1)).filter(|&word| word != 0))
+        .map(move |word| index * 64 + word.trailing_zeros() as usize)
 }
 
 /// Two groups of one walk with equal places hold the same shapes at the same coordinates.

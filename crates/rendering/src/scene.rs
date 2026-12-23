@@ -27,7 +27,8 @@ const MAX_INK_BYTES: u64 = 1 << 28;
 const MAX_PLACES: usize = 1 << 20;
 
 /// The work that a picture of a layout may take. A step is about the time for one small shape, and there is
-/// one for each shape, each group and each 64 words of a mask. What takes longer counts for more.
+/// one for each shape, each group and each 64 words of a mask. What takes longer counts for more, such as a
+/// group in a layout of more than 2,000 layers.
 pub const FRAME_STEPS: u64 = 1 << 24;
 /// For a block of array elements, which has to be measured and cut in two.
 const BLOCK_STEPS: u64 = 4;
@@ -103,6 +104,11 @@ impl Frame {
 
     pub fn is_finished(&self) -> bool {
         self.unfinished.is_none()
+    }
+
+    /// The layers with a lit pixel, in drawing order.
+    pub fn layers(&self) -> impl Iterator<Item = LayerId> + '_ {
+        self.inks.iter().map(|ink| ink.layer)
     }
 
     /// Whether a layer has a lit pixel.
@@ -254,11 +260,6 @@ struct Painter<'a> {
     rest: Option<Boxes>,
 }
 
-/// The positions that two sets share.
-fn shared<'a>(a: LayerSet<'a>, b: &'a [u64]) -> impl Iterator<Item = usize> + 'a {
-    a.positions().filter(|&position| LayerSet::from_words(b).contains(position))
-}
-
 impl Painter<'_> {
     /// Whether a group can be drawn as the pixels it touches. Each of them is then next to one that a shape of
     /// the group lights.
@@ -277,7 +278,7 @@ impl Walker for Painter<'_> {
         if self.budget.is_spent() {
             return Ok(Step::Stop);
         }
-        self.budget.spend(if group.repeat.is_some() { BLOCK_STEPS } else { 1 });
+        self.budget.spend_group(if group.repeat.is_some() { BLOCK_STEPS } else { 1 }, self.shown.len());
         if !group.layers.intersects(LayerSet::from_words(&self.shown)) {
             return Ok(Step::Past);
         }
@@ -285,7 +286,7 @@ impl Walker for Painter<'_> {
             return Ok(Step::Past);
         };
         let shown = std::mem::take(&mut self.shown);
-        let lit = shared(group.layers, &shown).all(|layer| {
+        let lit = group.layers.shared(LayerSet::from_words(&shown)).all(|layer| {
             let Some(ink) = &self.inks[layer].0 else { return false };
             let (lit, words) = ink.covers(&pixels);
             self.budget.spend_words(words);
@@ -293,7 +294,7 @@ impl Walker for Painter<'_> {
         });
         let fine = !lit && self.is_fine(&group.bounds, group.repeat);
         if fine {
-            for layer in shared(group.layers, &shown) {
+            for layer in group.layers.shared(LayerSet::from_words(&shown)) {
                 let words = self.ink(layer).fill(&pixels);
                 self.budget.spend_words(words);
             }

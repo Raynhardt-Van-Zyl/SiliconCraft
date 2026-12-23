@@ -187,7 +187,7 @@ impl Walker for Finder<'_> {
         if self.budget.is_spent() {
             return Ok(Step::Stop);
         }
-        self.budget.spend(1);
+        self.budget.spend_group(1, self.layer.len());
         let wanted = group.labels && group.layers.intersects(LayerSet::from_words(&self.layer)) && group.bounds.touches(&self.area);
         Ok(if wanted { Step::Into } else { Step::Past })
     }

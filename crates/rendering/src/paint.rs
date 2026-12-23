@@ -1,8 +1,12 @@
 //! From lit pixels to colours. The window and `--picture` show the same bytes.
 
+use std::collections::BTreeMap;
+
 use crate::mask::Mask;
 use crate::scene::{Frame, Ink};
-use crate::{Fill, LayerStyle};
+use crate::{Fill, LayerId, LayerStyle, Refusal, Result};
+
+const WHAT: &str = "rendering::paint";
 
 /// The colours behind and on the drawing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -201,19 +205,26 @@ fn strokes(layers: &[Layer<'_>], row: u32, word: usize, mut open: Open, strokes:
 ///
 /// Layers that are hidden below others are skipped, so the time does not grow with all that is lit. A channel can
 /// then differ by one from what all layers together give.
-pub fn paint(frame: &Frame, styles: &[LayerStyle], theme: Theme, selected: Option<&Mask>) -> Picture {
+///
+/// A lit layer without a style is refused, and so is a mask of another size. Leaving them out would look as if
+/// nothing were there.
+pub fn paint(frame: &Frame, styles: &[LayerStyle], theme: Theme, selected: Option<&Mask>) -> Result<Picture> {
     let (width, height) = frame.size;
+    if let Some((across, down)) = selected.map(Mask::size).filter(|&size| size != frame.size) {
+        return Err(Refusal::invalid(WHAT, format!("a selection of {across} x {down} pixels on a frame of {width} x {height}")));
+    }
+    let styles: BTreeMap<LayerId, &LayerStyle> = styles.iter().map(|style| (style.layer, style)).collect();
     let mut rgb: Vec<u8> = theme.canvas().repeat(width as usize * height as usize);
     let words = width.div_ceil(64) as usize;
     let layers: Vec<Layer<'_>> = frame
         .inks
         .iter()
-        .filter_map(|ink| {
-            let style = styles.iter().find(|style| style.layer == ink.layer)?;
+        .map(|ink| {
+            let style = *styles.get(&ink.layer).ok_or_else(|| Refusal::invalid(WHAT, format!("no style for layer {}", ink.layer.0)))?;
             let [red, green, blue, _] = style.rgba;
-            Some((ink, style, theme.shade([red, green, blue])))
+            Ok((ink, style, theme.shade([red, green, blue])))
         })
-        .collect();
+        .collect::<Result<_>>()?;
     let bytes = width as usize * 3;
     let mut found: Vec<Stroke> = Vec::new();
     for (row, line) in (0..height).zip(rgb.chunks_exact_mut(bytes)) {
@@ -224,7 +235,7 @@ pub fn paint(frame: &Frame, styles: &[LayerStyle], theme: Theme, selected: Optio
                     blend(&mut line[3 * column..3 * column + 3], colour, alpha);
                 }
             }
-            if let Some(selected) = selected.filter(|selected| selected.size() == frame.size) {
+            if let Some(selected) = selected {
                 for column in columns(word, Rows::new(selected, false).edges(row, word)) {
                     line[3 * column..3 * column + 3].copy_from_slice(&theme.selection());
                 }
@@ -238,7 +249,7 @@ pub fn paint(frame: &Frame, styles: &[LayerStyle], theme: Theme, selected: Optio
             }
         }
     }
-    Picture { width, height, rgb }
+    Ok(Picture { width, height, rgb })
 }
 
 #[cfg(test)]
