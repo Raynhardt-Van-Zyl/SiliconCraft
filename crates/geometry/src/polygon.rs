@@ -177,6 +177,9 @@ impl Polygon {
     ///
     /// Collinear vertices are dropped, which also removes zero-width spikes. A polygon that is not
     /// simple after that, or has fewer than three vertices left, is refused.
+    ///
+    /// Each pass over the boundary shortens a spike by one vertex, so one that retraces many vertices
+    /// takes quadratic time. Without such spikes the time is that of [`Self::is_simple`].
     pub fn normalized(&self) -> Result<Polygon> {
         let mut points = without_repeats(&self.points);
         // Drop collinear vertices until none remain; each pass can expose new ones at spikes.

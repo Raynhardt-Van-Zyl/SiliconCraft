@@ -39,6 +39,10 @@ fn merging_looks_only_at_what_changes() -> Result<()> {
     // At every height one wide shape ends where the next one starts.
     let stacked: Vec<_> = (0..count).map(|index| rect(0, index, 4 * count, index + 1)).collect();
     assert_eq!(merging("a stack over posts", &[posts, stacked].concat())?.rectangles.len(), 1_001);
+    // Narrow shapes that touch cover the line together, so a wide one on top of them changes nothing.
+    let floor = (0..count).map(|index| rect(index, 0, index + 1, 2 * count));
+    let on_top = (0..count).map(|index| rect(0, 2 * index, count, 2 * index + 1));
+    assert_eq!(merging("wide shapes over a floor", &floor.chain(on_top).collect::<Vec<_>>())?.rectangles.len(), 1);
     let squares: Vec<_> = (0..40).flat_map(|row| (0..40).map(move |column| rect(4 * column, 4 * row, 4 * column + 2, 4 * row + 2))).collect();
     let long: Vec<_> = (0..10).map(|row| rect(0, 16 * row, 160, 16 * row + 11)).collect();
     merging("long shapes over squares", &[squares, long].concat())?;

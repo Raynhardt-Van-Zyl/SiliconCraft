@@ -98,6 +98,20 @@ mod tests {
         (0..position).fold((0, 0), |place, _| line.next(place))
     }
 
+    /// Inserting and removing move the rest of one block and sometimes the list of blocks, so both have
+    /// to stay short.
+    #[test]
+    fn blocks_are_no_longer_than_the_square_root_of_the_edges() {
+        const EDGES: usize = 10_000;
+        let mut line = Line::new(EDGES);
+        // All over the line: 7,919 has no factor in common with the number of edges.
+        for edge in (0..EDGES).map(|step| step * 7_919 % EDGES) {
+            line.insert(line.find(|other| other < edge), [edge]);
+        }
+        assert_eq!(line.blocks.concat(), (0..EDGES).collect::<Vec<_>>());
+        assert!(line.blocks.iter().all(|block| (50..=100).contains(&block.len())), "{:?}", line.blocks.iter().map(Vec::len).collect::<Vec<_>>());
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(1_000))]
 

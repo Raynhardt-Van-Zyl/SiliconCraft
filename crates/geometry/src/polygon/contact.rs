@@ -3,6 +3,7 @@
 use std::cmp::Ordering;
 
 use crate::arith::turn;
+use crate::effort::look;
 use crate::line::Line;
 use crate::segment::segments_intersect;
 use crate::{Point, Rect, Result};
@@ -21,6 +22,7 @@ fn edge(points: &[Point], index: usize) -> (Point, Point) {
 }
 
 fn edges_meet(points: &[Point], first: usize, second: usize) -> Result<bool> {
+    look();
     let (a, b) = (edge(points, first), edge(points, second));
     Ok(Rect::from_corners(a.0, a.1).intersects(&Rect::from_corners(b.0, b.1))? && segments_intersect(a, b)?)
 }

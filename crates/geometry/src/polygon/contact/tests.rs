@@ -217,7 +217,7 @@ fn single_contacts_are_found_wherever_they_are() -> Result<()> {
 }
 
 /// The search for the place of a vertex halves the edges on the line, so twice as many vertices cost
-/// little more than twice the work.
+/// little more than twice the work. Comparing every pair would take thousands of looks for each vertex.
 #[test]
 fn long_outlines_take_few_comparisons_for_each_vertex() -> Result<()> {
     let lying = |points: Vec<(i64, i64)>| points.into_iter().map(|(x, y)| (y, x)).collect::<Vec<_>>();

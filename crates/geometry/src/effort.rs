@@ -5,7 +5,7 @@ thread_local! {
     static LOOKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Count one look at a span, a node or an edge. Does nothing outside the tests.
+/// Count one look at a span, a node, an edge or a pair of edges. Does nothing outside the tests.
 pub(crate) fn look() {
     #[cfg(test)]
     LOOKS.set(LOOKS.get() + 1);
