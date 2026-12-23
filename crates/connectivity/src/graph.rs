@@ -5,13 +5,12 @@ use std::collections::BTreeMap;
 use siliconcraft_geometry::{Point, Rect};
 use siliconcraft_pdk::LayerId;
 
-use crate::PlacedShape;
 use crate::expand::Placed;
 use crate::layers::Layer;
 use crate::tree::{Tree, connect, covers_beside, meet, overlap};
 
-/// An index into the placed shapes.
-type Node = usize;
+/// An index into the placed shapes, which are in path and shape order.
+pub(crate) type Node = usize;
 
 /// The rectangles that can touch a conductor, by conducting layer.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -96,7 +95,7 @@ impl Graph {
         (graph, dangling)
     }
 
-    fn pieces_of(&self, node: Node) -> &[Rect] {
+    pub(crate) fn pieces_of(&self, node: Node) -> &[Rect] {
         &self.pieces[self.starts[node]..self.starts[node + 1]]
     }
 
@@ -253,15 +252,4 @@ impl<'a> ChainSearch<'a> {
         chain.reverse();
         chain
     }
-}
-
-/// Sort the shapes into their nets, keeping their order.
-pub(crate) fn group(shapes: Vec<PlacedShape>, nets: &[Option<usize>], count: usize) -> Vec<Vec<PlacedShape>> {
-    let mut groups = vec![Vec::new(); count];
-    for (shape, net) in shapes.into_iter().zip(nets) {
-        if let Some(net) = *net {
-            groups[net].push(shape);
-        }
-    }
-    groups
 }

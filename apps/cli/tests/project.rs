@@ -10,6 +10,9 @@ use siliconcraft_database::{ArraySpec, Database, Geometry, ViewKind};
 use siliconcraft_engine::{LayerId, ShapeId};
 use siliconcraft_geometry::{Path as WirePath, PathEnd, Point, Polygon, Rect, Rotation, Transform};
 
+#[path = "project/nets.rs"]
+mod nets;
+
 struct Sandbox(PathBuf);
 
 impl Sandbox {
@@ -1102,6 +1105,7 @@ fn shows_help_and_refuses_invalid_usage() {
     assert!(stdout(&help).contains("siliconcraft-cli import-gds <dir> <file> --library <name>"));
     assert!(stdout(&help).contains("siliconcraft-cli export-gds <dir> <cell> <file> --library <name>"));
     assert!(stdout(&help).contains("siliconcraft-cli drc <dir> <cell> --library <name> --pdk <dir>"));
+    assert!(stdout(&help).contains("siliconcraft-cli nets <dir> <cell> --library <name> --pdk <dir>"));
     assert!(stdout(&help).contains("siliconcraft-cli shapes <dir> <cell> --library <name>"));
     assert!(stdout(&help).contains("siliconcraft-cli off-grid <dir> <cell> --library <name> --pdk <dir>"));
     assert!(stdout(&help).contains("siliconcraft-cli snap <dir> <cell> --library <name> --pdk <dir>"));

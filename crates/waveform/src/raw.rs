@@ -16,6 +16,8 @@ const NUMBER_BYTES: usize = 8;
 /// Variable 0 becomes the sweep. A plot with a single point has a sweep only if variable 0 is time,
 /// frequency or, outside an operating point, a swept source such as `v-sweep` or `v(v-sweep)`.
 /// Otherwise every variable is a signal. In a complex plot the sweep must have zero imaginary parts.
+/// Subnormal numbers count as zero there: ngspice does not set that part of a frequency, and what is
+/// left in memory reads as such a number.
 ///
 /// Counts are checked against the bytes present before memory for the samples is allocated. Refused,
 /// with the byte offset:
@@ -335,7 +337,7 @@ fn real_sweep(table: &Text, signal: Signal) -> Result<Sweep> {
     let values = match values {
         Values::Real(values) => values,
         Values::Complex(values) => {
-            if let Some(point) = values.iter().position(|value| value.im != 0.0) {
+            if let Some(point) = values.iter().position(|value| value.im != 0.0 && !value.im.is_subnormal()) {
                 return Err(unsupported(table.offset, format_args!("the sweep {name:?} has an imaginary part at point {point}")));
             }
             values.into_iter().map(|value| value.re).collect()

@@ -3,8 +3,9 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use crate::card::is_number;
-use crate::{DeviceInstance, Netlist, Refusal, Result, Subcircuit, folded};
+use crate::rational::Rational;
+use crate::scope::{Circuit, Found, Meaning, Source, Symbol, Target, Value, dependencies_first, find, refuse_captured};
+use crate::{DeviceInstance, Netlist, Refusal, Result, Subcircuit, brief, folded, locate};
 
 const WHAT: &str = "netlist::flatten";
 
@@ -16,10 +17,10 @@ const ITEM_BYTES: usize = 64;
 
 /// Flatten the hierarchy under the subcircuit `top` into one subcircuit, with hierarchical names.
 ///
-/// The result has the name, ports and parameters of `top`. Its devices are those of `top`, then
-/// those under each of its instances in order. The main circuit is not under `top` and plays no part.
-/// The files in `netlist.includes` are not read, so a net that one of them makes global is taken as
-/// local.
+/// The result has the name and ports of `top`. Its devices are those of `top`, then those under each of
+/// its instances in order. The main circuit is not under `top`, and only its `.param` definitions play
+/// a part. The files in `netlist.includes` are not read, so a net that one of them makes global is
+/// taken as local, and a parameter that one of them defines is not defined.
 ///
 /// # Names
 ///
@@ -33,25 +34,43 @@ const ITEM_BYTES: usize = 64;
 /// Each net has one spelling in the result: that of the port, or else of its first use,
 /// looking at devices before instances.
 ///
+/// # Values
+///
+/// Every value is worked out for each instance, by the rules in the crate documentation. `top` itself
+/// has its default parameters, and the result has no parameters, because they are already applied. A
+/// plain number keeps its spelling, and every other number becomes a canonical decimal.
+///
+/// An instance with `m=3` stands for three in parallel. The devices under it get three times their
+/// `m`, or `m=3` if they have none, and multipliers on nested instances multiply. SPICE elements of all
+/// six kinds that this crate reads take `m`, though SPICE3 itself has it on none.
+///
 /// # Refusals
 ///
 /// - A subcircuit that contains itself, is not defined in `netlist`, or has another number of ports
 ///   than its instance has connections.
 /// - Two flattened names that are equal, which needs a `.` in one of the original names.
-/// - Parameters on an instance, or on a subcircuit below `top`, because they need
-///   [`resolve_parameters`](crate::resolve_parameters). When `top` itself has parameters, that also
-///   goes for any device below it with an expression or a name as a value.
+/// - A value on a device or an instance under `top` that cannot be worked out exactly. The refusal
+///   names the value and the instance it is in. A definition of a parameter with such a fault is
+///   refused only if something under `top` uses the parameter;
+///   [`resolve_parameters`](crate::resolve_parameters) checks them all.
+/// - Parameters of a subcircuit under `top` that depend on each other in a circle, even if an instance
+///   sets one of them.
+/// - A parameter on an instance that the subcircuit does not have, or sets with `.param`.
 /// - A net below `top` named `gnd`, or ending in `!`, that is not a port. Some tools make it global.
 /// - A hierarchy that needs more than 1 GiB, counting 64 bytes on top of each word: room for about a
-///   million transistors. Instances are expanded one by one from a list, so depth has no limit of its
-///   own, but the instance names above each instance count too: a chain some 27,000 deep reaches it.
+///   million transistors. The values worked out for each instance count too, by their text and 8 bytes
+///   for each value and each number, name, sign and operation in it, which bounds the time they take.
+///   Instances are expanded one by one from a list, so depth has no limit of its own, but the instance
+///   names above each instance count: a chain some 27,000 deep reaches it.
 pub fn flatten(netlist: &Netlist, top: &str) -> Result<Subcircuit> {
     flatten_within(netlist, top, MAX_BYTES)
 }
 
 fn flatten_within(netlist: &Netlist, top: &str, budget: usize) -> Result<Subcircuit> {
-    let definitions = reachable(netlist, top)?;
-    refuse_recursion(&definitions)?;
+    let main = Source { name: None, defaults: &[], definitions: &netlist.parameters, devices: &[], instances: &[] };
+    let main = Circuit::read(main, None).map_err(|refusal| locate(refusal, WHAT, ""))?;
+    let globals = main.evaluate(&[], |_, defined| defined);
+    let definitions = reachable(netlist, top, &main)?;
     let Some(root) = definitions.first() else {
         return Err(Refusal::invalid(WHAT, format!("subcircuit {top:?} is not defined")));
     };
@@ -59,21 +78,37 @@ fn flatten_within(netlist: &Netlist, top: &str, budget: usize) -> Result<Subcirc
     let mut names = FlatNames { budget, nets: HashSet::new(), devices: HashSet::new() };
     let mut devices = Vec::new();
     let nets = root.nets.iter().map(|&net| names.net(net.to_owned())).collect::<Result<_>>()?;
-    let mut pending = vec![Scope { definition: 0, prefix: String::new(), nets }];
-    while let Some(Scope { definition, prefix, nets }) = pending.pop() {
-        let Definition { circuit, terminals, children, .. } = &definitions[definition];
-        for (device, terminals) in circuit.devices.iter().zip(terminals) {
+    let mut pending = vec![Placement { definition: 0, prefix: String::new(), nets, given: Vec::new(), copies: Rational::ONE }];
+    while let Some(placement) = pending.pop() {
+        let Definition { circuit, values, terminals, children, .. } = &definitions[placement.definition];
+        let Placement { prefix, nets, copies, .. } = &placement;
+        // A fault may show in one instance only, so the refusal says which.
+        let located = |refusal| match prefix.strip_suffix('.') {
+            Some(path) => locate(refusal, WHAT, &format!("instance {}", brief(path))),
+            None => locate(refusal, WHAT, ""),
+        };
+
+        names.spend(values.work)?;
+        let mut given = vec![None; circuit.parameters.len()];
+        placement.given.iter().for_each(|&(parameter, meaning)| given[parameter] = Some(meaning));
+        let own = values.evaluate(&globals, |parameter, defined| given.get(parameter).copied().flatten().map_or(defined, Ok));
+        let find = find(&own, &globals);
+
+        for ((device, terminals), values) in circuit.devices.iter().zip(terminals).zip(&values.devices) {
             let name = if prefix.is_empty() { device.name.clone() } else { format!("{}.{prefix}{}", device.element, device.name) };
-            let terminals: Vec<_> = terminals.iter().map(|&net| nets[net].to_string()).collect();
-            let device = DeviceInstance { name, terminals, ..device.clone() };
+            let terminals = terminals.iter().map(|&net| nets[net].to_string()).collect();
+            let device = place_device(DeviceInstance { name, terminals, ..device.clone() }, values, *copies, &find, &mut names);
+            let device = device.map_err(located)?;
             names.device(&device)?;
             devices.push(device);
         }
         // The last instance is pushed first, so that instances expand in order.
-        let mut scopes = Vec::new();
-        for (instance, (child, connections)) in circuit.instances.iter().zip(children) {
+        let mut placements = Vec::new();
+        for ((instance, values), (child, connections)) in circuit.instances.iter().zip(&values.instances).zip(children) {
+            let (given, copies) = place_instance(values, &definitions[*child].values, *copies, &find).map_err(located)?;
             let prefix = format!("{prefix}{}.", instance.name);
             names.charge(prefix.len())?;
+            given.iter().try_for_each(|_| names.charge(0))?;
             let mut inner = Vec::new();
             for (port, net) in definitions[*child].nets.iter().enumerate() {
                 inner.push(match connections.get(port) {
@@ -85,21 +120,76 @@ fn flatten_within(netlist: &Netlist, top: &str, budget: usize) -> Result<Subcirc
                     None => names.net(format!("{prefix}{net}"))?,
                 });
             }
-            scopes.push(Scope { definition: *child, prefix, nets: inner });
+            placements.push(Placement { definition: *child, prefix, nets: inner, given, copies });
         }
-        pending.extend(scopes.into_iter().rev());
+        pending.extend(placements.into_iter().rev());
     }
-    let Subcircuit { name, ports, parameters, .. } = root.circuit;
-    Ok(Subcircuit { name: name.clone(), ports: ports.clone(), parameters: parameters.clone(), devices, instances: Vec::new() })
+    let Subcircuit { name, ports, .. } = root.circuit;
+    Ok(Subcircuit { name: name.clone(), ports: ports.clone(), devices, ..Subcircuit::default() })
+}
+
+/// The device with its values worked out, for `copies` of the circuit it is in.
+fn place_device<'a>(
+    mut device: DeviceInstance,
+    values: &[Value<'a>],
+    copies: Rational,
+    find: &impl Fn(Symbol) -> Found<'a>,
+    names: &mut FlatNames,
+) -> Result<DeviceInstance> {
+    let mut multiplied = copies == Rational::ONE;
+    if !multiplied && !matches!(device.element, 'M' | 'Q' | 'R' | 'C' | 'D' | 'L') {
+        return Err(Refusal::unsupported(WHAT, format!("{:?} has an element letter without a multiplier, but its circuit has one", device.name)));
+    }
+    let value = device.value.iter_mut().map(|text| (false, text));
+    let texts = value.chain(device.parameters.iter_mut().map(|(name, text)| (name.eq_ignore_ascii_case("m"), text)));
+    for (value, (is_multiplier, text)) in values.iter().zip(texts) {
+        let meaning = value.meaning(find).map_err(Rc::unwrap_or_clone)?;
+        if is_multiplier && !multiplied {
+            *text = value.multiplied(meaning, copies)?;
+            multiplied = true;
+        } else if let Some(decimal) = value.decimal(meaning)? {
+            *text = decimal;
+        } else if let Meaning::OutOfRange(word) | Meaning::Word(word) = meaning {
+            // One long word may stand for many parameters, so it counts before it is copied.
+            names.spend(word.len())?;
+            word.clone_into(text);
+        }
+    }
+    if !multiplied {
+        device.parameters.push(("m".into(), copies.decimal()?));
+    }
+    Ok(device)
+}
+
+/// What an instance gives the parameters of its subcircuit, and how many copies of it there are.
+fn place_instance<'a>(
+    values: &[Value<'a>],
+    child: &Circuit<'a>,
+    mut copies: Rational,
+    find: &impl Fn(Symbol) -> Found<'a>,
+) -> Result<(Vec<(usize, Meaning<'a>)>, Rational)> {
+    let mut given = Vec::new();
+    for value in values {
+        let meaning = value.meaning(find).map_err(Rc::unwrap_or_clone)?;
+        match child.target(value, meaning)? {
+            Target::Copies => copies = copies.times(value.copies(meaning)?)?,
+            Target::Parameter(parameter) => given.push((parameter, meaning)),
+        }
+    }
+    Ok((given, copies))
 }
 
 /// One placement of a definition, waiting to be expanded.
-struct Scope {
+struct Placement<'a> {
     definition: usize,
     /// The instance names above this placement, each followed by the separator.
     prefix: String,
     /// The flattened name of each net of the definition.
     nets: Vec<Rc<str>>,
+    /// The parameters that the instance sets, by position.
+    given: Vec<(usize, Meaning<'a>)>,
+    /// How many of this placement stand in parallel: the product of the multipliers above it.
+    copies: Rational,
 }
 
 /// The names in the result so far, and the room left for more.
@@ -110,10 +200,14 @@ struct FlatNames {
 }
 
 impl FlatNames {
-    fn charge(&mut self, bytes: usize) -> Result<()> {
-        let left = self.budget.checked_sub(bytes.saturating_add(ITEM_BYTES));
-        self.budget = left.ok_or_else(|| Refusal::unsupported(WHAT, "flattening needs more than the 1 GiB limit"))?;
+    fn spend(&mut self, bytes: usize) -> Result<()> {
+        self.budget = self.budget.checked_sub(bytes).ok_or_else(|| Refusal::unsupported(WHAT, "flattening needs more than the 1 GiB limit"))?;
         Ok(())
+    }
+
+    /// Spend what a word of this length takes.
+    fn charge(&mut self, bytes: usize) -> Result<()> {
+        self.spend(bytes.saturating_add(ITEM_BYTES))
     }
 
     fn net(&mut self, name: String) -> Result<Rc<str>> {
@@ -138,6 +232,7 @@ impl FlatNames {
 /// A subcircuit with its names resolved to positions.
 struct Definition<'a> {
     circuit: &'a Subcircuit,
+    values: Circuit<'a>,
     /// The distinct nets: the ports, then the others in order of first use.
     nets: Vec<&'a str>,
     /// For each device, the positions of its nets.
@@ -146,8 +241,8 @@ struct Definition<'a> {
     children: Vec<(usize, Vec<usize>)>,
 }
 
-/// The definitions of `top` and everything under it, `top` first.
-fn reachable<'a>(netlist: &'a Netlist, top: &str) -> Result<Vec<Definition<'a>>> {
+/// The definitions of `top` and everything under it, `top` first. No definition contains itself.
+fn reachable<'a>(netlist: &'a Netlist, top: &str, main: &Circuit<'a>) -> Result<Vec<Definition<'a>>> {
     let mut by_name = HashMap::new();
     for circuit in &netlist.subcircuits {
         if by_name.insert(folded(&circuit.name), circuit).is_some() {
@@ -166,17 +261,8 @@ fn reachable<'a>(netlist: &'a Netlist, top: &str) -> Result<Vec<Definition<'a>>>
     let mut definitions: Vec<Definition<'a>> = Vec::new();
     while let Some(&circuit) = found.get(definitions.len()) {
         let below_top = !definitions.is_empty();
-        if below_top && !circuit.parameters.is_empty() {
-            return Err(needs_parameters(format!("subcircuit {:?} has parameters", circuit.name)));
-        }
-        if below_top && !found[0].parameters.is_empty() {
-            for device in &circuit.devices {
-                let mut values = device.value.iter().chain(device.parameters.iter().map(|(_, value)| value));
-                if let Some(value) = values.find(|value| !is_number(value)) {
-                    return Err(needs_parameters(format!("{:?} in {:?} has the value {value:?}", device.name, circuit.name)));
-                }
-            }
-        }
+        let values = Circuit::read(circuit.into(), Some(main)).map_err(|refusal| locate(refusal, WHAT, ""))?;
+        values.refuse_circle().map_err(|refusal| locate(refusal, WHAT, ""))?;
 
         let mut nets = Nets::default();
         for port in &circuit.ports {
@@ -189,9 +275,6 @@ fn reachable<'a>(netlist: &'a Netlist, top: &str) -> Result<Vec<Definition<'a>>>
         let mut children = Vec::new();
         for instance in &circuit.instances {
             let place = format!("instance {:?} in {:?}", instance.name, circuit.name);
-            if !instance.parameters.is_empty() {
-                return Err(needs_parameters(format!("{place} has parameters")));
-            }
             let child = find(&instance.subcircuit)?;
             if child.ports.len() != instance.connections.len() {
                 let (connections, ports) = (instance.connections.len(), child.ports.len());
@@ -208,13 +291,19 @@ fn reachable<'a>(netlist: &'a Netlist, top: &str) -> Result<Vec<Definition<'a>>>
             let reason = format!("net {net:?} in {:?} may be global or local, depending on the tool; connect it through a port", circuit.name);
             return Err(Refusal::unsupported(WHAT, reason));
         }
-        definitions.push(Definition { circuit, nets: nets.names, terminals, children });
+        definitions.push(Definition { circuit, values, nets: nets.names, terminals, children });
     }
-    Ok(definitions)
-}
 
-fn needs_parameters(reason: String) -> Refusal {
-    Refusal::unsupported(WHAT, format!("{reason}; flattening it needs resolve_parameters"))
+    let uses: Vec<Vec<usize>> = definitions.iter().map(|definition| definition.children.iter().map(|&(child, _)| child).collect()).collect();
+    let mut looped = None;
+    let mut order = dependencies_first(&uses, |cycle| looped = looped.or(cycle.first().copied()));
+    if let Some(looped) = looped {
+        return Err(Refusal::invalid(WHAT, format!("subcircuit {:?} contains itself", definitions[looped].circuit.name)));
+    }
+    order.reverse();
+    let circuits: Vec<_> = definitions.iter().map(|definition| &definition.values).collect();
+    refuse_captured(main, &circuits, &uses, &order).map_err(|refusal| locate(refusal, WHAT, ""))?;
+    Ok(definitions)
 }
 
 /// The distinct nets of one circuit.
@@ -231,30 +320,6 @@ impl<'a> Nets<'a> {
             self.names.len() - 1
         })
     }
-}
-
-/// Walk the definitions depth first, without recursing here either.
-fn refuse_recursion(definitions: &[Definition<'_>]) -> Result<()> {
-    let mut started = vec![false; definitions.len()];
-    let mut finished = started.clone();
-    // Each definition on the path from the top, with the number of its instances already walked.
-    let mut path = vec![(0, 0)];
-    while let Some((definition, walked)) = path.last_mut() {
-        let definition = *definition;
-        started[definition] = true;
-        let Some(&(child, _)) = definitions[definition].children.get(*walked) else {
-            finished[definition] = true;
-            path.pop();
-            continue;
-        };
-        *walked += 1;
-        if !started[child] {
-            path.push((child, 0));
-        } else if !finished[child] {
-            return Err(Refusal::invalid(WHAT, format!("subcircuit {:?} contains itself", definitions[child].circuit.name)));
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
