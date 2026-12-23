@@ -56,6 +56,16 @@ fn share_a_line(a: &Polygon, b: &Polygon) -> bool {
     })
 }
 
+/// The contour without the points where it goes straight on.
+fn without_straight_points(contour: &[Point]) -> Vec<Point> {
+    let count = contour.len();
+    let goes_on = |index: usize| {
+        let (from, at, to) = (contour[(index + count - 1) % count], contour[index], contour[(index + 1) % count]);
+        turn(from, at, to) == Ordering::Equal && height(from).cmp(&height(at)) == height(at).cmp(&height(to))
+    };
+    (0..count).filter(|&index| !goes_on(index)).map(|index| contour[index]).collect()
+}
+
 /// The polygons are canonical, use points of the contour, cover exactly what it winds around, and none
 /// of the cuts between them can go.
 fn expect_cover(contour: &[Point], parts: &[Polygon]) -> TestCaseResult {
@@ -108,7 +118,12 @@ proptest! {
     /// Contours around random triangles, which touch themselves in every way: holes, islands in them, and
     /// parts that meet at a point or in the middle of a side.
     #[test]
-    fn contours_around_random_triangles_cover_just_those(mosaic in mosaic(), seeds in any::<[u64; 2]>(), reverse in any::<bool>()) {
+    fn contours_around_random_triangles_cover_just_those(
+        mosaic in mosaic(),
+        seeds in any::<[u64; 2]>(),
+        sparse in any::<bool>(),
+        reverse in any::<bool>(),
+    ) {
         let mut contour = mosaic.contour(seeds[0]);
         let parts = decompose_contour(&contour)?;
         prop_assert_eq!(doubled_area(&contour)?, mosaic.doubled_area());
@@ -116,12 +131,19 @@ proptest! {
         let Mosaic { areas, holes, .. } = mosaic;
         prop_assert!((areas..=areas + holes).contains(&parts.len()), "{} polygons for {} areas and {} holes", parts.len(), areas, holes);
 
-        // The way the contour was drawn changes nothing.
+        // The way the contour was drawn changes nothing, nor do the points along its straight parts.
         let mut other = mosaic.contour(seeds[1]);
+        if sparse {
+            other = without_straight_points(&other);
+        }
         if reverse {
             other.reverse();
         }
-        prop_assert_eq!(&decompose_contour(&other)?, &parts);
+        match decompose_contour(&other) {
+            // Without a point where they meet, three lines can cross at a corner of six triangles.
+            Err(refusal) => prop_assert!(sparse && crosses_itself(&other), "{}", refusal),
+            other => prop_assert_eq!(other?, &parts[..]),
+        }
 
         // Nor does its size.
         const LARGE: i64 = i64::MAX / 100;
@@ -141,6 +163,12 @@ fn hand_made_contours_have_the_expected_parts() {
         (
             "a triangle in a triangle, reached by a cut line from the top",
             &[(0, 0), (30, 0), (15, 30), (15, 20), (20, 10), (10, 10), (15, 20), (15, 30)],
+            900 - 100,
+            &[&[(0, 0), (30, 0), (20, 10), (10, 10), (15, 20), (15, 30)], &[(30, 0), (15, 30), (15, 20), (20, 10)]],
+        ),
+        (
+            "the same with a cut line from the middle of the lowest side",
+            &[(0, 0), (15, 0), (10, 10), (15, 20), (20, 10), (10, 10), (15, 0), (30, 0), (15, 30)],
             900 - 100,
             &[&[(0, 0), (30, 0), (20, 10), (10, 10), (15, 20), (15, 30)], &[(30, 0), (15, 30), (15, 20), (20, 10)]],
         ),
@@ -241,6 +269,26 @@ fn a_chamfered_ring_becomes_two_polygons_however_it_is_drawn() -> Result<()> {
             assert_eq!(decompose_contour(&drawing)?, expected);
             drawing.reverse();
         }
+    }
+    Ok(())
+}
+
+/// A hole touches the left side at (1, 10), where the contour can have a point on the side or not. The third
+/// polygon starts there and has no other side as low as the start of the fourth one.
+#[test]
+fn a_side_that_is_touched_can_have_a_point_there_or_not() -> Result<()> {
+    let holes = [ring(&[(8, 4), (3, 4), (1, 10)]), ring(&[(4, 14), (6, 36), (20, 25)])];
+    let expected = [
+        poly(&[(0, 0), (40, 0), (40, 60), (4, 40), (6, 36), (20, 25), (4, 14), (1, 10), (8, 4), (3, 4)]),
+        poly(&[(0, 0), (3, 4), (1, 10)]),
+        poly(&[(1, 10), (4, 14), (6, 36), (4, 40)]),
+        poly(&[(100, 12), (110, 12), (105, 20)]),
+    ];
+    for on_the_side in [&[][..], &[(1, 10)]] {
+        let outline = ring(&[&[(0, 0), (40, 0), (40, 60), (4, 40)], on_the_side].concat());
+        let contour = joined(&[outline, holes[0].clone(), holes[1].clone(), expected[3].points.clone()]);
+        assert_eq!(decompose_contour(&contour)?, expected);
+        expect_cover(&contour, &expected).unwrap();
     }
     Ok(())
 }
@@ -363,6 +411,7 @@ fn long_contours_take_few_comparisons_for_each_point() -> Result<()> {
         let allowed = contour.len() as u64 * u64::from(4 * contour.len().ilog2());
         assert!(looks <= allowed, "{name}: {looks} looks for {} points", contour.len());
         assert_eq!(parts.iter().map(Polygon::signed_area2).sum::<Result<i128>>()?, doubled_area(&contour)?.abs(), "{name}");
+        assert!(parts.is_sorted_by_key(|part| height(part.points[0])), "{name}");
     }
     Ok(())
 }

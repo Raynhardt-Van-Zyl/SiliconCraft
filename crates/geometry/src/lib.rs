@@ -12,8 +12,8 @@
 //! ([`size`]), trapezoid decomposition with integer vertices ([`decompose_trapezoids`]),
 //! triangulation of any simple polygon ([`triangulate`]) and splitting of contours at any angle that
 //! touch themselves, such as a ring with a cut line to its hole, into simple polygons
-//! ([`decompose_contour`]). Regions, paths and distances are Manhattan only. Other input to them is refused, as are round path ends and sloped or round corners
-//! when sizing.
+//! ([`decompose_contour`]). Regions, paths and distances are Manhattan only. Other input to them is
+//! refused, as are round path ends and sloped or round corners when sizing.
 //!
 //! All arithmetic is exact: coordinates widen to `i128`, and a result that does not fit is a
 //! [`Refusal::Overflow`], never a wrap.

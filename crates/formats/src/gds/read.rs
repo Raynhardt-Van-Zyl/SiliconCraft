@@ -277,7 +277,7 @@ impl<R: Read> Elements<'_, R> {
             (Finding::Split, rectangles.into_iter().map(Geometry::Rect).collect())
         } else {
             let polygons = decompose_contour(&polygon.points).map_err(|refusal| match refusal {
-                Refusal::Invalid { reason, .. } => xy.invalid(format_args!("BOUNDARY with sloped edges: {reason}")),
+                Refusal::Invalid { reason, .. } => xy.invalid(format_args!("BOUNDARY with sloped edges: {reason}, in nanometres")),
                 other => other,
             })?;
             (Finding::SplitSloped, polygons.into_iter().map(Geometry::Polygon).collect())

@@ -187,6 +187,22 @@ fn what_programs_fill_differently_is_refused_by_name_and_place() -> Result<()> {
     Ok(())
 }
 
+/// The points in a refusal are not the numbers in the file unless its unit is a nanometre.
+#[test]
+fn a_refusal_gives_the_unit_of_its_points() -> Result<()> {
+    let crossing = boundary(&closed(&[(0, 0), (3, 3), (0, 3), (3, 0)], 1));
+    let twice = boundary(&closed(&[(0, 0), (9, 0), (3, 9), (0, 0), (4, 1), (2, 3)], 1));
+    for (element, reason) in [
+        (crossing, "its line from (0, 0) to (15, 15) meets its line from (15, 0) to (0, 15), in nanometres"),
+        (twice, "an area beside its line from (0, 0) to (10, 15), in nanometres"),
+    ] {
+        let mut stream = header(&units(FIVE_NM));
+        stream.extend(element);
+        invalid(&complete(stream), reason)?;
+    }
+    Ok(())
+}
+
 /// The shapes of one structure after an export and another import.
 fn exported_again(points: &[(i32, i32)]) -> Result<Vec<Points>> {
     let (mut database, library) = destination()?;

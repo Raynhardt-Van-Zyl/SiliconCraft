@@ -43,14 +43,15 @@ const WHAT: &str = "geometry::decompose_contour";
 /// left out: the polygons on its two sides also meet elsewhere, so together they would not be simple.
 /// Of the cuts that could be, the longest are left out first, by the sum of their extents in x and y.
 ///
-/// The result depends on the area alone, and not on where the contour starts, which way it runs or where
-/// its cut lines are. Each polygon is counter-clockwise from its lowest, then leftmost vertex, without
+/// The polygons depend on the area alone, and not on where the contour starts, which way it runs or where
+/// its cut lines are. Only the refusal of lines that run straight through each other depends on where the
+/// contour has points. Each polygon is counter-clockwise from its lowest, then leftmost vertex, without
 /// vertices along a straight side, and the polygons are in the order of that vertex. A contour that
 /// encloses nothing gives none.
 ///
 /// Every decision is the sign of an exact 128-bit comparison, so the full coordinate range works. For n
-/// points this takes O(n log n) comparisons. Like the boundary check ([`Polygon::is_simple`]), it also
-/// moves up to O(√n) numbers in memory for each point.
+/// points this takes up to O(n log² n) comparisons. Like the boundary check ([`Polygon::is_simple`]), it
+/// also moves up to O(√n) numbers in memory for each point.
 pub fn decompose_contour(contour: &[Point]) -> Result<Vec<Polygon>> {
     let sides = net_sides(contour);
     let mut points: Vec<Point> = sides.iter().flat_map(|side| [side.low, side.high]).collect();
