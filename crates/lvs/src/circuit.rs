@@ -4,12 +4,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use siliconcraft_netlist::{DeviceInstance, Netlist, Subcircuit, parse_spice_number};
 
+use crate::number::Number;
 use crate::{Check, ParameterRule, Refusal, Result, Side};
-
-/// 1 in the unit of [`Value::Number`]: 10^-18, a thousandth of a femto.
-pub(crate) const ONE: i128 = 1_000_000_000_000_000_000;
-/// The zeros in [`ONE`].
-const PLACES: usize = 18;
 
 /// Parameters of a transistor's drain and the same for its source: areas, perimeters and squares, BSIM4's
 /// body resistances, contact resistances, BSIMSOI's body contacts, the junctions of PSP, and BSIM-CMG's junctions,
@@ -127,47 +123,18 @@ pub(crate) fn check_device(device: &DeviceInstance, what: &'static str, place: &
 /// A value of a parameter in a flattened circuit.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Value {
-    /// A multiple of 10^-18.
-    Number(i128),
-    /// A number with more places than that, as its canonical decimal. Otherwise a word, or a number outside the
-    /// limits of `parse_spice_number`, in lower case.
+    /// Every number that `parse_spice_number` accepts.
+    Number(Number),
+    /// A word, or a number outside the limits of `parse_spice_number`, in lower case.
     Text(String),
 }
 
 impl Value {
-    /// Read a value, or say why it has none. `flatten` leaves numbers and words, and no expressions.
-    pub(crate) fn read(text: &str) -> std::result::Result<Self, String> {
-        match parse_spice_number(text) {
-            Ok(decimal) if places(&decimal) > PLACES => Ok(Self::Text(decimal)),
-            Ok(decimal) => number(&decimal).map(Self::Number).ok_or_else(|| format!("{text} is beyond 1.7e20 either way")),
-            Err(_) => Ok(Self::Text(folded(text))),
-        }
+    /// Read a value. `flatten` leaves numbers and words, and no expressions.
+    pub(crate) fn read(text: &str) -> Self {
+        let number = parse_spice_number(text).ok().and_then(|decimal| Number::read(&decimal));
+        number.map_or_else(|| Self::Text(folded(text)), Self::Number)
     }
-}
-
-/// How many digits a canonical decimal has after the point.
-fn places(decimal: &str) -> usize {
-    decimal.split_once('.').map_or(0, |(_, fraction)| fraction.len())
-}
-
-/// A canonical decimal as a multiple of 10^-18.
-fn number(decimal: &str) -> Option<i128> {
-    let (negative, digits) = decimal.strip_prefix('-').map_or((false, decimal), |digits| (true, digits));
-    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
-    if fraction.len() > PLACES {
-        return None;
-    }
-    let fraction = format!("{fraction:0<18}").parse::<i128>().ok()?;
-    let magnitude = whole.parse::<i128>().ok()?.checked_mul(ONE)?.checked_add(fraction)?;
-    Some(if negative { -magnitude } else { magnitude })
-}
-
-/// The canonical decimal of a multiple of 10^-18, if `parse_spice_number` reads it back.
-pub(crate) fn decimal(number: i128) -> Option<String> {
-    let (whole, fraction) = (number.unsigned_abs() / ONE.unsigned_abs(), number.unsigned_abs() % ONE.unsigned_abs());
-    let text = format!("{}{whole}.{fraction:018}", if number < 0 { "-" } else { "" });
-    let text = text.trim_end_matches('0').trim_end_matches('.').to_owned();
-    (parse_spice_number(&text).as_deref() == Ok(&text)).then_some(text)
 }
 
 /// The caller's parameter rules, by element and name. The default has none.
@@ -212,13 +179,6 @@ impl Rules {
             Check::Ignored => 0,
         }
     }
-}
-
-/// The part of `value` that a tolerance allows, rounded down. No step can overflow, because `ppm` is less
-/// than 1,000,000.
-pub(crate) fn allowance(value: i128, ppm: u32) -> u128 {
-    let (magnitude, ppm) = (value.unsigned_abs(), u128::from(ppm));
-    magnitude / 1_000_000 * ppm + magnitude % 1_000_000 * ppm / 1_000_000
 }
 
 /// The name under which both ends of a transistor share a parameter, and the end it belongs to.
@@ -284,8 +244,7 @@ impl Kind {
                 continue;
             }
             let (name, end) = end_parameter(element, &given_name);
-            let value = Value::read(text).map_err(|reason| Refusal::unsupported(WHAT, format!("{given_name}: {reason}")))?;
-            let parameter = Parameter { name, text: text.to_owned(), value };
+            let parameter = Parameter { name, text: text.to_owned(), value: Value::read(text) };
             end.map_or(&mut shared, |end| &mut per_end[end]).push(parameter);
         }
         // `given` is in the order of the names at the source, which `rbps` and `rbsb` do not share with the drain.
@@ -321,7 +280,7 @@ pub(crate) fn parameter_differences<'a>(layout: &'a Kind, schematic: &'a Kind, t
             let find = |list: &'a [Parameter]| list.binary_search_by(|parameter| parameter.name.as_str().cmp(name)).ok().map(|place| &list[place]);
             let (a, b) = (find(left), find(right));
             let same = match (a.map(|a| &a.value), b.map(|b| &b.value)) {
-                (Some(Value::Number(a)), Some(Value::Number(b))) => a.abs_diff(*b) <= allowance(*b, rules.ppm(layout.element, name)),
+                (Some(Value::Number(a)), Some(Value::Number(b))) => a.is_within(*b, rules.ppm(layout.element, name)),
                 (a, b) => a == b,
             };
             if !same {

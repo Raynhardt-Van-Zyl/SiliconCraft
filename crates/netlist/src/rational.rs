@@ -16,6 +16,9 @@ pub(crate) struct Rational {
 
 impl Rational {
     pub(crate) const ONE: Self = Self { numerator: 1, denominator: 1 };
+    /// A thousandth in units of 25.4e-6: what the scale factor `MIL` means in an expression of ngspice 42, against
+    /// what it means elsewhere.
+    pub(crate) const MILLI_IN_MIL: Self = Self { numerator: 5000, denominator: 127 };
 
     /// The value of a SPICE number, within the limits of [`parse_spice_number`](crate::parse_spice_number).
     pub(crate) fn read(text: &str) -> Result<Self> {
@@ -89,6 +92,11 @@ impl Rational {
 
     pub(crate) fn is_positive_integer(self) -> bool {
         self.numerator > 0 && self.denominator == 1
+    }
+
+    /// The value for a message: a decimal, or a fraction if it has none.
+    pub(crate) fn shown(self) -> String {
+        self.decimal().unwrap_or_else(|_| format!("{}/{}", self.numerator, self.denominator))
     }
 
     /// The canonical decimal of [`parse_spice_number`](crate::parse_spice_number), or a refusal when there is

@@ -4,7 +4,7 @@
 
 use crate::rational::Rational;
 use crate::scope::{Meaning, Names, Symbol, found_number};
-use crate::{Refusal, Result, brief};
+use crate::{Refusal, Result, brief, number};
 
 const WHAT: &str = "netlist::resolve_parameters";
 
@@ -24,6 +24,8 @@ pub(crate) struct Expression {
 #[derive(Debug, Clone, Copy)]
 enum Step {
     Number(Rational),
+    /// A number with the scale factor `MIL`, taken as 25.4e-6.
+    Mil(Rational),
     Name(Symbol),
     /// A value after signs, with whether they negate it. `+kind` is a calculation too, so a word is refused there.
     Signed(bool, usize),
@@ -78,7 +80,11 @@ impl Expression {
 
     /// How many steps there are to evaluate.
     pub(crate) fn steps(&self) -> usize {
-        self.steps.len()
+        if self.has_mil() { 2 * self.steps.len() } else { self.steps.len() }
+    }
+
+    fn has_mil(&self) -> bool {
+        self.steps.iter().any(|step| matches!(step, Step::Mil(_)))
     }
 
     pub(crate) fn symbols(&self) -> impl Iterator<Item = Symbol> {
@@ -87,7 +93,7 @@ impl Expression {
 
     /// The value, given what each name means. An expression that is one name means what the name
     /// means, which may be a word. `refuse` makes the error for a fault in this expression, as
-    /// opposed to one that a name already had.
+    /// opposed to one that a name already had. A value that depends on what `MIL` means is refused.
     pub(crate) fn evaluate<'a, E>(
         &self,
         find: impl Fn(Symbol) -> std::result::Result<Meaning<'a>, E>,
@@ -96,10 +102,27 @@ impl Expression {
         if let Some(symbol) = self.name() {
             return find(symbol);
         }
+        let meaning = self.calculate(&find, &refuse, Rational::ONE)?;
+        let (true, Meaning::Number(number)) = (self.has_mil(), meaning) else { return Ok(meaning) };
+        match self.calculate(&find, &refuse, Rational::MILLI_IN_MIL) {
+            Ok(Meaning::Number(other)) if other == number => Ok(meaning),
+            Ok(Meaning::Number(other)) => Err(refuse(mil_is_ambiguous(&number.shown(), &other.shown()))),
+            _ => Err(refuse(mil_is_ambiguous(&number.shown(), "none"))),
+        }
+    }
+
+    /// The value of a calculation. `mil` is what the scale factor `MIL` means, in units of 25.4e-6.
+    fn calculate<'a, E>(
+        &self,
+        find: &impl Fn(Symbol) -> std::result::Result<Meaning<'a>, E>,
+        refuse: &impl Fn(Refusal) -> E,
+        mil: Rational,
+    ) -> std::result::Result<Meaning<'a>, E> {
         let mut results: Vec<Rational> = Vec::with_capacity(self.steps.len());
         for step in &self.steps {
             let result = match *step {
                 Step::Number(number) => Ok(number),
+                Step::Mil(number) => number.times(mil),
                 Step::Name(symbol) => match find(symbol)? {
                     Meaning::Varies => return Ok(Meaning::Varies),
                     meaning => found_number(meaning),
@@ -116,10 +139,16 @@ impl Expression {
                     }
                 }
             };
-            results.push(result.map_err(&refuse)?);
+            results.push(result.map_err(refuse)?);
         }
         results.last().copied().map(Meaning::Number).ok_or_else(|| refuse(Refusal::invalid(WHAT, "it is empty")))
     }
+}
+
+/// The refusal for a value that is one thing where `MIL` is 25.4e-6, and another where it is a thousandth.
+pub(crate) fn mil_is_ambiguous(here: &str, there: &str) -> Refusal {
+    let reason = "MIL is 25.4e-6 to some simulators, and a thousandth to ngspice 42 in a parameter or an expression";
+    Refusal::unsupported(WHAT, format!("{reason}, so the value is {here} or {there}; write the number without MIL"))
 }
 
 /// Reads by recursive descent, one method for each rule of the grammar. Each returns the step that
@@ -199,9 +228,10 @@ impl<'t> Reader<'t> {
                 Ok(inner)
             }
             Some(c) if c.is_ascii_digit() || c == '.' => {
-                let number = self.take(number_length(self.rest()));
-                let number = Rational::read(number)?;
-                Ok(self.push(Step::Number(number)))
+                let text = self.take(number_length(self.rest()));
+                let number = Rational::read(text)?;
+                let is_mil = number::split(text)?.is_mil();
+                Ok(self.push(if is_mil { Step::Mil(number) } else { Step::Number(number) }))
             }
             Some(c) if is_identifier_character(c) => {
                 let start = self.at;
