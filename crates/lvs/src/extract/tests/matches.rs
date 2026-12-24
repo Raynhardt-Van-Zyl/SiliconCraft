@@ -155,6 +155,120 @@ fn an_inverter_and_a_gate_match_their_schematics() -> Result<()> {
     Ok(())
 }
 
+/// The inverter without a port for the ground, with these names for it at the source and the bulk of the NMOS.
+fn grounded_netlist(port: &str, source: &str, bulk: &str) -> String {
+    format!(
+        "grounded\n.subckt inv in out vdd {port}\nXP out in vdd vdd pmos_low_vt w=0.3u l=150n\nMN out in {source} {bulk} nmos_core_model l=0.1u w=0.24u\n.ends\n"
+    )
+}
+
+/// The labels do not say whether the ground is a port, so the schematic does.
+#[test]
+fn a_net_labelled_gnd_or_0_is_the_ground_of_the_schematic() -> Result<()> {
+    let names = ["0", "gnd", "GND"];
+    for labels in [&["gnd"][..], &["0"], &["Gnd", "0"], &["GND", "gnd", "0"]] {
+        let mut drawing = inverter();
+        drawing.labels.remove(0);
+        drawing.labels.extend(labels.iter().zip([100, 300, 700]).map(|(&label, x)| (METAL1, p(x, -150), label)));
+        let extraction = drawing.extract()?;
+        assert_eq!(extraction.findings(), [], "{labels:?}");
+        for (source, bulk) in names.into_iter().flat_map(|source| names.map(|bulk| (source, bulk))) {
+            for port in ["", "gnd", "GND"] {
+                let text = grounded_netlist(port, source, bulk);
+                let report = compared(&extraction, &text, &CompareOptions::default())?;
+                assert!(report.matched(), "{labels:?} {text}{:?}", report.verdict);
+                names_lead_back(&extraction, &report);
+            }
+        }
+        for (port, source, bulk) in
+            [("vss", "vss", "vss"), ("vss", "0", "vss"), ("vss", "vss", "gnd"), ("", "gnd", "vdd"), ("", "0", "n"), ("", "gnd!", "gnd!")]
+        {
+            assert!(!matched(&extraction, &grounded_netlist(port, source, bulk)), "{labels:?} {source} {bulk}");
+        }
+    }
+    // Labelled as another net, it is not the ground.
+    let extraction = inverter().extract()?;
+    assert!(names.iter().all(|name| !matched(&extraction, &grounded_netlist("", name, name))));
+    Ok(())
+}
+
+/// The net `0` cannot be a port of the extracted netlist, and without a device nothing else there names it.
+#[test]
+fn a_ground_without_a_device_is_a_port_if_the_schematic_has_it() -> Result<()> {
+    let circuit = |port: &str| {
+        format!(
+            "open\n.subckt inv in out vdd vss {port}\nXP out in vdd vdd pmos_low_vt w=0.3u l=150n\nMN out in vss vss nmos_core_model l=0.1u w=0.24u\n.ends\n"
+        )
+    };
+    for label in ["gnd", "0"] {
+        let mut drawing = inverter().with(METAL1, rect(5000, 5000, 5400, 5400));
+        drawing.labels.push((METAL1, p(5200, 5200), label));
+        let extraction = drawing.extract()?;
+        assert_eq!(extraction.findings(), []);
+        for port in ["gnd", "GND"] {
+            let report = compared(&extraction, &circuit(port), &CompareOptions::default())?;
+            let Verdict::Matched(mapping) = &report.verdict else { panic!("{label} {port}: {:?}", report.verdict) };
+            assert!(mapping.nets.iter().any(|pair| (&*pair.layout, &*pair.schematic) == (label, port)), "{:?}", mapping.nets);
+            names_lead_back(&extraction, &report);
+        }
+        // A port that no net has is still missing.
+        assert!(!matched(&extraction, &circuit("gnd sub")));
+    }
+    // Without a label there is no ground.
+    assert!(!matched(&inverter().extract()?, &circuit("gnd")));
+    Ok(())
+}
+
+/// With the names taken as two nets on both sides, or as one net without a look at the metal, this would match.
+#[test]
+fn an_open_between_gnd_and_0_never_matches() -> Result<()> {
+    let mut drawing = inverter().without(METAL1, rect(0, -200, 900, -100)).with(METAL1, rect(0, -200, 400, -100));
+    drawing.labels[0].2 = "gnd";
+    drawing.labels.push((METAL1, p(560, -150), "0"));
+    let extraction = drawing.extract()?;
+    let at = |x| Place { layer: METAL1, area: rect(x, -150, x, -150) };
+    let [Finding { problem: Problem::GroundOnSeveralNets { names, nets }, places }] = extraction.findings() else {
+        panic!("{:?}", extraction.findings())
+    };
+    assert_eq!((&names[..], nets.len()), (&["0".to_owned(), "gnd".to_owned()][..], 2));
+    let mut places = places.clone();
+    places.sort_by_key(|place| place.area.min.x);
+    assert_eq!(places, [at(300), at(560)]);
+    let lines = lines(&extraction);
+    assert!(!lines[0].contains(" gnd 0 ") && !lines[0].contains(" gnd gnd "), "{lines:?}");
+    for (source, bulk) in [("gnd", "0"), ("0", "gnd"), ("0", "0"), ("gnd", "gnd"), ("gnd", "n"), ("n", "0")] {
+        for port in ["", "gnd"] {
+            let report = compared(&extraction, &grounded_netlist(port, source, bulk), &CompareOptions::default())?;
+            assert!(matches!(report.verdict, Verdict::Incomplete { .. }) && !report.matched(), "{source} {bulk}");
+            names_lead_back(&extraction, &report);
+        }
+    }
+    // The two pieces with one more wire between them.
+    let joined = drawing.with(METAL1, rect(300, -200, 560, -180)).extract()?;
+    assert_eq!(joined.findings(), []);
+    assert!(matched(&joined, &grounded_netlist("", "gnd", "0")));
+    Ok(())
+}
+
+/// A view that has ports says which nets are ports, and that has to agree.
+#[test]
+fn a_ground_port_of_the_view_needs_one_in_the_schematic() -> Result<()> {
+    let mut drawing = inverter();
+    drawing.labels[0].2 = "0";
+    for (more, with_port) in [(None, false), (Some("GND"), true)] {
+        let (mut bench, view) = drawn(documented(), &drawing.shapes, &drawing.labels)?;
+        let net = bench.database.create_net(view, "intended")?;
+        for name in ["IN", "OUT", "VDD"].into_iter().chain(more) {
+            bench.database.create_port(view, name, net, PortDirection::InOut)?;
+        }
+        let extraction = bench.extract(view)?;
+        assert_eq!(extraction.findings(), []);
+        assert_eq!(matched(&extraction, &grounded_netlist("", "gnd", "0")), !with_port);
+        assert_eq!(matched(&extraction, &grounded_netlist("gnd", "gnd", "0")), with_port);
+    }
+    Ok(())
+}
+
 /// The nets that the transistors of a schematic connect to, by line and position.
 fn terminals(netlist: &Netlist) -> Vec<(bool, usize, usize)> {
     let circuit = &netlist.subcircuits[0];

@@ -455,6 +455,10 @@ fn problems_say_in_one_line_what_to_change() {
         (Problem::BodiesNotIsolated { bodies: vec![0, 1], nets: vec!["a".into(), "b".into()] }, "the substrate, well 1 are one piece of silicon"),
         (Problem::Short { net: 3, names: vec!["a".into(), "b".into()] }, "net 3 has several names: a, b"),
         (Problem::NameOnSeveralNets { name: "a".into(), nets: vec![0, 3] }, "\"a\" names nets that do not connect: 0, 3"),
+        (
+            Problem::GroundOnSeveralNets { names: vec!["0".into(), "GND".into()], nets: vec![2, 5] },
+            "\"0\", \"GND\" are all names of the ground, but the nets with them do not connect: 2, 5",
+        ),
         (Problem::UnusableName { name: "a b".into() }, "\"a b\" cannot be a name in the netlist"),
         (Problem::PortWithoutNet { name: "a".into() }, "no label puts the port \"a\" on a net"),
         (Problem::LooseLabel { text: "a".into(), conductor: None }, "the label \"a\" is not on one conductor of its layer"),

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 use siliconcraft_engine::{CompareOptions, Extraction, LayerId, LvsReport, LvsSource, Session};
 use siliconcraft_geometry::Rect;
-use siliconcraft_lvs::{Check, Finding, LinkedNames, Merge, Mismatch, ParallelTransistors, Place, PortSource, Reduction, Side, Verdict};
+use siliconcraft_lvs::{Check, Finding, GroundPort, LinkedNames, Merge, Mismatch, ParallelTransistors, Place, PortSource, Reduction, Side, Verdict};
 use siliconcraft_netlist::{Dialect, Netlist, parse};
 
 use crate::nets::{
@@ -213,6 +213,17 @@ impl Printer<'_> {
                 format!("Merged: parallel transistors by their {by}, into {layout} in the layout and {netlist} in the netlist")
             }
         });
+        for GroundPort { side, subcircuit, port, instances } in report.ground_ports.iter().take(LISTED) {
+            let (port, subcircuit) = (quoted(port), quoted(subcircuit));
+            let side = if *side == Side::Layout { "layout" } else { "netlist" };
+            item(format!(
+                "Port {port} of {subcircuit} in the {side} is on the net that its {instances} instance(s) give it, which is not the ground. \
+                 ngspice would connect it to the ground"
+            ));
+        }
+        if report.ground_ports.len() > LISTED {
+            item(format!("{} more ports are named gnd and on another net. Use --json to list them", report.ground_ports.len() - LISTED));
+        }
         let rules = &report.options.parameters;
         let ignored = rules.iter().filter(|rule| rule.check == Check::Ignored).map(|rule| format!("{} {}", rule.element, rule.parameter));
         item(format!("Ignored parameters: {}", or_none(listing(ignored.collect::<Vec<_>>().into_iter()))));
@@ -364,6 +375,10 @@ impl Printer<'_> {
             },
             "parameter_rules": rules.collect::<Vec<_>>(),
             "default_parameters": { "layout": report.layout_defaults, "netlist": report.schematic_defaults },
+            "ports_named_gnd_on_other_nets": report.ground_ports.iter().map(|GroundPort { side, subcircuit, port, instances }| {
+                let side = if *side == Side::Layout { "layout" } else { "netlist" };
+                json!({ "side": side, "subcircuit": subcircuit, "port": port, "instances": instances })
+            }).collect::<Vec<_>>(),
             "parameters_compared_as_text": report.text_parameters.iter().map(|text| {
                 json!({ "element": text.element.to_string(), "parameter": text.parameter, "devices": text.devices })
             }).collect::<Vec<_>>(),

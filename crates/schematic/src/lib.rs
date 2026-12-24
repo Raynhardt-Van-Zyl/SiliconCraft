@@ -206,11 +206,6 @@ fn folded(name: &str) -> String {
     name.to_ascii_lowercase()
 }
 
-/// Whether simulators read a net name as the ground of the whole netlist.
-fn is_ground(name: &str) -> bool {
-    name == "0" || name.eq_ignore_ascii_case("gnd")
-}
-
 /// A point as text.
 fn place(at: Point) -> String {
     format!("({}, {})", at.x, at.y)

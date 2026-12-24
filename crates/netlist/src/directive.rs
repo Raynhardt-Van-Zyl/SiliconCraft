@@ -2,7 +2,7 @@
 
 use crate::expression::is_identifier;
 use crate::token::{BLANKS, Punctuation, Token, Tokens};
-use crate::{Dialect, Netlist, Refusal, Result, brief, folded};
+use crate::{Dialect, Netlist, Refusal, Result, brief, folded, net_key};
 
 const WHAT: &str = "netlist::parse";
 
@@ -256,11 +256,20 @@ impl Directive {
         }
     }
 
+    /// The nets to which the card gives a voltage, with their values.
+    pub(crate) fn voltages(&self) -> &[(String, String)] {
+        match self {
+            Self::InitialConditions(voltages) | Self::NodeSet(voltages) => voltages,
+            _ => &[],
+        }
+    }
+
     /// What only one card of a netlist may set, in the form in which names are compared.
     pub(crate) fn settings(&self) -> Vec<String> {
-        let nets = |nets: &[(String, String)]| nets.iter().map(|(net, _)| format!("v({}) in {}", folded(net), self.head())).collect();
         match self {
-            Self::InitialConditions(voltages) | Self::NodeSet(voltages) => nets(voltages),
+            Self::InitialConditions(_) | Self::NodeSet(_) => {
+                self.voltages().iter().map(|(net, _)| format!("v({}) in {}", net_key(net), self.head())).collect()
+            }
             // The same setting has two spellings.
             Self::Temperature(_) => vec!["the option temp".into()],
             Self::Options(options) => options.iter().map(|(name, _)| format!("the option {}", folded(name))).collect(),

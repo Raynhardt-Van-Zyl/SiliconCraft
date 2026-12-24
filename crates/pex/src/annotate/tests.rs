@@ -73,9 +73,14 @@ fn netlist(text: &str) -> Netlist {
     parse(text, Dialect::Spice3).unwrap()
 }
 
+/// With `gnd` as another name for the ground.
+fn ngspice(text: &str) -> Netlist {
+    parse(text, Dialect::Ngspice).unwrap()
+}
+
 /// The cards of one subcircuit.
 fn cards(annotated: &Annotated, name: &str) -> Vec<String> {
-    let text = write(&annotated.netlist, Dialect::Spice3).unwrap();
+    let text = write(&annotated.netlist, Dialect::Ngspice).unwrap();
     let start = format!(".subckt {name} ");
     text.lines().skip_while(|line| !line.starts_with(&start)).take_while(|line| !line.starts_with(".ends")).map(str::to_owned).collect()
 }
@@ -243,7 +248,7 @@ fn circuits_that_cannot_take_the_parasitics_are_refused() -> Result<()> {
     let top = |cards: &str| format!("t\n.subckt top\nR1 n 0 1\nX1 n s\n{cards}\n.ends\n{leaf}");
     assert!(back_annotate(&netlist(&top("")), "top", &read_spef(&spef(body))?, "0").is_ok());
     refused(&top(""), "missing", body, "0", "does not define the subcircuit \"missing\"");
-    refused(&top(""), "top", body, "gnd", "the ground net \"gnd\" is not in the subcircuit \"top\"");
+    refused(&top(""), "top", body, "vss", "the ground net \"vss\" is not in the subcircuit \"top\"");
     refused(&top(""), "top", body, "N", "the ground net \"N\" has a *D_NET section");
     refused(&top("").replace(leaf, ""), "top", body, "0", "terminal 1 of \"X1\" has no name: the netlist does not define its subcircuit");
     refused(&top("").replace("X1 n s", "X1 n q s"), "top", body, "0", "terminal 1 of \"X1\" has no name");
@@ -255,7 +260,7 @@ fn circuits_that_cannot_take_the_parasitics_are_refused() -> Result<()> {
     refused(&top("R2 N:1 0 1"), "top", body, "0", "a node would be named \"n:1\", but there is another net with that name");
     refused(&top("R2 n:1 0 1").replace(" n ", " N "), "top", body, "0", "a node would be named \"N:1\", but there is another net with that name");
     refused(&top("R.N.1 a 0 1"), "top", body, "0", "two devices would be named \"R.n.1\"");
-    refused(&top(""), "top", "*D_NET 0 0\n*CONN\n*I R1:2 B\n*END", "0", "net 0 is ground everywhere");
+    refused(&top(""), "top", "*D_NET 0 0\n*CONN\n*I R1:2 B\n*RES\n1 R1:2 0:1 1\n*END", "0", "net \"0\" is ground everywhere");
     // Only a path stands for the names that `flatten` makes.
     let made = top("M.M1 n 0 0 0 nch");
     refused(&made, "top", "*D_NET n 0\n*CONN\n*I M1:D B\n*END", "0", "the SPEF instance \"M1\" is not in the subcircuit \"top\"");
@@ -306,11 +311,11 @@ fn the_terminals_of_every_device_have_names() -> Result<()> {
 #[test]
 fn a_global_net_is_only_split_at_a_port() -> Result<()> {
     for net in ["gnd", "GND", "vdd!"] {
-        let circuit = |ports: &str| netlist(&format!("g\n.subckt t a {ports}\nR1 a {net} 1\nR2 a {net} 1\n.ends"));
+        let circuit = |ports: &str| ngspice(&format!("g\n.subckt t a {ports}\nR1 a {net} 1\nR2 a {net} 1\n.ends"));
         let resistors = format!("*D_NET {net} 0\n*CONN\n*I R1:2 B\n*I R2:2 B\n*CAP\n1 R1:2 0.001\n*RES\n1 R1:2 R2:2 1\n*END");
         let refusal = back_annotate(&circuit(""), "t", &read_spef(&spef(&resistors))?, "0").expect_err(net);
         assert!(
-            matches!(&refusal, Refusal::Unsupported { reason, .. } if reason.contains(&format!("{net:?}")) && reason.contains("global")),
+            matches!(&refusal, Refusal::Unsupported { reason, .. } if reason.contains(&format!("{net:?}")) && reason.contains("its nodes would not have that name")),
             "{refusal}"
         );
 
@@ -320,6 +325,104 @@ fn a_global_net_is_only_split_at_a_port() -> Result<()> {
         let whole = resistors.replace("*RES\n1 R1:2 R2:2 1\n", "");
         assert!(back_annotate(&circuit(""), "t", &read_spef(&spef(&whole))?, "0").is_ok());
     }
+    Ok(())
+}
+
+/// The netlist, the SPEF and the caller can each use another name for it.
+#[test]
+fn the_ground_is_one_net_by_each_of_its_names() -> Result<()> {
+    let names = ["0", "gnd", "GND"];
+    let body = |net: &str| format!("*D_NET {net} 0\n*CONN\n*I R1:2 B\n*I R2:2 B\n*CAP\n1 R1:2 0.001\n2 {net}:1 a:1 0.002\n*END");
+    for at in 0..81 {
+        let [own, other, spef_name, ground] = [at / 27, at / 9 % 3, at / 3 % 3, at % 3].map(|name| names[name]);
+        let circuit = ngspice(&format!("t\n.subckt t a\nR1 a {own} 1\nR2 a {other} 1\n.ends"));
+        let annotate = |body: &str| back_annotate(&circuit, "t", &read_spef(&spef(body))?, ground);
+        // Capacitors alone leave it one net, so there is one name for it.
+        let annotated = annotate(&body(spef_name))?;
+        assert_eq!(annotated.ideal_nets, ["a"]);
+        let expected = [
+            ".subckt t a".to_owned(),
+            format!("R1 a {own} 1"),
+            format!("R2 a {own} 1"),
+            format!("C.{own}.1 {own} {own} 1f"),
+            format!("C.{own}.2 {own} a 2f"),
+        ];
+        assert_eq!(cards(&annotated, "t")[..5], expected);
+        // Its nodes would be other nets, and a second section would be about the same net.
+        let split = body(spef_name).replace("*END", "*RES\n1 R1:2 R2:2 1\n2 R2:2 0:1 1\n*END").replace("0:1", &format!("{spef_name}:1"));
+        assert!(annotate(&split).is_err_and(|refusal| refusal.to_string().contains(&format!("net {own:?} is ground everywhere"))));
+        let another = names.iter().find(|name| !name.eq_ignore_ascii_case(spef_name)).unwrap();
+        let twice = format!("{}\n*D_NET {another} 0\n*CONN\n*END", body(spef_name));
+        assert!(annotate(&twice).is_err_and(|refusal| refusal.to_string().contains("are both the net")));
+    }
+    // A subcircuit that does not use the ground gets it as 0.
+    for ground in names {
+        let circuit = ngspice("t\n.subckt t a b\nR1 a b 1\n.ends");
+        let annotated = back_annotate(&circuit, "t", &read_spef(&spef("*D_NET a 0\n*CONN\n*P a I\n*I R1:1 B\n*CAP\n1 a 0.001\n*END"))?, ground)?;
+        assert_eq!(cards(&annotated, "t")[2], "C.a.1 a 0 1f");
+    }
+    Ok(())
+}
+
+/// The port `GND` is the ground, so what is on `0` is on it as well.
+#[test]
+fn a_port_named_gnd_has_the_terminals_on_0_too() -> Result<()> {
+    let circuit = ngspice("t\n.subckt t a GND\nR1 a gnd 1\nR2 a 0 1\n.ends");
+    let body =
+        "*D_NET gnd 0.003\n*CONN\n*P 0 B\n*I R1:2 B\n*I R2:2 B\n*CAP\n1 R1:2 0.001\n2 0:7 0.002\n*RES\n1 0 0:7 1\n2 0:7 R1:2 2\n3 0:7 R2:2 3\n*END";
+    for body in [body.replace("D_NET gnd", "D_NET 0"), body.replace("0:7", "gnd:7").replace("*P 0", "*P gnd").replace("1 0 ", "1 gnd ")] {
+        for ground in ["0", "gnd"] {
+            let annotated = back_annotate(&circuit, "t", &read_spef(&spef(&body))?, ground)?;
+            let expected = [
+                ".subckt t a GND",
+                "R1 a GND:R1:2 1",
+                "R2 a GND:R2:2 1",
+                "R.GND.1 GND GND:7 1k",
+                "R.GND.2 GND:7 GND:R1:2 2k",
+                "R.GND.3 GND:7 GND:R2:2 3k",
+                "C.GND.1 GND:R1:2 GND 1f",
+                "C.GND.2 GND:7 GND 2f",
+            ];
+            let ohms = |card: String| card.replace(" 1000", " 1k").replace(" 2000", " 2k").replace(" 3000", " 3k");
+            assert_eq!(cards(&annotated, "t").into_iter().map(ohms).collect::<Vec<_>>()[..8], expected);
+        }
+        let lacks =
+            body.replace("*I R2:2 B\n", "").lines().filter(|line| !line.starts_with("3 ")).map(|line| format!("{line}\n")).collect::<String>();
+        let refusal = back_annotate(&circuit, "t", &read_spef(&spef(&lacks))?, "0").expect_err("a pin is missing").to_string();
+        assert!(refusal.contains("net \"GND\" is annotated, but its *CONN section lacks the pin 2 of \"R2\""), "{refusal}");
+    }
+    Ok(())
+}
+
+/// ngspice would put the port on the ground, on the other side of the resistors.
+#[test]
+fn a_port_named_gnd_of_an_instance_gets_no_resistors_in_front_of_it() -> Result<()> {
+    let cell = |port: &str| format!(".subckt inv a {port}\nR1 a {port} 1\n.ends");
+    for (outer, port, is_refused) in [("gnd", "GND", true), ("vss", "gnd", true), ("gnd", "vss", false), ("vss", "vss", false)] {
+        let circuit = ngspice(&format!("t\n.subckt t a {outer}\nX1 a {outer} inv\n.ends\n{}", cell(port)));
+        let body = format!("*D_NET {outer} 0\n*CONN\n*P {outer} B\n*I X1:{port} B\n*CAP\n1 X1:{port} 0.001\n*RES\n1 {outer} X1:{port} 1\n*END");
+        let found = back_annotate(&circuit, "t", &read_spef(&spef(&body))?, "0");
+        match found {
+            Err(refusal) if is_refused => {
+                let expected = format!("the port {port:?} of \"X1\" would be behind the resistors of net {outer:?}");
+                assert!(matches!(&refusal, Refusal::Unsupported { reason, .. } if reason.starts_with(&expected)), "{refusal}");
+            }
+            found => {
+                let pin = format!("{outer}:X1:{port}");
+                assert_eq!((is_refused, &found?.netlist.subcircuits[0].instances[0].connections[..]), (false, &["a".to_owned(), pin][..]));
+            }
+        }
+        // Without resistors the net of the instance is the same one as before.
+        let whole = body.split("*RES").next().unwrap().to_owned() + "*END";
+        let annotated = back_annotate(&circuit, "t", &read_spef(&spef(&whole))?, "0")?.netlist;
+        assert_eq!(annotated.subcircuits[0].instances, circuit.subcircuits[0].instances);
+    }
+    // Flattened first, the ground of the cell is behind the resistors as in the layout.
+    let circuit = ngspice(&format!("t\n.subckt t a gnd\nX1 a gnd inv\n.ends\n{}", cell("GND")));
+    let circuit = Netlist { subcircuits: vec![flatten(&circuit, "t")?], ..Netlist::default() };
+    let body = "*D_NET gnd 0\n*CONN\n*P gnd B\n*I X1/R1:2 B\n*RES\n1 gnd X1/R1:2 1\n*END";
+    let annotated = back_annotate(&circuit, "t", &read_spef(&spef(body))?, "0")?;
+    assert_eq!(cards(&annotated, "t")[1], "R.X1.R1 a gnd:R.X1.R1:2 1");
     Ok(())
 }
 
@@ -695,7 +798,66 @@ fn check_design(choices: &Choices) -> TestCaseResult {
     Ok(())
 }
 
+/// The design with the net `n0` as the ground: each terminal on it has the next name of `picks`, and the SPEF has one name.
+fn grounded(netlist: &Netlist, parasitics: &Parasitics, picks: &[usize], spef_name: &str) -> (Netlist, Parasitics) {
+    let (mut netlist, mut parasitics) = (netlist.clone(), parasitics.clone());
+    let mut picks = picks.iter().cycle();
+    let circuit = &mut netlist.subcircuits[0];
+    circuit.ports.iter_mut().filter(|port| *port == "n0").for_each(|port| *port = ["gnd", "GND"][picks.next().unwrap() % 2].to_owned());
+    let terminals = circuit.devices.iter_mut().flat_map(|device| &mut device.terminals);
+    terminals.filter(|net| *net == "n0").for_each(|net| *net = ["0", "gnd", "GND"][*picks.next().unwrap()].to_owned());
+
+    let rename = |name: &mut Name| {
+        if &**name == "n0" {
+            *name = spef_name.into();
+        }
+    };
+    let rename_node = |node: &mut Node| match node {
+        Node::Port(name) | Node::Internal { net: name, .. } => rename(name),
+        Node::Pin { .. } => {}
+    };
+    for net in &mut parasitics.nets {
+        rename(&mut net.net);
+        net.connections.iter_mut().for_each(|connection| rename_node(&mut connection.node));
+        net.resistors.iter_mut().flat_map(|resistor| [&mut resistor.a, &mut resistor.b]).for_each(rename_node);
+        net.capacitors.iter_mut().flat_map(|capacitor| [Some(&mut capacitor.node), capacitor.to.as_mut()]).flatten().for_each(rename_node);
+    }
+    (netlist, parasitics)
+}
+
+/// The subcircuit with `0` for `own` in the names of nets, nodes and added devices.
+fn with_ground_as_0(annotated: &Annotated, own: &[&str]) -> Subcircuit {
+    let mut circuit = annotated.netlist.subcircuits[0].clone();
+    let rename = |name: &str, separator: char, at: usize| {
+        let parts = name.split(separator).enumerate().map(|(index, part)| if index == at && own.contains(&part) { "0" } else { part });
+        parts.collect::<Vec<_>>().join(&separator.to_string())
+    };
+    for net in circuit.ports.iter_mut().chain(circuit.devices.iter_mut().flat_map(|device| &mut device.terminals)) {
+        *net = rename(net, ':', 0);
+    }
+    circuit.devices.iter_mut().for_each(|device| device.name = rename(&device.name, '.', 1));
+    circuit
+}
+
 proptest! {
+    /// The parasitics of the ground are those of any other net, whatever its names are. Only a port can have resistors.
+    #[test]
+    fn the_names_of_the_ground_change_no_annotation(
+        choices in choices(), picks in prop::collection::vec(0..3_usize, 1..30), names in [0..3_usize, 0..3_usize]
+    ) {
+        let (netlist, parasitics, _) = design(&choices);
+        let [spef_name, ground] = names.map(|name| ["0", "gnd", "GND"][name]);
+        let is_split = parasitics.nets.iter().any(|net| &*net.net == "n0" && !net.resistors.is_empty());
+        let (circuit, renamed) = grounded(&netlist, &parasitics, &picks, spef_name);
+        let found = back_annotate(&circuit, "top", &renamed, ground);
+        if is_split && choices.ports == 0 {
+            prop_assert!(found.is_err_and(|refusal| refusal.to_string().contains("is ground everywhere")));
+        } else {
+            let expected = back_annotate(&netlist, "top", &parasitics, "0")?;
+            prop_assert_eq!(with_ground_as_0(&found?, &["0", "gnd", "GND"]), with_ground_as_0(&expected, &["n0"]));
+        }
+    }
+
     /// Between any two pins of a net the resistance is that of the SPEF network, and each net has exactly the
     /// capacitance it lists.
     #[test]

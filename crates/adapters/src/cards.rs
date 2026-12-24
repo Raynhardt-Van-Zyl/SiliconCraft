@@ -11,9 +11,13 @@
 
 use std::collections::BTreeSet;
 
+pub(crate) use ports::{Text, refuse_ground_ports};
+
 use crate::log::quoted;
 use crate::ngspice::WHAT;
 use crate::{Refusal, Result};
+
+mod ports;
 
 /// Where a text stands in the input of ngspice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,7 +33,7 @@ pub(crate) enum Role {
 const ELEMENTS: &[u8] = b"bcdefghijklmoqrstvwxz";
 
 /// Cards that need no check of their own.
-const CARDS: [&str; 12] = [".else", ".elseif", ".endif", ".ends", ".func", ".global", ".ic", ".if", ".nodeset", ".param", ".subckt", ".temp"];
+const CARDS: [&str; 10] = [".else", ".elseif", ".endif", ".ends", ".global", ".ic", ".if", ".nodeset", ".param", ".temp"];
 
 /// The model types of the elements above that are built into ngspice and only calculate. Code models
 /// have types of their own, such as `d_process`, and so have numerical models.
@@ -100,6 +104,8 @@ pub(crate) fn check(text: &[u8], role: Role, place: &str) -> Result<Vec<String>>
         names.extend(check_card(card, role)?);
         Ok(())
     })?;
+    // In a comment, as in `.param w=3 ; gnd = 0`, it is no parameter.
+    each_card_of(text, place, without_comment, refuse_parameter_gnd)?;
     Ok(names)
 }
 
@@ -114,9 +120,15 @@ pub(crate) fn check_written(text: &str, place: &str) -> Result<Vec<String>> {
     Ok(names)
 }
 
-/// Call a function with every card, its continuation lines joined to it. Comments and blank lines are left
-/// out, and a line that readers could take for something else is refused.
-fn each_card(text: &[u8], place: &str, mut each: impl FnMut(&str) -> std::result::Result<(), String>) -> Result<()> {
+/// Call a function with every card, its continuation lines joined to it. Comment lines and blank lines are left
+/// out, and a line that readers could take for something else is refused. A comment at the end of a line stays, because
+/// readers differ in where one starts, and what it hides from one can be a card to another.
+fn each_card(text: &[u8], place: &str, each: impl FnMut(&str) -> std::result::Result<(), String>) -> Result<()> {
+    each_card_of(text, place, |line| line, each)
+}
+
+/// As [`each_card`], with the part of each line that `read` returns.
+fn each_card_of(text: &[u8], place: &str, read: impl Fn(&str) -> &str, mut each: impl FnMut(&str) -> std::result::Result<(), String>) -> Result<()> {
     // The card being read and the line it starts on.
     let mut card: Option<(usize, String)> = None;
     // Whether a line that starts with + could belong to a blank line or a *# line before it.
@@ -154,6 +166,7 @@ fn each_card(text: &[u8], place: &str, mut each: impl FnMut(&str) -> std::result
         if line.is_empty() {
             continue;
         }
+        let line = read(&line);
         if let Some(rest) = line.strip_prefix('+') {
             // A reader that joins it to the line above would see a card or a command of its own.
             if loose || rest.trim_start().starts_with('#') {
@@ -166,7 +179,7 @@ fn each_card(text: &[u8], place: &str, mut each: impl FnMut(&str) -> std::result
             card.push_str(rest);
             continue;
         }
-        if let Some((start, card)) = card.replace((number, line.into_owned())) {
+        if let Some((start, card)) = card.replace((number, line.to_owned())) {
             each(&card).map_err(|reason| locate(start, reason))?;
         }
     }
@@ -174,6 +187,25 @@ fn each_card(text: &[u8], place: &str, mut each: impl FnMut(&str) -> std::result
         each(&card).map_err(|reason| locate(start, reason))?;
     }
     Ok(())
+}
+
+/// A line without the comment at its end, as ngspice 42 reads it. `;` and `//` start one anywhere, and `$` only after a
+/// blank or a comma: `n$1` is a name.
+fn without_comment(line: &str) -> &str {
+    let mut before = ' ';
+    for (at, character) in line.char_indices() {
+        let is_start = match character {
+            ';' => true,
+            '/' => line[at..].starts_with("//"),
+            '$' => matches!(before, ' ' | '\t' | ','),
+            _ => false,
+        };
+        if is_start {
+            return &line[..at];
+        }
+        before = character;
+    }
+    line
 }
 
 /// What a name stands for. Each kind has names of its own.
@@ -218,7 +250,7 @@ fn possible_nets<'a>(head: &str, rest: &'a str) -> impl Iterator<Item = &'a str>
     let is_expression = head.starts_with(['b', 'e', 'f', 'g', 'h']);
     // The last word before the first equal sign is the name of a parameter.
     let nets = match rest.split_once('=') {
-        Some((nets, _)) if !is_expression => nets.trim_end().rsplit_once([' ', '\t']).map_or("", |(nets, _)| nets),
+        Some((nets, _)) if !is_expression => nets.trim_end_matches([' ', '\t', ',']).rsplit_once([' ', '\t', ',']).map_or("", |(nets, _)| nets),
         _ => rest,
     };
     nets.split(move |c: char| c.is_ascii_whitespace() || c == ',' || is_expression && "=(){}'\"*/+-?:<>&|!^".contains(c))
@@ -340,6 +372,7 @@ fn check_card(card: &str, role: Role) -> std::result::Result<Vec<String>, String
             if !is_plain(name) {
                 return Err(format!("the model name {} has characters that could hide the type of the model", quoted(name)));
             }
+            refuse_replaced("the model", [name])?;
             let kind = words.flat_map(|word| word.split(SEPARATORS)).find(|field| !field.is_empty()).unwrap_or_default();
             if !MODEL_TYPES.contains(&kind) {
                 return Err(format!("the model type {} is not one that this adapter passes on", quoted(kind)));
@@ -359,6 +392,8 @@ fn check_card(card: &str, role: Role) -> std::result::Result<Vec<String>, String
             };
         }
         (".endl", Role::Models) => {}
+        (".subckt", _) => refuse_replaced("the subcircuit", [words.next().unwrap_or_default()])?,
+        (".func", _) => refuse_replaced("the function", words.next().unwrap_or_default().split('(').take(1))?,
         (".include" | ".inc" | ".lib", _) => {
             return Err("it reads another file; pass every file of models by itself".to_owned());
         }
@@ -371,6 +406,25 @@ fn check_card(card: &str, role: Role) -> std::result::Result<Vec<String>, String
         _ => return Err(format!("{} is not a card that this adapter passes on", quoted(head))),
     }
     Ok(Vec::new())
+}
+
+/// Refuse to define `gnd` as anything else than a net. ngspice replaces the word by `0` wherever it stands, so
+/// `{2*(gnd)}` is 0 whatever the parameter is, and a resistor with a model `gnd` has a thousandth of an ohm.
+fn refuse_replaced<'a>(kind: &str, names: impl IntoIterator<Item = &'a str>) -> std::result::Result<(), String> {
+    match names.into_iter().find(|name| *name == "gnd") {
+        Some(name) => Err(format!("{kind} {name:?}: ngspice replaces the word gnd by 0, wherever it stands; use another name")),
+        None => Ok(()),
+    }
+}
+
+/// Refuse a parameter with the name `gnd`, on a card without its comments.
+fn refuse_parameter_gnd(card: &str) -> std::result::Result<(), String> {
+    match card.split_once([' ', '\t']) {
+        Some((head, rest)) if [".param", ".subckt"].iter().any(|name| head.eq_ignore_ascii_case(name)) => {
+            refuse_replaced("the parameter", assigned(&rest.to_ascii_lowercase()).iter().map(String::as_str))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The signals that a `.save` card asks for, as ngspice names them in a raw file: `v(node)`,

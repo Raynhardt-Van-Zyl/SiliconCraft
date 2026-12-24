@@ -283,6 +283,10 @@ comes from the taps in its well or in the substrate. The cell's own labels name 
 for [`nets`](#finding-nets-shorts-and-opens) but without regard to case. The ports are those of the layout
 view, or every labelled net if it has none.
 
+`gnd` and `0` are two names of one net, the ground, in the netlist and on labels. Pieces of metal with these
+labels that do not connect are reported. A cell of the netlist with a port `gnd` on a supply such as `vss` is
+compared as the netlist connects it. The report says so, because ngspice connects that port to the ground instead.
+
 Everything that this leaves open is a finding with its place and reason, such as a bent gate, a layer that
 covers half a transistor, a transistor in a well without a tap, a pin that is not on its metal, or one name on
 two nets. While there is a finding the result is incomplete and never a match. The report then shows how the
@@ -454,6 +458,8 @@ steps of 0.1 mV, and ngspice stops at an error of some microvolts unless `.optio
   `schematic netlist` prints. The file has one analysis: `.op`, `.dc`, `.ac dec` or `.tran`. The netlist of the
   cell and the models of the corner are added to it, so it needs no `.include`. Cards that could start a program
   or read another file are refused, and so are names that the testbench and the design or its PDK both define.
+  `gnd` is another name for the net `0`, the ground. ngspice connects a port `gnd` of a subcircuit to it as well,
+  so an `X` line that connects such a port to another net is refused.
   Random values, such as `agauss` in a `.param`, differ from run to run unless `.options` has a `seed`.
 - **Corner.** `--corner` names a process corner of the PDK package. It can be left out if there is only one. A
   model library that includes further files is refused, which rules out some PDKs as they are shipped.

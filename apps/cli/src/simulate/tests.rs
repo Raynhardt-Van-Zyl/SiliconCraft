@@ -140,6 +140,10 @@ fn a_measurement_gives_a_value_with_its_unit_or_a_reason() {
     let (at, unit) = take("cross v(y) rising 0.05").unwrap();
     assert!((at - 0.5).abs() < 1e-12 && unit == Some("s"));
     assert_eq!(take("max v(z)"), Err("the result has no signal \"v(z)\", only \"v(y)\", \"i(v1)\"".into()));
+    for ground in ["v(0)", "v(gnd)", "V(GND)"] {
+        let expected = format!("{:?} is the ground, which is 0 V and has no signal", ground.to_lowercase());
+        assert_eq!(take(&format!("max {ground}")), Err(expected));
+    }
     assert!(take("cross v(y) falling 0.05").unwrap_err().contains("v(y)"));
     assert!(take("value v(y)").unwrap_err().contains("name a point"));
 

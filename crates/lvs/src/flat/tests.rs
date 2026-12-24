@@ -431,7 +431,7 @@ impl Written {
     }
 }
 
-const NETS: [&str; 4] = ["p", "q", "x", "0"];
+const NETS: [&str; 5] = ["p", "q", "x", "0", "Gnd"];
 
 /// A subcircuit with ports `p` and `q`.
 #[derive(Debug, Clone)]
@@ -479,7 +479,7 @@ fn expand(cells: &[Cell], at: usize, global: u64, path: &str, ports: [&str; 2], 
     let net = |net: usize| match NETS[net] {
         "p" => ports[0].to_owned(),
         "q" => ports[1].to_owned(),
-        "0" => "0".to_owned(),
+        "0" | "Gnd" => "0".to_owned(),
         inner => format!("{path}{inner}"),
     };
     let device = |(transistor, nets, value, m): &(bool, [usize; 4], Written, u64)| {

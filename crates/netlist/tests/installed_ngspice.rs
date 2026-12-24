@@ -13,11 +13,11 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use siliconcraft_netlist::{Dialect, Netlist, Result, flatten, parse, resolve_parameters, write};
+use siliconcraft_netlist::{Dialect, Netlist, Result, Subcircuit, flatten, flatten_as_drawn, parse, resolve_parameters, write};
 use siliconcraft_waveform::{Quantity, Values, WaveformSet, read_ngspice_raw};
 
 /// Each testbench has a circuit `top` in the instance `X0`.
-const TESTBENCHES: [(&str, &str); 8] = [
+const TESTBENCHES: [(&str, &str); 9] = [
     (
         "operating point",
         "\
@@ -192,6 +192,64 @@ X0 a top
 V1 a 0 1
 .op",
     ),
+    (
+        "the ground by each of its names",
+        "\
+.global gnd
+.subckt cell a gnd
+R1 a n 1k
+R2 n gnd 1k
+R3 a 0 2k
+I1 GND n 1m
+.ends
+.subckt low a
+R1 a n 3k
+R2 n Gnd 4k
+.ends
+.subckt top in out gnd
+X1 in gnd cell
+X2 out 0 cell
+X3 in low
+R1 in out 1k
+R2 out GND 5k
+.ends
+X0 a b GND top
+V1 a gnd 1
+R1 b 0 10k
+.save all v(gnd) v(b,GND)
+.nodeset v(0)=0 v(b)=1
+.op",
+    ),
+];
+
+/// A circuit whose subcircuit `s` has a port that ngspice connects to the ground, with the voltages that 1 A gives: by ngspice,
+/// and by the reading in which it is on the net of the instance.
+const GROUND_PORTS: [(&str, f64, f64); 5] = [
+    (".subckt s p gnd\nR1 p gnd 2\n.ends\n.subckt top p\nX1 p n s\nR1 n 0 3\n.ends", 2.0, 5.0),
+    (".subckt s p GND\nR1 p gnd 2\n.ends\n.subckt top p\nX1 p n s\nR1 n gnd 3\n.ends", 2.0, 5.0),
+    (".subckt s GND p\nR1 p Gnd 2\n.ends\n.subckt top p\nX1 n p s\nR1 n 0 3\n.ends", 2.0, 5.0),
+    (".subckt s p gnd\nX1 p gnd t\n.ends\n.subckt t p gnd\nR1 p gnd 2\n.ends\n.subckt top p\nX1 p n s\nR1 n 0 3\n.ends", 2.0, 5.0),
+    (".subckt s p vss\nX1 p vss t\n.ends\n.subckt t p gnd\nR1 p gnd 2\n.ends\n.subckt top p\nX1 p n s\nR1 n 0 3\n.ends", 2.0, 5.0),
+];
+
+/// Main circuits with a voltage `v(p)` for which the word `gnd` is read as `0`, or stands for another net or value. Those
+/// that [`parse`] refuses have the reason.
+const WORDS: [(&str, f64, Option<&str>); 13] = [
+    ("I1 0 p 1\nR1 p gnd 2", 2.0, None),
+    ("I1 GND p 1\nR1 p Gnd 2\n.global gnd", 2.0, None),
+    ("I1 0 p 1\nR1 p gnd! 2\nR2 gnd! 0 3", 5.0, None),
+    // A comment on the line of an instance is no part of it. The adapter for ngspice relies on this to find such a port.
+    ("I1 0 p 1\nX1 p n s ; a note\nR1 n 0 3\n.subckt s p gnd ; the supply\nR1 p gnd 2\n.ends", 2.0, None),
+    ("I1 0 p 1\nX1 p // two nets\n+ n $ and the cell\n+ s // w=1\nR1 n 0 3\n.subckt s p gnd\nR1 p gnd 2\n.ends", 2.0, None),
+    ("I1 0 p 1\nR1 p x.gnd 2\nR2 x.gnd gnd.x 3\nR3 gnd.x 00 4\nR4 00 0 5", 14.0, None),
+    ("I1 0 p 1\nX1 p n s\nR1 n 0 3\n.subckt s a 0\nR1 a 0 2\n.ends", 2.0, Some("has port 0, which is always ground")),
+    ("I1 0 p 1\nX1 p n1 n2 s\nR1 n1 0 3\nR2 n2 0 3\n.subckt s a gnd GND\nR1 a gnd 2\n.ends", 2.0, Some("has port \"GND\" twice")),
+    // The width is 10 um, the length 1 um and the sheet resistance 100 ohms, so 10 ohms by the model.
+    ("I1 0 p 1\nR1 p 0 rmod w=10u l=1u\n.model rmod r rsh=100", 10.0, None),
+    ("I1 0 p 1\nR1 p 0 gnd w=10u l=1u\n.model gnd r rsh=100", 1e-3, Some("the model \"gnd\"")),
+    ("V1 p 0 {2*(three)}\n.param three=3", 6.0, None),
+    ("V1 p 0 {2*(gnd)}\n.param gnd=3", 0.0, Some("the parameter \"gnd\"")),
+    ("V1 p 0 {gnd}\n.param gnd=3", 3.0, Some("the parameter \"gnd\"")),
 ];
 
 /// Values that are refused because ngspice reads them differently: the cards of `s`, those of `top` and of the main
@@ -313,10 +371,53 @@ fn ngspice_reads_what_is_refused_differently() -> Result<()> {
         let refusal = flatten(&parse(&text, Dialect::Ngspice)?, "top").expect_err(&text).to_string();
         assert!(refusal.contains(reason), "{text}{refusal}");
         let sets = simulate(&text);
-        let signal = sets[0].signals.iter().find(|signal| signal.name == "v(p)").expect("the net p");
-        let found = numbers(&signal.values)[0];
+        let found = voltage(&sets, "v(p)");
         assert!((found - expected).abs() <= 1e-6 * expected, "{text}{found} is not {expected}: {refusal}");
         println!("{found}: {refusal}");
+    }
+    Ok(())
+}
+
+fn voltage(sets: &[WaveformSet], name: &str) -> f64 {
+    let signal = sets[0].signals.iter().find(|signal| signal.name == name).expect(name);
+    numbers(&signal.values)[0]
+}
+
+/// ngspice connects a port `gnd` to the ground, whatever its instance says. So such a circuit is not flattened for a
+/// simulation, and what is flattened for a comparison with a layout is another circuit to ngspice.
+#[test]
+#[ignore = "needs an installed ngspice"]
+fn ngspice_connects_a_port_named_gnd_to_the_ground() -> Result<()> {
+    for (circuits, expected, drawn) in GROUND_PORTS {
+        let text = format!("ports\n{circuits}\nX0 p top\nI1 0 p 1\n.op\n.end\n");
+        let netlist = parse(&text, Dialect::Ngspice)?;
+        let found = voltage(&simulate(&text), "v(p)");
+        assert!((found - expected).abs() < 1e-6, "{text}{found} is not {expected}");
+        let refusal = flatten(&netlist, "top").expect_err(&text).to_string();
+        assert!(refusal.contains("ngspice 42 connects a port of that name to the ground and ignores the net"), "{refusal}");
+        let as_drawn = Netlist { subcircuits: vec![flatten_as_drawn(&netlist, "top")?], ..netlist };
+        let found = voltage(&simulate(&write(&as_drawn, Dialect::Ngspice)?), "v(p)");
+        assert!((found - drawn).abs() < 1e-6, "{text}{found} is not {drawn}");
+        println!("{expected} by ngspice, {drawn} as drawn: {refusal}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs an installed ngspice"]
+fn ngspice_reads_the_word_gnd_as_documented() -> Result<()> {
+    for (cards, expected, reason) in WORDS {
+        let text = format!("words\n{cards}\n.op\n.end\n");
+        let found = voltage(&simulate(&text), "v(p)");
+        assert!((found - expected).abs() <= 1e-6 * expected.abs() + 1e-9, "{text}{found} is not {expected}");
+        match reason {
+            None => assert!((voltage(&simulate(&write(&parse(&text, Dialect::Ngspice)?, Dialect::Ngspice)?), "v(p)") - expected).abs() < 1e-6),
+            Some(reason) => {
+                let refusal = parse(&text, Dialect::Ngspice).expect_err(&text).to_string();
+                assert!(refusal.contains(reason), "{refusal}");
+            }
+        }
+        println!("{found}: {}", cards.replace('\n', " / "));
     }
     Ok(())
 }
@@ -402,6 +503,62 @@ fn random_hierarchies_mean_the_same_to_ngspice() -> Result<()> {
         let (found, expected) = (voltages(&simulate(&written)), voltages(&expected));
         let is_equal =
             |((name, found), (other, expected)): (&(String, f64), &(String, f64))| name == other && (found - expected).abs() <= 1e-6 * expected.abs();
+        assert!(found.len() == expected.len() && found.iter().zip(&expected).all(is_equal), "{text}\n{written}\n{found:?}\n{expected:?}");
+        compared += 1;
+    }
+    println!("{compared} are equal, and {refused} are refused");
+    Ok(())
+}
+
+/// The ground has a random name in each place of a random hierarchy, and some ports have its name.
+#[test]
+#[ignore = "needs an installed ngspice"]
+fn random_names_of_the_ground_mean_the_same_to_ngspice() -> Result<()> {
+    const LEVELS: usize = 4;
+    let mut random = Random(0x6A09_E667);
+    let (mut compared, mut refused) = (0, 0);
+    while compared < 60 {
+        let ground = |random: &mut Random| ["0", "gnd", "GND"][random.below(3)];
+        let mut text = String::from("random ground\n");
+        for level in 0..LEVELS {
+            let port = ["q", "gnd", "GND"][random.below(3)];
+            let name = if level == 0 { "top".to_owned() } else { format!("s{level}") };
+            text +=
+                &format!(".subckt {name} p {port}\nI1 {} n 1\nR1 n {} 2\nR2 p {} 3\n", ground(&mut random), ground(&mut random), ground(&mut random));
+            text += &format!("R3 p n {}\nR4 {port} n 7\n", 4 + random.below(3));
+            for instance in 0..if level + 1 < LEVELS { 1 + random.below(2) } else { 0 } {
+                let first = ["p", "n", "k", port][random.below(4)];
+                let second = match random.below(5) {
+                    0 => "p",
+                    1 => port,
+                    _ => ground(&mut random),
+                };
+                text += &format!("X{instance} {first} {second} s{}\n", level + 1 + random.below(LEVELS - level - 1));
+            }
+            text += ".ends\n";
+        }
+        text += &format!("X0 a b top\nV1 a {} 1\nR0 b {} 5\n.op\n.end\n", ground(&mut random), ground(&mut random));
+        let netlist = parse(&text, Dialect::Ngspice)?;
+        // The main circuit too, because it can have a port `gnd` of the top on the net `b`.
+        let main =
+            Subcircuit { name: "main".into(), devices: netlist.devices.clone(), instances: netlist.instances.clone(), ..Subcircuit::default() };
+        let whole = Netlist { subcircuits: [netlist.subcircuits.clone(), vec![main]].concat(), ..Netlist::default() };
+        let flat = match flatten(&whole, "main") {
+            Ok(flat) => flat,
+            Err(refusal) => {
+                assert!(refusal.to_string().contains("ignores the net"), "{refusal}");
+                refused += 1;
+                continue;
+            }
+        };
+        let flat = Netlist { devices: flat.devices, directives: netlist.directives.clone(), ..Netlist::default() };
+        let voltages =
+            |sets: &[WaveformSet]| -> Vec<_> { sets[0].signals.iter().map(|signal| (signal.name.clone(), numbers(&signal.values)[0])).collect() };
+        let written = write(&flat, Dialect::Ngspice)?;
+        let (found, expected) = (voltages(&simulate(&written)), voltages(&simulate(&text)));
+        let is_equal = |((name, found), (other, expected)): (&(String, f64), &(String, f64))| {
+            name == other && (found - expected).abs() <= 1e-6 * expected.abs() + 1e-9
+        };
         assert!(found.len() == expected.len() && found.iter().zip(&expected).all(is_equal), "{text}\n{written}\n{found:?}\n{expected:?}");
         compared += 1;
     }

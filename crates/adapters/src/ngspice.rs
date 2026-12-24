@@ -4,10 +4,10 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use siliconcraft_netlist::{Dialect, Netlist, Subcircuit, parse_spice_number, write};
+use siliconcraft_netlist::{Dialect, Netlist, Subcircuit, is_ground, parse_spice_number, write};
 use siliconcraft_waveform::{Quantity, Values, WaveformSet, read_ngspice_raw};
 
-use crate::cards::{self, Definitions, Role};
+use crate::cards::{self, Definitions, Role, Text};
 use crate::files::{self, FileRecord, Workdir};
 use crate::log::{Notice, quoted, shown};
 use crate::record::{self, Job};
@@ -114,7 +114,10 @@ impl Checked {
             lines.push_str(&include(model, &bytes, &name)?);
             models.push((name, FileRecord { path: files::absolute(WHAT, &model.path)?.0, sha256 }, bytes));
         }
-        let (circuit, saved, defined) = circuit(job, &lines, &plan.card)?;
+        let places: Vec<String> = job.models.iter().map(|model| model.path.display().to_string()).collect();
+        let texts = job.models.iter().zip(&models).zip(&places);
+        let texts: Vec<Text<'_>> = texts.map(|((model, (_, _, bytes)), place)| Text { bytes, section: model.section.as_deref(), place }).collect();
+        let (circuit, saved, defined) = circuit(job, &texts, &lines, &plan.card)?;
         let texts = job.models.iter().zip(&models).map(|(model, (_, _, bytes))| (model, bytes.as_slice()));
         refuse_second_meanings(&defined, job.netlist, texts)?;
         Ok(Self { plan, circuit, saved, models })
@@ -155,8 +158,15 @@ pub fn check_ngspice(job: &NgspiceJob) -> Result<()> {
 /// of a subcircuit of the circuit that places others, if a file of models has one of that name outside its
 /// subcircuits: ngspice 42 would use the value of the circuit in the devices of the library.
 ///
+/// `gnd` is another name for the ground `0`, as [`is_ground`] says. ngspice 42 puts it in place of the word before it reads the
+/// circuit, and does so with the port `gnd` of a subcircuit too. Such a port is on the ground whatever the instance says.
+/// Refused is an instance that connects another net to one, or to a port `0`, wherever the subcircuit is defined: a
+/// library cell with the ports `VDD` and `GND` cannot be placed on a supply `vss`. Refused as well are a model, a
+/// subcircuit, a parameter and a function with the name `gnd`.
+///
 /// This is not a sandbox. ngspice itself, the start-up file of its installation, `tool` and
 /// [`RunOptions::environment`] are trusted, and so is the caller's choice of `models`.
+/// If that start-up file sets `no_auto_gnd`, ngspice takes `gnd` for an ordinary net, and nothing here finds that out.
 ///
 /// # What counts as a result
 ///
@@ -230,8 +240,8 @@ fn include(model: &ModelFile, bytes: &[u8], name: &str) -> Result<String> {
 
 /// Refuse a name that means one thing in a file of models and another in the circuit or in a second file.
 fn refuse_second_meanings<'a>(own: &Definitions, netlist: &Netlist, models: impl Iterator<Item = (&'a ModelFile, &'a [u8])>) -> Result<()> {
-    // These two are the ground everywhere.
-    let own_globals = own.globals.iter().filter(|net| !matches!(net.as_str(), "0" | "gnd")).cloned().collect();
+    // The ground is one net everywhere, whether or not somebody says so.
+    let own_globals = own.globals.iter().filter(|net| !is_ground(net)).cloned().collect();
     let mut known: BTreeMap<(cards::Kind, String), &Path> = BTreeMap::new();
     for (model, bytes) in models {
         let place = model.path.display();
@@ -259,7 +269,7 @@ fn refuse_second_meanings<'a>(own: &Definitions, netlist: &Netlist, models: impl
             }
             known.insert(name, &model.path);
         }
-        for global in found.globals.difference(&own.globals) {
+        for global in found.globals.difference(&own.globals).filter(|net| !is_ground(net)) {
             if let Some(circuit) = netlist.subcircuits.iter().find(|circuit| nets(circuit).any(|net| net.eq_ignore_ascii_case(global))) {
                 let (net, circuit) = (quoted(global), quoted(&circuit.name));
                 let reason = format!("{place} makes {net} one net in every subcircuit, but {circuit} has a net of its own with that name; rename it");
@@ -276,8 +286,9 @@ fn nets(circuit: &Subcircuit) -> impl Iterator<Item = &String> {
     circuit.ports.iter().chain(devices).chain(circuit.instances.iter().flat_map(|instance| &instance.connections))
 }
 
-/// The text of the circuit file, the signals that it asks for by name, and what the circuit defines itself.
-fn circuit(job: &NgspiceJob, models: &str, analysis: &str) -> Result<(String, Vec<String>, Definitions)> {
+/// The text of the circuit file, the signals that it asks for by name, and what the circuit defines itself. `includes` are the
+/// lines that read the files of models, and `models` is what is in them.
+fn circuit(job: &NgspiceJob, models: &[Text<'_>], includes: &str, analysis: &str) -> Result<(String, Vec<String>, Definitions)> {
     if let Some(path) = job.netlist.includes.first() {
         let reason = format!("the netlist includes {}; pass the file in `models` instead, once you know that the design may read it", quoted(path));
         return Err(Refusal::unsupported(WHAT, reason));
@@ -288,20 +299,28 @@ fn circuit(job: &NgspiceJob, models: &str, analysis: &str) -> Result<(String, Ve
     let netlist = netlist.strip_suffix(".end\n").unwrap_or(netlist);
     let mut saved = cards::check_written(netlist, "the netlist")?;
     saved.extend(cards::check(job.testbench.as_bytes(), Role::Circuit, "the testbench")?);
+    let own = [(netlist.as_bytes(), "the netlist"), (job.testbench.as_bytes(), "the testbench")];
+    let own = own.map(|(bytes, place)| Text { bytes, section: None, place });
+    cards::refuse_ground_ports(&[&own[..], models].concat())?;
     let no_nets = BTreeSet::new();
     let mut defined = cards::definitions(netlist.as_bytes(), None, &no_nets)?;
     let testbench = cards::definitions(job.testbench.as_bytes(), None, &no_nets)?;
     defined.names.extend(testbench.names);
     defined.globals.extend(testbench.globals);
     defined.passed_on.extend(testbench.passed_on);
-    Ok((format!("{TITLE}\n{models}{netlist}{}\n{analysis}\n.end\n", job.testbench), saved, defined))
+    Ok((format!("{TITLE}\n{includes}{netlist}{}\n{analysis}\n.end\n", job.testbench), saved, defined))
 }
 
 /// The first of the saved signals that a plot does not have. A name without a function, such as
 /// `out`, is found as `v(out)`.
 fn missing_signal<'a>(saved: &'a [String], plot: &WaveformSet) -> Option<&'a str> {
-    // Ground has no signal, since it is 0 V. The others stand for more than one signal, or the sweep.
-    const NOT_SIGNALS: [&str; 8] = ["0", "gnd", "v(0)", "v(gnd)", "all", "allv", "time", "frequency"];
+    // These stand for more than one signal, or the sweep.
+    const NOT_SIGNALS: [&str; 4] = ["all", "allv", "time", "frequency"];
+    // The ground has no signal, since it is 0 V.
+    let is_known = |name: &str| {
+        let net = name.strip_prefix("v(").and_then(|name| name.strip_suffix(')')).unwrap_or(name);
+        is_ground(net) || NOT_SIGNALS.contains(&name)
+    };
     let mut names = HashSet::new();
     for signal in &plot.signals {
         let name = signal.name.to_ascii_lowercase();
@@ -310,7 +329,7 @@ fn missing_signal<'a>(saved: &'a [String], plot: &WaveformSet) -> Option<&'a str
         names.extend(inner.and_then(|name| name.strip_suffix(')')).map(str::to_owned));
         names.insert(name);
     }
-    saved.iter().map(String::as_str).find(|name| !NOT_SIGNALS.contains(name) && !names.contains(*name))
+    saved.iter().map(String::as_str).find(|name| !is_known(name) && !names.contains(*name))
 }
 
 /// The version in the banner that `ngspice --version` prints, such as
