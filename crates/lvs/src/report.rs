@@ -48,8 +48,8 @@ pub struct ParameterRule {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Check {
-    /// The layout may differ from the schematic by this many millionths of the schematic value. Less
-    /// than 1,000,000. Words still have to be equal.
+    /// The layout may differ from the schematic by this many millionths of the schematic value, the limit included.
+    /// Less than 1,000,000. The limit is not rounded. Words still have to be equal.
     Within { ppm: u32 },
     /// The parameter is not read, so its value may even be an expression with an undefined name. A match then
     /// says nothing about it. This is about parameters of devices, and `m` includes what the instances around a
@@ -79,8 +79,12 @@ pub struct LvsReport {
     /// The options the verdict depends on, with every tolerance and ignored parameter.
     pub options: CompareOptions,
     /// The parameters that were compared as text on some device, without a tolerance: those that are no numbers, and
-    /// numbers with more than 18 decimal places or 36 digits.
+    /// numbers with more than 36 digits or decimal places.
     pub text_parameters: Vec<TextParameter>,
+    /// The ports named `gnd` on another net than the ground, of the layout and then of the schematic. The verdict takes
+    /// each as connected to that net. ngspice 42 connects it to the ground and ignores the net, so **a simulation of the
+    /// same netlist is about another circuit**.
+    pub ground_ports: Vec<GroundPort>,
     /// What [`CompareOptions::reduction`] merged in the layout netlist. The verdict names merged devices.
     pub layout_merges: Vec<Merge>,
     /// The same for the schematic netlist.
@@ -147,6 +151,17 @@ pub struct TextParameter {
     pub parameter: String,
     /// The number of devices it is text on, over both sides.
     pub devices: usize,
+}
+
+/// A port of a subcircuit that is named `gnd` and is on another net than the ground, in at least one place under the top.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroundPort {
+    pub side: Side,
+    pub subcircuit: String,
+    /// The port, as its `.subckt` card spells it.
+    pub port: String,
+    /// The number of `X` lines that connect it to another net. One in a subcircuit that is placed twice counts once.
+    pub instances: usize,
 }
 
 /// One difference between layout and schematic. Differences with one cause share an entry.

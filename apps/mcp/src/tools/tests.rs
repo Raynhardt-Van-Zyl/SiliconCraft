@@ -17,6 +17,7 @@ use crate::INFO;
 use crate::protocol::Server;
 
 mod editing;
+mod labels;
 mod reading;
 mod schemas;
 mod schematics;

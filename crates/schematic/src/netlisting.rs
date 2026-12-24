@@ -3,12 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use siliconcraft_database::{CellId, CellView, Database, Instance, InstanceId, ViewKind};
-use siliconcraft_netlist::{DeviceInstance, Dialect, Netlist, Subcircuit, SubcircuitInstance, parse_spice_number, write};
+use siliconcraft_netlist::{DeviceInstance, Dialect, Netlist, Subcircuit, SubcircuitInstance, is_ground, parse_spice_number, write};
 
 use crate::item::check_name;
 use crate::nets::{Source, Sources, trace};
 use crate::read::{Masters, Sheet};
-use crate::{ErcObject, MAX_CONNECTIONS, MAX_PINS_PER_VIEW, NetName, Nets, Refusal, Result, Symbol, folded, is_ground, locate, place};
+use crate::{ErcObject, MAX_CONNECTIONS, MAX_PINS_PER_VIEW, NetName, Nets, Refusal, Result, Symbol, folded, locate, place};
 
 const WHAT: &str = "schematic::to_netlist";
 
@@ -113,7 +113,7 @@ impl Device {
 ///
 /// - A view that [`nets`](crate::nets()) refuses, a net with two names, and a label or dot that does
 ///   nothing. Other rules of [`erc`](crate::erc()) are not checked here: run it too.
-/// - A net named `0` or `gnd`, and names that differ only in case, among the nets or the element names of
+/// - A net with a name of the ground, which [`is_ground`] tells: `0`, or `gnd` in any case. And names that differ only in case, among the nets or the element names of
 ///   one cell or among the subcircuits.
 /// - A cell whose name is outside the rule in the crate documentation.
 /// - A cell that has neither a schematic nor an entry in `devices`, or both; a cell with two entries; and a
@@ -127,7 +127,8 @@ impl Device {
 ///   such cells declare none.
 /// - A value that is not a plain SPICE number, expressions included, or that SPICE and SI read
 ///   differently: `1M`, `5P` and `10F` are milli, pico and femto in SPICE. `K` and `m` are accepted and are
-///   always kilo and milli, so `10K` is not ten kelvin and `1m` is not a metre.
+///   always kilo and milli, so `10K` is not ten kelvin and `1m` is not a metre. `3mil` is refused on a device that
+///   becomes an instance of a subcircuit, because ngspice 42 reads it as milli there.
 /// - More than [`MAX_PINS_PER_VIEW`] pins in one view or [`MAX_CONNECTIONS`] in all.
 pub fn to_netlist(database: &Database, top: CellId, devices: &[Device]) -> Result<Netlist> {
     to_netlist_within(database, top, devices, MAX_CONNECTIONS)
@@ -409,9 +410,9 @@ type Parameters = (Option<String>, Vec<(String, String)>);
 fn device_parameters(device: &Device, instance: &Instance) -> Result<Parameters> {
     let mut set: BTreeMap<&str, &str> = instance.parameters.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
     let mut take = |name: &str, required: bool| match set.remove(name) {
-        Some(value) => {
-            check_value(value, WHAT).map(|()| Some(value.to_owned())).map_err(|refusal| locate(refusal, format_args!("parameter {name:?}")))
-        }
+        Some(value) => check_value(value, &device.line, WHAT)
+            .map(|()| Some(value.to_owned()))
+            .map_err(|refusal| locate(refusal, format_args!("parameter {name:?}"))),
         None if required => Err(Refusal::invalid(WHAT, format!("parameter {name:?} is not set, and device {:?} needs it", device.cell))),
         None => Ok(None),
     };
@@ -437,21 +438,26 @@ pub(crate) fn undeclared(device: &Device, name: &str, what: &'static str) -> Ref
 }
 
 /// A value must be a number that SPICE and SI read alike, or one of them would be wrong by a factor of up
-/// to 10^27 with nothing to show it.
-pub(crate) fn check_value(value: &str, what: &'static str) -> Result<()> {
+/// to 10^27 with nothing to show it. On an instance of a subcircuit, simulators have to read it alike too.
+pub(crate) fn check_value(value: &str, line: &DeviceLine, what: &'static str) -> Result<()> {
     if value.starts_with(['{', '\'']) {
         return Err(Refusal::unsupported(what, format!("{value:?} is an expression, and an instance parameter must be a number")));
     }
-    if let Err(refusal) = parse_spice_number(value) {
+    let decimal = parse_spice_number(value).map_err(|refusal| {
         let reason = match refusal {
             Refusal::Unsupported { reason, .. } | Refusal::Invalid { reason, .. } => reason,
             other => other.to_string(),
         };
-        return Err(Refusal::unsupported(what, reason));
-    }
+        Refusal::unsupported(what, reason)
+    })?;
     // What follows the digits and the exponent. No scale factor or unit starts with an E.
     let suffix = value.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | 'e' | 'E'));
-    let mega_or_mil = suffix.get(..3).is_some_and(|start| start.eq_ignore_ascii_case("meg") || start.eq_ignore_ascii_case("mil"));
+    let starts_with = |scale: &str| suffix.get(..3).is_some_and(|start| start.eq_ignore_ascii_case(scale));
+    if starts_with("mil") && decimal != "0" && matches!(line, DeviceLine::Subcircuit { .. }) {
+        let reason = "ngspice 42 reads MIL as milli on an instance of a subcircuit, and other simulators as 25.4e-6";
+        return Err(Refusal::unsupported(what, format!("{reason}; write {value:?} as {decimal}")));
+    }
+    let mega_or_mil = starts_with("meg") || starts_with("mil");
     let (spice, instead) = match suffix.chars().next() {
         Some('M') if !mega_or_mil => ("milli and SI as mega", "m or MEG"),
         Some('P') => ("pico and SI as peta", "p"),

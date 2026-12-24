@@ -161,21 +161,25 @@ impl Patience {
     /// Remove something that only this call uses. What cannot be removed is left behind. This uses at
     /// most half of the waiting that is left, so that the steps after it can still wait.
     pub(crate) fn discard(&mut self, path: &Path, run: impl FnMut() -> io::Result<()>) {
+        let _ = self.sparing(|patience| patience.retry(Step::Discard, path, run));
+    }
+
+    /// Do something that a call can go on without, with at most half of the waiting that is left.
+    pub(crate) fn sparing<R>(&mut self, work: impl FnOnce(&mut Self) -> R) -> R {
         let kept = self.remaining / 2;
         self.remaining -= kept;
-        let _ = self.retry(Step::Discard, path, run);
+        let result = work(self);
         self.remaining += kept;
+        result
     }
 
     /// Remove files as [`Self::discard`] removes one. A file that is not there is as good as removed.
     pub(crate) fn discard_each(&mut self, paths: &[PathBuf], remove: impl Fn(&Path) -> io::Result<()> + Sync) {
-        let kept = self.remaining / 2;
-        self.remaining -= kept;
-        let _ = self.each(paths, |patience, path| match patience.retry(Step::Discard, path, || remove(path)) {
+        let remove = |patience: &mut Self, path: &PathBuf| match patience.retry(Step::Discard, path, || remove(path)) {
             Err(error) if patience.denied => Err(error),
             _ => Ok(()),
-        });
-        self.remaining += kept;
+        };
+        let _ = self.sparing(|patience| patience.each(paths, remove));
     }
 
     /// Do `work` for each item, on a few threads, and return the results in the order of the items.
@@ -376,7 +380,9 @@ impl Patience {
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
+    use std::collections::BTreeMap;
     use std::rc::Rc;
+    use std::sync::{Condvar, Mutex};
 
     use proptest::prelude::*;
 
@@ -531,12 +537,15 @@ mod tests {
     fn work_on_many_items_is_shared_and_its_results_are_in_order() {
         let items: Vec<usize> = (0..500).collect();
         for threads in [1, 2, 8, 600] {
-            let workers = std::sync::Mutex::new(std::collections::BTreeMap::new());
+            let workers = Mutex::new(BTreeMap::new());
+            let another = Condvar::new();
             let results = threaded(true, threads).each(&items, |patience, &item| {
                 assert_eq!((patience.remaining, patience.waits()), (Duration::ZERO, 0));
-                *workers.lock().unwrap().entry(format!("{:?}", thread::current().id())).or_insert(0) += 1;
-                // Give the other threads a turn.
-                thread::sleep(Duration::from_micros(10));
+                let mut workers = workers.lock().unwrap();
+                *workers.entry(format!("{:?}", thread::current().id())).or_insert(0) += 1;
+                another.notify_all();
+                // Keep this item until a second thread has one. On a busy computer a thread can take long to start.
+                drop(another.wait_timeout_while(workers, Duration::from_secs(300), |workers| threads > 1 && workers.len() < 2).unwrap());
                 Ok::<_, io::Error>(item * 2)
             });
             assert_eq!(results.unwrap(), items.iter().map(|item| item * 2).collect::<Vec<_>>());

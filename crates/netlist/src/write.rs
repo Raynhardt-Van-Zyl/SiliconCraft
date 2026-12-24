@@ -1,6 +1,7 @@
 //! A netlist to text.
 
 use crate::card::Card;
+use crate::ground::refuse_second_ground;
 use crate::parse::Builder;
 use crate::{DeviceInstance, Dialect, Model, Netlist, Refusal, Result, Subcircuit, SubcircuitInstance, locate};
 
@@ -13,10 +14,18 @@ const WHAT: &str = "netlist::write";
 /// an element letter that does not match its name, a title in CDL. Each card is read back as it is
 /// written, under the rules `parse` applies.
 ///
+/// Every net keeps its name, so a netlist that calls the ground both `0` and `gnd` still does. For ngspice that is one net.
+/// For SPICE3 and CDL such a name can mean another net, and the write is refused as [`parse`](crate::parse) would refuse it.
+///
 /// The text holds the title, the includes, the parameters, the global nets, the models, the subcircuits, the
 /// main circuit and then the directives, with one card on each line however long it is. Each `.param` card
 /// defines one parameter and each `.global` card names one net. The parameters and models of a subcircuit
 /// follow its `.subckt` card. SPICE text ends with `.end`.
+///
+/// **ngspice 42 can give another result for this text than for the one that was read**, because one thing depends on the
+/// order of its cards: whether the `m` of an instance reaches an instance without an `m` inside it. It did if the outer
+/// instance was before the subcircuits, and here it comes after them. [`flatten`](crate::flatten()) refuses a circuit in
+/// which that matters. With `m=1` on the inner instance the order makes no difference.
 pub fn write(netlist: &Netlist, dialect: Dialect) -> Result<String> {
     let mut writer = Writer { text: String::new(), builder: Builder::new(dialect), dialect };
     if dialect != Dialect::Cdl {
@@ -49,6 +58,7 @@ pub fn write(netlist: &Netlist, dialect: Dialect) -> Result<String> {
     for directive in directives {
         writer.card(&Card::Directive(directive.clone()), || directive.head().to_owned())?;
     }
+    refuse_second_ground(subcircuits, dialect).map_err(|refusal| locate(refusal, WHAT, ""))?;
     if dialect != Dialect::Cdl {
         writer.line(".end");
     }

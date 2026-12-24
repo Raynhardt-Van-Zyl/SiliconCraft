@@ -1,5 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::time::Instant;
 
 use proptest::prelude::*;
 
@@ -301,6 +302,115 @@ fn long_chains_neither_recurse_nor_repeat_a_fault() -> Result<()> {
     Ok(())
 }
 
+/// A name that the subcircuit has too is refused if that changes the value, as in `flatten`. If that differs between
+/// instances, the value keeps its text and `flatten` decides.
+#[test]
+fn a_name_that_the_subcircuit_has_too_is_refused_or_kept() {
+    let s = ".subckt s p a=1 b=1\n.param c={3*a}\n.ends\n";
+    let reason = "\"b\" of \"X1\" in the main circuit: \"{2*a}\": subcircuit \"s\" has \"a\" too and ngspice 42 may take that, so the value is 10 or 2; \
+        use a name that the subcircuit does not have, such as a_outer after .param a_outer={a}";
+    refused(&format!("{s}.param a=5\nX1 p s b={{2*a}}"), reason);
+    refused(&format!("{s}.param c=5\nX1 p s b=c"), "so the value is 5 or 3");
+    resolves(
+        &format!("{s}.param a=5\nX1 p s a=a b={{2*a}}\nX2 p s a={{2*a}}"),
+        &[".param a=5", ".subckt s p a=1 b=1", ".param c={3*a}", "X1 p s a=5 b=10", "X2 p s a=10"],
+    );
+    // In `mid` the value of `a` differs between instances, so that of `b` does too. That of `d` is always 1 here, and
+    // in `s` it is 1 or 2.
+    let mid = ".subckt mid p a=1 d=1\nX1 p s b={2*a}\nX2 p s b=d a={d+0*a}\n.ends\n.subckt s p a=1 b=1 d=1\n.ends\n";
+    resolves(
+        &format!("{mid}X1 p mid\nX2 p mid a=2"),
+        &[".subckt mid p a=1 d=1", "X1 p s b={2*a}", "X2 p s b=1 a={d+0*a}", ".subckt s p a=1 b=1 d=1", "X1 p mid", "X2 p mid a=2"],
+    );
+    let nested = ".subckt mid p a=1 d=1\nX1 p s b=d d={a}\n.ends\n.subckt s p b=1 d=1\n.ends\n";
+    resolves(
+        &format!("{nested}X1 p mid\nX2 p mid a=2"),
+        &[".subckt mid p a=1 d=1", "X1 p s b=d d={a}", ".subckt s p b=1 d=1", "X1 p mid", "X2 p mid a=2"],
+    );
+    let netlist = netlist(&format!("{nested}X1 p mid\nX2 p mid a=2\n.subckt top p\nX1 p mid a=2\n.ends"));
+    let resolved = resolve_parameters(&netlist).unwrap();
+    assert!(flatten(&resolved, "mid").is_ok());
+    assert!(flatten(&resolved, "top").is_err_and(|refusal| refusal.to_string().contains("so the value is 1 or 2")));
+}
+
+/// Of a subcircuit in an included file only the parameters are known that the instance gives.
+#[test]
+fn an_instance_of_an_unknown_subcircuit_has_the_parameters_it_gives() {
+    refused(".param w=5 l=1\nX1 p nfet w={2*w} l={w}", "subcircuit \"nfet\" has \"w\" too and ngspice 42 may take that, so the value is 5 or 10");
+    resolves(".param w=5 l=1\nX1 p nfet w={2*l} l={l+0*w}", &[".param w=5", ".param l=1", "X1 p nfet w=2 l=1"]);
+    refused(
+        ".param m=2\nX1 p nfet w={m}\nX2 p nfet m=1",
+        "has \"m\" too, where m is 1 because \"X2\" of \"nfet\" has an m, and ngspice 42 may take that, so the value is 2 or 1",
+    );
+    resolves(".param m=2\nX1 p nfet w={m}", &[".param m=2", "X1 p nfet w=2"]);
+}
+
+#[test]
+fn comparing_the_readings_has_a_limit() {
+    let within = |text: &str, budget: usize| resolve_within(&netlist(text), budget).map(drop).map_err(|refusal| refusal.to_string());
+    // Each of the two parameters of `s` counts by its text and its steps, and so does each reading of a value.
+    for (card, place, work) in
+        [("b={a}", "the main circuit", 2 * 9), ("b={0*b*a}", "the main circuit", 2 * 9), ("b={0*a}", "subcircuit \"mid\"", 2 * 9 + 5 + 8 * 4)]
+    {
+        let text =
+            if place.starts_with("sub") { format!(".subckt mid p a=2\nX1 p s {card}\n.ends") } else { format!(".param a=1 b=1\nX1 p s {card}") };
+        let text = text + "\n.subckt s p b=1 a=1\n.ends";
+        assert_eq!(within(&text, work), Ok(()), "{card}");
+        let least = work - 1;
+        let reason = format!(
+            "instance \"X1\" in {place}: comparing what the names on the instances up to this one can mean takes more than {least} characters and steps"
+        );
+        assert!(within(&text, least).is_err_and(|refusal| refusal.contains(&reason)), "{card}: {reason}");
+    }
+    // Each step of an expression with `MIL` is worked out twice.
+    let mil = ".param a=5\nX1 p s b={a}\n.subckt s p b=1 a={5mil/1mil}\n.ends";
+    let work = 9 + "{5mil/1mil}".len() + 8 * (1 + 2 * 3);
+    assert!(within(mil, work).is_ok() && within(mil, work - 1).is_err());
+}
+
+/// Whether a subcircuit has a parameter `m` is found out once. Looking for it at each instance took 10 s for a file of
+/// 2 MB with 100,000 instances and as many parameters.
+#[test]
+fn many_instances_of_many_parameters_take_time_in_proportion() {
+    const COUNT: usize = 60_000;
+    let take = |instances: usize, parameters: usize| {
+        let mut source = netlist("X1 p s\n.subckt s p\n.ends");
+        source.instances = (0..instances).map(|at| SubcircuitInstance { name: format!("X{at}"), ..source.instances[0].clone() }).collect();
+        source.subcircuits[0].parameters = (0..parameters).map(|at| (format!("p{at}"), "1".into())).collect();
+        let start = Instant::now();
+        assert!(resolve_parameters(&source).is_ok());
+        start.elapsed()
+    };
+    // Something else on the computer can slow one attempt down.
+    let is_proportional = || take(COUNT, COUNT) < 4 * (take(COUNT, 1) + take(1, COUNT));
+    assert!((0..3).any(|_| is_proportional()));
+}
+
+/// The main circuit has values on every kind of card. Only a plain number on a device, a model or a directive has one
+/// meaning.
+#[test]
+fn mil_is_refused_where_simulators_differ() {
+    let kept = ["R1 a b 5mil", "M1 d g s b nch l=5mil", ".model nch nmos tox=5mil", ".tran 1mil 5mil", ".param w={5mil/1mil}"];
+    for card in kept {
+        assert!(resolve_parameters(&netlist(card)).is_ok(), "{card}");
+    }
+    let both = "so the value is 0.000127 or 0.005; write the number without MIL";
+    for card in [
+        ".param w=5mil",
+        ".param w={5mil}",
+        "X1 a s w=5MIL",
+        "R1 a b {5mil}",
+        "M1 d g s b nch l='5mil'",
+        ".tran 1m {5mil}",
+        ".subckt s w=5mil\n.ends",
+    ] {
+        refused(card, both);
+    }
+    refused(".param w={1/(1mil-1m)}", "or none; write the number");
+    refused(".param w={1mil*3/7*7}", "so the value is 0.0000762 or 0.003;");
+    refused(".param w=1e-40mil", "so the value is out of range or out of range;");
+}
+
 /// Integers and the names of parameters that the circuit of the text sees.
 #[derive(Debug, Clone)]
 enum Tree {
@@ -371,8 +481,12 @@ fn levels() -> impl Strategy<Value = Vec<Level>> {
     prop::collection::vec(level, LEVELS)
 }
 
-/// The levels as text, with every definition before the ones it uses.
-fn hierarchy(levels: &[Level], global: &Tree) -> String {
+/// What the values of an instance may use: any name, or only those that mean the same to every simulator.
+const CERTAIN: [&[&str]; 2] = [&["a", "g"], &["b", "g"]];
+
+/// The levels as text, with every definition before the ones it uses. `given` has the names that the values for `a` and
+/// `b` may use.
+fn hierarchy(levels: &[Level], given: [&[&str]; 2], global: &Tree) -> String {
     let mut text = String::new();
     for (at, Level { definitions: [a, b, c], value, multiplier, instances }) in levels.iter().enumerate() {
         writeln!(text, ".subckt s{at} p b={{{}}} a='{}'", b.text(FIRST), a.text(GLOBAL)).unwrap();
@@ -381,40 +495,146 @@ fn hierarchy(levels: &[Level], global: &Tree) -> String {
         writeln!(text, "V1 p 0 {{{}}} PWL(0 c 1 {{{}}})\n.model mod r (rsh={{{}}})", value.text(SEEN), a.text(SEEN), value.text(SEEN)).unwrap();
         writeln!(text, ".param c={{{}}}", c.text(&["a", "b", "g"])).unwrap();
         for (number, (step, a, b, m)) in instances.iter().enumerate().filter(|(_, (step, ..))| at + step < LEVELS) {
-            let given = |name: &str, tree: &Option<Tree>| tree.iter().map(|tree| format!(" {name}={{{}}}", tree.text(SEEN))).collect::<String>();
+            let [a, b] = [("a", a, given[0]), ("b", b, given[1])]
+                .map(|(name, tree, names)| tree.iter().map(|tree| format!(" {name}={{{}}}", tree.text(names))).collect::<String>());
             let m = m.iter().map(|m| format!(" m={m}")).collect::<String>();
-            writeln!(text, "X{number} p s{}{}{m}{}", at + step, given("b", b), given("a", a)).unwrap();
+            writeln!(text, "X{number} p s{}{b}{m}{a}", at + step).unwrap();
         }
         text += ".ends\n";
     }
     text + &format!(".param g={{{}}}\n", global.text(&["h"])) + ".param h=3\n"
 }
 
-/// The oracle: the value and the multiplier of every capacitor, by walking the hierarchy.
-fn walk(levels: &[Level], at: usize, given: [Option<i128>; 2], global: i128, copies: i128, path: &str, found: &mut BTreeMap<String, [i128; 2]>) {
-    let Level { definitions: [a, b, c], value, multiplier, instances } = &levels[at];
-    let mut values = BTreeMap::from([("g", global)]);
-    values.insert("a", given[0].unwrap_or_else(|| a.value(GLOBAL, &values)));
-    values.insert("b", given[1].unwrap_or_else(|| b.value(FIRST, &values)));
-    values.insert("c", c.value(&["a", "b", "g"], &values));
-    let own = multiplier.as_ref().map_or(1, |m| m.value(SEEN, &values));
-    found.insert(format!("C.{path}C1").replace("C.C1", "C1"), [value.value(SEEN, &values), own * copies]);
-    for (number, (step, a, b, m)) in instances.iter().enumerate().filter(|(_, (step, ..))| at + step < LEVELS) {
-        let given = [a, b].map(|tree| tree.as_ref().map(|tree| tree.value(SEEN, &values)));
-        walk(levels, at + step, given, global, copies * i128::from(m.unwrap_or(1)), &format!("{path}X{number}."), found);
+/// The oracle: walks the hierarchy with the names of each value taken from every circuit they could be from, and with
+/// multipliers that multiply or replace each other.
+struct Walk<'l> {
+    levels: &'l [Level],
+    given: [&'l [&'l str]; 2],
+    global: i128,
+    /// The levels with an `m` in ngspice 42, for each order of the cards that gives others.
+    multiplied: BTreeSet<BTreeSet<usize>>,
+    /// The value and the multiplier of every capacitor, as the crate documentation has them.
+    found: BTreeMap<String, [i128; 2]>,
+    /// Whether some value on an instance, and some multiplier, has another reading.
+    is_ambiguous: [bool; 2],
+}
+
+impl Walk<'_> {
+    /// Flatten this level.
+    fn from<'l>(levels: &'l [Level], given: [&'l [&'l str]; 2], global: i128, top: usize) -> Walk<'l> {
+        let inside = |at: usize| levels[at].instances.iter().filter_map(move |(step, .., m)| Some((at + step, *m)).filter(|(at, _)| *at < LEVELS));
+        let mut used = BTreeSet::from([top]);
+        for at in top..LEVELS {
+            if used.contains(&at) {
+                used.extend(inside(at).map(|(at, _)| at));
+            }
+        }
+        // ngspice reads the instances in the order of the cards. One with an `m` gives an `m` to its circuit, and that to
+        // all the instances in there. Those it has already read do not count any more.
+        let mut orders = vec![Vec::new()];
+        for at in used {
+            orders = orders
+                .iter()
+                .flat_map(|order| (0..=order.len()).map(move |place| (order, place)))
+                .map(|(order, place)| {
+                    let mut order: Vec<usize> = order.clone();
+                    order.insert(place, at);
+                    order
+                })
+                .collect();
+        }
+        let read = |order: Vec<usize>| {
+            let mut multiplied = BTreeSet::new();
+            for at in order {
+                let is_multiplied = multiplied.contains(&at);
+                multiplied.extend(inside(at).filter(|(_, m)| is_multiplied || m.is_some()).map(|(at, _)| at));
+            }
+            multiplied
+        };
+        let multiplied: BTreeSet<_> = orders.into_iter().map(read).collect();
+        let kept = vec![None; multiplied.len()];
+        let mut walk = Walk { levels, given, global, multiplied, found: BTreeMap::new(), is_ambiguous: [false; 2] };
+        let values = walk.values(top, [None, None]);
+        walk.place(top, &values, 1, &kept, "");
+        walk
+    }
+
+    fn values(&self, at: usize, given: [Option<i128>; 2]) -> BTreeMap<&'static str, i128> {
+        let [a, b, c] = &self.levels[at].definitions;
+        let mut values = BTreeMap::from([("g", self.global)]);
+        values.insert("a", given[0].unwrap_or_else(|| a.value(GLOBAL, &values)));
+        values.insert("b", given[1].unwrap_or_else(|| b.value(FIRST, &values)));
+        values.insert("c", c.value(&["a", "b", "g"], &values));
+        values
+    }
+
+    fn place(&mut self, at: usize, values: &BTreeMap<&'static str, i128>, copies: i128, replacements: &[Option<i128>], path: &str) {
+        let levels = self.levels;
+        let Level { value, multiplier, instances, .. } = &levels[at];
+        let own = multiplier.as_ref().map_or(1, |m| m.value(SEEN, values));
+        self.is_ambiguous[1] |= replacements.iter().any(|replacement| own * copies != replacement.unwrap_or(own));
+        self.found.insert(format!("C.{path}C1").replace("C.C1", "C1"), [value.value(SEEN, values), own * copies]);
+        for (number, (step, a, b, m)) in instances.iter().enumerate().filter(|(_, (step, ..))| at + step < LEVELS) {
+            let names = self.given;
+            let given = [0, 1].map(|at| [a, b][at].as_ref().map(|tree| tree.value(names[at], values)));
+            let inner = self.values(at + step, given);
+            for (own, tree) in [a, b].into_iter().enumerate() {
+                // Each name but its own can be that of either circuit.
+                for choice in 0..8 {
+                    let mut mixed = values.clone();
+                    let taken = ["a", "b", "c"].into_iter().enumerate().filter(|(at, _)| *at != own && choice >> at & 1 == 1);
+                    mixed.extend(taken.map(|(_, name)| (name, inner[name])));
+                    self.is_ambiguous[0] |= tree.as_ref().map(|tree| tree.value(names[own], &mixed)) != given[own];
+                }
+            }
+            let m = m.map(i128::from);
+            let replace = |(replacement, multiplied): (&Option<i128>, &BTreeSet<usize>)| {
+                multiplied.contains(&(at + step)).then(|| replacement.or(m).unwrap_or(1))
+            };
+            let replacements: Vec<_> = replacements.iter().zip(&self.multiplied).map(replace).collect();
+            self.place(at + step, &inner, copies * m.unwrap_or(1), &replacements, &format!("{path}X{number}."));
+        }
     }
 }
 
 proptest! {
-    /// Every device in every instance has the value that walking the hierarchy gives it, and
-    /// resolving first changes nothing.
-    #[test]
-    fn flattening_gives_each_instance_its_own_values(levels in levels(), global in trees()) {
-        let netlist = netlist(&hierarchy(&levels, &global));
-        let mut expected = BTreeMap::new();
-        walk(&levels, 0, [None, None], global.value(&["h"], &BTreeMap::from([("h", 3)])), 1, "", &mut expected);
+    #![proptest_config(ProptestConfig::with_cases(1000))]
 
-        let flat = flatten(&netlist, "s0")?;
+    /// Every device in every instance has the value that walking the hierarchy gives it, or the hierarchy is refused
+    /// because there is a second reading that gives another one. Resolving first changes nothing.
+    #[test]
+    fn flattening_gives_each_instance_its_own_values(
+        mut levels in levels(), global in trees(), is_certain in prop::bool::weighted(0.7), multipliers in 0..3
+    ) {
+        // Most hierarchies in which everything goes are refused.
+        for level in &mut levels {
+            if multipliers != 0 {
+                level.multiplier = None;
+            }
+            if multipliers != 1 {
+                level.instances.iter_mut().for_each(|(.., m)| *m = None);
+            }
+        }
+        let given = if is_certain { CERTAIN } else { [SEEN; 2] };
+        let netlist = netlist(&hierarchy(&levels, given, &global));
+        let global = global.value(&["h"], &BTreeMap::from([("h", 3)]));
+        let walks = [0, 1, 2, 3].map(|top| Walk::from(&levels, given, global, top));
+        for (top, walk) in walks.iter().enumerate() {
+            let flat = flatten(&netlist, &format!("s{top}"));
+            prop_assert_eq!(flat.is_err(), walk.is_ambiguous != [false; 2], "s{}: {:?}", top, flat);
+        }
+        // It looks only at values, and it sees each of them with the defaults of the circuit that it is in.
+        let resolved = resolve_parameters(&netlist);
+        prop_assert!(resolved.is_ok() || walks.iter().any(|walk| walk.is_ambiguous[0]), "{:?}", resolved);
+        if let Ok(resolved) = &resolved {
+            for top in ["s0", "s1", "s2", "s3"] {
+                prop_assert_eq!(flatten(resolved, top).ok(), flatten(&netlist, top).ok());
+            }
+            prop_assert_eq!(&resolve_parameters(resolved)?, resolved);
+            prop_assert_eq!(&parse(&write(resolved, Dialect::Ngspice)?, Dialect::Ngspice)?, resolved);
+        }
+
+        let Ok(flat) = flatten(&netlist, "s0") else { return Ok(()) };
         let (sources, capacitors): (Vec<_>, Vec<_>) = flat.devices.iter().partition(|device| device.element == 'V');
         // The source and the model beside each capacitor have the same expression.
         let place = |name: &str, own: &str| {
@@ -438,14 +658,7 @@ proptest! {
             let m = device.parameters.iter().find(|(name, _)| name == "m").map_or(1, |(_, m)| number(m));
             (device.name.clone(), [number(device.value.as_deref().unwrap()), m])
         });
-        prop_assert_eq!(found.collect::<BTreeMap<_, _>>(), expected);
+        prop_assert_eq!(&found.collect::<BTreeMap<_, _>>(), &walks[0].found);
         prop_assert!(flat.parameters.is_empty() && flat.local_parameters.is_empty() && flat.instances.is_empty());
-
-        let resolved = resolve_parameters(&netlist)?;
-        for top in ["s0", "s1", "s2", "s3"] {
-            prop_assert_eq!(flatten(&resolved, top)?, flatten(&netlist, top)?);
-        }
-        prop_assert_eq!(resolve_parameters(&resolved)?, resolved.clone());
-        prop_assert_eq!(parse(&write(&resolved, Dialect::Ngspice)?, Dialect::Ngspice)?, resolved);
     }
 }

@@ -1,7 +1,8 @@
 # Contributing to SiliconCraft
 
-Thank you for helping. SiliconCraft is at the very start: the architecture is in
-[DESIGN_SPEC.md](DESIGN_SPEC.md) and the first milestone (M0, engineering foundations) is open.
+Thank you for helping. SiliconCraft is an early version: [CAPABILITIES.md](CAPABILITIES.md) lists what
+works. [DESIGN_SPEC.md](DESIGN_SPEC.md) has the architecture and the milestones. Autosaves and portable
+archives are left of the first one (M0), and work on the layout editor (M1) and circuit design (M2) is under way.
 
 ## Where to start
 
@@ -18,9 +19,9 @@ Every planned crate exists. Functions awaiting implementation return `Refusal::N
 
 ```sh
 # Every stub, with the spec section it implements:
-git grep -n "Refusal::not_implemented"
-# Stubs for the current milestone, M0:
-git grep -n "TODO(M0"
+git grep -n "Err(Refusal::not_implemented(" -- "*.rs"
+# Stubs of one milestone, here M0:
+git grep -n "TODO(M0" -- "*.rs"
 ```
 
 Good first stubs are small and self-contained: `layout::symmetric_copy`,
@@ -51,14 +52,26 @@ Every PR:
 
 - says what it is for and what changes for the person using SiliconCraft;
 - includes tests for what it adds or fixes;
-- passes `cargo fmt`, `cargo clippy -D warnings`, `cargo test` and `cargo deny check` (CI runs all four);
+- passes the four commands below;
 - records anything it brings in from elsewhere in [ATTRIBUTION.md](ATTRIBUTION.md);
 - updates [CAPABILITIES.md](CAPABILITIES.md) when it adds or changes a capability;
 - names its known limitations.
 
+CI runs these commands, and checks that everything also compiles with Rust 1.95. The last command needs
+`cargo install --locked cargo-deny` once.
+
+```sh
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --profile ci --workspace
+cargo deny --workspace --all-features check
+```
+
 `main` only changes through pull requests, and a pull request merges (squash or rebase) once all
-four CI checks pass and its review threads are resolved. A maintainer approves CI runs for
-contributors from outside the repository, so every run on your PR may wait for that. CI tests on
+four CI checks pass and its review threads are resolved. CI runs on the project's own computers, and
+those only start the maintainers' own branches. So the checks of a pull request from a fork do not
+run. A maintainer reads your change and brings it in through a branch of this repository, with your
+name on the commit. Please run the four commands above yourself and say what you ran. CI tests on
 Windows and Linux; nothing is tested on macOS, so say so if you tried your change there.
 Workflows may only use GitHub's own actions and the few third-party actions already in
 `.github/workflows`, pinned to a full commit SHA.

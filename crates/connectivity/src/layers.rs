@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use siliconcraft_pdk::{LayerId, Technology};
+use siliconcraft_pdk::{LayerId, Technology, check_conductors};
 
 use crate::{Refusal, Result};
 
@@ -10,6 +10,8 @@ use crate::{Refusal, Result};
 #[derive(Debug, Default)]
 pub(crate) struct Layer {
     pub(crate) conducting: bool,
+    /// The conducting layer that this pin or label layer belongs to.
+    pub(crate) conductor: Option<LayerId>,
     /// The bottom and top layer of every via definition whose cut is on this layer.
     vias: Vec<[LayerId; 2]>,
     /// The layers named in `vias`, in ID order.
@@ -37,7 +39,8 @@ impl Layer {
 pub(crate) fn read_layers(what: &'static str, technology: &Technology) -> Result<BTreeMap<LayerId, Layer>> {
     let mut layers = BTreeMap::new();
     for layer in &technology.layers {
-        if layers.insert(layer.id, Layer { conducting: layer.conducting, ..Layer::default() }).is_some() {
+        let read = Layer { conducting: layer.conducting, conductor: layer.conductor, ..Layer::default() };
+        if layers.insert(layer.id, read).is_some() {
             return Err(Refusal::invalid(what, format!("the technology declares layer {} twice", layer.id.0)));
         }
     }
@@ -61,6 +64,7 @@ pub(crate) fn read_layers(what: &'static str, technology: &Technology) -> Result
         cut.vias.push([via.bottom, via.top]);
         cut.lands_on.extend([via.bottom, via.top]);
     }
+    check_conductors(what, &technology.layers, &technology.vias)?;
     for layer in layers.values_mut() {
         layer.lands_on.sort_unstable();
         layer.lands_on.dedup();

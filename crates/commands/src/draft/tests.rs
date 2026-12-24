@@ -27,7 +27,7 @@ fn a_later_command_names_what_an_earlier_one_created() -> Result<()> {
     let [Created::Port(port)] = draft.run(Command::CreatePort { view, name: "A".into(), net, direction: PortDirection::Input })?[..] else {
         panic!("expected one port");
     };
-    assert_eq!(draft.design().view(view)?.ports[&port].net, net);
+    assert_eq!(draft.design().view(view)?.ports.get(&port).unwrap().net, net);
     assert_eq!(database, before, "trying commands leaves the database alone");
 
     let tried = draft.design().clone();

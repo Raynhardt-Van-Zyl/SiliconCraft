@@ -6,7 +6,9 @@
 //!
 //! **Status:** GDSII import and export are implemented for boundaries at any angle, wires, labels, references
 //! and arrays. Import divides boundaries that touch themselves, such as a ring with a cut line to its hole,
-//! and accepts files padded with null bytes. Reading and writing OASIS, LEF and DEF are planned.
+//! and accepts files padded with null bytes. LEF import and export are implemented for the abstracts of cells:
+//! outline, class, sites, pins with their ports, and obstructions. The technology part of a LEF file is counted
+//! and not read. Reading and writing OASIS and DEF are planned.
 #![allow(unused_variables)] // Stub parameters. Remove once this crate's functions are implemented.
 
 use std::collections::BTreeMap;
@@ -17,8 +19,11 @@ use siliconcraft_pdk::{GdsLayer, LayerId};
 pub use siliconcraft_refusal::{Refusal, Result};
 
 mod gds;
+mod lef;
+mod outline;
 
 pub use gds::{encode_gds, read_gds, write_gds};
+pub use lef::{LefLayer, LefLibrary, LefOptions, encode_lef, read_lef, write_lef};
 
 /// A kind of record an importer could not represent. Nothing is dropped silently (DESIGN_SPEC.md §12.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,16 +90,6 @@ pub fn read_oasis<R: Read>(input: R, database: &mut Database, library: LibraryId
 /// TODO(M1): Write an OASIS file.
 pub fn write_oasis<W: Write>(database: &Database, top_cells: &[CellId], output: W) -> Result<()> {
     Err(Refusal::not_implemented("formats::write_oasis", "§12.1"))
-}
-
-/// TODO(M1): Read LEF technology and cell abstracts.
-pub fn read_lef(text: &str, database: &mut Database, library: LibraryId) -> Result<ImportReport> {
-    Err(Refusal::not_implemented("formats::read_lef", "§12.1"))
-}
-
-/// TODO(M1): Write a cell's abstract as LEF.
-pub fn write_lef(database: &Database, cell: CellId) -> Result<String> {
-    Err(Refusal::not_implemented("formats::write_lef", "§12.1"))
 }
 
 /// TODO(M1): Read a DEF placement and routing.

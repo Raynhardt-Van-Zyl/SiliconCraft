@@ -547,7 +547,7 @@ impl Client {
 }
 
 /// A layout of the inverter: an NMOS of 1000 by 130 under a PMOS of 2000 by 130, each with a tap.
-const SHAPES: [(u32, [i64; 4]); 24] = [
+pub(super) const SHAPES: [(u32, [i64; 4]); 24] = [
     (1, [0, 0, 330, 1000]),
     (3, [-30, -30, 360, 1030]),
     (2, [100, -20, 230, 3620]),
@@ -621,7 +621,7 @@ fn a_layout_matches_its_schematic_until_one_of_them_changes() {
     assert_eq!(client.call("verification.run_lvs", compare)["status"], "matched");
 }
 
-const OTHER: &str = "a netlist of another tool
+pub(super) const OTHER: &str = "a netlist of another tool
 .subckt inverter y a gnd! vdd
 MP y a vdd vdd pmos_core_model w=2u l=130n
 MN y a gnd! gnd! nmos_core_model w=1u l=130n

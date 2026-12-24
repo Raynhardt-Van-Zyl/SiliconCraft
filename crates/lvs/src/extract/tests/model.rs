@@ -164,23 +164,35 @@ fn model(shapes: &[Shape], labels: &[(LayerId, Point, &str)], technology: &Techn
         let around = [(0, 0), (-1, 0), (0, -1), (-1, -1)].map(|(dx, dy)| (layer, (at.x + dx, at.y + dy)));
         let nets: BTreeSet<Net> = around.iter().filter_map(|site| expected.sites.get(site)).copied().collect();
         if nets.len() == 1 {
-            names.entry(*nets.first().unwrap()).or_default().entry(text.to_lowercase()).or_default().push(text);
+            // Two words for one name.
+            let name = if text.to_lowercase() == "gnd" { "0".to_owned() } else { text.to_lowercase() };
+            names.entry(*nets.first().unwrap()).or_default().entry(name).or_default().push(text);
         } else {
-            findings
-                .push(Finding { problem: Problem::LooseLabel { text: text.into() }, places: vec![Place { layer, area: Rect { min: at, max: at } }] });
+            findings.push(Finding {
+                problem: Problem::LooseLabel { text: text.into(), conductor: None },
+                places: vec![Place { layer, area: Rect { min: at, max: at } }],
+            });
         }
     }
     let is_connected = |net: Net| layers_of[&net].len() > 1 || names.contains_key(&net);
     for names in names.values().filter(|names| names.len() > 1) {
-        let names = names.values().map(|spellings| (*spellings.iter().min().unwrap()).to_owned()).collect();
+        let mut names: Vec<_> = names.values().map(|spellings| (*spellings.iter().min().unwrap()).to_owned()).collect();
+        names.sort_unstable();
         findings.push(Finding { problem: Problem::Short { net: 0, names }, places: vec![] });
     }
     let folded: BTreeSet<&String> = names.values().flat_map(BTreeMap::keys).collect();
     for name in folded {
         let nets: Vec<_> = names.values().filter_map(|names| names.get(name)).collect();
         if nets.len() > 1 {
-            let first = nets.into_iter().flatten().min().unwrap();
-            findings.push(Finding { problem: Problem::NameOnSeveralNets { name: (*first).into(), nets: vec![] }, places: vec![] });
+            // Of each net the first spelling. If some are 0 and some are not, those are two names.
+            let firsts: BTreeSet<&str> = nets.iter().map(|spellings| *spellings.iter().min().unwrap()).collect();
+            let zero = firsts.contains("0").then_some("0");
+            let word = firsts.iter().copied().find(|name| *name != "0");
+            let problem = match (zero, word) {
+                (Some(zero), Some(word)) => Problem::GroundOnSeveralNets { names: vec![zero.into(), word.into()], nets: vec![] },
+                (name, other) => Problem::NameOnSeveralNets { name: name.or(other).unwrap().into(), nets: vec![] },
+            };
+            findings.push(Finding { problem, places: vec![] });
         }
     }
 
@@ -363,7 +375,7 @@ fn comparable(finding: &Finding) -> String {
             *net = 0;
             finding.places.clear();
         }
-        Problem::NameOnSeveralNets { nets, .. } => {
+        Problem::NameOnSeveralNets { nets, .. } | Problem::GroundOnSeveralNets { nets, .. } => {
             nets.clear();
             finding.places.clear();
         }
@@ -404,10 +416,10 @@ fn check(case: &Case, technology: &Technology, seen: &mut BTreeMap<String, usize
         bench.draw(if *inside { child } else { top }, &[if *inside { (*layer, *area) } else { placed }])?;
         shapes.push(placed);
     }
-    let mut labels = Vec::new();
+    let (mut labels, mut ids) = (Vec::new(), Vec::new());
     for (layer, at, text) in &case.labels {
         labels.push((*layer, case.to_top.apply(*at)?, *text));
-        bench.label(top, *layer, case.to_top.apply(*at)?, text)?;
+        ids.push(bench.label(top, *layer, case.to_top.apply(*at)?, text)?);
     }
     let expected = model(&shapes, &labels, technology);
     let extraction = bench.extract(top)?;
@@ -470,6 +482,39 @@ fn check(case: &Case, technology: &Technology, seen: &mut BTreeMap<String, usize
         let devices = extraction.devices().iter().filter(|device| (device.active, device.channel) == (channel.layer, channel.area)).count();
         let findings = extraction.findings().iter().filter(|finding| finding.places.first() == Some(channel) && !is_about_size(finding)).count();
         prop_assert_eq!(devices + findings, 1, "{:?}", channel);
+    }
+
+    // The names of the metal say the same from its text layer.
+    for (id, _) in ids.iter().zip(&case.labels).filter(|(_, (layer, ..))| *layer == METAL1) {
+        bench.database.set_shape_layer(top, *id, METAL1_TEXT)?;
+    }
+    let linked = bench.extract(top)?;
+    let own = |finding: &Finding| {
+        let mut finding = finding.clone();
+        finding.places.iter_mut().filter(|place| place.layer == METAL1_TEXT).for_each(|place| place.layer = METAL1);
+        if let Problem::LooseLabel { conductor, .. } = &mut finding.problem {
+            *conductor = None;
+        }
+        finding
+    };
+    prop_assert_eq!(linked.findings().iter().map(own).collect::<Vec<_>>(), extraction.findings());
+    prop_assert_eq!((linked.partial_netlist(), linked.devices()), (extraction.partial_netlist(), extraction.devices()));
+    prop_assert_eq!((linked.bodies(), &linked.net_names), (extraction.bodies(), &extraction.net_names));
+    // It lists the names that no label on another conductor gives the same net.
+    let mut names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for net in extraction.connectivity().nets() {
+        let elsewhere = |name: &str| net.labels.iter().any(|label| label.placed.layer != METAL1 && label.text.eq_ignore_ascii_case(name));
+        for label in net.labels.iter().filter(|label| !elsewhere(&label.text)) {
+            names.entry(label.text.to_lowercase()).or_default().insert(label.text.to_string());
+        }
+    }
+    let names: Vec<_> = names.into_values().filter_map(|spellings| spellings.into_iter().next()).collect();
+    let named = !names.is_empty();
+    let expected = named.then_some(LinkedNames { layer: METAL1_TEXT, conductor: METAL1, names });
+    prop_assert_eq!(&linked.scope().linked_names, &Vec::from_iter(expected));
+    prop_assert_eq!(&extraction.scope().linked_names, &vec![]);
+    if named {
+        *seen.entry("linked".to_owned()).or_default() += 1;
     }
 
     // Against its own netlist, a layout matches as far as it was understood. Without a device there is nothing to
@@ -567,7 +612,7 @@ fn cases() -> impl Strategy<Value = Case> {
         3 => (0usize..13, any_rect).prop_map(|(layer, area)| Edit::Add(layer, area)),
     ];
     // On a shape, or at its edge, if the layer of the shape conducts.
-    let label = (0usize..16, 0i64..14, 0i64..14, 0usize..4);
+    let label = (0usize..16, 0i64..14, 0i64..14, 0usize..7);
     let placed = (0usize..8, -20i64..20, -20i64..20, prop::collection::vec(any::<bool>(), 24));
     (0usize..12, prop::collection::vec(edit, 0..5), prop::collection::vec(label, 0..4), placed).prop_map(|(start, edits, labels, placed)| {
         let mut shapes = starts().swap_remove(start);
@@ -599,7 +644,7 @@ fn cases() -> impl Strategy<Value = Case> {
             .filter(|((layer, _), ..)| conducts.contains(layer));
         let labels = named.map(|((layer, area), x, y, name)| {
             let at = p(area.min.x + x % (area.max.x - area.min.x + 1), area.min.y + y % (area.max.y - area.min.y + 1));
-            (layer, at, ["a", "A", "b", "c"][name])
+            (layer, at, ["a", "A", "b", "c", "0", "gnd", "GND"][name])
         });
         let labels = labels.collect();
         let (orientation, x, y, inside) = placed;
@@ -633,11 +678,12 @@ fn random_layouts_agree_with_a_model_of_unit_squares() {
         "BodiesNotIsolated",
         "Short",
         "NameOnSeveralNets",
+        "GroundOnSeveralNets",
         "LooseLabel",
         "DanglingCut",
     ];
     let devices = ["nmos_core", "pmos_low_vt", "pmos_deep", "nmos_tap", "nmos_thick", "nmos_in_well"];
-    for kind in kinds.into_iter().chain(devices).chain(["clean", "ring"]) {
+    for kind in kinds.into_iter().chain(devices).chain(["clean", "ring", "linked"]) {
         let count = seen.get(kind).copied().unwrap_or(0);
         assert!(count >= 5, "{kind} was seen {count} times: {seen:?}");
     }

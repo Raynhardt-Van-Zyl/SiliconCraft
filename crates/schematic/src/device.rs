@@ -34,13 +34,14 @@ impl Device {
     }
 
     /// Whether [`to_netlist`](crate::to_netlist) would take this value for this parameter of an instance: the
-    /// device declares the name, in the same case, and the value is a number that SPICE and SI read alike.
+    /// device declares the name, in the same case, and the value is a number that SPICE and SI read alike. A device that
+    /// becomes an instance of a subcircuit takes no `MIL`, which simulators differ on there.
     pub fn check_parameter(&self, name: &str, value: &str) -> Result<()> {
         const WHAT: &str = "schematic::Device::check_parameter";
         if !self.parameter_names().any(|declared| declared == name) {
             return Err(undeclared(self, name, WHAT));
         }
-        check_value(value, WHAT).map_err(|refusal| locate(refusal, format_args!("parameter {name:?}")))
+        check_value(value, &self.line, WHAT).map_err(|refusal| locate(refusal, format_args!("parameter {name:?}")))
     }
 
     /// The parameters that the instance still has to set before it can be netlisted.

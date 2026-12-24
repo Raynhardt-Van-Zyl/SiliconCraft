@@ -1,12 +1,14 @@
 //! Finding objects by name without searching all of them or storing their names again.
 
-use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hasher};
+
+use super::bytes::map_beside;
+use crate::SharedMap;
 
 /// The identifiers of named objects, by a hash of the name. Different names can have the same hash,
 /// so whoever looks up a name compares it with the name in the table.
 #[derive(Clone, Default)]
-pub(crate) struct Names(BTreeSet<(u64, u64)>);
+pub(crate) struct Names(SharedMap<(u64, u64), ()>);
 
 fn hash(name: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
@@ -16,23 +18,28 @@ fn hash(name: &str) -> u64 {
 
 impl Names {
     pub(super) fn insert(&mut self, name: &str, id: u64) {
-        self.0.insert((hash(name), id));
+        self.0.insert((hash(name), id), ());
     }
 
     pub(super) fn remove(&mut self, name: &str, id: u64) {
         self.0.remove(&(hash(name), id));
     }
 
+    /// About how many bytes the index takes beside the other one.
+    pub(super) fn bytes_beside(&self, other: Option<&Self>) -> usize {
+        map_beside(&self.0, other.map(|other| &other.0), |_, ()| 0)
+    }
+
     /// The identifiers that may have this name: all that have it, and rarely another.
     pub(super) fn ids(&self, name: &str) -> impl Iterator<Item = u64> + '_ {
         let hash = hash(name);
-        self.0.range((hash, 0)..=(hash, u64::MAX)).map(|&(_, id)| id)
+        self.0.range((hash, 0)..=(hash, u64::MAX)).map(|(&(_, id), ())| id)
     }
 }
 
 impl<'a> FromIterator<(&'a str, u64)> for Names {
     fn from_iter<I: IntoIterator<Item = (&'a str, u64)>>(named: I) -> Self {
-        Self(named.into_iter().map(|(name, id)| (hash(name), id)).collect())
+        Self(named.into_iter().map(|(name, id)| ((hash(name), id), ())).collect())
     }
 }
 
@@ -41,6 +48,11 @@ mod tests {
     use super::*;
 
     impl Names {
+        pub(crate) fn allocations(&self) -> Vec<(usize, usize)> {
+            self.0.assert_rules();
+            self.0.allocations()
+        }
+
         /// Check that the index has these names and no others.
         pub(crate) fn assert_only(&self, named: Vec<(&str, u64)>) {
             for &(name, id) in &named {

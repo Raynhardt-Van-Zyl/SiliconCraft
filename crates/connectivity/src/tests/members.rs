@@ -182,11 +182,12 @@ fn the_status_says_when_the_labels_could_not_show_a_short_or_an_open() -> Result
     let extracted = design.extract(view)?;
     assert_eq!((extracted.coverage(), extracted.status()), (coverage(1, 1), Status::NothingFound));
     // Every other loose end counts too.
-    for loose in [(VIA1, rect(1, 1, 2, 2)), (METAL1, rect(20, 0, 20, 4))] {
+    for loose in [(VIA1, rect(1, 1, 2, 2)), (METAL1, rect(20, 0, 20, 4)), (METAL1_PIN, rect(20, 0, 24, 4))] {
         let (mut design, view, _) = flat([wires[0], wires[1], loose])?;
         design.label(view, METAL1, p(0, 0), "a")?;
         design.label(view, METAL1, p(10, 0), "b")?;
-        assert_eq!(design.extract(view)?.status(), Status::Found, "{loose:?}");
+        let extracted = design.extract(view)?;
+        assert_eq!((extracted.status(), extracted.loose_ends().count()), (Status::Found, 1), "{loose:?}");
     }
     Ok(())
 }

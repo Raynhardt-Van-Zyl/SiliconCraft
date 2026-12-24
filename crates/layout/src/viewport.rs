@@ -12,9 +12,12 @@ use crate::spatial::authored_bounds;
 use crate::{Refusal, Result, layout_view};
 use placement::{ArrayWindow, EquivalentIndices, IndexBlock, WideRect, WideTransform};
 
+mod groups;
 mod placement;
 #[cfg(test)]
 mod tests;
+
+pub use groups::{Cover, Detail, Group, GroupedShape, LayerSet, LayoutGroups, LeftOut, Place, Placement, Repeat, Step, Walker, WideBox};
 
 const WHAT: &str = "layout::HierarchySpatialIndex";
 /// The most memory the hits of one collected query fill, with their paths: 1 GiB.

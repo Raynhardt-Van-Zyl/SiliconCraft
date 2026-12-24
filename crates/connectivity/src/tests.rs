@@ -4,8 +4,11 @@ use siliconcraft_pdk::{GdsLayer, LayerDef, LayerPurpose, PdkLock, Qualification,
 
 use super::*;
 
+mod linked;
 mod members;
 mod model;
+mod moved;
+mod pins;
 mod separate;
 
 /// Poly and diffusion share the contact cut to the first metal. The second metal has its own cut.
@@ -16,6 +19,9 @@ const METAL1: LayerId = LayerId(4);
 const VIA1: LayerId = LayerId(5);
 const METAL2: LayerId = LayerId(6);
 const TEXT: LayerId = LayerId(7);
+/// The pin and the label layer that belong to the first metal.
+const METAL1_PIN: LayerId = LayerId(8);
+const METAL1_TEXT: LayerId = LayerId(9);
 
 fn p(x: Coord, y: Coord) -> Point {
     Point { x, y }
@@ -36,7 +42,9 @@ fn technology() -> Technology {
         gds: GdsLayer { layer: id.0 as u16, datatype: 0 },
         purpose: LayerPurpose::Drawing,
         conducting,
+        conductor: None,
     };
+    let mark = |(id, purpose): (LayerId, LayerPurpose)| LayerDef { purpose, conductor: Some(METAL1), ..layer((id, false)) };
     let via = |(bottom, cut, top): (LayerId, LayerId, LayerId)| ViaDef {
         name: format!("via{}-{}", bottom.0, top.0),
         bottom,
@@ -52,7 +60,7 @@ fn technology() -> Technology {
         lock: PdkLock { name: "synthetic".into(), version: "1".into(), sha256: "0".repeat(64) },
         qualification: Qualification::Experimental,
         grid: 1,
-        layers: layers.map(layer).into(),
+        layers: layers.map(layer).into_iter().chain([(METAL1_PIN, LayerPurpose::Pin), (METAL1_TEXT, LayerPurpose::Label)].map(mark)).collect(),
         vias: [(POLY, CONTACT, METAL1), (DIFFUSION, CONTACT, METAL1), (METAL1, VIA1, METAL2)].map(via).into(),
         rules: Vec::new(),
         devices: Vec::new(),
@@ -101,6 +109,11 @@ fn flat<const N: usize>(shapes: [(LayerId, Rect); N]) -> Result<(Design, ViewId,
         *id = design.add(view, layer, rect)?;
     }
     Ok((design, view, ids))
+}
+
+/// A shape or label of the extracted view itself.
+fn own(shape: ShapeId, layer: LayerId) -> PlacedShape {
+    PlacedShape { path: vec![], shape, layer }
 }
 
 fn ids(shapes: &[PlacedShape]) -> Vec<ShapeId> {
@@ -501,7 +514,7 @@ fn unsupported_geometry_is_refused_by_name_where_it_could_conduct() -> Result<()
     let odd = path(vec![p(0, 0), p(9, 0)], 3);
     let outside = path(vec![p(0, Coord::MAX), p(9, Coord::MAX)], 2);
     for (geometry, reason) in [(triangle, "non-Manhattan"), (crossed, "simple"), (odd, "odd width"), (outside, "overflow")] {
-        for layer in [METAL1, VIA1, TEXT] {
+        for layer in [METAL1, VIA1, TEXT, METAL1_PIN, METAL1_TEXT] {
             let mut design = Design::new()?;
             let (leaf, leaf_view) = design.cell("leaf")?;
             let shape = design.database.insert_shape(leaf_view, layer, geometry.clone())?;

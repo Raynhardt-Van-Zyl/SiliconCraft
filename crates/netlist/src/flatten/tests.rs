@@ -4,10 +4,14 @@ use std::time::Instant;
 use proptest::prelude::*;
 
 use super::*;
-use crate::{Dialect, SubcircuitInstance, parse, write};
+use crate::{Dialect, SubcircuitInstance, ignored_connection, parse, write};
 
 fn netlist(text: &str) -> Netlist {
     parse(&format!("title\n{text}"), Dialect::Ngspice).unwrap()
+}
+
+fn flatten_within(netlist: &Netlist, top: &str, budget: usize) -> Result<Subcircuit> {
+    super::flatten_within(netlist, top, GroundPorts::AreGround, budget)
 }
 
 #[track_caller]
@@ -18,7 +22,7 @@ fn refused(text: &str, reason: &str) {
 
 /// The cards of a flattened circuit, as `write` gives them.
 fn cards(circuit: Subcircuit) -> Vec<String> {
-    let text = write(&Netlist { subcircuits: vec![circuit], ..Netlist::default() }, Dialect::Spice3).unwrap();
+    let text = write(&Netlist { subcircuits: vec![circuit], ..Netlist::default() }, Dialect::Ngspice).unwrap();
     text.lines().filter(|line| !line.is_empty() && !line.starts_with(".end")).map(str::to_owned).collect()
 }
 
@@ -105,19 +109,19 @@ fn a_parameterised_inverter_chain_has_the_widths_of_each_instance() -> Result<()
     let text = "\
 .param wu=0.5u ratio=2.5
 .param lmin = 0.13u
-.subckt inv a y vdd wn=wu wp={ratio * wn} l={lmin}
-MN y a 0 0 nch w={wn} l=l ad='wn * 0.3u'
-MP y a vdd vdd pch w={wp} l={l} m=2
+.subckt inv a y vdd wn=wu wp={ratio * wn} l={lmin} k=1
+MN y a 0 0 nch w={wn} l=l ad='wn * 0.3u' m={k}
+MP y a vdd vdd pch w={wp} l={l} m={2*k}
 .ends
-.subckt chain in out vdd wn=1u
-X1 in n1 vdd inv wn={wn}
-X2 n1 n2 vdd inv wn={taper*wn} m=4
-X3 n2 out vdd inv wn='taper * wn' wp={wn} m=taper
-.param taper=3
+.subckt chain in out vdd wn=1u k=1
+X1 in n1 vdd inv wn={wn} k={k}
+X2 n1 n2 vdd inv wn={taper*wn} k={4*k}
+X3 n2 out vdd inv wn='taper * wn' wp={first} k='taper * k'
+.param taper=3 first={wn}
 .ends
 .subckt top in out vdd
 Xa in mid vdd chain
-Xb mid out vdd chain wn={2*wu/1.6} m=2
+Xb mid out vdd chain wn={2*wu/1.6} k=2
 Xc in out vdd inv l=1.50u
 .ends";
     let flat = flatten(&netlist(text), "top")?;
@@ -126,7 +130,7 @@ Xc in out vdd inv l=1.50u
         [
             ".subckt top in out vdd",
             // wn = 1u
-            "M.Xa.X1.MN Xa.n1 in 0 0 nch w=0.000001 l=0.00000013 ad=0.0000000000003",
+            "M.Xa.X1.MN Xa.n1 in 0 0 nch w=0.000001 l=0.00000013 ad=0.0000000000003 m=1",
             "M.Xa.X1.MP Xa.n1 in vdd vdd pch w=0.0000025 l=0.00000013 m=2",
             "M.Xa.X2.MN Xa.n2 Xa.n1 0 0 nch w=0.000003 l=0.00000013 ad=0.0000000000009 m=4",
             "M.Xa.X2.MP Xa.n2 Xa.n1 vdd vdd pch w=0.0000075 l=0.00000013 m=8",
@@ -140,7 +144,7 @@ Xc in out vdd inv l=1.50u
             "M.Xb.X3.MN out Xb.n2 0 0 nch w=0.000001875 l=0.00000013 ad=0.0000000000005625 m=6",
             "M.Xb.X3.MP out Xb.n2 vdd vdd pch w=0.000000625 l=0.00000013 m=12",
             // wn = wu, with another length.
-            "M.Xc.MN out in 0 0 nch w=0.0000005 l=0.0000015 ad=0.00000000000015",
+            "M.Xc.MN out in 0 0 nch w=0.0000005 l=0.0000015 ad=0.00000000000015 m=1",
             "M.Xc.MP out in vdd vdd pch w=0.00000125 l=0.0000015 m=2",
         ]
     );
@@ -151,14 +155,14 @@ Xc in out vdd inv l=1.50u
 #[test]
 fn each_circuit_has_its_own_parameters() -> Result<()> {
     let text = "\
-.param w=5 x=7
+.param w=5 x=7 z=7
 .subckt low p w={2} v={w+x}
 C1 p 0 {w}
 C2 p 0 {v}
 .param x={10*w}
 .ends
 .subckt top p w=1
-X1 p low w={w} v={x}
+X1 p low w={w} v={z}
 X2 p low w={w+3}
 X3 p low
 C1 p 0 {w}
@@ -186,33 +190,39 @@ fn a_multiplier_reaches_every_device_below() -> Result<()> {
     let text = "\
 .subckt low p n=2
 M1 p p p p nch
-Q1 p p p npn M={n/4}
-D1 p 0 dio 1.5 m=2
+Q1 p p p npn M={n/2}
+D1 p 0 dio 1.5
 R1 p 0 1k
 C1 p 0 1p m=1
 L1 p 0 1n
+I1 p 0 1m
+V1 p 0 1
 .ends
 .subckt mid p
-X1 p low m=3
-X2 p low M=1
+X1 p low
 .ends
 .subckt top p k=2
 X1 p mid m={k*2.5}
+X2 p low m=3
 .ends";
     let expected = [
         ".subckt top p",
-        "M.X1.X1.M1 p p p p nch m=15",
-        "Q.X1.X1.Q1 p p p npn M=7.5",
-        "D.X1.X1.D1 p 0 dio 1.5 m=30",
-        "R.X1.X1.R1 p 0 1k m=15",
-        "C.X1.X1.C1 p 0 1p m=15",
-        "L.X1.X1.L1 p 0 1n m=15",
-        "M.X1.X2.M1 p p p p nch m=5",
-        "Q.X1.X2.Q1 p p p npn M=2.5",
-        "D.X1.X2.D1 p 0 dio 1.5 m=10",
-        "R.X1.X2.R1 p 0 1k m=5",
-        "C.X1.X2.C1 p 0 1p m=5",
-        "L.X1.X2.L1 p 0 1n m=5",
+        "M.X1.X1.M1 p p p p nch m=5",
+        "Q.X1.X1.Q1 p p p npn M=5",
+        "D.X1.X1.D1 p 0 dio 1.5 m=5",
+        "R.X1.X1.R1 p 0 1k m=5",
+        "C.X1.X1.C1 p 0 1p m=5",
+        "L.X1.X1.L1 p 0 1n m=5",
+        "I.X1.X1.I1 p 0 DC 1m m=5",
+        "V.X1.X1.V1 p 0 DC 1",
+        "M.X2.M1 p p p p nch m=3",
+        "Q.X2.Q1 p p p npn M=3",
+        "D.X2.D1 p 0 dio 1.5 m=3",
+        "R.X2.R1 p 0 1k m=3",
+        "C.X2.C1 p 0 1p m=3",
+        "L.X2.L1 p 0 1n m=3",
+        "I.X2.I1 p 0 DC 1m m=3",
+        "V.X2.V1 p 0 DC 1",
     ];
     assert_eq!(cards(flatten(&netlist(text), "top")?), expected);
 
@@ -284,6 +294,323 @@ fn a_word_with_a_sign_is_refused() {
     }
 }
 
+/// What ngspice 42 gives each of these was measured. `None` is for those where it agrees with the product of all
+/// multipliers. For the others there are the two values.
+#[test]
+fn a_multiplier_that_another_one_would_replace_is_refused() {
+    let cell = |device: &str| format!(".subckt c p k=1\n{device}\n.ends\n");
+    let [plain, two, one, count] = ["R1 p 0 1", "R1 p 0 1 m=2", "R1 p 0 1 m=1", "R1 p 0 1 m={2*k}"].map(cell);
+    let around = |instance: &str| format!(".subckt o p\n{instance}\n.ends\n");
+    let top = |cards: &str| format!(".subckt top p\n{cards}\n.ends\n");
+    let own = |card: &str| format!(".subckt c p{card}\nX3 p d\n.ends\n.subckt d p\nR1 p 0 1\n.ends\n");
+    let cases = [
+        (format!("{plain}{}", top("X1 p c m=3")), None),
+        (format!("{one}{}", top("X1 p c m=3")), None),
+        (format!("{two}{}", top("X1 p c")), None),
+        (format!("{two}{}", top("X1 p c m=3")), Some(("6", "3"))),
+        // An `m` of 1 replaces the other one too, and so does the one of another instance.
+        (format!("{two}{}", top("X1 p c m=1")), Some(("2", "1"))),
+        (format!("{two}{}", top("X1 p c M={3-2}")), Some(("2", "1"))),
+        (format!("{two}{}{}", around("X2 p c m=1"), top("X1 p c\nX2 p o")), Some(("2", "1"))),
+        (format!("{two}{}X9 p c m=5\n", top("X1 p c")), Some(("2", "1"))),
+        (format!("{two}{}{}X9 p o\n", around("X2 p c m=5"), top("X1 p c")), Some(("2", "1"))),
+        // An instance that nothing places does not count.
+        (format!("{two}{}{}", around("X2 p c m=5"), top("X1 p c")), None),
+        (format!("{plain}{}", top("X1 p c\nX2 p c m=5")), None),
+        // Outer multipliers replace inner ones.
+        (format!("{plain}{}{}", around("X2 p c"), top("X1 p o m=3\nX3 p c m=1")), None),
+        (format!("{plain}{}{}", around("X2 p c m=2"), top("X1 p o m=3")), Some(("6", "3"))),
+        (format!("{plain}{}{}", around("X2 p c m=2"), top("X1 p o m=1")), Some(("2", "1"))),
+        (format!("{plain}{}{}", around("X2 p c m=1"), top("X1 p o m=3")), None),
+        (format!("{plain}{}{}", around("X2 p c m=2"), top("X1 p o\nX2 p o m=2")), Some(("2", "1"))),
+        // Copies that are passed as a parameter mean the same everywhere.
+        (format!("{count}{}", top("X1 p c k=3")), None),
+        // The multiplier becomes the value of a parameter `m`, and nothing below that is multiplied.
+        (own(" m=1") + &top("X1 p c"), None),
+        (own(" m=2") + &around("X2 p c") + &top("X1 p o m=3"), Some(("2", "3"))),
+        (own("\n.param m=2") + &around("X2 p c") + &top("X1 p o m=3"), Some(("2", "3"))),
+        (own(" m=3") + &around("X2 p c") + &top("X1 p o m=3"), Some(("3", "1"))),
+        (own(" m=2").replace("p d", "p d m=2") + &around("X2 p c") + &top("X1 p o\nX2 p c"), None),
+        (own(" m=2").replace("p d", "p d m={m}") + &top("X1 p c") + "X9 p c m=5\n", None),
+    ];
+    for (text, values) in cases {
+        let flat = flatten(&netlist(&text), "top").map(drop).map_err(|refusal| refusal.to_string());
+        match values {
+            None => assert_eq!(flat, Ok(()), "{text}"),
+            Some((here, there)) if text.contains(" m=2\nX3") || text.contains(".param m=2") => {
+                let reason = format!("subcircuit \"c\" has a parameter \"m\", and ngspice 42 sets it to {there}");
+                assert!(flat.is_err_and(|refusal| refusal.contains("instance \"X1.X2\"") && refusal.contains(&reason)), "{text}{here}");
+            }
+            Some((here, there)) => {
+                // A 1 is from another instance if that of the device has no `m`.
+                let is_elsewhere = there == "1" && !["X1 p c m", "X1 p c M", "X1 p o m"].iter().any(|given| text.contains(given));
+                let refusal = flat.expect_err(&text);
+                assert!(
+                    refusal.contains(".R1\": multipliers multiply here, and in ngspice 42 the m of an instance replaces every m below it"),
+                    "{text}"
+                );
+                assert_eq!(refusal.contains("below it, also the m=1 that an instance of "), is_elsewhere, "{text}{refusal}");
+                assert!(refusal.contains(&format!(", so its m is {here} or {there}; give the instances a parameter")), "{text}");
+            }
+        }
+    }
+    // The advice names the device, the instance it is in, and what to write.
+    refused(&format!("{two}{}", top("X1 p c m=3")), "instance \"X1\": \"R.X1.R1\": multipliers");
+    refused(&format!("{two}{}", top("X1 p c m=3")), "a parameter in place of m, such as k with k=1 on the .subckt card, and the device m={2*k}");
+    refused(&format!("{plain}{}{}", around("X2 p c m=2"), top("X1 p o m=3")), "and the device m={k}");
+    // A voltage source has no multiplier, so nothing can replace it.
+    let source = format!("{}{}{}", cell("V1 p 0 1"), around("X2 p c m=2"), top("X1 p o m=3"));
+    assert!(flatten(&netlist(&source), "top").is_ok());
+}
+
+/// The advice is for every instance of the subcircuit, so it has the text of the multiplier and not its value in one of
+/// them. Whoever follows it gets the product that the refusal names.
+#[test]
+fn the_advice_on_a_multiplier_is_right_for_every_instance() -> Result<()> {
+    for (own, advised, expected) in [
+        ("", "{k}", ["3", "3", "42"]),
+        (" m=1", "{k}", ["3", "3", "42"]),
+        (" m=2", "{2*k}", ["6", "6", "84"]),
+        (" m=0.5", "{0.5*k}", ["1.5", "1.5", "21"]),
+        (" m={j}", "{j*k}", ["6", "15", "42"]),
+        (" m=j", "{j*k}", ["6", "15", "42"]),
+        (" m='j + 1'", "{(j + 1)*k}", ["9", "18", "84"]),
+        (" m={{j}+(1)}", "{({{j}+(1)})*k}", ["9", "18", "84"]),
+    ] {
+        // `X3` has a multiplier inside another one.
+        let text = |default: &str, own: &str, [copies, inner, outer]: [&str; 3]| {
+            let c = format!(".subckt c p j=1{default}\nR1 p 0 1{own}\n.ends\n");
+            let mid = format!(".subckt mid p{default}\nX3 p c {inner}\n.ends\n");
+            c + &mid + &format!(".subckt top p\nX1 p c j=2 {copies}\nX2 p c j=5 {copies}\nX9 p mid {outer}\n.ends")
+        };
+        let given = text("", own, ["m=3", "m=7", "m=6"]);
+        refused(&given, &format!("such as k with k=1 on the .subckt card, and the device m={advised}"));
+        let flat = flatten(&netlist(&text(" k=1", &format!(" m={advised}"), ["k=3", "k={7*k}", "k=6"])), "top")?;
+        assert_eq!(flat.devices.iter().map(|device| device.parameters[0].1.as_str()).collect::<Vec<_>>(), expected, "{own}");
+    }
+    let long = format!(".subckt c p j=2\nR1 p 0 1 m={{j{}}}\n.ends\n.subckt top p\nX1 p c m=3\n.ends", "+0".repeat(100));
+    refused(&long, "such as k with k=1 on the .subckt card, and multiply the m of the device by it");
+    assert_eq!(times_k("{j}+{j}").as_deref(), Some("{({j}+{j})*k}"));
+    // Two instances above the device have an `m`.
+    let nested = ".subckt c p\nR1 p 0 1\n.ends\n.subckt mid p\nX2 p c m=2\n.ends\n.subckt top p\nX1 p mid m=3\n.ends";
+    refused(nested, "and the device m={k}; an instance with m=2 inside another one gets k={2*k}");
+    let single = nested.replace(" m=2", "").replace("R1 p 0 1", "R1 p 0 1 m=2");
+    let refusal = flatten(&netlist(&single), "top").expect_err("two multipliers").to_string();
+    assert!(refusal.contains("and the device m={2*k}") && !refusal.contains("inside another one"), "{refusal}");
+    Ok(())
+}
+
+/// If no instance above a device has an `m`, the refusal says which one elsewhere is the reason.
+#[test]
+fn a_multiplier_from_elsewhere_is_named() {
+    let c = ".subckt c p k=1\nR1 p 0 1 m=2\n.ends\n.subckt mid p\nX2 p c\n.ends\n.subckt top p\nX1 p c\n.ends\n";
+    let other = ".subckt other p\nX2 p c\n.ends\nX7 p c\nX8 p other m=6\nX9 p mid m=5";
+    for (cards, by) in [("X9 p c m=5", r#""X9" of "c""#), ("X8 p mid m=1", r#""X8" of "mid""#), (other, r#""X9" of "mid""#)] {
+        let reason = format!("replaces every m below it, also the m=1 that an instance of \"c\" has because {by} has an m, so its m is 2 or 1; give");
+        // Which of several it is does not depend on the order of a hash table.
+        (0..20).for_each(|_| refused(&format!("{c}{cards}"), &reason));
+    }
+    // By the order of the cards, ngspice 42 gives `X2` the m=1 of `X1` or leaves it its own. The device has 1 or 2.
+    let half = ".subckt c p k=1\nR1 p 0 1 m=0.5\n.ends\n.subckt o p k=1\nX2 p c m=2\n.ends\n.subckt far p\nX7 p o\n.ends\n.subckt top p\nX1 p o\n.ends\nX9 q far m=5";
+    refused(half, "\"R.X1.X2.R1\": multipliers multiply here, and in ngspice 42 the m of an instance replaces every m below it, so its m is 1 or 2;");
+    let parameter = ".subckt d p m=2\nR1 p 0 {m}\n.ends\n.subckt c p\nX3 p d\n.ends\n.subckt top p\nX1 p c\n.ends\nX9 p c m=5";
+    refused(parameter, "ngspice 42 sets it to 1, the m=1 that an instance of \"c\" has because \"X9\" of \"c\" has an m; rename the parameter");
+    let name = ".subckt s p n=1\nR1 p 0 {n}\n.ends\n.subckt top p m=2\nX1 p s n={m}\n.ends\nX9 p s m=5";
+    refused(
+        name,
+        "subcircuit \"s\" has \"m\" too, where m is 1 because \"X9\" of \"s\" has an m, and ngspice 42 may take that, so the value is 2 or 1;",
+    );
+}
+
+/// ngspice 42 gives an `m` to the subcircuits of the instances it reads after the one that has it. Those it has read
+/// before get none, and then each device in them keeps its own. A netlist does not have the order, so both count.
+#[test]
+fn an_instance_without_a_multiplier_can_hide_the_one_above_it() {
+    let inner = |parameters: &str, device: &str| format!(".subckt c p{parameters}\n{device}\n.ends\n");
+    let mid = |given: &str| format!(".subckt mid p\nX2 p c{given}\n.ends\n");
+    let top = |cards: &str| format!(".subckt top p\n{cards}\n.ends\n");
+    let outer = top("X1 p mid m=4");
+    let hidden = "\"R.X1.X2.R1\": an instance without an m is inside one with an m, and by the order of the cards ngspice 42 can ignore that m \
+        here, so its m is 4 or 1; write m=1 on each instance that is inside one with an m";
+    refused(&(inner(" k=1", "R1 p 0 1") + &mid("") + &outer), &format!("instance \"X1.X2\": {hidden}"));
+    refused(&(inner(" k=1", "R1 p 0 {k} m={k}") + &mid(" k=1") + &outer), hidden);
+    refused(&(inner("\n.param k=1", "R1 p 0 1") + &mid("") + &outer), hidden);
+    let deeper = inner(" k=1", "X3 p d m=1") + ".subckt d p k=1\nX4 p e\n.ends\n.subckt e p k=1\nR1 p 0 1\n.ends\n";
+    refused(&(deeper.clone() + &mid(" m=1") + &outer), "instance \"X1.X2.X3.X4\": \"R.X1.X2.X3.X4.R1\": an instance without an m");
+    // Below the instance that hides one, another `m` can take over. The advice is still right.
+    let both = deeper.replace("X4 p e", "X4 p e m=1");
+    refused(&(both.clone() + &mid("") + &outer), "instance \"X1.X2.X3.X4\": \"R.X1.X2.X3.X4.R1\": an instance without an m");
+    for accepted in [
+        // The advice.
+        inner(" k=1", "R1 p 0 1") + &mid(" m=1") + &outer,
+        both + &mid(" m=1") + &outer,
+        // Any other instance with an `m` does the same.
+        inner(" k=1", "R1 p 0 1") + &mid("") + &top("X1 p mid m=4\nX9 p c m=1"),
+        // ngspice 42 stops with an error if it would ignore the `m` of a subcircuit without parameters.
+        inner("", "R1 p 0 1") + &mid("") + &outer,
+        // Nothing to ignore.
+        inner(" k=1", "R1 p 0 1 m=2") + &mid("") + &top("X1 p mid"),
+        inner(" k=1", "V1 p 0 1") + &mid("") + &outer,
+    ] {
+        assert!(flatten(&netlist(&accepted), "top").is_ok(), "{accepted}");
+    }
+
+    // An `m` that comes from the instance around another one replaces those of the device too.
+    let elsewhere = |parameters: &str| inner(parameters, "R1 p 0 1 m=2") + &mid("") + &top("X1 p c") + "X9 p mid m=5\n";
+    for parameters in [" k=1", ""] {
+        refused(&elsewhere(parameters), "\"R.X1.R1\": multipliers multiply here");
+        refused(&elsewhere(parameters), "because \"X9\" of \"mid\" has an m, so its m is 2 or 1;");
+    }
+    // It gets through several levels, but not to a parameter `m`.
+    let far = "X9 p far m=5\n.subckt far p\nX1 p mid\n.ends\n";
+    refused(&(inner(" k=1", "R1 p 0 1 m=2") + &mid("") + &top("X1 p c") + far), "\"R.X1.R1\": multipliers multiply here");
+    assert!(flatten(&netlist(&(inner(" m=2", "R1 p 0 {m}") + &mid("") + &top("X1 p c") + far)), "top").is_ok());
+    let named = inner(" k=1", "R1 p 0 {k}") + &mid("") + ".subckt top p m=2\nX1 p c k={m}\n.ends\n";
+    assert!(flatten(&netlist(&named), "top").is_ok());
+    refused(
+        &(named + "X9 p mid m=5\n"),
+        "has \"m\" too, where m is 1 because \"X9\" of \"mid\" has an m, and ngspice 42 may take that, so the value is 2 or 1;",
+    );
+}
+
+/// The circuit `inv` has the parameters `wn`, `wp` and `kind`, and `.param` definitions of `low` and `own`. The
+/// instance is in a circuit with other values for the same names.
+#[test]
+fn a_name_that_the_subcircuit_has_too_is_refused_where_it_matters() -> Result<()> {
+    let flat = |values: &str| {
+        let text = format!(
+            "\
+.param vdd=5
+.subckt inv p wn=1 wp=1 kind=slow
+.param low=3 own={{2*wn}} vdd=2
+R1 p 0 {{wn}}
+R2 p 0 {{wp}}
+.ends
+.subckt top p wn=5 low=4 own=10 b=1
+X1 p inv {values}
+.ends"
+        );
+        flatten(&netlist(&text), "top").map(|flat| [0, 1].map(|at| flat.devices[at].value.clone().unwrap()))
+    };
+    for (values, expected) in [
+        // The names that the instance sets are its own.
+        ("wn={wn}", ["5", "1"]),
+        ("wn=wn", ["5", "1"]),
+        ("wn={2*wn}", ["10", "1"]),
+        ("wn={wn} wp={wn}", ["5", "5"]),
+        ("wp='2*wn' wn=5", ["5", "10"]),
+        // Only this circuit has `b`.
+        ("wp={b+1}", ["1", "2"]),
+        // Both mean the same, or it does not matter.
+        ("wp={wn-wn}", ["1", "0"]),
+        ("wp={0*low+7}", ["1", "7"]),
+        ("wn=5 wp={own}", ["5", "10"]),
+    ] {
+        assert_eq!(flat(values)?, expected, "{values}");
+    }
+    for (values, name, here, there) in [
+        ("wp={2*wn}", "wn", "10", "2"),
+        ("wp=wn", "wn", "5", "1"),
+        ("WP='2*WN'", "wn", "10", "2"),
+        ("wn={2*wn} wp={2*wn}", "wn", "10", "20"),
+        ("wp={wn} wn={2*wn}", "wn", "5", "10"),
+        ("wp={low*2}", "low", "8", "6"),
+        ("wp={own}", "own", "10", "2"),
+        ("wp={vdd}", "vdd", "5", "2"),
+        ("wp={1/(wn-1)}", "wn", "0.25", "none"),
+        ("wp={1/(wn+2)}", "wn", "1/7", "1/3"),
+        ("kind=wp", "wp", "\"wp\"", "1"),
+    ] {
+        let refusal = flat(values).expect_err(values).to_string();
+        let start = format!("netlist::flatten does not support this: \"{}\" of \"X1\" in subcircuit \"top\": ", values_field(values, name));
+        let reason = format!("subcircuit \"inv\" has \"{name}\" too and ngspice 42 may take that, so the value is {here} or {there}; ");
+        assert!(refusal.starts_with(&start) && refusal.contains(&reason), "{values}: {refusal}");
+    }
+    let advice = "use a name that the subcircuit does not have, such as wn_outer after .param wn_outer={wn}";
+    assert!(flat("wp={2*wn}").is_err_and(|refusal| refusal.to_string().ends_with(advice)));
+    assert!(flat("kind=wp").is_err_and(|refusal| refusal.to_string().ends_with("rename the parameter of the subcircuit")));
+    Ok(())
+}
+
+/// The name of the first value that uses `name`, other than its own.
+fn values_field<'v>(values: &'v str, name: &str) -> &'v str {
+    let uses = |(field, text): &(&str, &str)| !field.eq_ignore_ascii_case(name) && text.to_ascii_lowercase().contains(name);
+    values.split(' ').filter_map(|value| value.split_once('=')).find(uses).unwrap().0
+}
+
+/// Two names can each make no difference and do so together, and either of them can be the one that matters.
+#[test]
+fn every_choice_of_circuit_for_each_name_counts() {
+    let text = |value: &str| format!(".subckt s p x=0 a=1 b=1\nR1 p 0 {{x}}\n.ends\n.subckt top p a=0 b=0\nX1 p s x={{{value}}}\n.ends");
+    refused(&text("a*b"), "subcircuit \"s\" has \"a\" and \"b\" too and ngspice 42 may take that, so the value is 0 or 1;");
+    refused(&text("a+2*b"), "has \"a\" too and ngspice 42 may take that, so the value is 0 or 1;");
+    refused(&text("a*b+2*b"), "has \"b\" too and ngspice 42 may take that, so the value is 0 or 2;");
+    assert!(flatten(&netlist(&text("(a-a)*b")), "top").is_ok());
+    // The reason with the fewest names is given, though `a` and `b` together make a difference too.
+    let third = text("a*b+2*c").replace(" b=1", " b=1 c=1").replace(" b=0", " b=0 c=0");
+    refused(&third, "has \"c\" too and ngspice 42 may take that, so the value is 0 or 2;");
+    // The case of a word makes no difference.
+    let word = ".subckt s p kind=slow typ=slow\n.ends\n.subckt top p\nX1 p s kind=typ typ=TYP\n.ends";
+    assert!(flatten(&netlist(word), "top").is_ok());
+    refused(&word.replace("TYP", "fast"), "has \"typ\" too and ngspice 42 may take that, so the value is \"typ\" or \"fast\";");
+
+    // Eight names give 255 other readings. More are not compared.
+    let names = |count: usize, value: usize| (0..count).map(|at| format!(" n{at}={value}")).collect::<String>();
+    let product = |count: usize| (0..count).map(|at| format!("n{at}*")).collect::<String>() + "0";
+    let many = |count| format!(".subckt s p x=0{}\n.ends\n.subckt top p{}\nX1 p s x={{{}}}\n.ends", names(count, 1), names(count, 2), product(count));
+    assert!(flatten(&netlist(&many(8)), "top").is_ok());
+    refused(&many(9), "and \"n7\" too and ngspice 42 may take that, and more than 8 such names are too many to compare");
+}
+
+/// In ngspice 42 a subcircuit has an `m` if some instance of it does, and it is 1 for the instances that have none.
+#[test]
+fn the_multiplier_of_an_instance_is_a_name_there_too() -> Result<()> {
+    let text = |cards: &str| format!(".subckt s p n=1\nR1 p 0 {{n}}\n.ends\n.subckt top p m=2\n{cards}\n.ends");
+    let value = |cards: &str| Ok::<_, Refusal>(flatten(&netlist(&text(cards)), "top")?.devices[0].value.clone().unwrap());
+    assert_eq!(value("X1 p s n={m}")?, "2");
+    assert_eq!(value("X1 p s n={m} m={m}")?, "2");
+    assert_eq!(value("X1 p s n={m} m={2*m-2}")?, "2");
+    let taken = "and ngspice 42 may take that, so the value is 2 or";
+    let advice = "use a name that the subcircuit does not have, such as m_outer";
+    refused(&text("X1 p s n={m} m=3"), &format!("has \"m\" too, as the multiplier of its instance, {taken} 3; {advice}"));
+    refused(&text("X1 p s n={m}\nX2 p s m=5"), &format!("has \"m\" too, where m is 1 because \"X2\" of \"s\" has an m, {taken} 1; {advice}"));
+    Ok(())
+}
+
+/// ngspice 42 looks a word on an instance up in all the circuits above it.
+#[test]
+fn a_word_on_an_instance_may_not_be_a_parameter_further_out() {
+    let text = |word: &str| {
+        let inner = format!(".subckt mid p\nX2 p low kind={word}\n.ends\n.subckt low p kind=slow\n.model r r ({word}=1 kind=kind)\n.ends");
+        format!("{inner}\n.subckt top p fast=3\nX1 p mid\n.ends")
+    };
+    refused(&text("fast"), "\"kind\" of \"X2\" in subcircuit \"mid\": \"fast\": a circuit that contains this one has a parameter of that name");
+    refused(&text("m"), "\"kind\" of \"X2\" in subcircuit \"mid\": \"m\": some simulators give it the multiplier of the instance");
+    assert!(flatten(&netlist(&text("typical")), "top").is_ok());
+}
+
+/// A plain number keeps its meaning on a device and on a model. In a parameter it has two.
+#[test]
+fn mil_is_refused_in_parameters_and_expressions() -> Result<()> {
+    let text = |default: &str, given: &str, cards: &str| {
+        format!(".subckt s p w={default}\n.param l={default}\n{cards}\n.ends\n.subckt top p\nX1 p s w={given}\n.ends")
+    };
+    let devices = "M1 p p p p nch w=5mil\nR1 p 0 5MIL\nV1 p 0 PULSE(0 5mil)\n.model nch nmos tox=5mil";
+    assert_eq!(cards(flatten(&netlist(&text("5mil", "1", devices)), "top")?).len(), 5);
+    let both = "MIL is 25.4e-6 to some simulators, and a thousandth to ngspice 42 in a parameter or an expression, so the value is 0.000127 or 0.005; \
+        write the number without MIL";
+    refused(&text("1", "5mil", ""), &format!("\"w\" of \"X1\" in subcircuit \"top\": \"5mil\": {both}"));
+    refused(&text("1", "{5mils}", ""), both);
+    refused(&text("1", "1", "R1 p 0 {5mil}"), &format!("instance \"X1\": \"R1\" in subcircuit \"s\": \"{{5mil}}\": {both}"));
+    refused(&text("1", "1", ".model nch nmos tox='5mil'"), both);
+    // A definition counts only where it is used.
+    refused(&text("5mil", "1", "R1 p 0 {l}"), &format!("the parameter \"l\" in subcircuit \"s\": \"5mil\": {both}"));
+    assert!(flatten(&netlist(&text("5mil", "1", "R1 p 0 {w}")), "top").is_ok());
+    // The same value either way.
+    assert!(flatten(&netlist(&text("0mil", "{5mil/1mil}", "R1 p 0 {w + l}")), "top").is_ok());
+    Ok(())
+}
+
 /// In some simulators `m` inside a subcircuit is the multiplier of the instance, and hides an outer `m`.
 #[test]
 fn an_outer_m_inside_a_subcircuit_is_refused() -> Result<()> {
@@ -291,7 +618,7 @@ fn an_outer_m_inside_a_subcircuit_is_refused() -> Result<()> {
     for card in ["R1 p 0 {1k*m}", "R1 p 0 1 m=M", ".param k={m}\nR1 p 0 {k}"] {
         refused(&text(card), "subcircuit \"s\" uses \"m\" from outside the subcircuits, but some simulators give it the multiplier of its instance");
     }
-    assert_eq!(cards(flatten(&netlist(&text("R1 p 0 1k m=3")), "top")?)[1], "R.X1.R1 a 0 1k m=6");
+    assert_eq!(cards(flatten(&netlist(&text("R1 p 0 1k")), "top")?)[1], "R.X1.R1 a 0 1k m=2");
     // Its own `m` can only mean one thing.
     let own = ".param m=5\n.subckt s p m=3\nR1 p 0 {m} m=m\n.ends\n.subckt top\nX1 a s\n.ends";
     assert_eq!(cards(flatten(&netlist(own), "top")?)[1], "R.X1.R1 a 0 3 m=3");
@@ -369,6 +696,17 @@ fn the_limit_covers_what_is_evaluated() -> Result<()> {
         assert_eq!(flatten_within(&source, "s0", 1024 * 100_000)?.devices.len(), 1024);
     }
 
+    // So does comparing what a name on an instance can mean: the parameters of the subcircuit, and each reading.
+    let instances = |parameters: usize, value: &str| {
+        let unused: String = (0..parameters).map(|at| format!(" p{at}=1")).collect();
+        let instances: String = (0..100).map(|at| format!("X{at} p s x={{0*{value}}}\n")).collect();
+        netlist(&format!(".subckt s p x=0 a=1 b=1{unused}\n.ends\n.subckt top p a=2 b=2 c=2\n{instances}.ends"))
+    };
+    for (parameters, factor, budget) in [(1000, "1", 1_500_000), (0, long.as_str(), 30_000_000)] {
+        assert!(flatten_within(&instances(parameters, &format!("c*c*({factor})")), "top", budget).is_ok());
+        assert!(is_limited(flatten_within(&instances(parameters, &format!("a*b*({factor})")), "top", budget)));
+    }
+
     // One long word under many short names, 100 GB in all, is refused before it is copied that often.
     let source = |length: usize, count: usize| {
         let notes: String = (0..count).map(|at| format!(" a{at}=note")).collect();
@@ -387,22 +725,22 @@ fn sources_and_models_are_flattened_with_the_devices() -> Result<()> {
 .param vdd=1.8
 .global vdd! GND
 .model nch nmos vto=0.3
-.subckt cell a y w=1u
+.subckt cell a y w=1u k=1
 .model nch nmos version=4.8.2 (vto={0.4 + w*1e5} kind=w)
 .model pch.1 pmos lmin=0
 .model pch.2 pmos lmin=1u
 M1 y a gnd gnd NCH w=w
-M2 y a vdd! vdd! pch m=2
+M2 y a vdd! vdd! pch m={2*k}
 M3 y a 0 0 other
 V1 y a {w*1e6} AC {w} PULSE(0 vdd 0 {1n})
 I1 a y 1m SIN(0 {w} 1.0k)
-I2 a y PWL(0 0 1n {w}) m=4
+I2 a y PWL(0 0 1n {w}) m={4*k}
 .ends
 .subckt top in
 .model nch.1 nmos
 M1 in in 0 0 nch
 X1 in n1 cell
-X2 n1 n2 cell w=2u m=3
+X2 n1 n2 cell w=2u k=3
 V9 VDD! 0 'vdd'
 .ends
 .tran 1n 1u";
@@ -421,17 +759,17 @@ V9 VDD! 0 'vdd'
             ".model X2.pch.2 pmos lmin=1u",
             "M1 in in 0 0 nch",
             "V9 VDD! 0 DC 1.8",
-            "M.X1.M1 n1 in GND GND X1.NCH w=0.000001",
+            "M.X1.M1 n1 in 0 0 X1.NCH w=0.000001",
             "M.X1.M2 n1 in VDD! VDD! X1.pch m=2",
             "M.X1.M3 n1 in 0 0 other",
             "V.X1.V1 n1 in DC 1 AC 0.000001 0 PULSE(0 1.8 0 0.000000001)",
             "I.X1.I1 in n1 DC 1m SIN(0 0.000001 1.0k)",
             "I.X1.I2 in n1 PWL(0 0 1n 0.000001) m=4",
-            "M.X2.M1 n2 n1 GND GND X2.NCH w=0.000002 m=3",
+            "M.X2.M1 n2 n1 0 0 X2.NCH w=0.000002",
             "M.X2.M2 n2 n1 VDD! VDD! X2.pch m=6",
-            "M.X2.M3 n2 n1 0 0 other m=3",
+            "M.X2.M3 n2 n1 0 0 other",
             "V.X2.V1 n2 n1 DC 2 AC 0.000002 0 PULSE(0 1.8 0 0.000000001)",
-            "I.X2.I1 n1 n2 DC 1m SIN(0 0.000002 1.0k) m=3",
+            "I.X2.I1 n1 n2 DC 1m SIN(0 0.000002 1.0k)",
             "I.X2.I2 n1 n2 PWL(0 0 1n 0.000002) m=12",
         ]
     );
@@ -497,9 +835,11 @@ X2 n vdd low
     // A net that is not global cannot take the name of one, used or not.
     let local = ".global X1.n\n.subckt low p\nR1 p n 1\n.ends\n.subckt top\nX1 a low\n.ends";
     refused(local, "two different nets would both be named \"X1.n\"");
-    // Ground is ground.
-    let ground = ".global 0\n.subckt low p\nR1 p 0 1\n.ends\n.subckt top\nX1 0 low\n.ends";
-    assert_eq!(cards(flatten(&netlist(ground), "top")?)[1], "R.X1.R1 0 0 1");
+    // Ground is ground, with a card or without one.
+    for card in ["", ".global 0\n", ".global gnd\n", ".global GND x 0\n"] {
+        let ground = format!("{card}.subckt low p\nR1 p 0 1\n.ends\n.subckt top\nX1 gnd low\n.ends");
+        assert_eq!(cards(flatten(&netlist(&ground), "top")?)[1], "R.X1.R1 0 0 1");
+    }
     Ok(())
 }
 
@@ -540,18 +880,16 @@ V1 a gnd AC 1
 X1 a cell r={v*1k}
 .save @r.x1.r1[i] v(x1.n)",
     );
-    refused(".subckt cell p\nR1 p gnd 1\n.ends\n.subckt top\nX1 a cell\n.ends", "net \"gnd\" in \"cell\" may be global or local");
-    source.globals.push("gnd".into());
     let main = Subcircuit { name: "main".into(), devices: source.devices.clone(), instances: source.instances.clone(), ..Subcircuit::default() };
     source.subcircuits.push(main);
     let expected = [
         ".subckt main",
         ".model X1.own r rsh=2000",
         "Vdd vdd 0 DC 2",
-        "V1 a gnd AC 1 0",
+        "V1 a 0 AC 1 0",
         "R.X1.R1 a X1.n X1.own",
         "R.X1.R2 X1.n vdd rm m=2",
-        "I.X1.I1 X1.n gnd DC 1u",
+        "I.X1.I1 X1.n 0 DC 1u",
     ];
     assert_eq!(cards(flatten(&source, "main")?), expected);
     Ok(())
@@ -617,11 +955,119 @@ fn names_that_would_collide_are_refused() {
 
 #[test]
 fn nets_that_some_tools_make_global_are_refused_below_the_top() -> Result<()> {
-    for net in ["gnd", "GND", "vdd!"] {
+    for net in ["vdd!", "GND!", "0!"] {
         refused(&format!(".subckt s p\nR1 p {net} 1\n.ends\n.subckt top\nX1 a s\n.ends"), "may be global or local");
         let text = format!(".subckt s {net}\nR1 {net} 0 1\n.ends\n.subckt top\nX1 {net} s\n.ends");
         assert_eq!(flatten(&netlist(&text), "top")?.devices[0].terminals, [net, "0"]);
     }
+    Ok(())
+}
+
+#[test]
+fn the_ground_is_one_net_by_each_of_its_names() -> Result<()> {
+    let text = "\
+.subckt low p q
+R1 p gnd 1
+R2 p GND 1
+R3 q 0 1
+.ends
+.subckt cell p Gnd
+R1 p gnd 1
+X1 p GND low
+.ends
+.subckt top a
+R1 a Gnd 1
+R2 a 0 1
+X1 a gnd cell
+X2 a 0 cell
+.ends";
+    let expected = [
+        ".subckt top a",
+        "R1 a 0 1",
+        "R2 a 0 1",
+        "R.X1.R1 a 0 1",
+        "R.X1.X1.R1 a 0 1",
+        "R.X1.X1.R2 a 0 1",
+        "R.X1.X1.R3 0 0 1",
+        "R.X2.R1 a 0 1",
+        "R.X2.X1.R1 a 0 1",
+        "R.X2.X1.R2 a 0 1",
+        "R.X2.X1.R3 0 0 1",
+    ];
+    assert_eq!(cards(flatten(&netlist(text), "top")?), expected);
+    assert_eq!(cards(flatten_as_drawn(&netlist(text), "top")?), expected);
+    // Names that only look like it are other nets.
+    let others = "X1 a low\n.ends\n.subckt low p\nR1 p 00 1\nR2 p gnd_a 1\n.ends";
+    let flat = flatten(&netlist(&format!(".subckt top a\nR1 a gnd.x 1\nR2 a x.gnd 1\n{others}")), "top")?;
+    let nets: Vec<_> = flat.devices.iter().map(|device| device.terminals[1].as_str()).collect();
+    assert_eq!(nets, ["gnd.x", "x.gnd", "X1.00", "X1.gnd_a"]);
+    Ok(())
+}
+
+/// The devices are on the name of the port only if that is the one way to the ground. Otherwise the result would lose that
+/// they are on the ground whatever the port is connected to.
+#[test]
+fn a_port_of_the_top_named_gnd_is_the_ground_and_keeps_its_name() -> Result<()> {
+    let leaf = ".subckt leaf p gnd\nR1 p gnd 1\n.ends\n";
+    let top = |cards: &str| format!("{leaf}.subckt top a GND\nR1 a gnd 1\nX1 a GND leaf\n{cards}.ends\n");
+    let with = |ground: &str| [".subckt top a GND".to_owned(), format!("R1 a {ground} 1"), format!("R.X1.R1 a {ground} 1")];
+    assert_eq!(cards(flatten(&netlist(&top("")), "top")?), with("GND"));
+    // A subcircuit that is not under it does not count.
+    let beside = top("") + ".subckt other a\nR1 a 0 1\n.ends";
+    assert_eq!(cards(flatten(&netlist(&beside), "top")?), with("GND"));
+    for own in ["R2 a 0 1\n", "X2 a 0 leaf\n", "X2 a low\n"] {
+        let text = top(own) + ".subckt low p\nR1 p gnd 1\n.ends";
+        let flat = flatten(&netlist(&text), "top")?;
+        assert_eq!(cards(flat.clone())[..2], with("0")[..2]);
+        assert!(flat.devices.iter().all(|device| device.terminals == ["a", "0"]), "{flat:?}");
+        // It is the same as a part of another netlist.
+        let above =
+            Netlist { subcircuits: vec![flat.clone(), netlist(".subckt above\nX1 b 0 top\n.ends").subcircuits.remove(0)], ..Netlist::default() };
+        assert!(flatten(&above, "above")?.devices.iter().all(|device| device.terminals == ["b", "0"]));
+        assert_eq!(flatten(&above, "top")?, flat);
+    }
+    Ok(())
+}
+
+/// ngspice 42 connects a port of that name to the ground and leaves the net of the instance open.
+#[test]
+fn a_port_named_gnd_on_another_net_is_refused_for_a_simulation_and_kept_as_drawn() -> Result<()> {
+    let text = |port: &str, inside: &str| {
+        format!(
+            ".subckt inv a y {port}\nR1 a {port} 1\nR2 y {inside} 1\n.ends\n.subckt buf a y vss\nX1 a n vss inv\nX2 n y vss inv\n.ends\n\
+             .subckt top a y vss\nR1 a gnd 1\nX1 a y vss buf\n.ends"
+        )
+    };
+    let reason = "but ngspice 42 connects a port of that name to the ground and ignores the net; rename the port";
+    for port in ["gnd", "GND"] {
+        let source = netlist(&text(port, port));
+        refused(&text(port, port), &format!("instance \"X1\": the port {port:?} of \"inv\" is connected to \"vss\", {reason}"));
+        let [inv, buf, _] = &source.subcircuits[..] else { panic!("three") };
+        assert_eq!(ignored_connection(&buf.instances[0], inv), Some((port, "vss")));
+        let expected =
+            [".subckt top a y vss", "R1 a 0 1", "R.X1.X1.R1 a vss 1", "R.X1.X1.R2 X1.n vss 1", "R.X1.X2.R1 X1.n vss 1", "R.X1.X2.R2 y vss 1"];
+        assert_eq!(cards(flatten_as_drawn(&source, "top")?), expected);
+        // On its own the cell has one ground, which is the port.
+        for flatten in [flatten, flatten_as_drawn] {
+            assert_eq!(cards(flatten(&source, "inv")?), [format!(".subckt inv a y {port}"), format!("R1 a {port} 1"), format!("R2 y {port} 1")]);
+        }
+    }
+    // The netlist itself says that the port is the ground.
+    let drawn = |text: &str| flatten_as_drawn(&netlist(text), "top").expect_err(text).to_string();
+    let both = drawn(&text("gnd", "0"));
+    assert!(both.contains("but the subcircuit uses the net \"0\" too, in itself or under it, which is the same ground"), "{both}");
+    for (inside, own) in [("R1 a 0 1", "0"), ("X1 a leaf", "gnd"), ("R1 a gnd 1", "gnd")] {
+        let below = format!("X1 y middle\n.ends\n.subckt middle a\n{inside}\n.ends\n.subckt leaf a\nR1 a gnd 1\n.ends\n.subckt buf");
+        let below = drawn(&text("gnd", "gnd").replace(".ends\n.subckt buf", &below));
+        assert!(below.contains(&format!("but the subcircuit uses the net {own:?} too, in itself or under it")), "{below}");
+    }
+    let declared = drawn(&format!(".global gnd\n{}", text("gnd", "gnd")));
+    assert!(declared.contains("but a .global card makes that name one net everywhere"), "{declared}");
+    assert!(flatten_as_drawn(&netlist(&format!(".global 0\n{}", text("gnd", "gnd"))), "top").is_ok());
+    // The other way round it is an ordinary port on the ground.
+    let source = netlist(".subckt s vss\nR1 vss a 1\n.ends\n.subckt top\nX1 gnd s\n.ends");
+    assert_eq!(ignored_connection(&source.subcircuits[1].instances[0], &source.subcircuits[0]), None);
+    assert_eq!(flatten(&source, "top")?.devices[0].terminals, ["0", "X1.a"]);
     Ok(())
 }
 
@@ -633,6 +1079,7 @@ fn repeated_definitions_ports_and_devices_are_refused() {
         ((|n| n.subcircuits.push(n.subcircuits[0].clone())) as fn(&mut Netlist), "defined twice"),
         (|n| n.subcircuits[0].ports[1] = "A".into(), "port \"A\" twice"),
         (|n| n.subcircuits[0].ports[1] = "0".into(), "or it is ground"),
+        (|n| n.subcircuits[0].ports = vec!["gnd".into(), "GND".into()], "port \"GND\" twice"),
         (|n| n.subcircuits[0].devices = vec![n.subcircuits[0].devices[0].clone(); 2], "two different devices"),
         (|n| n.subcircuits[0].models = vec![Model { name: "m".into(), ..Model::default() }; 2], "two different models"),
     ] {
@@ -797,6 +1244,136 @@ proptest! {
         let once = Netlist { subcircuits: vec![flat.clone()], ..Netlist::default() };
         prop_assert_eq!(parse(&write(&once, Dialect::Cdl)?, Dialect::Cdl)?, once.clone());
         prop_assert_eq!(flatten(&once, "s0")?, flat);
+    }
+}
+
+/// Subcircuits `s0` to `s3` with two ports, the second of which can be named `gnd`, on nets that are often the ground.
+fn grounded_hierarchies() -> impl Strategy<Value = Netlist> {
+    let net = prop::sample::select(vec!["p", "q", "q", "a", "0", "gnd", "GND"]);
+    let pair = (net.clone(), net);
+    let instances = prop::collection::vec((1_usize..4, pair.clone()), 0..3);
+    let level = (prop::sample::select(vec!["q", "gnd", "GND"]), prop::collection::vec(pair, 1..3), instances);
+    prop::collection::vec(level, 4).prop_map(|levels| {
+        let mut text = String::new();
+        for (index, (port, devices, instances)) in levels.iter().enumerate() {
+            text += &format!(".subckt s{index} p {port}\n");
+            for (number, (a, b)) in devices.iter().enumerate() {
+                text += &format!("R{number} {a} {b} 1\n");
+            }
+            for (number, (step, (a, b))) in instances.iter().enumerate().filter(|(_, (step, _))| index + step < 4) {
+                text += &format!("X{number} {a} {b} S{}\n", index + step);
+            }
+            text += ".ends\n";
+        }
+        netlist(&text)
+    })
+}
+
+/// The same netlist with another name for the ground in each place that is no port, as `picks` say in turn.
+fn renamed(netlist: &Netlist, picks: &[usize]) -> Netlist {
+    let mut picks = picks.iter().cycle();
+    let mut netlist = netlist.clone();
+    for circuit in &mut netlist.subcircuits {
+        let nets = circuit.devices.iter_mut().flat_map(|device| &mut device.terminals);
+        for net in nets.chain(circuit.instances.iter_mut().flat_map(|instance| &mut instance.connections)).filter(|net| is_ground(net)) {
+            *net = ["0", "gnd", "GND"][*picks.next().unwrap()].to_owned();
+        }
+        for port in circuit.ports.iter_mut().filter(|port| is_ground(port)) {
+            *port = ["gnd", "GND"][picks.next().unwrap() % 2].to_owned();
+        }
+    }
+    netlist
+}
+
+/// Whether a subcircuit, or one under it, has the ground without a port.
+fn has_own_ground(netlist: &Netlist, name: &str) -> bool {
+    let circuit = netlist.subcircuits.iter().find(|circuit| circuit.name.eq_ignore_ascii_case(name)).unwrap();
+    let has_port = is_ground(&circuit.ports[1]);
+    let mut nets =
+        circuit.devices.iter().flat_map(|device| &device.terminals).chain(circuit.instances.iter().flat_map(|instance| &instance.connections));
+    nets.any(|net| net == "0" || !has_port && is_ground(net))
+        || circuit.instances.iter().any(|instance| has_own_ground(netlist, &instance.subcircuit))
+}
+
+/// The nets of the devices under one placement, each by its place, given those on the ports. Nothing if an instance gives a
+/// port `gnd` another net, unless `as_drawn` and nothing in its circuit has the ground without the port.
+fn connected(netlist: &Netlist, name: &str, path: &str, outer: [&str; 2], as_drawn: bool) -> Option<Vec<[String; 2]>> {
+    let circuit = netlist.subcircuits.iter().find(|circuit| circuit.name.eq_ignore_ascii_case(name))?;
+    let has_port = is_ground(&circuit.ports[1]);
+    let node = |net: &str| match net {
+        "p" => outer[0].to_owned(),
+        "0" => "ground".to_owned(),
+        "gnd" | "GND" => if has_port { outer[1] } else { "ground" }.to_owned(),
+        "q" if !has_port => outer[1].to_owned(),
+        _ => format!("{path}/{net}"),
+    };
+    if has_port && outer[1] != "ground" && (!as_drawn || has_own_ground(netlist, name)) {
+        return None;
+    }
+    let mut found: Vec<_> = circuit.devices.iter().map(|device| [node(&device.terminals[0]), node(&device.terminals[1])]).collect();
+    for instance in &circuit.instances {
+        let [p, q] = [0, 1].map(|at| node(&instance.connections[at]));
+        found.extend(connected(netlist, &instance.subcircuit, &format!("{path}/{}", instance.name), [&p, &q], as_drawn)?);
+    }
+    Some(found)
+}
+
+proptest! {
+    /// The oracle follows each net by itself, with the rules of the documentation.
+    #[test]
+    fn the_ground_and_ports_named_gnd_are_connected_as_documented(netlist in grounded_hierarchies(), as_drawn in any::<bool>()) {
+        let port = &netlist.subcircuits[0].ports[1];
+        let outer = ["p", if is_ground(port) { "ground" } else { "q" }];
+        let found = if as_drawn { flatten_as_drawn(&netlist, "s0") } else { flatten(&netlist, "s0") };
+        let Some(expected) = connected(&netlist, "s0", "", outer, as_drawn) else {
+            let refusal = found.expect_err("refused").to_string();
+            prop_assert!(refusal.contains("rename the port"), "{}", refusal);
+            return Ok(());
+        };
+        let flat = found?;
+        let node = |net: &str| if is_ground(net) { "ground".to_owned() } else if let Some((path, net)) = net.rsplit_once('.') {
+            format!("/{}/{net}", path.replace('.', "/"))
+        } else if ["p", "q"].contains(&net) && outer.contains(&net) {
+            net.to_owned()
+        } else {
+            format!("/{net}")
+        };
+        let nets: Vec<_> = flat.devices.iter().map(|device| [node(&device.terminals[0]), node(&device.terminals[1])]).collect();
+        prop_assert_eq!(nets, expected);
+        // One spelling, and that of the port only if nothing else leads to the ground.
+        let mut spellings: Vec<_> = flat.devices.iter().flat_map(|device| &device.terminals).filter(|net| is_ground(net)).collect();
+        spellings.sort();
+        spellings.dedup();
+        prop_assert!(spellings.is_empty() || spellings == ["0"] || spellings == [port], "{:?}", spellings);
+        // Flattening it again changes nothing, and it is the same circuit under another one.
+        let once = Netlist { subcircuits: vec![flat.clone()], ..Netlist::default() };
+        prop_assert_eq!(parse(&write(&once, Dialect::Ngspice)?, Dialect::Ngspice)?, once.clone());
+        prop_assert_eq!(&flatten(&once, "s0")?, &flat);
+    }
+
+    /// It does not matter which name the ground has in which place.
+    #[test]
+    fn renaming_the_ground_changes_no_flattened_circuit(
+        netlist in grounded_hierarchies(), picks in prop::collection::vec(0_usize..3, 1..40), is_port in any::<bool>()
+    ) {
+        let mut netlist = netlist;
+        // A port of the top keeps its name, so the devices on it can be on that name or on 0.
+        if !is_port && is_ground(&netlist.subcircuits[0].ports[1]) {
+            netlist.subcircuits[0].ports[1] = "vss".into();
+        }
+        let other = renamed(&netlist, &picks);
+        let flat = |netlist: &Netlist| flatten(netlist, "s0").map(|mut flat| {
+            if is_ground(&flat.ports[1]) {
+                flat.ports[1] = "gnd".into();
+                let nets = flat.devices.iter_mut().flat_map(|device| &mut device.terminals);
+                nets.filter(|net| is_ground(net)).for_each(|net| *net = "0".into());
+            }
+            flat
+        });
+        match (flat(&netlist), flat(&other)) {
+            (Ok(one), Ok(two)) => prop_assert_eq!(one, two),
+            (one, two) => prop_assert!(one.is_err() && two.is_err(), "{:?} and {:?}", one, two),
+        }
     }
 }
 

@@ -1,5 +1,7 @@
 //! Extracting and comparing transistors through a session.
 
+use std::collections::BTreeSet;
+
 use siliconcraft_lvs::{DesignRevision, Problem, Verdict};
 use siliconcraft_netlist::{Dialect, Netlist, parse};
 
@@ -70,6 +72,51 @@ fn a_comparison_follows_unsaved_edits_and_earlier_results_stay() -> TestResult {
     assert!(with(&design)?);
     design.revision = first;
     assert!(matches!(with(&design), Err(Refusal::Invalid { reason, .. }) if reason.contains("was extracted from revision")));
+    Ok(())
+}
+
+/// Moving the labels of the metal to its label layer changes no name, for the nets as for the netlist.
+#[test]
+fn labels_on_the_layer_of_a_conductor_give_nets_and_netlist_the_same_names() -> TestResult {
+    const METAL1: LayerId = LayerId(11);
+    const METAL1_LABEL: LayerId = LayerId(15);
+    let scratch = Scratch::new()?;
+    let (mut session, view) = project(&scratch)?;
+    let names = |nets: &Connectivity| nets.nets().iter().map(|net| net.names.clone()).collect::<Vec<_>>();
+    let all = |nets: &Connectivity| names(nets).concat().into_iter().collect::<BTreeSet<_>>();
+    // Only LVS separates the source from the drain, so the nets are not the same and the names are.
+    let (nets_before, extraction_before) = (session.extract_nets(view)?, session.extract_layout_netlist(view)?);
+    assert_eq!(all(&nets_before), ["b", "d", "g", "s"].map(str::to_owned).into());
+    let (netlist, mut commands, mut moved) = (schematic("300n")?, vec![], 0);
+    for shape in session.database()?.view(view)?.shapes.values() {
+        if let (METAL1, Geometry::Label { .. }) = (shape.layer, &shape.geometry) {
+            commands.push(Command::RemoveShape { view, shape: shape.id });
+            commands.push(Command::AddShape { view, layer: METAL1_LABEL, geometry: shape.geometry.clone() });
+            moved += 1;
+        }
+    }
+    assert!(moved > 0);
+    session.execute(transaction(session.database()?.revision()?, commands))?;
+
+    let nets = session.extract_nets(view)?;
+    let extraction = session.extract_layout_netlist(view)?;
+    assert_eq!((names(&nets), names(extraction.connectivity())), (names(&nets_before), names(extraction_before.connectivity())));
+    assert_eq!((extraction.netlist()?, all(&nets)), (extraction_before.netlist()?, all(extraction.connectivity())));
+    assert_eq!(nets.nets().iter().map(|net| net.linked_names().len()).sum::<usize>(), moved);
+    let [linked] = &extraction.scope().linked_names[..] else { return Err("expected one label layer".into()) };
+    let expected: BTreeSet<_> = nets.nets().iter().flat_map(|net| net.linked_names().into_keys()).map(str::to_owned).collect();
+    assert_eq!((linked.layer, linked.conductor, linked.names.len()), (METAL1_LABEL, METAL1, moved));
+    assert_eq!(linked.names.iter().cloned().collect::<BTreeSet<_>>(), expected);
+    assert!(session.run_lvs(view, LvsSource { netlist: &netlist, top: "fet" }, &CompareOptions::default())?.1.matched());
+
+    // A pin beside the metal is reported by both.
+    let pin = Rect { min: Point { x: 5000, y: 0 }, max: Point { x: 5010, y: 10 } };
+    let edit = Command::AddShape { view, layer: LayerId(14), geometry: Geometry::Rect(pin) };
+    session.execute(transaction(session.database()?.revision()?, vec![edit]))?;
+    let nets = session.extract_nets(view)?;
+    let [UncoveredPin { conductor: METAL1, bounds, gap, .. }] = nets.uncovered_pins() else { return Err("expected one pin".into()) };
+    assert_eq!((*bounds, *gap, nets.status()), (pin, pin.min, NetStatus::Found));
+    assert_eq!(session.extract_layout_netlist(view)?.findings()[0].problem, Problem::UncoveredPin { conductor: METAL1, gap: pin.min });
     Ok(())
 }
 

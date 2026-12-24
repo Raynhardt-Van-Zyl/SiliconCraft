@@ -153,6 +153,7 @@ fn nothing_is_set_twice() -> Result<()> {
     twice(".options temp=27\n.temp 85", "the option temp");
     twice(".ic v(a)=1\n.ic v(b)=1 v(A)=1", "v(a) in .ic");
     twice("*\n.nodeset v(a)=1 v(a)=1", "v(a) in .nodeset");
+    twice(".ic v(0)=1\n.ic v(b)=1 v(GND)=1", "v(0) in .ic");
     let cards = "t\n.ic v(a)=1\n.nodeset v(a)=1\n.op\n.op\n.tran 1n 1u\n.tran 1n 2u\n.save a\n.save a";
     assert_eq!(parse(cards, Dialect::Ngspice)?.directives.len(), 8);
     Ok(())

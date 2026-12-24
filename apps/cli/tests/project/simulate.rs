@@ -4,24 +4,18 @@
 use siliconcraft_adapters::{RunOptions, Tool, detect, read_input};
 use siliconcraft_engine::{Origin, Session, SimulationJob};
 
-use super::schematic::{PDK, act, draw_inverter, project, write_documented_package};
+use super::readme::{follow, shown_values};
+use super::schematic::{PDK, act, draw_inverter, project};
 use super::*;
 
-const README: &str = include_str!("../../../../README.md");
 const TESTBENCH: &str = "a testbench\nVDD vdd 0 1.8\nVIN in 0 0\nX1 in out vdd 0 INV\n.dc VIN 0 1.8 0.1m\n.save v(in) v(out) i(VDD)\n.end\n";
 const BANNER: &str = "say ******\nsay ** ngspice-42 : Circuit level simulation program\nsay ******\n";
 /// The input, the output and the current out of the supply: a drawn inverter in outline.
 const CURVE: [[f64; 3]; 6] =
     [[0.0, 1.8, -1e-12], [0.5, 1.8, -2e-12], [0.8777, 1.5, -5.4e-5], [0.8778, 0.3, -5.5e-5], [1.3, 0.1, -3e-12], [1.8, 1e-9, -1e-12]];
 
-/// The part of the README about this command, and the fenced blocks in it.
-fn readme_block(title: &str, fence: &str) -> &'static str {
-    let section = README.split(&format!("\n## {title}\n")).nth(1).unwrap().split("\n## ").next().unwrap();
-    section.split(&format!("```{fence}\n")).nth(1).unwrap().split("```").next().unwrap()
-}
-
 /// The words of a command line. Those in double quotes stay together.
-fn words(line: &str) -> Vec<String> {
+pub(super) fn words(line: &str) -> Vec<String> {
     let mut words = vec![String::new()];
     let mut inside = false;
     for c in line.chars() {
@@ -60,7 +54,7 @@ fn curve() -> String {
 }
 
 /// A project with an inverter, a testbench, and a stand-in for ngspice that does what a script says.
-struct Lab(Sandbox);
+pub(super) struct Lab(pub(super) Sandbox);
 
 impl Lab {
     fn new(script: &str) -> Self {
@@ -72,7 +66,7 @@ impl Lab {
         lab
     }
 
-    fn install(&self, script: &str) {
+    pub(super) fn install(&self, script: &str) {
         let tool = self.path("tool 回路");
         fs::create_dir(&tool).unwrap();
         fs::create_dir(self.path("temporary")).unwrap();
@@ -83,7 +77,7 @@ impl Lab {
         self.write("tool 回路/result.raw", &curve());
     }
 
-    fn path(&self, name: &str) -> PathBuf {
+    pub(super) fn path(&self, name: &str) -> PathBuf {
         self.0.0.join(name)
     }
 
@@ -91,17 +85,17 @@ impl Lab {
         fs::write(self.path(name), text).unwrap();
     }
 
-    fn read(&self, name: &str) -> String {
+    pub(super) fn read(&self, name: &str) -> String {
         fs::read_to_string(self.path(name)).unwrap()
     }
 
-    fn ngspice(&self) -> PathBuf {
+    pub(super) fn ngspice(&self) -> PathBuf {
         self.path("tool 回路/ngspice").with_extension(std::env::consts::EXE_EXTENSION)
     }
 
     /// The program with nothing of this computer that could lead to another ngspice, and a temporary folder that
     /// only this test uses.
-    fn cli(&self) -> Command {
+    pub(super) fn cli(&self) -> Command {
         let mut command = self.0.cli();
         let temporary = self.path("temporary");
         command.env("TMP", &temporary).env("TEMP", &temporary).env("TMPDIR", &temporary);
@@ -110,7 +104,7 @@ impl Lab {
     }
 
     /// Run a whole command line and expect this exit code.
-    fn run(&self, command: &mut Command, line: &str, code: i32) -> String {
+    pub(super) fn run(&self, command: &mut Command, line: &str, code: i32) -> String {
         let output = command.args(words(line)).output().unwrap();
         let (report, refusal) = (String::from_utf8(output.stdout).unwrap(), String::from_utf8(output.stderr).unwrap());
         assert_eq!(output.status.code(), Some(code), "{line}\n{report}{refusal}");
@@ -144,33 +138,6 @@ fn contents(folder: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     }
     files.sort();
     files
-}
-
-#[test]
-fn the_simulation_of_the_readme_runs() {
-    let lab = Lab(Sandbox::new());
-    lab.install("copy result.raw");
-    write_documented_package(&lab.0);
-    let command = |line: &'static str| line.strip_prefix("cargo run -p siliconcraft-cli -- ").unwrap();
-    for line in readme_block("Drawing a schematic and writing its netlist", "sh").lines() {
-        lab.run(&mut lab.cli(), command(line), 0);
-    }
-    lab.write("inverter_dc.cir", readme_block("Simulating a drawn circuit", "spice"));
-    let commands: Vec<_> = readme_block("Simulating a drawn circuit", "sh").lines().map(command).collect();
-    assert_eq!(commands.len(), 2);
-    let reports: Vec<_> = commands.iter().map(|line| lab.run(lab.cli().env("SILICONCRAFT_NGSPICE", lab.ngspice()), line, 0)).collect();
-    for (report, (corner, section)) in reports.iter().zip([("typical", "tt"), ("slow", "ss")]) {
-        assert!(report.contains(&format!("Corner \"{corner}\": section \"{section}\"")), "{report}");
-        assert!(lab.read(&format!("inverter_{corner}.csv")).starts_with("v(v-sweep),v(in),v(out),i(vdd)\n0.0,0.0,1.8,"));
-        assert!(report.contains("ERC passed the checked rules"), "{report}");
-    }
-    // The page shows the values of both runs, with the measurements of the commands.
-    let shown = readme_block("Simulating a drawn circuit", "text");
-    let left = |text: &'static str| text.lines().filter_map(|line| line.split_once(" = ")).map(|(name, _)| name.trim());
-    for name in left(shown) {
-        assert!(reports[0].contains(&format!("\n  {name} = ")), "{name}: {}", reports[0]);
-    }
-    assert_eq!(left(shown).count(), 2 * commands[0].matches("--measure").count());
 }
 
 #[test]
@@ -524,20 +491,13 @@ fn values(text: &str) -> Vec<(String, f64)> {
 #[test]
 #[ignore = "needs an installed ngspice"]
 fn the_installed_ngspice_gives_the_values_of_the_readme_and_of_a_calculation_by_hand() {
-    let sandbox = Sandbox::new();
-    write_documented_package(&sandbox);
-    let run = |line: &str| {
-        let output = sandbox.cli().args(words(line.strip_prefix("cargo run -p siliconcraft-cli -- ").unwrap())).output().unwrap();
-        stdout(&output).to_owned()
-    };
-    for line in readme_block("Drawing a schematic and writing its netlist", "sh").lines() {
-        run(line);
-    }
-    fs::write(sandbox.0.join("inverter_dc.cir"), readme_block("Simulating a drawn circuit", "spice")).unwrap();
-    let reports: Vec<_> = readme_block("Simulating a drawn circuit", "sh").lines().map(run).collect();
+    let lab = Lab(Sandbox::new());
+    let commands = follow(&lab, || lab.0.cli()).into_iter();
+    let reports: Vec<_> = commands.filter(|(command, _)| command.starts_with("simulate ")).map(|(_, report)| report).collect();
     println!("{}", reports.join("\n\n"));
+    assert_eq!(reports.len(), 2);
 
-    let mut shown = values(readme_block("Simulating a drawn circuit", "text")).into_iter();
+    let mut shown = values(shown_values()).into_iter();
     // The parameters of the level 1 models of each corner: the threshold, and the gain of both transistors.
     for (report, (threshold, kp_n, kp_p)) in reports.iter().zip([(0.5, 100e-6, 40e-6), (0.6, 80e-6, 30e-6)]) {
         let (supply, wide_n, wide_p, long) = (1.8, 1e-6, 2e-6, 130e-9);

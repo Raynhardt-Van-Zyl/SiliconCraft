@@ -46,9 +46,9 @@ struct Disk {
 }
 
 /// The files of a folder by their path, and its folders, which have no contents.
-type Tree = BTreeMap<String, Option<Vec<u8>>>;
+pub(super) type Tree = BTreeMap<String, Option<Vec<u8>>>;
 
-fn tree(root: &Path) -> Tree {
+pub(super) fn tree(root: &Path) -> Tree {
     let mut found = Tree::new();
     let mut folders = vec![(root.to_path_buf(), String::new())];
     while let Some((folder, name)) = folders.pop() {
@@ -65,7 +65,7 @@ fn tree(root: &Path) -> Tree {
     found
 }
 
-fn write_tree(root: &Path, tree: &Tree) {
+pub(super) fn write_tree(root: &Path, tree: &Tree) {
     fs::create_dir_all(root).unwrap();
     for (path, contents) in tree {
         match contents {
@@ -359,10 +359,16 @@ fn a_power_loss_after_a_crash_leaves_the_old_or_the_new_design() -> Result<()> {
     let commit = steps.iter().position(|step| step == "renamed").unwrap();
     assert_eq!(steps.iter().filter(|step| *step == "published").count(), 6, "{steps:?}");
     for (crash_after, step) in steps.iter().enumerate().skip(commit).filter(|(_, step)| *step != "completed") {
-        for saves_again in [false, true] {
+        // The next one opens the project or saves it. Or the same session saves again, which also takes away a
+        // journal that was retired and not deleted.
+        for (saves_again, same_session) in [(false, false), (true, false), (true, true)] {
             let dir = project(&old)?;
+            let (identity, base, _) = load_with_technology(dir.path())?;
+            let mut saved = knows(&base);
             let states = openings.lose_power_during(dir.path(), Rules::Unordered, || {
-                let save = |crash: journal::Checkpoint<'_>| save_with(dir.path(), None, &new, &mut one_thread(), crash);
+                let mut save = |crash: journal::Checkpoint<'_>| {
+                    save_with(dir.path(), same_session.then_some((&identity, &mut saved)), &new, &mut one_thread(), crash)
+                };
                 let calls = AtomicUsize::new(0);
                 let crash = |_: &str| {
                     if calls.fetch_add(1, Ordering::Relaxed) == crash_after { Err(Refusal::io("test", "simulated crash")) } else { Ok(()) }
@@ -375,6 +381,7 @@ fn a_power_loss_after_a_crash_leaves_the_old_or_the_new_design() -> Result<()> {
                 }
             });
             assert!(states > 20, "{step} left only {states} states");
+            assert!(!same_session || snapshot(dir.path()) == snapshot(project(&new)?.path()), "{step} left something behind");
         }
     }
     Ok(())
@@ -410,7 +417,7 @@ fn a_save_needs_no_space_after_its_commit_and_flushes_each_document_once() -> Re
     let mut next = new.clone();
     next.insert_shape(ViewId(3), LayerId(2), rect(6, 6))?;
     let (identity, base, _) = load_with_technology(dir.path())?;
-    let done = operations(|| assert!(save_with(dir.path(), Some((&identity, &base)), &next, &mut one_thread(), &|_| Ok(())).is_ok()));
+    let done = operations(|| assert!(save_with(dir.path(), Some((&identity, &mut knows(&base))), &next, &mut one_thread(), &|_| Ok(())).is_ok()));
     let mut renamed: Vec<_> =
         done.iter().filter_map(|operation| if let Operation::Rename(_, to) = operation { to.file_name() } else { None }).collect();
     renamed.retain(|name| !name.to_string_lossy().starts_with(".siliconcraft"));

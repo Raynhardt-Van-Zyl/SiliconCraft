@@ -2,7 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use crate::circuit::{Circuit, Kind, Kinds, Parameter, Rules, Value, allowance, ends, folded};
+use siliconcraft_netlist::net_key;
+
+use crate::circuit::{Circuit, Kind, Kinds, Parameter, Rules, Value, ends, folded};
+use crate::number::Number;
 use crate::partition::Graph;
 
 /// How much of a device has to agree before it can correspond.
@@ -168,12 +171,12 @@ impl<'a> Problem<'a> {
     /// For every layout vertex, a schematic vertex with the same name.
     pub(crate) fn same_names(&self) -> Vec<Option<u32>> {
         let [layout, schematic] = &self.circuits;
-        let positions = |names: &mut dyn Iterator<Item = &str>| names.map(folded).zip(0..).collect::<BTreeMap<String, u32>>();
-        let devices = positions(&mut schematic.source.devices.iter().map(|device| device.name.as_str()));
-        let nets = positions(&mut schematic.nets.iter().copied());
+        let positions = |names: &mut dyn Iterator<Item = String>| names.zip(0..).collect::<BTreeMap<String, u32>>();
+        let devices = positions(&mut schematic.source.devices.iter().map(|device| folded(&device.name)));
+        let nets = positions(&mut schematic.nets.iter().map(|net| net_key(net)));
         let first_net = schematic.devices.len() as u32;
         let same_device = layout.source.devices.iter().map(|device| devices.get(&folded(&device.name)).copied());
-        same_device.chain(layout.nets.iter().map(|net| nets.get(&folded(net)).map(|net| first_net + net))).collect()
+        same_device.chain(layout.nets.iter().map(|net| nets.get(&net_key(net)).map(|net| first_net + net))).collect()
     }
 }
 
@@ -189,13 +192,13 @@ type ParameterClass = Vec<(String, std::result::Result<usize, String>)>;
 /// mirror this, and `t < 1` keeps `a` and `b` on one side of zero.
 struct Chains {
     /// The first value of each chain, by element and parameter.
-    starts: BTreeMap<(char, String), Vec<i128>>,
+    starts: BTreeMap<(char, String), Vec<Number>>,
     loose: bool,
 }
 
 impl Chains {
     fn new(kinds: &[Kind], used: &[[bool; 2]], rules: &Rules) -> Self {
-        let mut numbers: BTreeMap<(char, String), Vec<(i128, usize)>> = BTreeMap::new();
+        let mut numbers: BTreeMap<(char, String), Vec<(Number, usize)>> = BTreeMap::new();
         for (kind, used) in kinds.iter().zip(used) {
             for parameter in kind.shared.iter().chain(&kind.ends[0]).chain(&kind.ends[1]) {
                 if let Value::Number(value) = parameter.value {
@@ -209,15 +212,13 @@ impl Chains {
         for ((element, parameter), mut values) in numbers {
             let ppm = rules.ppm(element, &parameter);
             values.sort_unstable();
-            let linked = |a: i128, b: i128| a.abs_diff(b) <= allowance(a, ppm).max(allowance(b, ppm));
-            let close = |layout: i128, schematic: i128| layout.abs_diff(schematic) <= allowance(schematic, ppm);
             let mut starts = Vec::new();
-            for chain in values.chunk_by(|a, b| linked(a.0, b.0)) {
+            for chain in values.chunk_by(|(a, _), (b, _)| a.is_within(*b, ppm) || b.is_within(*a, ppm)) {
                 starts.push(chain[0].0);
                 let of = |side: usize| chain.iter().filter(move |value| value.1 == side).map(|value| value.0);
                 // The limits of a tolerance grow with the value, so the extremes decide for all pairs.
                 if let (Some(low), Some(high), Some(first), Some(last)) = (of(0).min(), of(0).max(), of(1).min(), of(1).max()) {
-                    chains.loose |= !close(low, last) || !close(high, first);
+                    chains.loose |= !low.is_within(last, ppm) || !high.is_within(first, ppm);
                 }
             }
             chains.starts.insert((element, parameter), starts);

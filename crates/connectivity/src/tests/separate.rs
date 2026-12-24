@@ -9,10 +9,6 @@ fn separated(design: &Design, view: ViewId) -> Result<Connectivity> {
     extract_separated(&design.database, view, &design.technology, &[GATES])
 }
 
-fn own(shape: ShapeId, layer: LayerId) -> PlacedShape {
-    PlacedShape { path: vec![], shape, layer }
-}
-
 fn refusal<T: std::fmt::Debug>(result: Result<T>) -> String {
     match result {
         Err(refusal) => refusal.to_string(),
@@ -233,7 +229,7 @@ fn every_limit_is_checked_at_its_exact_count_and_named() -> Result<()> {
     let (design, view) = crossed()?;
     let run = |limits| trace("connectivity::extract_separated", &design.database, view, &design.technology, &[GATES], limits);
     // 4 plates under 4 gates are 16 overlaps, and leave 20 parts.
-    let exact = Limits { pairs: 16, placed: 24, steps: 20 };
+    let exact = Limits { pairs: 16, placed: 24, steps: 20, lookups: 0 };
     assert_eq!(run(exact)?.nets().len(), 9);
     for (limits, expected) in [
         (Limits { pairs: 15, ..exact }, "at least 16 overlaps with the merged shapes that separate them, more than the limit of 15"),
@@ -243,6 +239,6 @@ fn every_limit_is_checked_at_its_exact_count_and_named() -> Result<()> {
         let text = refusal(run(limits));
         assert!(text.starts_with("connectivity::extract_separated") && text.contains(expected), "{text}");
     }
-    assert_eq!((LIMITS.pairs, LIMITS.placed, LIMITS.steps), (1 << 22, 1 << 21, 1 << 24));
+    assert_eq!((LIMITS.pairs, LIMITS.placed, LIMITS.steps, LIMITS.lookups), (1 << 22, 1 << 21, 1 << 24, 1 << 24));
     Ok(())
 }

@@ -62,8 +62,9 @@ impl Connectivity {
     /// This is a binary search that copies nothing: at most 22 path comparisons in the largest
     /// result, and as many again for a rectangle without area or a refused shape. It takes up to
     /// three times as many in a result of [`extract_separated`](crate::extract_separated). An
-    /// occurrence that the extraction did not place is refused, and so are a label and a shape on a
-    /// layer that takes no part. For a label, ask [`Self::net_at`] about its anchor.
+    /// occurrence that the extraction did not place is refused, and so are a label, a pin on a layer
+    /// that belongs to a conductor and a shape on a layer that takes no part. For a label, ask
+    /// [`Self::net_at`] about its anchor on its [target](crate::PlacedLabel::target).
     ///
     /// A shape that a separation cut into parts on several nets has no one net. It is refused with
     /// the net numbers. [`Self::net_on_square`] tells its parts apart.

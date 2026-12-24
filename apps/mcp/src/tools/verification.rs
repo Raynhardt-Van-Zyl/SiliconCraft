@@ -58,8 +58,9 @@ pub(super) static TOOLS: [Tool; 6] = [
         name: "verification.extract_nets",
         description: "Find the nets of a layout, with everything placed in it, from its conductors and cuts, and the shorts, opens and loose ends \
                       among them. Only names that labels of the layout itself give can show a short or an open: `status` is found, nothing_found, or \
-                      not_checked when there are too few names. It does not look at transistors: see verification.run_lvs. Needs a project that was \
-                      opened with its PDK.",
+                      not_checked when there are too few names. `names_from_other_layers` has the names that only labels on a pin or label layer \
+                      give. A pin that is not wholly on the conductor that the PDK gives its layer is a loose end. Without one it is not \
+                      checked. The tool does not look at transistors: see verification.run_lvs. Needs a project that was opened with its PDK.",
         effect: Effect::ReadOnly,
         arguments: || {
             let show = choice(&nets::LISTS, "problems (default): shorts, opens and loose ends. nets: every net, those with a name first");
@@ -74,7 +75,8 @@ pub(super) static TOOLS: [Tool; 6] = [
                       text of a netlist. Give `schematic_view_id`, or `netlist` and `top`. `matched` is true only for a proven match. `status` is \
                       matched, mismatched, undecided when no answer was found, or incomplete when part of the layout was not understood: the last \
                       two are no match. `problems` has each difference with its names on both sides and its place in the layout, and what was not \
-                      understood. Only MOS transistors are recognised. Needs a project that was opened with its PDK.",
+                      understood. `names_from_other_layers` has the net names that only labels on a pin or label layer give. Only MOS transistors are \
+                      recognised. Needs a project that was opened with its PDK.",
         effect: Effect::ReadOnly,
         arguments: || {
             paged_by_position(json!({

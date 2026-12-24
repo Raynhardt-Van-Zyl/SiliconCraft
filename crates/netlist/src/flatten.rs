@@ -4,12 +4,17 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::directive::refuse_options;
+use crate::expression::is_identifier;
+use crate::ground::nets;
 use crate::model::bin_of;
 use crate::rational::Rational;
 use crate::scope::{
     Circuit, Found, Meaning, Source, Symbol, Target, Value, dependencies_first, find, refuse_captured, refuse_outer_words, texts_mut,
 };
-use crate::{DeviceInstance, Model, Netlist, Refusal, Result, Stimulus, Subcircuit, brief, folded, locate};
+use crate::shared::{Given, Multiplied, Shared, because_of, multiplied, shared};
+use crate::{
+    DeviceInstance, Model, Netlist, Refusal, Result, Stimulus, Subcircuit, SubcircuitInstance, brief, folded, is_ground, locate, net_key, number,
+};
 
 const WHAT: &str = "netlist::flatten";
 
@@ -25,10 +30,10 @@ const ITEM_BYTES: usize = 64;
 /// its instances in order, sources among them. The files in `netlist.includes` are not read, so a net that one
 /// of them makes global is taken as local, and a parameter that one of them defines is not defined.
 ///
-/// The main circuit is not under `top`. Its `.param` definitions, `.global` nets and `.options` play a part, and
-/// nothing else of it is looked at. **Whoever puts the result into a netlist has to carry over** `globals`, `models`, `directives` and
-/// `includes`. Take the models and directives from [`resolve_parameters`](crate::resolve_parameters), which works out
-/// the parameters in them.
+/// The main circuit is not under `top`. Its `.param` definitions, `.global` nets and `.options` play a part, and so does
+/// which subcircuits its instances give an `m`. Nothing else of it is looked at. **Whoever puts the result into a netlist
+/// has to carry over** `globals`, `models`, `directives` and `includes`. Take the models and directives from
+/// [`resolve_parameters`](crate::resolve_parameters), which works out the parameters in them.
 ///
 /// To flatten the main circuit itself, add a subcircuit to the netlist that has its `devices` and `instances`, and
 /// flatten that one.
@@ -38,7 +43,7 @@ const ITEM_BYTES: usize = 64;
 /// The separator is `.`. A net or device of `top` keeps its name. Below `top`:
 ///
 /// - a net connected to a port takes the name of the net the port is connected to;
-/// - net `0` is ground everywhere and stays `0`;
+/// - a net `0` or `gnd` that is no port is the ground, which is one net everywhere. It is `0` in the result;
 /// - a net in `netlist.globals` keeps its name too, and is the same net everywhere;
 /// - any other net `n` under instance `X2` of instance `X1` is `X1.X2.n`;
 /// - device `M1` there is `M.X1.X2.M1`, so that its name still starts with its element letter;
@@ -54,6 +59,21 @@ const ITEM_BYTES: usize = 64;
 /// Each net has one spelling in the result: that of the port, or else of its first use,
 /// looking at devices before instances. A global net that `top` does not use has the spelling of its `.global` card.
 ///
+/// # Ground
+///
+/// The ground is `0` in the result, whichever of its names the circuit uses, because `0` is ground in every dialect and
+/// under every netlist that the result is put into. A signal `v(gnd)` then stands for the same net, and has no waveform
+/// either way.
+///
+/// If `top` has a port `gnd`, that port is the ground too. It keeps its name, since no port can be called `0`. The devices on
+/// it are on `gnd` as well if that port is the only way to the ground under `top`, as in most library cells. If anything
+/// under `top` is on `0`, or on a `gnd` that is no port, all of them are on `0`: the result has to show that they are on
+/// the ground whatever the port is connected to later.
+///
+/// ngspice 42 connects a port `gnd` below `top` to the ground and ignores the net that the instance gives it. So that net
+/// has to be the ground, and any other is refused: the devices would be on one net here and on another in the simulator.
+/// [`flatten_as_drawn`] keeps such a port as a port, for a comparison with a layout.
+///
 /// # Values
 ///
 /// Every value is worked out for each instance, by the rules in the crate documentation. `top` itself
@@ -65,8 +85,10 @@ const ITEM_BYTES: usize = 64;
 /// take `m`, though SPICE3 itself has it on none, except `V`. A voltage source stays as it is: three equal ones in
 /// parallel are one, and its current is then that of all three.
 ///
-/// So multipliers mean parallel copies, on every level. **ngspice 42 does not multiply them.** In a subcircuit that some
-/// instance gives an `m`, each device and instance gets that `m` in place of its own, and 1 where the instance has none.
+/// So multipliers mean parallel copies, on every level. ngspice 42 does not multiply them, and it can ignore one that is
+/// further out. A device that might not get the same `m` there is refused, as the crate documentation says. The result
+/// has at most one `m` on each device, which all simulators read alike. ngspice 42 fails to load some hierarchies that
+/// are flattened here: an instance without an `m` inside one with an `m`, if the inner subcircuit has no parameters.
 ///
 /// # Refusals
 ///
@@ -75,10 +97,12 @@ const ITEM_BYTES: usize = 64;
 /// - Two flattened names that are equal, which needs a `.` in one of the original names.
 /// - A device below `top` that uses a model from outside the subcircuits, if a model that `top` defines has that name.
 ///   In the result it would get the one of `top`.
-/// - A word on a model that is the name of a parameter in a circuit above it, or `m`. Some simulators take the value
-///   from there, and the result has no such parameter.
+/// - A word on a model or an instance that is the name of a parameter in a circuit above it, or `m`. Some simulators
+///   take the value from there, and the result has no such parameter.
+/// - A value on an instance, a number with `MIL` and an `m` that ngspice 42 reads differently. The crate documentation
+///   has the rules.
 /// - A port with the name of a global net, unless the instance connects it to that net. ngspice 42 takes the global
-///   net and ignores the connection.
+///   net and ignores the connection. The ground is such a net, by the name `gnd`.
 /// - An option of the netlist that could change what the values on a device card mean, such as `scale`, because
 ///   the result has no place for it. Only options that are known not to are left alone.
 /// - A value on a device, a model or an instance under `top` that cannot be worked out exactly. The refusal
@@ -88,7 +112,7 @@ const ITEM_BYTES: usize = 64;
 /// - Parameters of a subcircuit under `top` that depend on each other in a circle, even if an instance
 ///   sets one of them.
 /// - A parameter on an instance that the subcircuit does not have, or sets with `.param`.
-/// - A net below `top` named `gnd`, or ending in `!`, that is neither a port nor in `netlist.globals`. Some tools make
+/// - A net below `top` with a name ending in `!`, that is neither a port nor in `netlist.globals`. Some tools make
 ///   it global.
 /// - A hierarchy that needs more than 1 GiB, counting 64 bytes on top of each word: room for about a
 ///   million transistors. The values worked out for each instance count too, by their text and 8 bytes
@@ -96,10 +120,33 @@ const ITEM_BYTES: usize = 64;
 ///   Instances are expanded one by one from a list, so depth has no limit of its own, but the instance
 ///   names above each instance count: a chain some 27,000 deep reaches it.
 pub fn flatten(netlist: &Netlist, top: &str) -> Result<Subcircuit> {
-    flatten_within(netlist, top, MAX_BYTES)
+    flatten_within(netlist, top, GroundPorts::AreGround, MAX_BYTES)
 }
 
-fn flatten_within(netlist: &Netlist, top: &str, budget: usize) -> Result<Subcircuit> {
+/// Flatten a hierarchy as [`flatten`] does, for a comparison with a layout: a port `gnd` below `top` is on the net that its
+/// instance connects to it, whether or not that is the ground.
+///
+/// Many library cells have a port `gnd`, and a layout joins it to the net `vss` of the circuit around it as the instance
+/// says. ngspice 42 connects it to `0` instead, so **a result with such a port must not be simulated in place of the
+/// netlist**. In a netlist without one, this gives what `flatten` gives.
+///
+/// Two cases are refused all the same, because then the netlist itself says that the port is the ground: a subcircuit that has
+/// a port `gnd` and also uses the ground without it, in itself or in a subcircuit under it, and a netlist with a card
+/// `.global gnd`.
+pub fn flatten_as_drawn(netlist: &Netlist, top: &str) -> Result<Subcircuit> {
+    flatten_within(netlist, top, GroundPorts::AreConnected, MAX_BYTES)
+}
+
+/// What a port `gnd` below the top is, if its instance connects another net than the ground.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GroundPorts {
+    /// The ground, as in ngspice. So the connection is refused.
+    AreGround,
+    /// That net.
+    AreConnected,
+}
+
+fn flatten_within(netlist: &Netlist, top: &str, ground_ports: GroundPorts, budget: usize) -> Result<Subcircuit> {
     refuse_options(netlist, true, WHAT)?;
     let main = Source { definitions: &netlist.parameters, ..Source::default() };
     let main = Circuit::read(main, None).map_err(|refusal| locate(refusal, WHAT, ""))?;
@@ -111,18 +158,25 @@ fn flatten_within(netlist: &Netlist, top: &str, budget: usize) -> Result<Subcirc
 
     let mut names = FlatNames { budget, nets: HashSet::new(), devices: HashSet::new(), models: HashMap::new() };
     // All of them, so that no other net gets the name of one that is not used.
-    let mut spellings = distinct(&netlist.globals).names;
+    let mut spellings = global_nets(netlist).names;
     for net in &root.nets {
         net.global.into_iter().for_each(|at| spellings[at] = net.name);
     }
     let global_nets: Vec<Rc<str>> = spellings.into_iter().map(|net| names.net(net.to_owned())).collect::<Result<_>>()?;
+    let ground_port = root.circuit.ports.iter().find(|port| is_ground(port));
+    let ground = names.net(ground_port.filter(|_| root.own_ground.is_none()).map_or("0", String::as_str).to_owned())?;
+    let is_declared = netlist.globals.iter().any(|net| net.eq_ignore_ascii_case("gnd"));
     let (mut models, mut devices) = (Vec::new(), Vec::new());
-    let place_net = |net: &Net<'_>| net.global.map_or_else(|| names.net(net.name.to_owned()), |at| Ok(Rc::clone(&global_nets[at])));
+    let place_net = |net: &Net<'_>| match net.global {
+        Some(at) => Ok(Rc::clone(&global_nets[at])),
+        None if is_ground(net.name) => Ok(Rc::clone(&ground)),
+        None => names.net(net.name.to_owned()),
+    };
     let nets = root.nets.iter().map(place_net).collect::<Result<_>>()?;
     let mut placed = 0;
-    let mut pending = vec![Placement { definition: 0, prefix: String::new(), nets, given: Vec::new(), copies: Rational::ONE }];
+    let mut pending = vec![Placement { definition: 0, prefix: String::new(), nets, given: Vec::new(), copies: Copies::TOP }];
     while let Some(placement) = pending.pop() {
-        let Definition { circuit, values, terminals, uses_own_model, children, .. } = &definitions[placement.definition];
+        let Definition { circuit, values, terminals, uses_own_model, children, shared, .. } = &definitions[placement.definition];
         placed += 1;
         let Placement { prefix, nets, copies, .. } = &placement;
         // A fault may show in one instance only, so the refusal says which.
@@ -136,6 +190,7 @@ fn flatten_within(netlist: &Netlist, top: &str, budget: usize) -> Result<Subcirc
         placement.given.iter().for_each(|&(parameter, meaning)| given[parameter] = Some(meaning));
         let own = values.evaluate(&globals, |parameter, defined| given.get(parameter).copied().flatten().map_or(defined, Ok));
         let find = find(&own, &globals);
+        let copies = copies.below_parameter(values, &own).map_err(located)?;
 
         for (model, values) in circuit.models.iter().zip(&values.models) {
             let mut model = Model { name: format!("{prefix}{}", model.name), ..model.clone() };
@@ -152,22 +207,44 @@ fn flatten_within(netlist: &Netlist, top: &str, budget: usize) -> Result<Subcirc
             if let (true, Some(model)) = (uses_own_model, &mut device.model) {
                 model.insert_str(0, prefix);
             }
-            let device = place_device(device, values, *copies, &find, &mut names);
+            let device = place_device(device, values, copies, &find, &mut names);
             let device = device.map_err(located)?;
             names.device(&device)?;
             devices.push(device);
         }
         // The last instance is pushed first, so that instances expand in order.
         let mut placements = Vec::new();
-        for ((instance, values), (child, connections)) in circuit.instances.iter().zip(&values.instances).zip(children) {
-            let (given, copies) = place_instance(values, &definitions[*child].values, *copies, &find).map_err(located)?;
+        for (((instance, values), &(at, ref connections)), shared) in circuit.instances.iter().zip(&values.instances).zip(children).zip(shared) {
+            let child = &definitions[at];
+            let instantiated = Instantiated { values, name: &instance.subcircuit, child, shared };
+            let (given, copies) = instantiated.place(copies, &find, &globals, &mut names).map_err(located)?;
             let prefix = format!("{prefix}{}.", instance.name);
             names.charge(prefix.len())?;
             given.iter().try_for_each(|_| names.charge(0))?;
             let mut inner = Vec::new();
-            for (port, net) in definitions[*child].nets.iter().enumerate() {
-                let global = net.global.map(|at| &global_nets[at]);
+            for (port, net) in child.nets.iter().enumerate() {
+                let global = net.global.map(|at| &global_nets[at]).or_else(|| is_ground(net.name).then_some(&ground));
                 inner.push(match (connections.get(port).map(|&outer| &nets[outer]), global) {
+                    (Some(outer), Some(global)) if outer != global && is_ground(net.name) => {
+                        let place = format!("the port {:?} of {:?} is connected to {outer:?}", net.name, instance.subcircuit);
+                        let reason = match (ground_ports, child.own_ground) {
+                            (GroundPorts::AreGround, _) => {
+                                "but ngspice 42 connects a port of that name to the ground and ignores the net; rename the port".to_owned()
+                            }
+                            (_, Some(own)) => {
+                                format!(
+                                    "but the subcircuit uses the net {own:?} too, in itself or under it, which is the same ground; rename the port"
+                                )
+                            }
+                            _ if is_declared => "but a .global card makes that name one net everywhere; rename the port".to_owned(),
+                            _ => {
+                                names.charge(0)?;
+                                inner.push(Rc::clone(outer));
+                                continue;
+                            }
+                        };
+                        return Err(located(Refusal::unsupported(WHAT, format!("{place}, {reason}"))));
+                    }
                     (Some(outer), Some(global)) if outer != global => {
                         let reason = format!(
                             "the port {:?} of {:?} is connected to {outer:?}, but it has the name of a global net",
@@ -179,11 +256,10 @@ fn flatten_within(netlist: &Netlist, top: &str, budget: usize) -> Result<Subcirc
                         names.charge(0)?;
                         Rc::clone(net)
                     }
-                    (None, None) if net.name == "0" => Rc::from("0"),
                     (None, None) => names.net(format!("{prefix}{}", net.name))?,
                 });
             }
-            placements.push(Placement { definition: *child, prefix, nets: inner, given, copies });
+            placements.push(Placement { definition: at, prefix, nets: inner, given, copies });
         }
         pending.extend(placements.into_iter().rev());
     }
@@ -207,46 +283,192 @@ fn flatten_within(netlist: &Netlist, top: &str, budget: usize) -> Result<Subcirc
 fn place_device<'a>(
     mut device: DeviceInstance,
     values: &[Value<'a>],
-    copies: Rational,
+    copies: Copies<'_>,
     find: &impl Fn(Symbol) -> Found<'a>,
     names: &mut FlatNames,
 ) -> Result<DeviceInstance> {
-    // Voltage sources with the same value in parallel are one of them.
-    let mut multiplied = copies == Rational::ONE || device.element == 'V';
-    if !multiplied && !matches!(device.element, 'M' | 'Q' | 'R' | 'C' | 'D' | 'L' | 'I') {
+    // Voltage sources with the same value in parallel are one of them, and have no multiplier.
+    let has_multiplier = device.element != 'V';
+    let is_multiplied = copies.count != Rational::ONE && has_multiplier;
+    if is_multiplied && !matches!(device.element, 'M' | 'Q' | 'R' | 'C' | 'D' | 'L' | 'I') {
         return Err(Refusal::unsupported(WHAT, format!("{:?} has an element letter without a multiplier, but its circuit has one", device.name)));
     }
+    let mut own = None;
     for (value, (name, text)) in values.iter().zip(texts_mut(&mut device)) {
         let meaning = value.meaning(find).map_err(Rc::unwrap_or_clone)?;
-        if !multiplied && name.is_some_and(|name| name.eq_ignore_ascii_case("m")) {
-            *text = value.multiplied(meaning, copies)?;
-            multiplied = true;
+        let is_multiplier = has_multiplier && name.is_some_and(|name| name.eq_ignore_ascii_case("m"));
+        if is_multiplier && !copies.is_plain() {
+            own = Some((value.number(meaning)?, value.text));
+        }
+        if is_multiplier && is_multiplied {
+            *text = value.multiplied(meaning, copies.count)?;
         } else {
             names.settle(value, meaning, text)?;
         }
     }
-    if !multiplied {
-        device.parameters.push(("m".into(), copies.decimal()?));
+    if has_multiplier {
+        copies.refuse_replaced(own).map_err(|refusal| locate(refusal, WHAT, &brief(&device.name)))?;
+    }
+    if is_multiplied && own.is_none() {
+        device.parameters.push(("m".into(), copies.count.decimal()?));
     }
     Ok(device)
 }
 
-/// What an instance gives the parameters of its subcircuit, and how many copies of it there are.
-fn place_instance<'a>(
-    values: &[Value<'a>],
-    child: &Circuit<'a>,
-    mut copies: Rational,
-    find: &impl Fn(Symbol) -> Found<'a>,
-) -> Result<(Vec<(usize, Meaning<'a>)>, Rational)> {
-    let mut given = Vec::new();
-    for value in values {
-        let meaning = value.meaning(find).map_err(Rc::unwrap_or_clone)?;
-        match child.target(value, meaning)? {
-            Target::Copies => copies = copies.times(value.copies(meaning)?)?,
-            Target::Parameter(parameter) => given.push((parameter, meaning)),
+/// How many of a placement stand in parallel, by each reading.
+#[derive(Debug, Clone, Copy)]
+struct Copies<'a> {
+    /// The product of the multipliers above it.
+    count: Rational,
+    /// Each `m` that ngspice 42 can give the devices and instances in it in place of their own. There are several if that
+    /// depends on the order of the cards. The first is that of the outermost instance with an `m`. One of two always
+    /// differs from the product, so a third is left out.
+    replacements: [Option<Rational>; 2],
+    /// Whether ngspice 42 can leave every `m` in it as it is.
+    is_kept: bool,
+    /// Whether an instance without an `m` can hide those above it.
+    is_hidden: bool,
+    /// The subcircuit of an instance without an `m` that has a 1 in ngspice 42 all the same, and the instance that is
+    /// the reason. Then the 1 is among the `replacements`.
+    elsewhere: Option<(&'a str, &'a SubcircuitInstance)>,
+}
+
+impl<'a> Copies<'a> {
+    /// Those of the circuit that is flattened.
+    const TOP: Self = Self { count: Rational::ONE, replacements: [None; 2], is_kept: true, is_hidden: false, elsewhere: None };
+
+    /// Whether every reading leaves every `m` in the placement as it is.
+    fn is_plain(self) -> bool {
+        self.count == Rational::ONE && self.replacements == [None; 2]
+    }
+
+    fn replace(&mut self, m: Rational) {
+        if !self.replacements.contains(&Some(m)) {
+            self.replacements.iter_mut().find(|other| other.is_none()).into_iter().for_each(|free| *free = Some(m));
         }
     }
-    Ok((given, copies))
+
+    /// The copies in an instance of `child` with this `m`, for those of the circuit it is in.
+    fn below(self, own: Option<Rational>, child: &Definition<'a>) -> Result<Self> {
+        let count = own.map_or(Ok(self.count), |own| self.count.times(own))?;
+        // ngspice 42 hands an `m` that replaces others on to every instance. A subcircuit that has none ignores it.
+        let is_replaced = self.replacements != [None; 2];
+        let is_lost = is_replaced && child.multiplied.is_some_and(|multiplied| !multiplied.is_certain);
+        let mut below = Self { count, is_kept: is_lost, is_hidden: self.is_hidden || is_lost, ..self };
+        if self.is_kept {
+            match (own, child.multiplied) {
+                (Some(own), _) => below.replace(own),
+                (None, None) => below.is_kept = true,
+                (None, Some(Multiplied { by, is_certain })) => {
+                    below.is_kept = !is_certain;
+                    below.replace(Rational::ONE);
+                    below.elsewhere = Some((&child.circuit.name, by));
+                }
+            }
+        }
+        Ok(below)
+    }
+
+    /// Where `m` is from, if it is the 1 of an instance without one.
+    fn origin(self, m: Rational) -> Option<String> {
+        let (name, by) = self.elsewhere.filter(|_| m == Rational::ONE)?;
+        Some(format!("the m=1 that an instance of {} has {}", brief(name), because_of(by)))
+    }
+
+    /// The copies for what is in a circuit that may have a parameter `m`. ngspice 42 gives that parameter the
+    /// multiplier, and leaves everything below it alone.
+    fn below_parameter(self, circuit: &Circuit<'_>, own: &[Found<'_>]) -> Result<Self> {
+        let Some(at) = circuit.position("m") else { return Ok(self) };
+        for replacement in self.replacements.into_iter().flatten() {
+            if !matches!(&own[at], Ok(Meaning::Number(m)) if *m == replacement) {
+                let name = brief(circuit.name.unwrap_or_default());
+                let reason = format!("subcircuit {name} has a parameter \"m\", and ngspice 42 sets it to {}", replacement.shown());
+                let origin = self.origin(replacement).unwrap_or_else(|| "the multiplier of an instance above it".into());
+                return Err(Refusal::unsupported(WHAT, format!("{reason}, {origin}; rename the parameter")));
+            }
+        }
+        Ok(Self { count: self.count, ..Self::TOP })
+    }
+
+    /// Refuse a device whose `m` is not the same by both readings. `own` is the one on its card, with its text.
+    fn refuse_replaced(self, own: Option<(Rational, &str)>) -> Result<()> {
+        let m = own.map_or(Rational::ONE, |(m, _)| m);
+        let here = m.times(self.count)?;
+        let kept = self.is_kept.then_some(m);
+        let Some(there) = self.replacements.into_iter().flatten().chain(kept).find(|there| *there != here) else { return Ok(()) };
+        if self.is_hidden && self.replacements[0] == Some(here) {
+            let reason = "an instance without an m is inside one with an m, and by the order of the cards ngspice 42 can ignore that m here";
+            let consequence = format!("so its m is {} or {}", here.shown(), there.shown());
+            let advice = "write m=1 on each instance that is inside one with an m";
+            return Err(Refusal::unsupported(WHAT, format!("{reason}, {consequence}; {advice}")));
+        }
+        let reason = "multipliers multiply here, and in ngspice 42 the m of an instance replaces every m below it";
+        let origin = self.origin(there).map(|origin| format!(", also {origin}")).unwrap_or_default();
+        let consequence = format!("so its m is {} or {}", here.shown(), there.shown());
+        let device = match own.map_or(Some("{k}".into()), |(_, text)| times_k(text)) {
+            Some(product) => format!("the device m={product}"),
+            None => "multiply the m of the device by it".into(),
+        };
+        // If only one instance has an `m`, that is the product of all.
+        let is_nested = !self.replacements.into_iter().flatten().any(|m| m == self.count);
+        let inner = if is_nested { "; an instance with m=2 inside another one gets k={2*k}" } else { "" };
+        let advice = format!("give the instances a parameter in place of m, such as k with k=1 on the .subckt card, and {device}{inner}");
+        Err(Refusal::unsupported(WHAT, format!("{reason}{origin}, {consequence}; {advice}")))
+    }
+}
+
+/// This multiplier times a parameter `k`, as it can be written on a card, unless it is too long for a message. It has the
+/// text and not the value, which can be another one in another instance.
+fn times_k(text: &str) -> Option<String> {
+    let inside = |open, close| text.strip_prefix(open)?.strip_suffix(close);
+    // The braces at the ends of `{a}+{b}` are not a pair.
+    let inner = inside('{', '}').filter(|inner| !inner.contains(['{', '}'])).or_else(|| inside('\'', '\'')).unwrap_or(text).trim();
+    if inner.len() > 40 {
+        return None;
+    }
+    Some(match number::parse_spice_number(inner) {
+        Ok(one) if one == "1" => "{k}".into(),
+        Ok(_) => format!("{{{inner}*k}}"),
+        Err(_) if is_identifier(inner) => format!("{{{inner}*k}}"),
+        Err(_) => format!("{{({inner})*k}}"),
+    })
+}
+
+/// An instance and its subcircuit.
+struct Instantiated<'n, 'a> {
+    values: &'n [Value<'a>],
+    /// The name of the subcircuit on the instance.
+    name: &'n str,
+    child: &'n Definition<'a>,
+    shared: &'n [Shared<'a>],
+}
+
+impl<'a> Instantiated<'_, 'a> {
+    /// What the instance gives the parameters of its subcircuit, and how many copies of it there are, for `copies` of
+    /// the circuit it is in.
+    fn place(
+        &self,
+        copies: Copies<'a>,
+        find: &impl Fn(Symbol) -> Found<'a>,
+        globals: &[Found<'a>],
+        names: &mut FlatNames,
+    ) -> Result<(Vec<(usize, Meaning<'a>)>, Copies<'a>)> {
+        let Self { values, name, child, shared } = self;
+        let mut given = Vec::new();
+        let mut own = None;
+        let mut meanings = Vec::with_capacity(values.len());
+        for value in *values {
+            let meaning = value.meaning(find).map_err(Rc::unwrap_or_clone)?;
+            match child.values.target(value, meaning)? {
+                Target::Copies => own = Some(value.copies(meaning)?),
+                Target::Parameter(parameter) => given.push((parameter, meaning)),
+            }
+            meanings.push(meaning);
+        }
+        let instance = Given { values, meanings: &meanings, name, child: Some(&child.values), find, globals };
+        instance.refuse_ambiguous(shared, |work| names.spend(work))?;
+        Ok((given, copies.below(own, child)?))
+    }
 }
 
 /// One placement of a definition, waiting to be expanded.
@@ -258,8 +480,7 @@ struct Placement<'a> {
     nets: Vec<Rc<str>>,
     /// The parameters that the instance sets, by position.
     given: Vec<(usize, Meaning<'a>)>,
-    /// How many of this placement stand in parallel: the product of the multipliers above it.
-    copies: Rational,
+    copies: Copies<'a>,
 }
 
 /// The names in the result so far, and the room left for more.
@@ -337,18 +558,25 @@ struct Definition<'a> {
     values: Circuit<'a>,
     /// The distinct nets: the ports, then the others in order of first use.
     nets: Vec<Net<'a>>,
+    /// The name by which it, or else a subcircuit under it, reaches the ground without a port. In a circuit with a port
+    /// `gnd` that can only be `0`.
+    own_ground: Option<&'a str>,
     /// For each device, the positions of its nets.
     terminals: Vec<Vec<usize>>,
     /// For each device, whether it uses a model of this subcircuit.
     uses_own_model: Vec<bool>,
     /// For each instance, the position of its definition and of the nets it connects.
     children: Vec<(usize, Vec<usize>)>,
+    /// For each instance, its values with names that the subcircuit has too.
+    shared: Vec<Vec<Shared<'a>>>,
+    /// Its `m` in ngspice 42, if it can have one that is only the multiplier of its instance.
+    multiplied: Option<Multiplied<'a>>,
 }
 
 /// A net of a subcircuit.
 struct Net<'a> {
     name: &'a str,
-    /// Its position among the distinct nets of `netlist.globals`, if it is one of them.
+    /// Its position among [`global_nets`], if it is one of them.
     global: Option<usize>,
 }
 
@@ -367,7 +595,7 @@ fn reachable<'a>(netlist: &'a Netlist, top: &str, main: &Circuit<'a>) -> Result<
         })
     };
 
-    let globals = distinct(&netlist.globals);
+    let globals = global_nets(netlist);
     let mut found = vec![find(top)?];
     let mut positions = HashMap::from([(folded(top), 0)]);
     let mut definitions: Vec<Definition<'a>> = Vec::new();
@@ -398,8 +626,10 @@ fn reachable<'a>(netlist: &'a Netlist, top: &str, main: &Circuit<'a>) -> Result<
             });
             children.push((position, instance.connections.iter().map(|net| nets.position(net)).collect()));
         }
-        let nets: Vec<_> = nets.names.into_iter().map(|name| Net { name, global: globals.positions.get(&folded(name)).copied() }).collect();
-        let is_ambiguous = |net: &&Net<'_>| net.global.is_none() && (net.name.eq_ignore_ascii_case("gnd") || net.name.ends_with('!'));
+        let nets: Vec<_> = nets.names.into_iter().map(|name| Net { name, global: globals.positions.get(&net_key(name)).copied() }).collect();
+        let has_ground_port = circuit.ports.iter().any(|port| is_ground(port));
+        let own_ground = self::nets(circuit).find(|net| *net == "0" || !has_ground_port && is_ground(net)).map(String::as_str);
+        let is_ambiguous = |net: &&Net<'_>| net.global.is_none() && net.name.ends_with('!');
         if let Some(Net { name, .. }) = nets[circuit.ports.len()..].iter().find(is_ambiguous).filter(|_| below_top) {
             let reason = format!("net {name:?} in {:?} may be global or local, depending on the tool", circuit.name);
             return Err(Refusal::unsupported(WHAT, format!("{reason}; connect it through a port, or declare it with .global")));
@@ -408,7 +638,7 @@ fn reachable<'a>(netlist: &'a Netlist, top: &str, main: &Circuit<'a>) -> Result<
             circuit.models.iter().flat_map(|model| [Some(model.name.as_str()), bin_of(&model.name)]).flatten().map(folded).collect();
         let uses_own_model = |device: &DeviceInstance| device.model.as_ref().is_some_and(|model| own_models.contains(&folded(model)));
         let uses_own_model = circuit.devices.iter().map(uses_own_model).collect();
-        definitions.push(Definition { circuit, values, nets, terminals, uses_own_model, children });
+        definitions.push(Definition { circuit, values, nets, own_ground, terminals, uses_own_model, children, shared: Vec::new(), multiplied: None });
     }
 
     let uses: Vec<Vec<usize>> = definitions.iter().map(|definition| definition.children.iter().map(|&(child, _)| child).collect()).collect();
@@ -417,20 +647,43 @@ fn reachable<'a>(netlist: &'a Netlist, top: &str, main: &Circuit<'a>) -> Result<
     if let Some(looped) = looped {
         return Err(Refusal::invalid(WHAT, format!("subcircuit {:?} contains itself", definitions[looped].circuit.name)));
     }
+    for &at in &order {
+        let below = uses[at].iter().find_map(|&child| definitions[child].own_ground);
+        definitions[at].own_ground = definitions[at].own_ground.or(below);
+    }
     order.reverse();
     let circuits: Vec<_> = definitions.iter().map(|definition| &definition.values).collect();
     let is_certain = refuse_captured(main, &circuits, &uses, &order).and_then(|()| refuse_outer_words(&circuits, &uses, &order));
     is_certain.map_err(|refusal| locate(refusal, WHAT, ""))?;
+
+    // Like ngspice 42, this counts the instances of the main circuit and those of everything it contains, and here those of
+    // `top` and below it too. Others are never used.
+    let multiplied = multiplied([&netlist.instances[..], &definitions[0].circuit.instances], |name| by_name.get(name).copied());
+    let multiplied = |definition: &Definition<'_>| multiplied.get(&folded(&definition.circuit.name)).copied();
+    let shared_with_children = |definition: &Definition<'a>| -> Vec<_> {
+        let instances = definition.values.instances.iter().zip(&definition.children);
+        let shared = instances.map(|(values, &(child, _))| {
+            let child = &definitions[child];
+            shared(values, &definition.values, main, Some(&child.values), multiplied(child))
+        });
+        shared.collect()
+    };
+    let all_shared: Vec<_> = definitions.iter().map(shared_with_children).collect();
+    for (definition, shared) in definitions.iter_mut().zip(all_shared) {
+        definition.multiplied = multiplied(definition);
+        definition.shared = shared;
+    }
     Ok(definitions)
 }
 
-fn distinct(names: &[String]) -> Nets<'_> {
+/// The distinct nets that `.global` cards name. The ground is not among them: it is one net everywhere without a card.
+fn global_nets(netlist: &Netlist) -> Nets<'_> {
     let mut nets = Nets::default();
-    names.iter().for_each(|net| _ = nets.position(net));
+    netlist.globals.iter().filter(|net| !is_ground(net)).for_each(|net| _ = nets.position(net));
     nets
 }
 
-/// The distinct nets of one circuit.
+/// The distinct nets of one circuit. All names of the ground are one of them.
 #[derive(Default)]
 struct Nets<'a> {
     names: Vec<&'a str>,
@@ -439,7 +692,7 @@ struct Nets<'a> {
 
 impl<'a> Nets<'a> {
     fn position(&mut self, net: &'a str) -> usize {
-        *self.positions.entry(folded(net)).or_insert_with(|| {
+        *self.positions.entry(net_key(net)).or_insert_with(|| {
             self.names.push(net);
             self.names.len() - 1
         })

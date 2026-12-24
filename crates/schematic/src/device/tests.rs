@@ -96,7 +96,7 @@ fn missing_parameters_are_listed_in_package_order() -> Result<()> {
         ..table.clone()
     };
     let missing = |bench: &Bench, table: &Device| -> Result<Vec<String>> {
-        Ok(table.missing_parameters(&bench.db.view(view)?.instances[&instance]).into_iter().map(str::to_owned).collect())
+        Ok(table.missing_parameters(bench.db.view(view)?.instances.get(&instance).unwrap()).into_iter().map(str::to_owned).collect())
     };
     assert_eq!(missing(&bench, &table)?, ["w", "l", "nf"]);
     assert_eq!(missing(&bench, &by_position)?, ["r"]);

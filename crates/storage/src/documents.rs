@@ -12,14 +12,15 @@ use std::ptr;
 
 use serde::{Deserialize, Serialize, Serializer, de::DeserializeOwned};
 use siliconcraft_database::{
-    Cell, CellId, CellView, Database, DatabaseParts, Instance, Library, LibraryId, Net, Port, Refusal, Result, Revision, Shape, ViewId, ViewKind,
+    AbstractInfo, Cell, CellId, CellView, Database, DatabaseParts, Instance, Library, LibraryId, Net, Port, Refusal, Result, Revision, Shape,
+    SharedMap, ViewId, ViewKind,
 };
 
 /// The format tag of `design.json`. A new tag means a new schema version and a migration.
 pub const DESIGN_FORMAT: &str = "siliconcraft-design/1";
 
 const LOAD: &str = "storage::load";
-const DESIGN_FILE: &str = "design.json";
+pub(crate) const DESIGN_FILE: &str = "design.json";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,7 +41,7 @@ pub(crate) struct LibraryFile<L, C> {
 /// A view with its lists, which are borrowed to write them.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ViewFile<S, I, N, P> {
+struct ViewFile<S, I, N, P, A> {
     id: ViewId,
     cell: CellId,
     kind: ViewKind,
@@ -48,10 +49,13 @@ struct ViewFile<S, I, N, P> {
     instances: I,
     nets: N,
     ports: P,
+    /// Left out of a view that has none, so a design without abstracts keeps the bytes it had before (ADR 0005).
+    #[serde(rename = "abstract", skip_serializing_if = "Option::is_none")]
+    abstract_info: Option<A>,
 }
 
 /// The values of a map as a list, in the order of their keys.
-struct Values<'a, K, V>(&'a BTreeMap<K, V>);
+struct Values<'a, K, V>(&'a SharedMap<K, V>);
 
 impl<K, V: Serialize> Serialize for Values<'_, K, V> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
@@ -87,6 +91,7 @@ impl Document<'_> {
                     instances: Values(&view.instances),
                     nets: Values(&view.nets),
                     ports: Values(&view.ports),
+                    abstract_info: view.abstract_info.as_ref(),
                 };
                 serde_json::to_writer_pretty(&mut output, &file)?;
             }
@@ -152,8 +157,8 @@ fn parse<T: DeserializeOwned>(path: &str, bytes: &[u8]) -> Result<T> {
 }
 
 /// A list keyed by id, refusing an id that appears twice instead of keeping only one of them.
-fn keyed<K: Ord + Copy + std::fmt::Debug, V>(path: &str, items: Vec<V>, id: impl Fn(&V) -> K) -> Result<BTreeMap<K, V>> {
-    let mut map = BTreeMap::new();
+fn keyed<K: Ord + Copy + std::fmt::Debug, V: Clone>(path: &str, items: Vec<V>, id: impl Fn(&V) -> K) -> Result<SharedMap<K, V>> {
+    let mut map = SharedMap::new();
     for item in items {
         let key = id(&item);
         if map.insert(key, item).is_some() {
@@ -183,7 +188,7 @@ pub(crate) fn decode(path: &str, bytes: &[u8]) -> Result<Contents> {
         }
         return Ok(Contents::Library(file));
     }
-    let file: ViewFile<Vec<Shape>, Vec<Instance>, Vec<Net>, Vec<Port>> = parse(path, bytes)?;
+    let file: ViewFile<Vec<Shape>, Vec<Instance>, Vec<Net>, Vec<Port>, AbstractInfo> = parse(path, bytes)?;
     if Some(file.id.0) != id || folder(file.kind) != dir {
         return Err(Refusal::invalid(LOAD, format!("{path} holds {:?} view {:?}", file.kind, file.id)));
     }
@@ -195,6 +200,7 @@ pub(crate) fn decode(path: &str, bytes: &[u8]) -> Result<Contents> {
         instances: keyed(path, file.instances, |i| i.id)?,
         nets: keyed(path, file.nets, |n| n.id)?,
         ports: keyed(path, file.ports, |p| p.id)?,
+        abstract_info: file.abstract_info,
     }))
 }
 

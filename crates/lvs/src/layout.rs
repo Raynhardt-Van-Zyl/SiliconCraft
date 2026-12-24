@@ -1,13 +1,13 @@
 //! Comparing an extracted layout with a netlist.
 
-use crate::compare::compare;
-use crate::{CompareOptions, DesignRevision, Extraction, LvsReport, Refusal, Result, Source, Verdict};
+use crate::compare::{compare, compare_labelled};
+use crate::{CompareOptions, DesignRevision, Extraction, LvsReport, PortSource, Refusal, Result, Source, Verdict};
 
 const WHAT: &str = "lvs::compare_layout";
 
 /// Decide whether a layout has the transistors of a netlist, connected in the same way.
 ///
-/// This is [`compare`] with the extracted netlist as the layout side, and two additions:
+/// This is [`compare`] with the extracted netlist as the layout side, and three additions:
 ///
 /// - If the extraction has findings, the verdict is [`Verdict::Incomplete`] with the result of the comparison
 ///   inside, so it is never a match. A mismatch is not proven then either: a device that the layout seems to
@@ -15,6 +15,9 @@ const WHAT: &str = "lvs::compare_layout";
 /// - Transistors that the technology declares as subcircuits of its model library are compared as
 ///   transistors ([`CompareOptions::device_subcircuits`]), whether the schematic writes them as `X` lines or not
 ///   at all.
+/// - If the labels are the ports of the layout, they do not say whether the ground is a port. So a net labelled `gnd` or
+///   `0` corresponds to the ground of the netlist whether or not that has a port for it. A layout view with ports
+///   has to have one for the ground exactly if the netlist does.
 ///
 /// The report names the revision and PDK lock of the extraction, and [`LvsReport::layout`] says what the layout
 /// side does not cover. The refusals are those of [`compare`]. Naming another design in
@@ -35,7 +38,11 @@ pub fn compare_layout(layout: &Extraction, schematic: Source<'_>, options: &Comp
             options.device_subcircuits.push(model.clone());
         }
     }
-    let mut report = compare(Source { netlist: layout.partial_netlist(), top: layout.top() }, schematic, &options)?;
+    let extracted = Source { netlist: layout.partial_netlist(), top: layout.top() };
+    let mut report = match layout.scope().ports {
+        PortSource::Labels => compare_labelled(extracted, schematic, &options, layout.net("0").is_some())?,
+        PortSource::ViewPorts => compare(extracted, schematic, &options)?,
+    };
     report.layout = Some(layout.scope().clone());
     if !layout.is_complete() {
         let found = report.verdict;

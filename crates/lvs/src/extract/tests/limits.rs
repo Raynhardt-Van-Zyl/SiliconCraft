@@ -131,6 +131,7 @@ fn a_finding_counts_the_names_and_layers_that_other_findings_may_repeat() {
         (Problem::OutsideLimits { device: "abc".into(), width: 1, length: 1 }, (1, 3)),
         (Problem::SizeNotInNetlist { device: "abc".into(), size: "w" }, (1, 3)),
         (Problem::DanglingCut, (0, 0)),
+        (Problem::UncoveredPin { conductor: METAL1, gap: p(1, 2) }, (0, 0)),
     ] {
         assert_eq!(problem.size(), size, "{problem}");
     }

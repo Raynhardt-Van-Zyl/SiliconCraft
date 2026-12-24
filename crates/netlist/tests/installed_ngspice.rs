@@ -13,12 +13,11 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use siliconcraft_netlist::{Dialect, Netlist, Result, flatten, parse, resolve_parameters, write};
+use siliconcraft_netlist::{Dialect, Netlist, Result, Subcircuit, flatten, flatten_as_drawn, parse, resolve_parameters, write};
 use siliconcraft_waveform::{Quantity, Values, WaveformSet, read_ngspice_raw};
 
-/// Each testbench has a circuit `top` in the instance `X0`. No device in a circuit that an instance multiplies has an
-/// `m` of its own, because ngspice 42 does not multiply the two, as the documentation of `flatten` says.
-const TESTBENCHES: [(&str, &str); 7] = [
+/// Each testbench has a circuit `top` in the instance `X0`.
+const TESTBENCHES: [(&str, &str); 9] = [
     (
         "operating point",
         "\
@@ -151,6 +150,137 @@ V2 g 0 1.2
 .nodeset v(x0.a)=0.1
 .op",
     ),
+    (
+        "names on instances, multipliers and MIL",
+        "\
+.param wn=7 ratio={5mil/1mil}
+.subckt cell p q wn=1 wp=1 k=1
+.param low=3
+R1 p 0 {wn}
+R2 q 0 {wp} m={2*k}
+I1 0 p 1
+I2 0 q 1 m={k}
+.ends
+.subckt one p n=1
+R1 p 0 {n}
+R2 p 0 5mil
+I1 0 p 1 m=1
+.ends
+.subckt two p
+X1 p one m=1
+.ends
+.subckt own p m=2
+X1 p plain n={m}
+.ends
+.subckt plain p n=1
+R1 p 0 {n} m=2
+I1 0 p 1
+.ends
+.subckt top a wn=5 low=4
+.param wn_outer={wn} low_outer=low
+X1 a1 a2 cell wn={wn} wp={2*wn_outer} k=3
+X2 b1 b2 cell wn='2*wn' wp={low_outer+ratio}
+X3 c1 c2 cell wp=wn_outer wn=3
+X4 d1 d2 cell wn=wn wp={wn} k={1+1}
+X5 e one m=3
+X6 f one n={wn}
+X7 g two m=3
+X8 h own
+R1 a 0 {low*wn}
+.ends
+X0 a top
+V1 a 0 1
+.op",
+    ),
+    (
+        "the ground by each of its names",
+        "\
+.global gnd
+.subckt cell a gnd
+R1 a n 1k
+R2 n gnd 1k
+R3 a 0 2k
+I1 GND n 1m
+.ends
+.subckt low a
+R1 a n 3k
+R2 n Gnd 4k
+.ends
+.subckt top in out gnd
+X1 in gnd cell
+X2 out 0 cell
+X3 in low
+R1 in out 1k
+R2 out GND 5k
+.ends
+X0 a b GND top
+V1 a gnd 1
+R1 b 0 10k
+.save all v(gnd) v(b,GND)
+.nodeset v(0)=0 v(b)=1
+.op",
+    ),
+];
+
+/// A circuit whose subcircuit `s` has a port that ngspice connects to the ground, with the voltages that 1 A gives: by ngspice,
+/// and by the reading in which it is on the net of the instance.
+const GROUND_PORTS: [(&str, f64, f64); 5] = [
+    (".subckt s p gnd\nR1 p gnd 2\n.ends\n.subckt top p\nX1 p n s\nR1 n 0 3\n.ends", 2.0, 5.0),
+    (".subckt s p GND\nR1 p gnd 2\n.ends\n.subckt top p\nX1 p n s\nR1 n gnd 3\n.ends", 2.0, 5.0),
+    (".subckt s GND p\nR1 p Gnd 2\n.ends\n.subckt top p\nX1 n p s\nR1 n 0 3\n.ends", 2.0, 5.0),
+    (".subckt s p gnd\nX1 p gnd t\n.ends\n.subckt t p gnd\nR1 p gnd 2\n.ends\n.subckt top p\nX1 p n s\nR1 n 0 3\n.ends", 2.0, 5.0),
+    (".subckt s p vss\nX1 p vss t\n.ends\n.subckt t p gnd\nR1 p gnd 2\n.ends\n.subckt top p\nX1 p n s\nR1 n 0 3\n.ends", 2.0, 5.0),
+];
+
+/// Main circuits with a voltage `v(p)` for which the word `gnd` is read as `0`, or stands for another net or value. Those
+/// that [`parse`] refuses have the reason.
+const WORDS: [(&str, f64, Option<&str>); 13] = [
+    ("I1 0 p 1\nR1 p gnd 2", 2.0, None),
+    ("I1 GND p 1\nR1 p Gnd 2\n.global gnd", 2.0, None),
+    ("I1 0 p 1\nR1 p gnd! 2\nR2 gnd! 0 3", 5.0, None),
+    // A comment on the line of an instance is no part of it. The adapter for ngspice relies on this to find such a port.
+    ("I1 0 p 1\nX1 p n s ; a note\nR1 n 0 3\n.subckt s p gnd ; the supply\nR1 p gnd 2\n.ends", 2.0, None),
+    ("I1 0 p 1\nX1 p // two nets\n+ n $ and the cell\n+ s // w=1\nR1 n 0 3\n.subckt s p gnd\nR1 p gnd 2\n.ends", 2.0, None),
+    ("I1 0 p 1\nR1 p x.gnd 2\nR2 x.gnd gnd.x 3\nR3 gnd.x 00 4\nR4 00 0 5", 14.0, None),
+    ("I1 0 p 1\nX1 p n s\nR1 n 0 3\n.subckt s a 0\nR1 a 0 2\n.ends", 2.0, Some("has port 0, which is always ground")),
+    ("I1 0 p 1\nX1 p n1 n2 s\nR1 n1 0 3\nR2 n2 0 3\n.subckt s a gnd GND\nR1 a gnd 2\n.ends", 2.0, Some("has port \"GND\" twice")),
+    // The width is 10 um, the length 1 um and the sheet resistance 100 ohms, so 10 ohms by the model.
+    ("I1 0 p 1\nR1 p 0 rmod w=10u l=1u\n.model rmod r rsh=100", 10.0, None),
+    ("I1 0 p 1\nR1 p 0 gnd w=10u l=1u\n.model gnd r rsh=100", 1e-3, Some("the model \"gnd\"")),
+    ("V1 p 0 {2*(three)}\n.param three=3", 6.0, None),
+    ("V1 p 0 {2*(gnd)}\n.param gnd=3", 0.0, Some("the parameter \"gnd\"")),
+    ("V1 p 0 {gnd}\n.param gnd=3", 3.0, Some("the parameter \"gnd\"")),
+];
+
+/// Values that are refused because ngspice reads them differently: the cards of `s`, those of `top` and of the main
+/// circuit, a part of the reason with both readings, and the voltage that 1 A gives by the reading of ngspice.
+const REFUSED: [(&str, &str, &str, f64); 19] = [
+    (
+        " x=1 wn=1\nR1 p 0 {x}",
+        " wn=5\nX1 p s x={2*wn}\n.ends",
+        "\"x\" of \"X1\" in subcircuit \"top\": \"{2*wn}\": subcircuit \"s\" has \"wn\" too",
+        2.0,
+    ),
+    (" wn=1 x=1\nR1 p 0 {x}", " wn=5\nX1 p s x={2*wn}\n.ends", "the value is 10 or 2", 2.0),
+    (" wn=1 x=1\nR1 p 0 {x}", " wn=5\nX1 p s x=wn\n.ends", "the value is 5 or 1", 1.0),
+    (" wn=1 x=1\nR1 p 0 {x}", " wn=5\nX1 p s wn={2*wn} x={2*wn}\n.ends", "the value is 10 or 20", 20.0),
+    (" x=1\n.param k=3\nR1 p 0 {x}", " k=4\nX1 p s x={2*k}\n.ends", "the value is 8 or 6", 6.0),
+    (" kind=slow w=3\nR1 p 0 {kind}", "\nX1 p s kind=w\n.ends", "the value is \"w\" or 3", 3.0),
+    (" x=1\nR1 p 0 {x}", " m=7\nX1 p s x={m} m=2\n.ends", "the value is 7 or 2", 1.0),
+    (" kind=slow\nR1 p 0 {kind}", " w=4\nX1 p mid\n.ends\n.subckt mid p\nX2 p s kind=w\n.ends", "has a parameter of that name", 4.0),
+    (" x=1\nR1 p 0 {x}", "\nX1 p s x=5mil\n.ends", "the value is 0.000127 or 0.005", 0.005),
+    (" x=1\nR1 p 0 {1000*x}", "\nX1 p s x={5mil}\n.ends", "the value is 0.000127 or 0.005", 5.0),
+    ("\n.param x=5mil\nR1 p 0 {x}", "\nX1 p s\n.ends", "the value is 0.000127 or 0.005", 0.005),
+    ("\nR1 p 0 '5mils'", "\nX1 p s\n.ends", "the value is 0.000127 or 0.005", 0.005),
+    ("\nR1 p 0 6 m=2", "\nX1 p s m=3\n.ends", "its m is 6 or 3", 2.0),
+    ("\nR1 p 0 6 m=2", "\nX1 p s m=1\n.ends", "its m is 2 or 1", 6.0),
+    ("\nR1 p 0 6 m=2", "\nX1 p s\nX2 q s m=5\n.ends", "its m is 2 or 1", 6.0),
+    ("\nR1 p 0 6", "\nX1 p mid m=3\n.ends\n.subckt mid p\nX2 p s m=2\n.ends", "its m is 6 or 3", 2.0),
+    (" m=2\nR1 p 0 {m}", "\nX1 p mid m=3\n.ends\n.subckt mid p\nX2 p s\n.ends", "ngspice 42 sets it to 3", 3.0),
+    // The card of X2 is before that of X1, and the `m` of X1 is lost.
+    (" k=1\nR1 p 0 {6*k}\n.ends\n.subckt mid p\nX2 p s", "\nX1 p mid m=3\n.ends", "its m is 3 or 1", 6.0),
+    // Here the `m` of an instance beside X1 gets to X3 and from there to every instance of `s`.
+    (" k=1\nR1 p 0 {6*k} m=2", "\nX1 p s\nX2 q mid m=5\n.ends\n.subckt mid p\nX3 p s\n.ends", "its m is 2 or 1", 6.0),
 ];
 
 /// The voltages ngspice gives for a testbench, each by its name.
@@ -173,7 +303,9 @@ fn simulate(text: &str) -> Vec<WaveformSet> {
     assert!(is_removed, "{} is still there", folder.display());
     let output = run.expect("ngspice starts");
     let log = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success() && !log.to_lowercase().contains("error"), "{text}\n{log}");
+    if !output.status.success() || log.to_lowercase().contains("error") {
+        panic!("{text}\n{log}");
+    }
     let mut sets = read_ngspice_raw(&raw.expect("a result")).expect("a result that can be read");
     for set in &mut sets {
         set.signals.retain(|signal| signal.quantity == Quantity::Voltage);
@@ -227,6 +359,210 @@ fn a_written_testbench_means_the_same_to_ngspice() -> Result<()> {
             println!("{name}, {form}: {} points, {} voltages, largest difference {largest:e}", sweep(found).len().max(1), names(found).len());
         }
     }
+    Ok(())
+}
+
+/// What is refused as read differently by ngspice is read differently, so no refusal is without a reason.
+#[test]
+#[ignore = "needs an installed ngspice"]
+fn ngspice_reads_what_is_refused_differently() -> Result<()> {
+    for (inner, outer, reason, expected) in REFUSED {
+        let text = format!("refused\n.subckt s p{inner}\n.ends\n.subckt top p{outer}\nX0 p top\nI1 0 p 1\n.op\n.end\n");
+        let refusal = flatten(&parse(&text, Dialect::Ngspice)?, "top").expect_err(&text).to_string();
+        assert!(refusal.contains(reason), "{text}{refusal}");
+        let sets = simulate(&text);
+        let found = voltage(&sets, "v(p)");
+        assert!((found - expected).abs() <= 1e-6 * expected, "{text}{found} is not {expected}: {refusal}");
+        println!("{found}: {refusal}");
+    }
+    Ok(())
+}
+
+fn voltage(sets: &[WaveformSet], name: &str) -> f64 {
+    let signal = sets[0].signals.iter().find(|signal| signal.name == name).expect(name);
+    numbers(&signal.values)[0]
+}
+
+/// ngspice connects a port `gnd` to the ground, whatever its instance says. So such a circuit is not flattened for a
+/// simulation, and what is flattened for a comparison with a layout is another circuit to ngspice.
+#[test]
+#[ignore = "needs an installed ngspice"]
+fn ngspice_connects_a_port_named_gnd_to_the_ground() -> Result<()> {
+    for (circuits, expected, drawn) in GROUND_PORTS {
+        let text = format!("ports\n{circuits}\nX0 p top\nI1 0 p 1\n.op\n.end\n");
+        let netlist = parse(&text, Dialect::Ngspice)?;
+        let found = voltage(&simulate(&text), "v(p)");
+        assert!((found - expected).abs() < 1e-6, "{text}{found} is not {expected}");
+        let refusal = flatten(&netlist, "top").expect_err(&text).to_string();
+        assert!(refusal.contains("ngspice 42 connects a port of that name to the ground and ignores the net"), "{refusal}");
+        let as_drawn = Netlist { subcircuits: vec![flatten_as_drawn(&netlist, "top")?], ..netlist };
+        let found = voltage(&simulate(&write(&as_drawn, Dialect::Ngspice)?), "v(p)");
+        assert!((found - drawn).abs() < 1e-6, "{text}{found} is not {drawn}");
+        println!("{expected} by ngspice, {drawn} as drawn: {refusal}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs an installed ngspice"]
+fn ngspice_reads_the_word_gnd_as_documented() -> Result<()> {
+    for (cards, expected, reason) in WORDS {
+        let text = format!("words\n{cards}\n.op\n.end\n");
+        let found = voltage(&simulate(&text), "v(p)");
+        assert!((found - expected).abs() <= 1e-6 * expected.abs() + 1e-9, "{text}{found} is not {expected}");
+        match reason {
+            None => assert!((voltage(&simulate(&write(&parse(&text, Dialect::Ngspice)?, Dialect::Ngspice)?), "v(p)") - expected).abs() < 1e-6),
+            Some(reason) => {
+                let refusal = parse(&text, Dialect::Ngspice).expect_err(&text).to_string();
+                assert!(refusal.contains(reason), "{refusal}");
+            }
+        }
+        println!("{found}: {}", cards.replace('\n', " / "));
+    }
+    Ok(())
+}
+
+/// Numbers that look random and are the same in every run.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 33) as usize % limit
+    }
+
+    /// A positive number, or an expression that has positive values, with some of these names.
+    fn value(&mut self, names: &[&str]) -> String {
+        let name = |random: &mut Self| names[random.below(names.len())].to_owned();
+        match self.below(6) {
+            0 => (1 + self.below(4)).to_string(),
+            1 | 2 => format!("{{{}}}", name(self)),
+            3 => format!("{{{}*{}}}", 1 + self.below(3), name(self)),
+            _ => format!("'{} + {}*{}'", name(self), 1 + self.below(3), name(self)),
+        }
+    }
+
+    /// Up to four subcircuits below each other that use the same names, in different orders. ngspice can treat an `m`
+    /// differently if the subcircuits themselves are in another order, so they are in any.
+    fn hierarchy(&mut self) -> String {
+        const LEVELS: usize = 4;
+        let has_multipliers = self.below(2) == 0;
+        let mut circuits = Vec::new();
+        for level in 0..LEVELS {
+            let mut text = String::new();
+            let (a, b) = (format!("a={}", self.value(&["g"])), format!("b={}", self.value(&["a", "g"])));
+            let parameters = if self.below(2) == 0 { format!("{a} {b}") } else { format!("{b} {a}") };
+            let name = if level == 0 { "top".to_owned() } else { format!("s{level}") };
+            text += &format!(".subckt {name} p {parameters}\n");
+            let local = format!(".param c={}\n", self.value(&["a", "b", "g"]));
+            let is_first = self.below(2) == 0;
+            text += if is_first { &local } else { "" };
+            let multiplier = |random: &mut Self| if random.below(4) == 0 { format!(" m={}", 1 + random.below(3)) } else { String::new() };
+            text += &format!("I1 0 n 1\nR1 n 0 {}{}\n", self.value(&["a", "b", "c", "g"]), multiplier(self));
+            text += &format!("I2 0 p {}{}\n", self.value(&["a", "b", "c", "g"]), multiplier(self));
+            for instance in 0..if level + 1 < LEVELS { 1 + self.below(2) } else { 0 } {
+                text += &format!("X{instance} p s{}", level + 1 + self.below(LEVELS - level - 1));
+                // Mostly the names that are certain, so that enough of the hierarchies are accepted.
+                for (name, certain) in [("b", ["b", "g"]), ("a", ["a", "g"])] {
+                    if self.below(2) == 0 {
+                        let value = if self.below(4) == 0 { self.value(&["a", "b", "c", "g"]) } else { self.value(&certain) };
+                        text += &format!(" {name}={value}");
+                    }
+                }
+                text += &if has_multipliers && self.below(2) == 0 { format!(" m={}", 1 + self.below(3)) } else { String::new() };
+                text += "\n";
+            }
+            text += if is_first { "" } else { &local };
+            text += ".ends\n";
+            circuits.insert(self.below(circuits.len() + 1), text);
+        }
+        circuits.concat()
+    }
+}
+
+/// Every hierarchy that is accepted gives the same voltages when it is flattened, whatever order ngspice looks its
+/// names up in.
+#[test]
+#[ignore = "needs an installed ngspice"]
+fn random_hierarchies_mean_the_same_to_ngspice() -> Result<()> {
+    let mut random = Random(0x5EED_CAFE);
+    let (mut compared, mut refused) = (0, 0);
+    while compared < 60 {
+        let text = format!("random\n.param g={}\n{}X0 p top\nR0 p 0 1\n.op\n.end\n", 1 + random.below(3), random.hierarchy());
+        let netlist = parse(&text, Dialect::Ngspice)?;
+        let Ok(flat) = flattened(&netlist) else {
+            refused += 1;
+            continue;
+        };
+        let expected = simulate(&text);
+        let written = write(&flat, Dialect::Ngspice)?;
+        let voltages =
+            |sets: &[WaveformSet]| -> Vec<_> { sets[0].signals.iter().map(|signal| (signal.name.clone(), numbers(&signal.values)[0])).collect() };
+        let (found, expected) = (voltages(&simulate(&written)), voltages(&expected));
+        let is_equal =
+            |((name, found), (other, expected)): (&(String, f64), &(String, f64))| name == other && (found - expected).abs() <= 1e-6 * expected.abs();
+        assert!(found.len() == expected.len() && found.iter().zip(&expected).all(is_equal), "{text}\n{written}\n{found:?}\n{expected:?}");
+        compared += 1;
+    }
+    println!("{compared} are equal, and {refused} are refused");
+    Ok(())
+}
+
+/// The ground has a random name in each place of a random hierarchy, and some ports have its name.
+#[test]
+#[ignore = "needs an installed ngspice"]
+fn random_names_of_the_ground_mean_the_same_to_ngspice() -> Result<()> {
+    const LEVELS: usize = 4;
+    let mut random = Random(0x6A09_E667);
+    let (mut compared, mut refused) = (0, 0);
+    while compared < 60 {
+        let ground = |random: &mut Random| ["0", "gnd", "GND"][random.below(3)];
+        let mut text = String::from("random ground\n");
+        for level in 0..LEVELS {
+            let port = ["q", "gnd", "GND"][random.below(3)];
+            let name = if level == 0 { "top".to_owned() } else { format!("s{level}") };
+            text +=
+                &format!(".subckt {name} p {port}\nI1 {} n 1\nR1 n {} 2\nR2 p {} 3\n", ground(&mut random), ground(&mut random), ground(&mut random));
+            text += &format!("R3 p n {}\nR4 {port} n 7\n", 4 + random.below(3));
+            for instance in 0..if level + 1 < LEVELS { 1 + random.below(2) } else { 0 } {
+                let first = ["p", "n", "k", port][random.below(4)];
+                let second = match random.below(5) {
+                    0 => "p",
+                    1 => port,
+                    _ => ground(&mut random),
+                };
+                text += &format!("X{instance} {first} {second} s{}\n", level + 1 + random.below(LEVELS - level - 1));
+            }
+            text += ".ends\n";
+        }
+        text += &format!("X0 a b top\nV1 a {} 1\nR0 b {} 5\n.op\n.end\n", ground(&mut random), ground(&mut random));
+        let netlist = parse(&text, Dialect::Ngspice)?;
+        // The main circuit too, because it can have a port `gnd` of the top on the net `b`.
+        let main =
+            Subcircuit { name: "main".into(), devices: netlist.devices.clone(), instances: netlist.instances.clone(), ..Subcircuit::default() };
+        let whole = Netlist { subcircuits: [netlist.subcircuits.clone(), vec![main]].concat(), ..Netlist::default() };
+        let flat = match flatten(&whole, "main") {
+            Ok(flat) => flat,
+            Err(refusal) => {
+                assert!(refusal.to_string().contains("ignores the net"), "{refusal}");
+                refused += 1;
+                continue;
+            }
+        };
+        let flat = Netlist { devices: flat.devices, directives: netlist.directives.clone(), ..Netlist::default() };
+        let voltages =
+            |sets: &[WaveformSet]| -> Vec<_> { sets[0].signals.iter().map(|signal| (signal.name.clone(), numbers(&signal.values)[0])).collect() };
+        let written = write(&flat, Dialect::Ngspice)?;
+        let (found, expected) = (voltages(&simulate(&written)), voltages(&simulate(&text)));
+        let is_equal = |((name, found), (other, expected)): (&(String, f64), &(String, f64))| {
+            name == other && (found - expected).abs() <= 1e-6 * expected.abs() + 1e-9
+        };
+        assert!(found.len() == expected.len() && found.iter().zip(&expected).all(is_equal), "{text}\n{written}\n{found:?}\n{expected:?}");
+        compared += 1;
+    }
+    println!("{compared} are equal, and {refused} are refused");
     Ok(())
 }
 

@@ -40,7 +40,7 @@ pub(super) fn check_geometry(what: &'static str, geometry: &Geometry) -> Result<
 }
 
 impl Revision {
-    fn next(self, what: &'static str) -> Result<Self> {
+    pub(crate) fn next(self, what: &'static str) -> Result<Self> {
         self.0.checked_add(1).map(Self).ok_or(Refusal::overflow(what))
     }
 }
@@ -72,6 +72,13 @@ impl Database {
     /// The current revision. Edits are refused once the revision counter reaches its limit.
     pub fn revision(&self) -> Result<Revision> {
         Ok(self.revision)
+    }
+
+    /// About how many bytes this design holds that `other` does not share. It is 0 for a copy that has not been
+    /// edited. The two counters are not in it.
+    pub fn bytes_beside(&self, other: &Database) -> usize {
+        let Self { tables, next_id: _, revision: _ } = self;
+        tables.bytes_beside(&other.tables)
     }
 
     /// Every library, in creation order.
@@ -152,7 +159,7 @@ impl Database {
     }
 
     /// Refuses changes inside a read-only library.
-    fn editable_library(&self, what: &'static str, library: LibraryId) -> Result<()> {
+    pub(crate) fn editable_library(&self, what: &'static str, library: LibraryId) -> Result<()> {
         let entry = self.tables.libraries().get(&library).ok_or_else(|| Refusal::invalid(what, format!("no library {library:?}")))?;
         if entry.read_only {
             return Err(Refusal::invalid(what, format!("library {:?} is read-only", entry.name)));
@@ -216,7 +223,7 @@ impl Database {
             return Err(Refusal::invalid(WHAT, format!("the cell already has a {kind:?} view")));
         }
         let id = ViewId(self.allocate(WHAT)?);
-        self.tables.add_view(id, cell, kind);
+        self.tables.add_view(CellView::empty(id, cell, kind));
         Ok(id)
     }
 
@@ -265,7 +272,9 @@ impl Database {
             return Err(missing());
         }
         let revision = self.revision.next(WHAT)?;
-        let removed = self.view_to_edit(WHAT, view)?.shapes_mut().remove(&shape).ok_or_else(missing)?;
+        let record = self.view_to_edit(WHAT, view)?;
+        let removed = record.shapes_mut().remove(&shape).ok_or_else(missing)?;
+        record.forget_shape(shape);
         self.revision = revision;
         Ok(removed)
     }
@@ -354,20 +363,25 @@ impl Database {
         Ok(old)
     }
 
-    /// Tie a shape to one of its view's nets, or untie it with `None`. Returns the previous net.
+    /// Tie a shape to one of its view's nets, or untie it with `None`. Returns the previous net. In an
+    /// abstract, a shape that goes to another net is in the first `PORT` block there.
     pub fn assign_net(&mut self, view: ViewId, shape: ShapeId, net: Option<NetId>) -> Result<Option<NetId>> {
         const WHAT: &str = "database::Database::assign_net";
         let here = self.editable_view(WHAT, view)?;
         if let Some(net) = net.filter(|n| !here.nets.contains_key(n)) {
             return Err(Refusal::invalid(WHAT, format!("no net {net:?} in {view:?}")));
         }
-        self.replace(
+        let previous = self.replace(
             WHAT,
             view,
             net,
             |here| Ok(&shape_in(WHAT, here, shape)?.net),
             |here| here.shapes_mut().get_mut(&shape).map(|shape| &mut shape.net),
-        )
+        )?;
+        if previous != net {
+            self.view_to_edit(WHAT, view)?.forget_shape(shape);
+        }
+        Ok(previous)
     }
 
     /// Return to an earlier state of this database, for undo and redo. The identifier counter keeps its

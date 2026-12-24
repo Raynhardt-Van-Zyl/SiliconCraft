@@ -4,13 +4,12 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use siliconcraft_database::{CellId, Database, InstanceId, PortDirection, PortId, Revision, ShapeId, ViewId, ViewKind};
 use siliconcraft_geometry::Point;
+use siliconcraft_netlist::is_ground;
 
 use crate::nets::{Source, Sources, trace};
 use crate::read::{Label, Masters, Sheet};
 use crate::wire::Runs;
-use crate::{
-    Device, LooseReason, MAX_CONNECTIONS, MAX_PINS_PER_VIEW, NetName, Nets, PinRef, Refusal, Result, SchematicNet, folded, is_ground, locate,
-};
+use crate::{Device, LooseReason, MAX_CONNECTIONS, MAX_PINS_PER_VIEW, NetName, Nets, PinRef, Refusal, Result, SchematicNet, folded, locate};
 
 /// An electrical rule.
 ///
@@ -40,7 +39,8 @@ pub enum ErcRule {
     /// Two nets or two instances have names that differ only in ASCII case, which SPICE reads as one
     /// name. Placed at the first object listed, or at the first instance's origin.
     NameCase,
-    /// A net is named `0`, or `gnd` in any case. Simulators connect such nets across all cells.
+    /// A net has a name of the ground, which [`is_ground`] tells: `0`, or `gnd` in any case. Simulators connect such nets
+    /// across all cells.
     GlobalName,
     /// A label is on nothing, or on a crossing where it could name either wire.
     LooseLabel,

@@ -8,10 +8,12 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 use siliconcraft_engine::{CompareOptions, Extraction, LayerId, LvsReport, LvsSource, Session};
 use siliconcraft_geometry::Rect;
-use siliconcraft_lvs::{Check, Finding, Merge, Mismatch, ParallelTransistors, Place, PortSource, Reduction, Side, Verdict};
+use siliconcraft_lvs::{Check, Finding, GroundPort, LinkedNames, Merge, Mismatch, ParallelTransistors, Place, PortSource, Reduction, Side, Verdict};
 use siliconcraft_netlist::{Dialect, Netlist, parse};
 
-use crate::nets::{JSON_LISTS, LISTED, Lists, labels_in_placed_cells, listing, object, quoted, section};
+use crate::nets::{
+    JSON_LISTS, LISTED, Lists, labels_in_placed_cells, layers_json, layers_without_conductor, listing, no_conductor_text, object, quoted, section,
+};
 use crate::{Refusal, Result};
 
 /// The largest netlist file that is read. Parsing takes about forty times this much memory, and a flat line for each
@@ -57,7 +59,9 @@ pub(crate) fn check(args: &LvsArgs) -> Result<(String, bool)> {
     let options = CompareOptions { reduction: Reduction { parallel_transistors: args.merge, ..Reduction::default() }, ..CompareOptions::default() };
     let (layout, report) = session.run_lvs(view, LvsSource { netlist: &netlist, top: &args.top }, &options)?;
     let layers = session.technology()?.layers.iter().map(|layer| (layer.id, layer.name.as_str())).collect();
-    let printer = Printer { args, netlist: &netlist, layout: &layout, report: &report, layers };
+    let own = layout.connectivity().unattached_labels().iter().filter(|label| label.label.placed.path.is_empty());
+    let without_conductor = layers_without_conductor(&session, own)?;
+    let printer = Printer { args, netlist: &netlist, layout: &layout, report: &report, layers, without_conductor };
     let output = if args.json { printer.json(JSON_LISTS)? } else { printer.text()? };
     Ok((output, report.matched()))
 }
@@ -80,6 +84,8 @@ struct Printer<'a> {
     layout: &'a Extraction,
     report: &'a LvsReport,
     layers: BTreeMap<LayerId, &'a str>,
+    /// The pin and label layers whose labels name nothing because the technology gives them no conductor.
+    without_conductor: Vec<LayerId>,
 }
 
 impl Printer<'_> {
@@ -188,6 +194,14 @@ impl Printer<'_> {
             PortSource::ViewPorts => format!("Ports: the {here} of the layout view, and {there} in the netlist"),
             PortSource::Labels => format!("Ports: the layout view has none, so its {here} labelled net(s) are taken. The netlist has {there}"),
         });
+        let linked = &layout.scope().linked_names;
+        for LinkedNames { layer, conductor, names } in linked.iter().take(LISTED) {
+            let (layer, conductor) = (self.layer(*layer), self.layer(*conductor));
+            item(format!("Net names from labels on {layer} for {conductor}: {}", listing(names.iter().map(|name| quoted(name)))));
+        }
+        if linked.len() > LISTED {
+            item(format!("{} more layers give net names. Use --json to list them", linked.len() - LISTED));
+        }
         if here == 0 && there == 0 {
             item("Neither side has ports, so only the connections decide which net is which".to_owned());
         }
@@ -199,6 +213,17 @@ impl Printer<'_> {
                 format!("Merged: parallel transistors by their {by}, into {layout} in the layout and {netlist} in the netlist")
             }
         });
+        for GroundPort { side, subcircuit, port, instances } in report.ground_ports.iter().take(LISTED) {
+            let (port, subcircuit) = (quoted(port), quoted(subcircuit));
+            let side = if *side == Side::Layout { "layout" } else { "netlist" };
+            item(format!(
+                "Port {port} of {subcircuit} in the {side} is on the net that its {instances} instance(s) give it, which is not the ground. \
+                 ngspice would connect it to the ground"
+            ));
+        }
+        if report.ground_ports.len() > LISTED {
+            item(format!("{} more ports are named gnd and on another net. Use --json to list them", report.ground_ports.len() - LISTED));
+        }
         let rules = &report.options.parameters;
         let ignored = rules.iter().filter(|rule| rule.check == Check::Ignored).map(|rule| format!("{} {}", rule.element, rule.parameter));
         item(format!("Ignored parameters: {}", or_none(listing(ignored.collect::<Vec<_>>().into_iter()))));
@@ -235,6 +260,9 @@ impl Printer<'_> {
         item(format!("Pieces of diffusion that nothing connects to: {}", scope.idle_diffusion));
         item(format!("Wells with no transistor and no connected tap: {}", scope.idle_wells));
         item(format!("Labels on layers that do not conduct: {}", scope.labels_not_read));
+        if !self.without_conductor.is_empty() {
+            item(no_conductor_text(self.without_conductor.iter().map(|&layer| self.layer(layer))));
+        }
         item(format!("Labels inside placed cells, which name nothing here: {}", labels_in_placed_cells(layout.connectivity())));
 
         lines.push(SCOPE.to_owned());
@@ -267,7 +295,7 @@ impl Printer<'_> {
         let merges = |lists: &mut Lists, kind, merges: &[Merge]| {
             lists.array(kind, merges, |_, merge| Ok(json!({ "device": merge.device, "from": merge.from }).to_string()))
         };
-        let arrays = [
+        let mut arrays = vec![
             (
                 "findings",
                 lists.array("findings", layout.findings(), |_, finding| {
@@ -298,13 +326,22 @@ impl Printer<'_> {
             ("netlist_merges", merges(&mut lists, "netlist_merges", &report.schematic_merges)?),
         ];
         let (scope, provenance) = (layout.scope(), layout.provenance());
+        if !scope.linked_names.is_empty() {
+            let layers = scope.linked_names.iter().map(|LinkedNames { layer, conductor, names }| {
+                let name = |layer| self.layers.get(layer);
+                let members = json!({ "layer": layer.0, "layer_name": name(layer), "conductor": conductor.0, "conductor_name": name(conductor) });
+                let names = lists.array("names_from_other_layers", names, |_, name| Ok(json!(name).to_string()))?;
+                Ok(object(&members, &[("names", names)]))
+            });
+            arrays.push(("names_from_other_layers", format!("[{}]", layers.collect::<Result<Vec<_>>>()?.join(","))));
+        }
         let [layout_ports, netlist_ports] = self.port_counts();
         let undecided = if let Verdict::Undecided { reason } = self.found() { Some(reason) } else { None };
         let rules = report.options.parameters.iter().map(|rule| {
             let ppm = if let Check::Within { ppm } = rule.check { Some(ppm) } else { None };
             json!({ "element": rule.element.to_string(), "parameter": rule.parameter, "ignored": rule.check == Check::Ignored, "tolerance_ppm": ppm })
         });
-        let members = json!({
+        let mut members = json!({
             "library": args.library,
             "cell": args.cell,
             "status": status(&report.verdict),
@@ -338,6 +375,10 @@ impl Printer<'_> {
             },
             "parameter_rules": rules.collect::<Vec<_>>(),
             "default_parameters": { "layout": report.layout_defaults, "netlist": report.schematic_defaults },
+            "ports_named_gnd_on_other_nets": report.ground_ports.iter().map(|GroundPort { side, subcircuit, port, instances }| {
+                let side = if *side == Side::Layout { "layout" } else { "netlist" };
+                json!({ "side": side, "subcircuit": subcircuit, "port": port, "instances": instances })
+            }).collect::<Vec<_>>(),
             "parameters_compared_as_text": report.text_parameters.iter().map(|text| {
                 json!({ "element": text.element.to_string(), "parameter": text.parameter, "devices": text.devices })
             }).collect::<Vec<_>>(),
@@ -365,6 +406,9 @@ impl Printer<'_> {
             "technology": provenance.pdk,
             "tool": report.provenance.as_ref().map(|provenance| json!({ "name": provenance.tool, "version": provenance.tool_version })),
         });
+        if !self.without_conductor.is_empty() {
+            members["layers_without_conductor"] = layers_json(&self.layers, self.without_conductor.iter());
+        }
         Ok(object(&members, &arrays))
     }
 }
@@ -479,7 +523,7 @@ mod tests {
         for (verdict, whole) in [(undecided.clone(), "undecided"), (Verdict::Incomplete { findings: 1, found: Box::new(undecided) }, "incomplete")] {
             report.verdict = verdict;
             assert!(!report.matched());
-            let printer = Printer { args: &args, netlist, layout: &layout, report: &report, layers: BTreeMap::new() };
+            let printer = Printer { args: &args, netlist, layout: &layout, report: &report, layers: BTreeMap::new(), without_conductor: Vec::new() };
             let text = printer.text()?;
             assert!(text.contains("\nUndecided, which is not a match: the search reached its limit\n"), "{text}");
             assert_eq!(text.contains(NOT_PROVEN), whole == "incomplete");
@@ -494,7 +538,7 @@ mod tests {
 
         // A comparison lists a limited number of differences, and then says how many there are.
         report.verdict = Verdict::Mismatched { mismatches: vec![Mismatch::MisplacedPorts { ports: vec![] }], omitted: 3 };
-        let printer = Printer { args: &args, netlist, layout: &layout, report: &report, layers: BTreeMap::new() };
+        let printer = Printer { args: &args, netlist, layout: &layout, report: &report, layers: BTreeMap::new(), without_conductor: Vec::new() };
         let text = printer.text()?;
         assert!(text.contains("\nMismatched: 4 difference(s)\n"), "{text}");
         assert!(text.contains("\n3 more differences were found and are not listed anywhere\n"), "{text}");

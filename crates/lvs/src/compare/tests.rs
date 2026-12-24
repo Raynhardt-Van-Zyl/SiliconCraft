@@ -2,11 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use proptest::prelude::*;
 use siliconcraft_database::Revision;
-use siliconcraft_netlist::{Dialect, Netlist, parse};
+use siliconcraft_netlist::{Dialect, Netlist, flatten, parse};
 use siliconcraft_pdk::PdkLock;
 
 use super::*;
-use crate::{Check, DesignRevision, ParallelTransistors, ParameterRule, Reduction, Terminal};
+use crate::{Check, DesignRevision, GroundPort, ParallelTransistors, ParameterRule, Reduction, Terminal};
 
 /// A netlist of one subcircuit `top` with these ports and cards.
 fn top(ports: &str, cards: &str) -> Netlist {
@@ -101,14 +101,88 @@ fn ports_and_global_nets_correspond_by_name() {
     matches(&grounded("0"), &grounded("0"));
     matches(&grounded("n1"), &grounded("n2"));
     matches(&grounded("VDD!"), &grounded("vdd!"));
-    for (net, other) in [("0", "n1"), ("0", "gnd"), ("gnd", "n1"), ("vdd!", "vdd"), ("vdd!", "vss!")] {
+    for (net, other) in [("0", "n1"), ("0", "gnd!"), ("gnd", "n1"), ("vdd!", "vdd"), ("vdd!", "vss!")] {
         assert_eq!(differs(&grounded(net), &grounded(other)).len(), 1, "{net} and {other}");
     }
     // A port on one side and a global net on the other.
-    assert_eq!(differs(&top("a", "R1 a gnd 1"), &top("a gnd", "R1 a gnd 1")), ["ports or global nets only in the schematic: gnd (= gnd)"]);
+    assert_eq!(differs(&top("a", "R1 a gnd 1"), &top("a gnd", "R1 a gnd 1")), ["ports or global nets only in the schematic: gnd (= 0)"]);
     // That is a mismatch, also where equal devices leave a choice.
     let equal = "C1 a gnd 1\nC2 a gnd 1";
-    assert_eq!(differs(&top("a gnd", equal), &top("a", equal)), ["ports or global nets only in the layout: gnd (= gnd)"]);
+    assert_eq!(differs(&top("a gnd", equal), &top("a", equal)), ["ports or global nets only in the layout: gnd (= 0)"]);
+}
+
+/// ngspice has one ground, so a circuit that uses both names has one too.
+#[test]
+fn the_ground_is_one_net_by_each_of_its_names() {
+    let grounded = |source: &str, bulk: &str| top("a b y vdd", &NAND.replace("vss nch", &format!("{bulk} nch")).replace("vss", source));
+    let names = ["0", "gnd", "GND"];
+    for (layout, schematic) in names.into_iter().flat_map(|source| names.map(|bulk| (source, bulk))).flat_map(|pair| names.map(|name| (name, pair))) {
+        let mapping = matches(&grounded(layout, layout), &grounded(schematic.0, schematic.1));
+        let ground = |net: &str| net == "0" || net.eq_ignore_ascii_case("gnd");
+        assert_eq!(mapping.nets.iter().filter(|pair| ground(&pair.layout) && ground(&pair.schematic)).count(), 1);
+        // A bulk on another net is another circuit, also if its name looks like the ground.
+        for other in ["sub", "gnd!", "x.gnd"] {
+            assert!(!report(&grounded(layout, other), &grounded(schematic.0, schematic.1)).matched());
+        }
+    }
+    // The port is the ground too, and gives it its name in the report.
+    let port = |net: &str| top("a b y vdd GND", &NAND.replace("vss nch", &format!("{net} nch")).replace("vss", "gnd"));
+    for net in names {
+        let mapping = matches(&port(net), &port("0"));
+        assert!(mapping.nets.contains(&Pair { layout: "GND".into(), schematic: "GND".into() }), "{:?}", mapping.nets);
+    }
+    assert_eq!(
+        differs(&port("0"), &top("a b y vdd vss", NAND)),
+        ["ports or global nets only in the layout: GND (= vss); only in the schematic: vss (= GND)"]
+    );
+}
+
+/// A library cell with a port `GND` on the supply `vss`, as most kits have them. A layout is connected as the lines say.
+#[test]
+fn a_port_named_gnd_is_on_the_net_of_its_instance_and_the_report_says_so() {
+    let cell = |bulk: &str| {
+        format!("title\n.subckt inv a y VDD GND\nMP y a VDD VDD pch\nMN y a gnd {bulk} nch\n.ends\n.subckt unused a b\nX1 a a b b inv\n.ends\n")
+    };
+    let schematic = |cell: &str, net: &str, ports: &str| {
+        parse(&format!("{cell}.subckt top a y vdd {ports}\nX1 a n vdd {net} inv\nX2 n y vdd {net} inv\n.ends"), Dialect::Ngspice).unwrap()
+    };
+    let flat = |net: &str, ports: &str| {
+        let pair = |a: &str, y: &str| format!("MP{y} {y} {a} vdd vdd pch\nMN{y} {y} {a} {net} {net} nch\n");
+        top(&format!("a y vdd {ports}"), &(pair("a", "n") + &pair("n", "y")))
+    };
+    let on_vss = schematic(&cell("GND"), "vss", "vss");
+    let ground_port = GroundPort { side: Side::Schematic, subcircuit: "inv".into(), port: "GND".into(), instances: 2 };
+    for (layout, matched) in [(flat("vss", "vss"), true), (flat("0", "vss"), false), (flat("gnd", ""), false)] {
+        let report = report(&layout, &on_vss);
+        assert_eq!((report.matched(), report.ground_ports), (matched, vec![ground_port.clone()]));
+    }
+    let both = report(&on_vss, &on_vss);
+    assert!(both.matched());
+    assert_eq!(both.ground_ports, [GroundPort { side: Side::Layout, ..ground_port.clone() }, ground_port]);
+    // Through another cell, by its port `gnd` or by one with any name. An instance of that one on the ground is no reason.
+    for (port, instances) in [("gnd", "XA a y vdd vss mid"), ("p", "XA a y vdd vss mid\nXB y z vdd 0 mid")] {
+        let middle =
+            format!("{}.subckt mid a y vdd {port}\nX1 a y vdd {port} inv\n.ends\n.subckt top a y z vdd vss\n{instances}\n.ends", cell("GND"));
+        let netlist = parse(&middle, Dialect::Ngspice).unwrap();
+        let found: Vec<_> = report(&netlist, &netlist).ground_ports.into_iter().map(|port| (port.side, port.subcircuit, port.instances)).collect();
+        let expected = |side| [(side, "inv".to_owned(), 1), (side, "mid".to_owned(), 1)].into_iter().take(if port == "gnd" { 2 } else { 1 });
+        assert_eq!(found, expected(Side::Layout).chain(expected(Side::Schematic)).collect::<Vec<_>>());
+    }
+    let grounded = format!("{}.subckt mid a y vdd p\nX1 a y vdd p inv\n.ends\n.subckt top a y vdd\nXA a y vdd 0 mid\n.ends", cell("GND"));
+    let grounded = parse(&grounded, Dialect::Ngspice).unwrap();
+    assert_eq!(report(&grounded, &grounded).ground_ports, []);
+    // On the ground there is nothing to say, by whichever names.
+    for (bulk, net, other) in [("GND", "0", "gnd"), ("0", "gnd", "0"), ("0", "GND", "GND")] {
+        let report = report(&flat(other, ""), &schematic(&cell(bulk), net, ""));
+        assert_eq!((report.matched(), report.ground_ports), (true, vec![]), "{bulk} {net} {other}");
+    }
+    // A cell that calls two nets the ground has no sound reading.
+    let options = CompareOptions::default();
+    refused(with(&flat("vss", "vss"), &schematic(&cell("0"), "vss", "vss"), &options), "but the subcircuit uses the net \"0\" too");
+    let below = cell("GND").replace(".ends\n.subckt unused", "X1 y low\n.ends\n.subckt low a\nMN a a 0 0 nch\n.ends\n.subckt unused");
+    refused(with(&flat("vss", "vss"), &schematic(&below, "vss", "vss"), &options), "in itself or under it, which is the same ground");
+    let global = cell("GND").replace("title\n", "title\n.global gnd\n");
+    refused(with(&flat("vss", "vss"), &schematic(&global, "vss", "vss"), &options), "a .global card makes that name one net everywhere");
 }
 
 #[test]
@@ -173,21 +247,24 @@ fn numbers_words_and_defaults() {
     assert!(!report(&top(ports, "D1 a b dio 2"), &top(ports, "D1 a b dio")).matched());
     assert!(!report(&top(ports, "R1 a b 1k rpoly"), &top(ports, "R1 a b 1k")).matched());
 
-    // Words compare as text, and so do numbers with too many decimal places. The report lists them.
-    let words = report(&device("region=SAT w=1.2345F"), &device("region=sat w=1.2345f"));
+    // Words compare as text, and so do numbers with more than 36 digits or places. The report lists them.
+    let words = report(&device("region=SAT w=1.2345F ad=1E-40"), &device("region=sat w=1.2345f ad=1e-40"));
     assert!(words.matched());
     let text = |parameter: &str| TextParameter { element: 'M', parameter: parameter.into(), devices: 2 };
-    assert_eq!(words.text_parameters, [text("region"), text("w")]);
+    assert_eq!(words.text_parameters, [text("ad"), text("region")]);
     // The count is of devices, and the name is that of the end.
-    let two = top(ports, "M1 a b c d nch as=1e-19\nM2 a b c d nch as=1e-19");
+    let two = top(ports, "M1 a b c d nch as=1e-40\nM2 a b c d nch as=1e-40");
     assert_eq!(report(&two, &two).text_parameters, [TextParameter { element: 'M', parameter: "as".into(), devices: 4 }]);
-    // Such a number equals only itself, in any spelling or as the result of an expression. With more than 36 places
-    // only the spelling counts.
-    let text = "in the schematic (compared as text): M1 = M1";
-    matches(&device("w=1e-19"), &device("w=0.1e-18"));
+    // A number equals itself in any spelling and as the result of an expression, and no other number, however small or
+    // large they are. With more than 36 places only the spelling counts.
+    matches(&device("w=1e-36"), &device("w=0.01e-34"));
     matches(&device("w=1.2345f"), &device("w={0.5*2.469f}"));
+    matches(&device("w=1e35"), &device("w={1e20*1e15}"));
+    assert_eq!(differs(&device("w=1e-36"), &device("w=0")), ["w is 1e-36 in the layout, 0 in the schematic: M1 = M1"]);
+    assert_eq!(differs(&device("w=1e-36"), &device("w=1e35")), ["w is 1e-36 in the layout, 1e35 in the schematic: M1 = M1"]);
+    let text = "in the schematic (compared as text): M1 = M1";
     assert_eq!(differs(&device("w=1e-40"), &device("w=0.1e-39")), [format!("w is 1e-40 in the layout, 0.1e-39 {text}")]);
-    assert_eq!(differs(&device("w=0"), &device("w=1e-19")), [format!("w is 0 in the layout, 1e-19 {text}")]);
+    assert_eq!(differs(&device("w=0"), &device("w=1e-40")), [format!("w is 0 in the layout, 1e-40 {text}")]);
     // `10A` is ten ampere or ten atto, and `1e-12F` a picofarad or a millionth of a femto.
     let options = CompareOptions::default();
     refused(with(&device("w=10A"), &device("w=10A"), &options), "layout: \"w\" of \"M1\" in subcircuit \"top\": \"10A\": \"10A\" is ambiguous");
@@ -251,8 +328,6 @@ fn what_cannot_be_compared_is_refused() {
         refused(with(&undefined, &undefined, &options), &format!("layout: \"w\" of \"R1\" in subcircuit \"top\": {text:?}: "));
         refused(with(&plain, &undefined, &options), &format!("schematic: \"w\" of \"R1\" in subcircuit \"top\": {text:?}: "));
     }
-    refused(with(&top("a", "R1 a 0 1e21"), &plain, &options), "layout: \"R1\": r: 1e21 is beyond 1.7e20");
-    refused(with(&plain, &top("a", "R1 a 0 1 w=-1e21"), &options), "schematic: \"R1\": w: -1e21 is beyond 1.7e20");
     // A name is only a word as long as nothing gives it a value.
     let named = |parameters: &str| top(&format!("a {parameters}"), "R1 a 0 1 note=wide");
     assert_eq!(report(&named(""), &named("")).text_parameters.len(), 1);
@@ -303,6 +378,15 @@ fn tolerances_are_a_part_of_the_schematic_value() {
         ("0", "0", true),
         ("1p", "0", false),
         ("-1050", "-1k", true),
+        // As small and as large as they come.
+        ("1.2345f", "1.25f", true),
+        ("1.1874999999999999999999f", "1.25f", false),
+        ("1.05e-34", "1e-34", true),
+        ("1.06e-34", "1e-34", false),
+        ("105e33", "1e35", true),
+        ("105000000000000000000000000000000001", "1e35", false),
+        ("1e-36", "1e35", false),
+        ("1e35", "1e-36", false),
     ] {
         let report = with(&resistor(layout), &resistor(schematic), &five_percent).unwrap();
         assert_eq!(report.matched(), same, "{layout} and {schematic}");
@@ -579,7 +663,7 @@ fn memory_arrays_without_ports_need_no_exhaustive_search() {
     let sides = [&layout, &schematic].map(|cards| top("vdd vss", &cards.join("\n")));
     let [layout_side, schematic_side] = sides.each_ref().map(|netlist| Source { netlist, top: "top" });
     let little = Effort { fixed: 0, per_terminal: 64 };
-    assert!(compare_within(layout_side, schematic_side, &CompareOptions::default(), little).unwrap().matched());
+    assert!(compare_within(layout_side, schematic_side, &CompareOptions::default(), None, little).unwrap().matched());
 
     // Move one access transistor to another word line.
     let mut moved = layout.clone();
@@ -623,7 +707,7 @@ fn a_chained_tolerance_does_not_make_equal_parts_hard_to_pair() {
     let schematic = top("vdd vss", &cards.join("\n"));
     let compared = |layout: &Netlist, effort: Effort| {
         let [layout, schematic] = [layout, &schematic].map(|netlist| Source { netlist, top: "top" });
-        compare_within(layout, schematic, &five_percent, effort).unwrap().verdict
+        compare_within(layout, schematic, &five_percent, None, effort).unwrap().verdict
     };
     let little = Effort { fixed: 0, per_terminal: 64 };
     let layout: Vec<_> = cards.iter().rev().map(|card| card.replace(" 1k", " 1.01k")).collect();
@@ -648,14 +732,14 @@ fn a_search_beyond_the_limit_is_undecided() {
     let (layout, schematic) = (circulant(40, &[1, 5]), circulant(40, &[1, 7]));
     assert!(matches!(report(&layout, &schematic).verdict, Verdict::Mismatched { .. }));
     let [layout, schematic] = [&layout, &schematic].map(|netlist| Source { netlist, top: "top" });
-    let limited = compare_within(layout, schematic, &CompareOptions::default(), Effort { fixed: 100, per_terminal: 0 }).unwrap();
+    let limited = compare_within(layout, schematic, &CompareOptions::default(), None, Effort { fixed: 100, per_terminal: 0 }).unwrap();
     assert!(!limited.matched());
     assert!(matches!(&limited.verdict, Verdict::Undecided { reason } if reason.contains("reached its limit")), "{limited:?}");
     // Circuits with different ports differ, however far the search gets.
     let mut named = layout.netlist.clone();
     named.subcircuits[0].ports.push("n0".into());
     let named = Source { netlist: &named, top: "top" };
-    let limited = compare_within(named, schematic, &CompareOptions::default(), Effort { fixed: 100, per_terminal: 0 }).unwrap();
+    let limited = compare_within(named, schematic, &CompareOptions::default(), None, Effort { fixed: 100, per_terminal: 0 }).unwrap();
     assert!(matches!(&limited.verdict, Verdict::Mismatched { mismatches, .. } if matches!(mismatches[0], Mismatch::Ports { .. })), "{limited:?}");
 }
 
@@ -734,8 +818,77 @@ fn isomorphic(ports: usize, left: &[Card], right: &[Card]) -> bool {
     permutations.into_iter().any(|image| count(left, &image) == goal)
 }
 
+/// Whether the second port is called `gnd`, the nets of the transistors, and those of the instances with how many levels down
+/// each is. Net 0 is the first port, 1 the second one, 2 an inner net and all others the ground.
+type Level = (bool, Vec<[usize; 4]>, Vec<(usize, [usize; 2])>);
+
+/// `top` and two subcircuits under it. Each place that is the ground gets the next name of `picks`.
+fn hierarchy(levels: &[Level], picks: &[usize]) -> Netlist {
+    let mut picks = picks.iter().cycle();
+    let mut text = String::from("title\n");
+    for (at, (is_ground, transistors, instances)) in levels.iter().enumerate() {
+        let port = if *is_ground { ["gnd", "GND"][picks.next().unwrap() % 2] } else { "q" };
+        let mut net = |net: usize| ["p", port, "x"].get(net).copied().unwrap_or_else(|| ["0", "gnd", "GND"][*picks.next().unwrap()]);
+        let name = |at: usize| if at == 0 { "top".to_owned() } else { format!("c{at}") };
+        text += &format!(".subckt {} p {port}\n", name(at));
+        for (index, nets) in transistors.iter().enumerate() {
+            text += &format!("M{index} {} nch\n", nets.map(&mut net).join(" "));
+        }
+        for (index, (down, nets)) in instances.iter().enumerate().filter(|(_, (down, _))| at + down < levels.len()) {
+            text += &format!("X{index} {} {}\n", nets.map(&mut net).join(" "), name(at + down));
+        }
+        text += ".ends\n";
+    }
+    parse(&text, Dialect::Ngspice).unwrap()
+}
+
+fn levels() -> impl Strategy<Value = Vec<Level>> {
+    let net = 0..6_usize;
+    let transistors = prop::collection::vec([net.clone(), net.clone(), net.clone(), net.clone()], 1..3);
+    let instances = prop::collection::vec((1..3_usize, [net.clone(), net]), 0..3);
+    prop::collection::vec((any::<bool>(), transistors, instances), 3)
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(1500))]
+
+    /// Which name the ground has in which place changes no verdict, and a circuit matches itself by other names. One that puts
+    /// a port `gnd` on another net can be refused by one name and not by the other, because then they are two nets in it.
+    #[test]
+    fn renaming_the_ground_changes_no_verdict(
+        levels in levels(),
+        change in prop::option::of((0..3_usize, 0..2_usize, 0..4_usize, 0..4_usize)),
+        picks in prop::collection::vec(prop::collection::vec(0..3_usize, 1..40), 4),
+    ) {
+        let mut other = levels.clone();
+        if let Some((level, transistor, terminal, net)) = change {
+            let transistors = &mut other[level].1;
+            let at = transistor % transistors.len();
+            transistors[at][terminal] = net;
+        }
+        let [a, b, c, d] = [(&other, 0), (&levels, 1), (&other, 2), (&levels, 3)].map(|(levels, at)| hierarchy(levels, &picks[at]));
+        let is_simulated = [&a, &b, &c, &d].map(|netlist| flatten(netlist, "top").is_ok());
+        prop_assert_eq!((is_simulated[0], is_simulated[1]), (is_simulated[2], is_simulated[3]));
+        let options = CompareOptions::default();
+        match (with(&a, &b, &options), with(&c, &d, &options)) {
+            (Ok(one), Ok(two)) => {
+                prop_assert_eq!(one.matched(), two.matched());
+                prop_assert_eq!(std::mem::discriminant(&one.verdict), std::mem::discriminant(&two.verdict));
+                prop_assert!(one.matched() || change.is_some());
+                // The report says so exactly if a simulation would be about another circuit.
+                for (report, first) in [(&one, 0), (&two, 2)] {
+                    let has = |side| report.ground_ports.iter().any(|port| port.side == side);
+                    prop_assert_eq!([has(Side::Layout), has(Side::Schematic)], [!is_simulated[first], !is_simulated[first + 1]]);
+                }
+            }
+            (one, two) => {
+                prop_assert!(!is_simulated[0] || !is_simulated[1]);
+                for refusal in [one, two].into_iter().filter_map(Result::err) {
+                    prop_assert!(refusal.to_string().contains("rename the port"), "{}", refusal);
+                }
+            }
+        }
+    }
 
     /// The verdict on small circuits is that of trying every mapping.
     #[test]
@@ -830,4 +983,38 @@ fn terminals_are_named_by_role() {
     let terminal = |device: &str| Terminal { device: device.into(), terminal: "emitter" };
     let net = |net: &str| crate::NetRef { net: net.into(), counterpart: Some(net.into()) };
     assert_eq!(mismatches, [Mismatch::Connection { layout: net("c"), schematic: net("d"), terminals: vec![(terminal("Q1"), terminal("Q7"))] }]);
+}
+
+/// 105,000 devices, most of them with values of their own: fingers, capacitors in parallel and resistors in series. To
+/// see how long each comparison takes, run it with `--ignored --nocapture`.
+#[test]
+#[ignore = "takes a minute"]
+fn a_hundred_thousand_devices() {
+    let stage = |at: usize| {
+        let (gate, next) = (format!("n{at}"), format!("n{}", at + 1));
+        [
+            format!("MA{at} {next} {gate} vss vss nch w={at}.5n l=0.1u ad=1.{at}p"),
+            format!("MB{at} {next} {gate} vss vss nch w=1u l=0.1u ad=1p"),
+            format!("MP{at} {next} {gate} vdd vdd pch w=2.{at}u l=0.1u"),
+            format!("CA{at} {next} vss 1.{at}f"),
+            format!("CB{at} vss {next} 2f"),
+            format!("RA{at} {next} x{at} 1.{at}k"),
+            format!("RB{at} x{at} vdd 3{at}"),
+        ]
+    };
+    let cards: Vec<String> = (0..15_000).flat_map(stage).collect();
+    let (schematic, layout) = (top("n0 vdd vss", &cards.join("\n")), top("n0 vdd vss", &cards.iter().rev().cloned().collect::<Vec<_>>().join("\n")));
+    let reduction = Reduction { parallel_transistors: ParallelTransistors::AddWidths, parallel_capacitors: true, series_resistors: true };
+    let tolerance = [('M', "w"), ('C', "c"), ('R', "r")].map(|(element, parameter)| rule(element, parameter, Check::Within { ppm: 1 }));
+    for (name, options) in [
+        ("exact", CompareOptions::default()),
+        ("with a tolerance", rules(tolerance.to_vec())),
+        ("reduced", CompareOptions { reduction, ..CompareOptions::default() }),
+        ("reduced, with a tolerance", CompareOptions { reduction, ..rules(tolerance.to_vec()) }),
+    ] {
+        let start = std::time::Instant::now();
+        let report = with(&layout, &schematic, &options).unwrap();
+        println!("{name}: {:?}, merged: {}", start.elapsed(), report.layout_merges.len());
+        assert!(report.matched(), "{name}");
+    }
 }

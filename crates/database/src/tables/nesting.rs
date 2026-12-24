@@ -9,12 +9,13 @@
 //! Related Problems", ACM Transactions on Algorithms 12(2). The levels only save time. The answer is
 //! that of a full search whatever they are, as long as no cell is above one that it places.
 
-use std::collections::btree_map::{Entry, Keys};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use super::Tables;
-use crate::{CellId, Instance, InstanceId, ViewId};
+use super::bytes::map_beside;
+use crate::shared_map::Keys;
+use crate::{CellId, Instance, InstanceId, SharedMap, ViewId};
 
 /// How many placements a search upwards follows before it gives up. A new level needs a search that gave
 /// up, through this many placements of cells on the level below. While nothing is removed there are
@@ -33,9 +34,18 @@ pub(crate) struct Nesting {
     /// nothing else. A placement adds one level at most, so it cannot overflow.
     level: u64,
     /// The cells it places, with how many instances place each.
-    masters: BTreeMap<CellId, u64>,
+    masters: SharedMap<CellId, u64>,
     /// The cells that place it.
-    parents: BTreeSet<CellId>,
+    parents: SharedMap<CellId, ()>,
+}
+
+impl Nesting {
+    /// About how many bytes this takes beside the place of the cell in the other design.
+    pub(super) fn bytes_beside(&self, other: Option<&Self>) -> usize {
+        let Self { level: _, masters, parents } = self;
+        let masters = map_beside(masters, other.map(|other| &other.masters), |_, _| 0);
+        masters.saturating_add(map_beside(parents, other.map(|other| &other.parents), |_, ()| 0))
+    }
 }
 
 /// A placement that keeps the hierarchy free of cycles, and the cells it puts on another level.
@@ -115,7 +125,7 @@ impl Tables {
         let mut pending = vec![cell];
         let mut steps = 0;
         while let Some(cell) = pending.pop() {
-            for &parent in self.nesting(cell).into_iter().flat_map(|nesting| &nesting.parents) {
+            for &parent in self.nesting(cell).into_iter().flat_map(|nesting| nesting.parents.keys()) {
                 if steps == limit {
                     return None;
                 }
@@ -137,13 +147,18 @@ impl Tables {
             }
         }
         if let Some(nesting) = self.nesting_mut(parent) {
-            *nesting.masters.entry(master).or_default() += 1;
+            match nesting.masters.get_mut(&master) {
+                Some(count) => *count += 1,
+                None => {
+                    nesting.masters.insert(master, 1);
+                }
+            }
         }
         // A record that says so already is left alone, because changing a shared record copies it.
-        if self.nesting(master).is_some_and(|nesting| !nesting.parents.contains(&parent))
+        if self.nesting(master).is_some_and(|nesting| !nesting.parents.contains_key(&parent))
             && let Some(nesting) = self.nesting_mut(master)
         {
-            nesting.parents.insert(parent);
+            nesting.parents.insert(parent, ());
         }
         if let Some(view) = self.view_mut(view) {
             view.add_instance(instance);
@@ -156,11 +171,11 @@ impl Tables {
         let parent = view.cell;
         let removed = view.remove_instance(instance)?;
         if let Some(nesting) = self.nesting_mut(parent)
-            && let Entry::Occupied(mut count) = nesting.masters.entry(removed.master)
+            && let Some(count) = nesting.masters.get_mut(&removed.master)
         {
-            *count.get_mut() -= 1;
-            if *count.get() == 0 {
-                count.remove();
+            *count -= 1;
+            if *count == 0 {
+                nesting.masters.remove(&removed.master);
                 if let Some(nesting) = self.nesting_mut(removed.master) {
                     nesting.parents.remove(&parent);
                 }
@@ -181,11 +196,11 @@ impl Tables {
         for (cell, masters) in masters {
             for &master in masters.keys() {
                 if let Some(nesting) = self.nesting_mut(master) {
-                    nesting.parents.insert(cell);
+                    nesting.parents.insert(cell, ());
                 }
             }
             if let Some(nesting) = self.nesting_mut(cell) {
-                nesting.masters = masters;
+                nesting.masters = masters.into_iter().collect();
             }
         }
     }

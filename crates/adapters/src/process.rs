@@ -12,9 +12,12 @@ use crate::log::{Classify, Log, Reader};
 use crate::memory::Watch;
 use crate::{Refusal, Result};
 
-/// How long to wait for what should take no time: the last output of a program that has exited, or
-/// the end of one that was killed.
+/// How long to wait for what should take no time: the end of a program that was killed, or its last output.
 const GRACE: Duration = Duration::from_secs(3);
+/// How often to look for the end of the output of a program that has exited, with [`LONGEST_PAUSE`] between two
+/// looks. That is about ten seconds. These are turns and not a time, because on a very busy computer the thread
+/// that reads the output can go without a turn for seconds. This one then gets few turns too, and waits longer.
+const LAST_LOOKS: u32 = 400;
 /// How long the system command that ends a process tree may take.
 #[cfg(any(unix, windows))]
 const KILL_LIMIT: Duration = Duration::from_secs(10);
@@ -185,16 +188,13 @@ pub(crate) fn run(program: &Program, options: &RunOptions) -> Result<(End, Log)>
         pause = (pause * 2).min(LONGEST_PAUSE);
     };
     let end = match ended {
-        // It may have ended by itself just when it was cancelled.
-        Ok(status) if reader.wait(GRACE) => {
-            if options.cancel.is_cancelled() {
-                End::Stopped("was cancelled".to_owned())
-            } else {
-                End::Exited(status.into())
-            }
-        }
+        Ok(status) if output_ends(&reader, &options.cancel) => End::Exited(status.into()),
         ended => {
-            let mut reason = ended.err().unwrap_or_else(|| "exited, but left a process running that still had its output open".to_owned());
+            let mut reason = ended.err().unwrap_or_else(|| {
+                // It may have ended by itself just when it was cancelled.
+                let left = "exited, but left a process running that still had its output open";
+                if options.cancel.is_cancelled() { "was cancelled" } else { left }.to_owned()
+            });
             let dead = kill_tree(&mut child);
             if !reader.wait(GRACE) || !dead {
                 reason.push_str("; a process it started may still be running");
@@ -203,6 +203,12 @@ pub(crate) fn run(program: &Program, options: &RunOptions) -> Result<(End, Log)>
         }
     };
     Ok((end, reader.log()))
+}
+
+/// Whether the output of a program that has exited comes to its end. It does not while a process that the program
+/// started has it open. A cancelled run is not waited for, and its output does not count.
+fn output_ends(reader: &Reader, cancel: &Cancel) -> bool {
+    (0..LAST_LOOKS).any(|_| cancel.is_cancelled() || reader.wait(LONGEST_PAUSE)) && !cancel.is_cancelled()
 }
 
 /// End a process and what it started, and return whether the process itself is gone. If it has
@@ -283,5 +289,41 @@ fn exits_within(child: &mut Child, limit: Duration) -> bool {
             Ok(None) if start.elapsed() < limit => thread::sleep(Duration::from_millis(5)),
             _ => return false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::log::Notice;
+
+    use super::*;
+
+    /// Output that ends after a while, as it does when the thread that reads it gets no turn for so long.
+    struct EndsAfter(Duration);
+
+    impl io::Read for EndsAfter {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            thread::sleep(self.0);
+            Ok(0)
+        }
+    }
+
+    fn reader(end: Duration) -> io::Result<Reader> {
+        Reader::start(EndsAfter(end), 100, |_| Notice::Nothing)
+    }
+
+    #[test]
+    fn output_that_is_read_late_is_still_output() -> io::Result<()> {
+        assert!(output_ends(&reader(GRACE + Duration::from_secs(1))?, &Cancel::default()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_cancelled_run_does_not_wait_for_its_last_output() -> io::Result<()> {
+        let (cancel, start) = (Cancel::default(), Instant::now());
+        cancel.cancel();
+        assert!(!output_ends(&reader(Duration::from_secs(600))?, &cancel));
+        assert!(start.elapsed() < Duration::from_secs(300));
+        Ok(())
     }
 }

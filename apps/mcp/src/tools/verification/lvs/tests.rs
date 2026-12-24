@@ -13,13 +13,22 @@ use crate::tools::tests::Scratch;
 
 /// A project with one transistor without a tap.
 fn transistor() -> (Scratch, Session, ViewId) {
-    let (scratch, library) = Scratch::documented();
+    transistor_beside(&[], &[], &[])
+}
+
+/// The same with other texts in the package, and with more rectangles and labels.
+fn transistor_beside(changes: &[(&str, &str)], shapes: &[(u32, [i64; 4])], labels: &[(u32, [i64; 2], String)]) -> (Scratch, Session, ViewId) {
+    let (scratch, library) = Scratch::documented_with(changes);
     let mut database = scratch.saved();
     let cell = database.create_cell(library, "FET").unwrap();
     let view = database.add_view(cell, ViewKind::Layout).unwrap();
-    for (layer, [x0, y0, x1, y1]) in [(1, [0, 0, 300, 240]), (2, [100, -20, 200, 260]), (3, [-30, -30, 330, 270])] {
+    let transistor = [(1, [0, 0, 300, 240]), (2, [100, -20, 200, 260]), (3, [-30, -30, 330, 270])];
+    for &(layer, [x0, y0, x1, y1]) in transistor.iter().chain(shapes) {
         let area = Rect { min: Point { x: x0, y: y0 }, max: Point { x: x1, y: y1 } };
         database.insert_shape(view, LayerId(layer), Geometry::Rect(area)).unwrap();
+    }
+    for (layer, [x, y], text) in labels {
+        database.insert_shape(view, LayerId(*layer), Geometry::Label { at: Point { x: *x, y: *y }, text: text.clone() }).unwrap();
     }
     scratch.save(&database);
     let session = scratch.open();
@@ -42,7 +51,10 @@ fn characters(text: usize) -> Limits {
 
 /// The transistor compared with one that has the same size.
 fn compared() -> (Scratch, Session, Compared) {
-    let (scratch, session, view) = transistor();
+    compared_with_same(transistor())
+}
+
+fn compared_with_same((scratch, session, view): (Scratch, Session, ViewId)) -> (Scratch, Session, Compared) {
     let same = ".subckt fet\nM1 d g s b nmos_core_model w=240n l=100n\n.ends";
     let compared = with_text(&session, view, same, "fet", LIMITS).unwrap();
     (scratch, session, compared)
@@ -108,7 +120,18 @@ fn only_a_match_reads_as_a_match() {
 /// Whatever a design and a netlist hold, what every page has leaves room for the longest entry.
 #[test]
 fn the_longest_names_leave_room_for_every_difference() {
-    let (_scratch, session, mut compared) = compared();
+    // Names from 60 layers of metal1, and labels on 60 layers without a conductor.
+    let layer = |id: u32| {
+        let conductor = if id < 160 { "conductor = 11\n" } else { "" };
+        let name = "x".repeat(100);
+        format!(
+            "[[layers]]\nid = {id}\nname = '{name}{id}'\ngds_layer = {id}\ngds_datatype = 0\npurpose = 'label'\nconducting = false\n{conductor}\n"
+        )
+    };
+    let layers = (100..220).map(layer).collect::<String>() + "[[layers]]\nid = 15\n";
+    let labels: Vec<_> = (100..220).flat_map(|layer| (0..40).map(move |i| (layer, [5010, 10], format!("name_{layer}_{i}")))).collect();
+    let bench = transistor_beside(&[("[[layers]]\nid = 15\n", &layers)], &[(11, [5000, 0, 5100, 100])], &labels);
+    let (_scratch, session, mut compared) = compared_with_same(bench);
     let long = "\u{1}".repeat(5000);
     let net = || NetRef { net: long.clone(), counterpart: Some(long.clone()) };
     let pair = || Pair { layout: long.clone(), schematic: long.clone() };
@@ -132,12 +155,25 @@ fn the_longest_names_leave_room_for_every_difference() {
     let merge = || Merge { device: long.clone(), from: vec![long.clone(); 2] };
     compared.report.layout_merges = vec![merge(); 3];
     compared.report.schematic_defaults = vec![(long.clone(), long.clone()); 500];
+    // Short enough that one fits in its list.
+    let ground = || GroundPort { side: Side::Schematic, subcircuit: "\u{1}".repeat(60), port: "gnd".to_owned(), instances: 1 };
+    compared.report.ground_ports = vec![ground(); 500];
     compared.described = json!({"netlist_title": text(&long), "top": text(&long)});
-    let entries: Vec<Value> = mismatches.iter().map(|mismatch| compared.show_difference(&session, mismatch)).collect();
+    let mut entries: Vec<Value> = mismatches.iter().map(|mismatch| compared.show_difference(&session, mismatch)).collect();
+    let conductor = Some(LayerId(11));
+    let label = Finding { problem: siliconcraft_lvs::Problem::LooseLabel { text: long.clone(), conductor }, places: vec![] };
+    entries.push(show_finding(&label));
     compared.report.verdict = Verdict::Undecided { reason: long.clone() };
     let mut reply = Reply::new();
     compared.describe(&mut reply);
-    let head = reply.into_text().len();
+    let shown = reply.into_members();
+    let layers = shown["names_from_other_layers"].as_array().unwrap();
+    assert!(layers.len() > 20 && layers.iter().all(|layer| layer["names"][0].is_string() && layer["names_cut_from"] == 40), "{layers:?}");
+    assert_eq!(shown["names_from_other_layers_cut_from"], 60);
+    assert_eq!(shown["not_covered"]["layers_without_conductor"]["layers_cut_from"], 60);
+    assert_eq!(shown["ports_named_gnd_on_other_nets"].as_array().unwrap().len(), 1);
+    assert_eq!(shown["ports_named_gnd_on_other_nets_cut_from"], 500);
+    let head = Value::Object(shown).to_string().len();
     for entry in entries {
         let bytes = entry.to_string().len();
         assert!(head + bytes + 1000 < MAX_REPLY_BYTES, "{head} and {bytes}");

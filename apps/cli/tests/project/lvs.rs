@@ -60,6 +60,11 @@ MN out in vss vss nmos_core_model w={w} l=0.1u
 
 /// A project with the documented package and the cell `INV`, and the schematic in `inv.cir`.
 fn project(shapes: &Shapes, labels: &Labels) -> (Sandbox, Database, ViewId) {
+    project_with(shapes, labels, str::to_owned)
+}
+
+/// The same with some files of the package changed.
+pub(super) fn project_with(shapes: &Shapes, labels: &Labels, edit: impl Fn(&str) -> String) -> (Sandbox, Database, ViewId) {
     let sandbox = Sandbox::new();
     let package = sandbox.0.join("process");
     fs::create_dir_all(package.join("models")).unwrap();
@@ -67,7 +72,7 @@ fn project(shapes: &Shapes, labels: &Labels) -> (Sandbox, Database, ViewId) {
         for block in include_str!("../../../../docs/pdk-package-format.md").split(fence).skip(1) {
             let text = block.split("```").next().unwrap();
             let name = text.lines().next().and_then(|line| line.strip_prefix(comment)).unwrap();
-            fs::write(package.join(name), text).unwrap();
+            fs::write(package.join(name), edit(text)).unwrap();
         }
     }
     stdout(&sandbox.cli().args(["new", "amplifier", "--pdk", "process"]).output().unwrap());
@@ -93,19 +98,19 @@ pub(super) fn draw(database: &mut Database, view: ViewId, shapes: &[(u32, [i64; 
 const NETLIST: [&str; 4] = ["--netlist", "inv.cir", "--top", "INVERTER"];
 
 /// Run `lvs` and check its exit code. Its output is a report, so nothing goes to standard error.
-fn lvs(sandbox: &Sandbox, extra: &[&str], code: i32) -> String {
+pub(super) fn lvs(sandbox: &Sandbox, extra: &[&str], code: i32) -> String {
     let output = on_cell(sandbox, "lvs", "INV", &[&PDK[..], &NETLIST, extra].concat());
     assert_eq!(output.status.code(), Some(code), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     assert!(output.stderr.is_empty());
     String::from_utf8(output.stdout).unwrap()
 }
 
-fn lvs_json(sandbox: &Sandbox, code: i32) -> Value {
+pub(super) fn lvs_json(sandbox: &Sandbox, code: i32) -> Value {
     serde_json::from_str(&lvs(sandbox, &["--json"], code)).unwrap()
 }
 
 #[track_caller]
-fn has_lines(text: &str, expected: &[&str]) {
+pub(super) fn has_lines(text: &str, expected: &[&str]) {
     for line in expected {
         assert!(text.lines().any(|found| found == *line), "{line:?} is not a line of\n{text}");
     }
@@ -311,6 +316,39 @@ fn fingers_match_one_transistor_only_with_merge() {
     );
     let report: Value = serde_json::from_str(&lvs(&sandbox, &["--merge", "widths", "--json"], 2)).unwrap();
     assert_eq!((&report["merge"], &report["layout_merges"]), (&json!("widths"), &json!([{ "device": "M_100_0", "from": ["M_100_0", "M_300_0"] }])));
+}
+
+/// `gnd` and `0` are one net in the netlist, and two in a layout that does not connect them.
+#[test]
+fn the_ground_is_one_net_by_either_name() {
+    let (shapes, mut labels) = inverter();
+    labels[0].2 = "GND";
+    let (sandbox, _, _) = project(&shapes, &labels);
+    let circuit = SCHEMATIC.replace("vdd vss w", "vdd w").replace("vss vss", "gnd 0");
+    fs::write(sandbox.0.join("inv.cir"), &circuit).unwrap();
+    has_lines(&lvs(&sandbox, &[], 0), &["Matched: 2 device(s) and 4 net(s) correspond"]);
+    assert_eq!(lvs_json(&sandbox, 0)["ports_named_gnd_on_other_nets"], json!([]));
+
+    // A cell with the port on a supply is what the layout is, but not what ngspice simulates.
+    let (shapes, mut labels) = inverter();
+    let (sandbox, _, _) = project(&shapes, &labels);
+    let cell = SCHEMATIC.replace("subckt inverter", "subckt cell").replace("vss", "gnd");
+    fs::write(sandbox.0.join("inv.cir"), format!("{cell}.subckt inverter in out vdd vss\nX1 in out vdd vss cell\n.ends\n")).unwrap();
+    let note = "  Port \"gnd\" of \"cell\" in the netlist is on the net that its 1 instance(s) give it, which is not the ground. ngspice would connect it \
+                to the ground";
+    has_lines(&lvs(&sandbox, &[], 0), &["Matched: 2 device(s) and 4 net(s) correspond", note]);
+    let expected = json!([{ "side": "netlist", "subcircuit": "cell", "port": "gnd", "instances": 1 }]);
+    assert_eq!(lvs_json(&sandbox, 0)["ports_named_gnd_on_other_nets"], expected);
+
+    // The strip at the substrate tap without the rail that joins it to the source.
+    let mut open = shapes;
+    open.iter_mut().filter(|(_, area)| *area == [0, -200, 900, -100]).for_each(|(_, area)| *area = [0, -200, 400, -100]);
+    labels[0].2 = "gnd";
+    labels.push((METAL1, [560, -150], "0"));
+    let (sandbox, _, _) = project(&open, &labels);
+    fs::write(sandbox.0.join("inv.cir"), circuit).unwrap();
+    let text = lvs(&sandbox, &[], 2);
+    assert!(text.contains("\"0\", \"gnd\" are all names of the ground, but the nets with them do not connect: "), "{text}");
 }
 
 #[test]

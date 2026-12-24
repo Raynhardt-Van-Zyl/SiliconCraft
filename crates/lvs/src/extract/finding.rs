@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use siliconcraft_geometry::Rect;
+use siliconcraft_geometry::{Point, Rect};
 use siliconcraft_pdk::LayerId;
 
 use crate::report::few;
@@ -69,16 +69,24 @@ pub enum Problem {
     Short { net: usize, names: Vec<String> },
     /// One name is on several nets, which stay apart. The first keeps the name.
     NameOnSeveralNets { name: String, nets: Vec<usize> },
+    /// The names `0` and `gnd` of the ground are on several nets, which stay apart. The first is the ground.
+    GroundOnSeveralNets { names: Vec<String>, nets: Vec<usize> },
     /// A name that cannot stand in a netlist, or that another port already has in other letter case.
     UnusableName { name: String },
     /// No label puts this port of the view on a net.
     PortWithoutNet { name: String },
-    /// A label of the view on a conducting layer that is on no net, or between two.
-    LooseLabel { text: String },
+    /// A label of the view that is on no net, or between two. `conductor` is the layer that the label's layer
+    /// belongs to, and `None` for a label on a conducting layer.
+    LooseLabel { text: String, conductor: Option<LayerId> },
     /// A cut that covers a conductor it does not join, or none.
     DanglingCut,
-    /// A rectangle without width or height on a conducting or cut layer.
+    /// A rectangle without width or height on a conducting or cut layer, or on the pin or label layer of a
+    /// conductor.
     WithoutArea,
+    /// A shape on a pin or label layer that is not wholly on the `conductor` of that layer. `gap` is the lower left
+    /// corner of a unit square of it without conductor: the lowest, then the leftmost. Nothing was connected
+    /// through the shape, so a net could lack a piece here.
+    UncoveredPin { conductor: LayerId, gap: Point },
 }
 
 impl Problem {
@@ -101,11 +109,13 @@ impl Problem {
             | Self::BodyWithoutTap { .. }
             | Self::Short { .. }
             | Self::NameOnSeveralNets { .. }
+            | Self::GroundOnSeveralNets { .. }
             | Self::UnusableName { .. }
             | Self::PortWithoutNet { .. }
             | Self::LooseLabel { .. }
             | Self::DanglingCut
-            | Self::WithoutArea => (0, 0),
+            | Self::WithoutArea
+            | Self::UncoveredPin { .. } => (0, 0),
         }
     }
 }
@@ -166,15 +176,28 @@ impl fmt::Display for Problem {
             Self::NameOnSeveralNets { name, nets } => {
                 write!(f, "{name:?} names nets that do not connect: {}", few(nets, usize::to_string))
             }
+            Self::GroundOnSeveralNets { names, nets } => {
+                let names = few(names, |name| format!("{name:?}"));
+                write!(f, "{names} are all names of the ground, but the nets with them do not connect: {}", few(nets, usize::to_string))
+            }
             Self::UnusableName { name } => write!(
                 f,
                 "{name:?} cannot be a name in the netlist; use one word without ,;=(){{}}'\" that no other port has in other letter case, and not 0 \
                  for a port"
             ),
             Self::PortWithoutNet { name } => write!(f, "no label puts the port {name:?} on a net; add one on its conductor"),
-            Self::LooseLabel { text } => write!(f, "the label {text:?} is not on one conductor of its layer"),
+            Self::LooseLabel { text, conductor: None } => write!(f, "the label {text:?} is not on one conductor of its layer"),
+            Self::LooseLabel { text, conductor: Some(layer) } => {
+                write!(f, "the label {text:?} is not on one conductor of layer {}, which its layer belongs to", layer.0)
+            }
             Self::DanglingCut => f.write_str("the cut covers a conductor that it does not join, or none"),
             Self::WithoutArea => f.write_str("the rectangle has no width or no height, so it connects nothing"),
+            Self::UncoveredPin { conductor, gap } => write!(
+                f,
+                "the pin is not wholly on layer {}, which its layer belongs to: nothing is there at ({}, {}); a pin is not read as conductor, so \
+                 draw it on that layer as well",
+                conductor.0, gap.x, gap.y
+            ),
         }
     }
 }

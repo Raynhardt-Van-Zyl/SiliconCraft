@@ -9,14 +9,17 @@ use serde_json::{Map, Value, json};
 use siliconcraft_database::{Database, ViewId};
 use siliconcraft_engine::{CompareOptions, Extraction, LayerId, LvsReport, LvsSource, Refusal, Result, Session};
 use siliconcraft_geometry::Rect;
-use siliconcraft_lvs::{Finding, Mismatch, NetPlace, NetRef, Pair, ParallelTransistors, PortSource, Reduction, Side, Verdict};
+use siliconcraft_lvs::{
+    Body, Finding, GroundPort, LayoutScope, LinkedNames, Mismatch, NetPlace, NetRef, Pair, ParallelTransistors, Place, PortSource, Reduction, Side,
+    Unrecognised, Verdict,
+};
 use siliconcraft_netlist::{Dialect, Netlist, parse};
 
 use super::super::args::Args;
 use super::super::queries::list_by_position;
-use super::super::reply::{Reply, put_list, put_text, rect, text};
+use super::super::reply::{MAX_TEXT_CHARS, Reply, point, put_list, put_text, rect, text};
 use super::super::schematics::{erc_status_name, schematic_view};
-use super::nets::{labels_in_placed_cells, placed_shape};
+use super::nets::{labels_in_placed_cells, layers_without_conductor, placed_shape};
 use super::{Check, Project};
 use size::{LIMITS, Limits, check_size};
 
@@ -28,9 +31,17 @@ const WHAT: &str = "mcp::run_lvs";
 pub(in super::super) const MAX_NETLIST: usize = 256 * 1024;
 /// The most bytes of a list in the part of an answer that every page has, and in an entry.
 const PART: usize = 1024;
+/// The same for the layers that names came from.
+const LINKED: usize = 3 * PART;
 
 const SCOPE: &str = "Only MOS transistors are recognised, and drawn resistors and other devices are read as wires or not at all. No \
                      comparison with a reference LVS tool has been made, and this is not a sign-off result.";
+
+/// Added if a name comes from a layer that belongs to a conductor.
+const LINKED_SCOPE: &str = "Names from other layers are wrong if the PDK gives such a layer the wrong conductor, and then the result can be too.";
+
+/// Added if a port `gnd` is on another net than the ground.
+const GROUND_SCOPE: &str = "A port gnd on another net was taken as connected to it, but ngspice connects it to the ground instead.";
 
 /// What the layout is compared with.
 #[derive(PartialEq, Eq)]
@@ -50,6 +61,8 @@ pub(super) struct Compared {
     described: Value,
     /// How many ports the other side has.
     ports: usize,
+    /// The layers of the labels of the layout that name nothing for want of a conductor, and what to declare.
+    without_conductor: Option<Value>,
 }
 
 pub(super) fn run(project: &mut Project, args: Args) -> Result<Reply> {
@@ -125,7 +138,10 @@ fn compare(session: &Session, view: ViewId, other: Other, merge: ParallelTransis
     let options = CompareOptions { reduction: Reduction { parallel_transistors: merge, ..Reduction::default() }, ..CompareOptions::default() };
     let (layout, report) = session.run_lvs(view, LvsSource { netlist, top }, &options)?;
     let ports = port_count(netlist, top);
-    Ok(Compared { view, other, merge, layout, report, described, ports })
+    // Labels inside placed cells name nothing in a comparison, whatever their layer.
+    let own = layout.connectivity().unattached_labels().iter().filter(|label| label.label.placed.path.is_empty());
+    let without_conductor = layers_without_conductor(session, own)?;
+    Ok(Compared { view, other, merge, layout, report, described, ports, without_conductor })
 }
 
 fn cell_name(database: &Database, schematic: ViewId) -> Result<&str> {
@@ -173,7 +189,7 @@ fn meaning(verdict: &Verdict) -> String {
 impl Compared {
     fn describe(&self, reply: &mut Reply) {
         let Self { layout, report, .. } = self;
-        let (verdict, scope) = (&report.verdict, layout.scope());
+        let verdict = &report.verdict;
         reply.set("view_id", json!(self.view.0));
         reply.set("status", json!(status_name(verdict)));
         reply.set("matched", json!(report.matched()));
@@ -199,14 +215,6 @@ impl Compared {
         }
         reply.set("layout_transistor_count", json!(layout.devices().len()));
         reply.list_cut("layout_transistors", PART, devices.iter(), |(device, count)| json!({"device": text(device), "count": count}));
-        let ports_from = match scope.ports {
-            PortSource::ViewPorts => "layout_view",
-            PortSource::Labels => "labels",
-        };
-        let ports = port_count(layout.partial_netlist(), layout.top());
-        reply.set("ports", json!({"layout": ports, "layout_ports_from": ports_from, "other": self.ports}));
-        let substrate = &scope.substrate;
-        reply.set("substrate", json!({"net": text(&substrate.net), "tap_count": substrate.taps, "transistor_count": substrate.devices}));
         let merge = match self.merge {
             ParallelTransistors::Keep => json!("nothing"),
             by => json!({
@@ -228,13 +236,57 @@ impl Compared {
                 |compared| json!({"element": compared.element.to_string(), "parameter": text(&compared.parameter), "device_count": compared.devices}),
             );
         }
-        reply.set("not_covered", self.not_covered());
-        reply.set("scope", json!(SCOPE));
+        if !report.ground_ports.is_empty() {
+            reply.list_cut(
+                "ports_named_gnd_on_other_nets",
+                PART / 2,
+                report.ground_ports.iter(),
+                |GroundPort { side, subcircuit, port, instances }| {
+                    let side = if *side == Side::Layout { "layout" } else { "other" };
+                    json!({"side": side, "subcircuit": text(subcircuit), "port": text(port), "instance_count": instances})
+                },
+            );
+        }
+        self.describe_scope(reply);
     }
 
-    /// What the verdict does not cover. None of it prevents a match.
-    fn not_covered(&self) -> Value {
-        let scope = self.layout.scope();
+    /// What the verdict rests on in the layout, and what it does not cover. None of it prevents a match.
+    fn describe_scope(&self, reply: &mut Reply) {
+        // Without `..`, so that a new field cannot be left out of the answer unseen.
+        let LayoutScope {
+            substrate,
+            ports,
+            unrecognised,
+            not_given,
+            shared_models,
+            unread_layers,
+            idle_diffusion,
+            idle_wells,
+            labels_not_read,
+            linked_names,
+        } = self.layout.scope();
+        let ports_from = match ports {
+            PortSource::ViewPorts => "layout_view",
+            PortSource::Labels => "labels",
+        };
+        let ports = port_count(self.layout.partial_netlist(), self.layout.top());
+        reply.set("ports", json!({"layout": ports, "layout_ports_from": ports_from, "other": self.ports}));
+        // Its taps are on that net, or a finding says which nets they are on.
+        let Body { kind: _, place: _, net, tap_nets: _, taps, devices } = substrate;
+        reply.set("substrate", json!({"net": text(net), "tap_count": taps, "transistor_count": devices}));
+        if !linked_names.is_empty() {
+            // Whether a layer belongs to its conductor can only be judged if it is shown. So all layers of a usual process
+            // are, and the more there are, the fewer names each has.
+            let names_room = (LINKED / linked_names.len()).saturating_sub(96).clamp(64, PART / 2);
+            reply.list_cut("names_from_other_layers", LINKED, linked_names.iter(), |LinkedNames { layer, conductor, names }| {
+                let mut entry = Map::new();
+                entry.insert("layer_id".into(), json!(layer.0));
+                entry.insert("conductor_layer_id".into(), json!(conductor.0));
+                put_list(&mut entry, "names", names_room, names.iter(), |name| text(name));
+                Value::Object(entry)
+            });
+        }
+
         // Half of the list that the entry is in, so that one entry with very many names is still shown.
         let with_names = |key: &str, name: &str, list: &str, names: &[String]| {
             let mut entry = Map::new();
@@ -243,23 +295,27 @@ impl Compared {
             Value::Object(entry)
         };
         let mut not = Map::new();
-        put_list(&mut not, "unrecognised_devices", PART, scope.unrecognised.iter(), |device| text(&device.device));
-        put_list(&mut not, "parameters_not_extracted", PART, scope.not_given.iter(), |(device, parameters)| {
+        put_list(&mut not, "unrecognised_devices", PART, unrecognised.iter(), |Unrecognised { device, kind: _ }| text(device));
+        put_list(&mut not, "parameters_not_extracted", PART, not_given.iter(), |(device, parameters)| {
             with_names("device", device, "parameters", parameters)
         });
-        put_list(&mut not, "models_shared_by_devices", PART, scope.shared_models.iter(), |(model, devices)| {
-            with_names("model", model, "devices", devices)
-        });
-        put_list(&mut not, "layer_ids_not_read", PART, scope.unread_layers.iter(), |layer| json!(layer.0));
+        put_list(&mut not, "models_shared_by_devices", PART, shared_models.iter(), |(model, devices)| with_names("model", model, "devices", devices));
+        put_list(&mut not, "layer_ids_not_read", PART, unread_layers.iter(), |layer| json!(layer.0));
         for (key, count) in [
-            ("idle_diffusion_count", scope.idle_diffusion),
-            ("idle_well_count", scope.idle_wells),
-            ("label_on_other_layers_count", scope.labels_not_read),
+            ("idle_diffusion_count", *idle_diffusion),
+            ("idle_well_count", *idle_wells),
+            ("label_on_other_layers_count", *labels_not_read),
             ("label_in_placed_cells_count", labels_in_placed_cells(self.layout.connectivity())),
         ] {
             not.insert(key.into(), json!(count));
         }
-        Value::Object(not)
+        if let Some(layers) = &self.without_conductor {
+            not.insert("layers_without_conductor".into(), layers.clone());
+        }
+        reply.set("not_covered", Value::Object(not));
+        let more = [(linked_names.is_empty(), LINKED_SCOPE), (self.report.ground_ports.is_empty(), GROUND_SCOPE)];
+        let more = more.into_iter().filter(|(is_empty, _)| !is_empty).map(|(_, text)| text);
+        reply.set("scope", json!(std::iter::once(SCOPE).chain(more).collect::<Vec<_>>().join(" ")));
     }
 
     /// One difference with its names on both sides, and where the layout devices and nets in it are.
@@ -391,11 +447,32 @@ fn place(layer: LayerId, area: &Rect) -> Value {
     json!({"layer_id": layer.0, "bounds": rect(area)})
 }
 
-fn show_finding(finding: &Finding) -> Value {
+/// The message names the kind of the problem and all that is known about it.
+fn show_finding(Finding { problem, places }: &Finding) -> Value {
+    /// The most characters of a message after a label or name that it starts with.
+    const REASON: usize = 160;
     let mut entry = Map::new();
     entry.insert("problem".into(), json!("not_understood"));
-    put_text(&mut entry, "message", &finding.problem.to_string());
-    put_list(&mut entry, "layout_places", 4 * PART, finding.places.iter(), |found| place(found.layer, &found.area));
+    let message = problem.to_string();
+    put_text(&mut entry, "message", &message);
+    // Some messages start with a label and then say what is wrong with it. If the label fills all that is shown, that
+    // would be missing.
+    let length = message.chars().count();
+    if length > MAX_TEXT_CHARS {
+        entry.insert("message_end".into(), json!(message.chars().skip(length - REASON).collect::<String>()));
+    }
+    // As verification.extract_nets says it, and outside the message, which is cut if a label is very long.
+    match problem {
+        siliconcraft_lvs::Problem::UncoveredPin { conductor, gap } => {
+            entry.insert("conductor_layer_id".into(), json!(conductor.0));
+            entry.insert("first_gap_nm".into(), point(*gap));
+        }
+        siliconcraft_lvs::Problem::LooseLabel { conductor: Some(conductor), .. } => {
+            entry.insert("conductor_layer_id".into(), json!(conductor.0));
+        }
+        _ => {}
+    }
+    put_list(&mut entry, "layout_places", 4 * PART, places.iter(), |Place { layer, area }| place(*layer, area));
     Value::Object(entry)
 }
 

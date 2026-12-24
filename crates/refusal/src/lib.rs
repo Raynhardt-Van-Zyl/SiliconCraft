@@ -47,7 +47,7 @@ pub enum Refusal {
         /// What changed.
         reason: String,
     },
-    /// Reading or writing a file failed: the operation did nothing it could not undo.
+    /// Reading or writing a file failed: the operation did nothing it could not undo, unless the reason says what it did.
     Io {
         /// The operation that refused.
         what: &'static str,

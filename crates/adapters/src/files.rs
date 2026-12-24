@@ -27,7 +27,12 @@ fn io_error(what: &'static str, path: &Path, error: io::Error) -> Refusal {
 }
 
 pub(crate) fn sha256(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    lower_hex(Sha256::digest(bytes))
+}
+
+/// Two lowercase hexadecimal digits for each byte.
+fn lower_hex(bytes: impl IntoIterator<Item = u8>) -> String {
+    bytes.into_iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// The absolute form of a path. It must be Unicode text, because the record of a run is, and because
@@ -66,7 +71,7 @@ pub(crate) fn hash(what: &'static str, path: &Path) -> Result<FileRecord> {
             Err(error) => return Err(io_error(what, &path, error)),
         }
     }
-    Ok(FileRecord { path, sha256: format!("{:x}", digest.finalize()) })
+    Ok(FileRecord { path, sha256: lower_hex(digest.finalize()) })
 }
 
 /// Read an input of a run that is at most `limit` bytes long, and record what was read.

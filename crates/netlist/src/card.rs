@@ -143,7 +143,7 @@ pub(crate) fn comment_markers(line: &str) -> impl Iterator<Item = usize> {
 
 /// Whether `text` can stand in a netlist as the name of a net, device or subcircuit, by the rules under
 /// "Names" in the [crate documentation](crate). A name that is taken, or that a circuit gives a meaning
-/// to, such as the net `0`, is still a name.
+/// to, such as the net `0`, is still a name. [`is_ground`](crate::is_ground) tells those of the ground.
 pub fn is_name(text: &str) -> bool {
     comment_markers(text).next().is_none() && text != "/" && is_word(text)
 }
@@ -197,7 +197,8 @@ fn read_subckt(rest: &str) -> Result<Card> {
     let mut seen = HashSet::new();
     for port in &ports {
         if port == "0" {
-            return Err(Refusal::invalid(WHAT, format!("subcircuit {name:?} has port 0, which is always ground")));
+            let reason = "which is always ground: ngspice 42 ignores what an instance connects there; use a port with another name";
+            return Err(Refusal::invalid(WHAT, format!("subcircuit {name:?} has port 0, {reason}")));
         }
         if !seen.insert(folded(port)) {
             return Err(Refusal::invalid(WHAT, format!("subcircuit {name:?} has port {port:?} twice")));
