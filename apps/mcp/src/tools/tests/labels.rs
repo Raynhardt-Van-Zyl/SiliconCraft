@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::process::{Command, ExitCode};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use proptest::prelude::*;
 use siliconcraft_database::PortDirection;
@@ -261,39 +261,40 @@ fn the_tool_says_that_pins_need_a_conductor_to_be_checked() {
 
 /// A small design can place a million labels on one net. They give it no name, so they are not read again for every open.
 #[test]
-fn a_page_of_opens_takes_little_longer_than_one_of_them_however_many_labels_are_in_placed_cells() {
-    let (scratch, library) = Scratch::documented();
-    let mut database = scratch.saved();
-    let [part, top] = ["PART", "TOP"].map(|name| database.create_cell(library, name).unwrap());
-    let [inside, view] = [part, top].map(|cell| database.add_view(cell, ViewKind::Layout).unwrap());
-    let label = |x: i64, y: i64, text: String| Geometry::Label { at: p(x, y), text };
-    database.insert_shape(inside, LayerId(METAL1_LABEL), label(1, 1, "inside".into())).unwrap();
-    // Every name is on both plates, and all the placed labels are on the first.
-    for y in [0, 100_000] {
-        database.insert_shape(view, LayerId(METAL1), rect(0, y, 50_000, y + 50_000)).unwrap();
-        for number in 0..100 {
-            database.insert_shape(view, LayerId(METAL1_LABEL), label(10 * number, y + 10, format!("n{number}"))).unwrap();
+fn a_page_of_opens_takes_little_longer_however_many_labels_are_in_placed_cells() {
+    /// The fastest answer about a hundred opens, with this many columns and rows of a cell with a label.
+    fn fastest(side: u32) -> Duration {
+        let (scratch, library) = Scratch::documented();
+        let mut database = scratch.saved();
+        let [part, top] = ["PART", "TOP"].map(|name| database.create_cell(library, name).unwrap());
+        let [inside, view] = [part, top].map(|cell| database.add_view(cell, ViewKind::Layout).unwrap());
+        let label = |x: i64, y: i64, text: String| Geometry::Label { at: p(x, y), text };
+        database.insert_shape(inside, LayerId(METAL1_LABEL), label(1, 1, "inside".into())).unwrap();
+        // Every name is on both plates, and all the placed labels are on the first.
+        for y in [0, 100_000] {
+            database.insert_shape(view, LayerId(METAL1), rect(0, y, 50_000, y + 50_000)).unwrap();
+            for number in 0..100 {
+                database.insert_shape(view, LayerId(METAL1_LABEL), label(10 * number, y + 10, format!("n{number}"))).unwrap();
+            }
         }
-    }
-    let array = ArraySpec { columns: 400, rows: 400, column_pitch: p(100, 0), row_pitch: p(0, 100) };
-    database.place_array_instance(view, part, "X1", Transform::default(), array).unwrap();
-    scratch.save(&database);
-    let client = scratch.serve(Permission::ReadOnly);
-    let answer = client.nets(view);
-    assert_eq!((&answer["open_count"], &answer["labels_in_placed_cells"]), (&json!(100), &json!(160_000)));
-    let fastest = |limit: usize| {
+        let array = ArraySpec { columns: side, rows: side, column_pitch: p(100, 0), row_pitch: p(0, 100) };
+        database.place_array_instance(view, part, "X1", Transform::default(), array).unwrap();
+        scratch.save(&database);
+        let client = scratch.serve(Permission::ReadOnly);
+        let answer = client.nets(view);
+        assert_eq!((&answer["open_count"], &answer["labels_in_placed_cells"]), (&json!(100), &json!(side * side)));
         let page = || {
             let started = Instant::now();
             // The two shorts come first.
-            let answer = client.call("verification.extract_nets", json!({"view_id": view.0, "first": 2, "limit": limit}));
+            let answer = client.call("verification.extract_nets", json!({"view_id": view.0, "first": 2, "limit": 100}));
             let time = started.elapsed();
-            assert_eq!(list(&answer["problems"]).len(), limit);
+            assert_eq!(list(&answer["problems"]).len(), 100);
             time
         };
         (0..5).map(|_| page()).min().unwrap()
-    };
-    let (one, many) = (fastest(1), fastest(100));
-    assert!(many < 3 * one, "{many:?} for 100 opens, {one:?} for one");
+    }
+    let (few, many) = (fastest(1), fastest(400));
+    assert!(many < 5 * few, "{many:?} with 160,000 labels in placed cells, {few:?} with one");
 }
 
 /// The message about a label starts with its text, and a text layer can hold whole paragraphs.
@@ -785,7 +786,7 @@ proptest! {
     #[test]
     fn the_tools_say_what_the_cli_says_about_any_layout(
         shapes in prop::collection::vec((prop::sample::select(vec![1, 2, 3, 4, 10, 11, 11, 11, 12, 13, 14, 14, 15]), 0..9_i64, 0..9_i64, 0..5_i64, 0..5_i64), 1..24),
-        labels in prop::collection::vec((prop::sample::select(vec![3, 11, 13, 14, 15, 15]), 0..13_i64, 0..13_i64, prop::sample::select(vec!["a", "b", "B", "c d"])), 0..12),
+        labels in prop::collection::vec((prop::sample::select(vec![3, 11, 13, 14, 15, 15]), 0..13_i64, 0..13_i64, prop::sample::select(vec!["a", "b", "B", "c d", "gnd", "0"])), 0..12),
         inside in (0..6_usize, 0..4_usize),
         linked in any::<bool>(),
     ) {

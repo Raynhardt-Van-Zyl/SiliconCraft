@@ -198,10 +198,10 @@ impl<'a> ChainSearch<'a> {
     }
 
     /// The shortest chain of connected shapes from one under an anchor in `from` to one under an
-    /// anchor in `to`, with the index of the anchor it ends at. Among equally short chains, the
-    /// end has the lowest index, then the shape before it, and so on. The first matching anchor
-    /// in `to` wins at the end shape.
-    pub(crate) fn shortest(&mut self, from: &[Anchor], to: &[Anchor]) -> Option<(Vec<Node>, usize)> {
+    /// anchor in `to`, with the indices of the anchors at its two ends. Among equally short chains,
+    /// the end has the lowest index, then the shape before it, and so on. The first anchor on it wins
+    /// at the start shape and at the end shape.
+    pub(crate) fn shortest(&mut self, from: &[Anchor], to: &[Anchor]) -> Option<(Vec<Node>, [usize; 2])> {
         let mut targets: BTreeMap<LayerId, Vec<(Rect, usize)>> = BTreeMap::new();
         for (index, &(layer, at)) in to.iter().enumerate() {
             targets.entry(layer).or_default().push((Rect { min: at, max: at }, index));
@@ -209,11 +209,16 @@ impl<'a> ChainSearch<'a> {
         let mut targets: BTreeMap<_, _> = targets.into_iter().map(|(layer, items)| (layer, Tree::new(items))).collect();
 
         let mut reached = Vec::new();
-        for &(layer, at) in from {
+        // For each shape in `reached` the anchor that reached it. The first one on a shape is the
+        // first to reach it, because every rectangle under an anchor is taken by it or before it.
+        let mut anchors = Vec::new();
+        for (index, &(layer, at)) in from.iter().enumerate() {
             if let Some(conductors) = self.sheets.conductors.get_mut(&layer) {
                 conductors.take(|rect| meet(rect, &Rect { min: at, max: at }), &mut reached);
+                anchors.resize(reached.len(), index);
             }
         }
+        let starts: Vec<(Node, usize)> = reached.iter().copied().zip(anchors).collect();
         // `None` stands for the start of the chain, before the first shape.
         let mut level = self.advance(None, &mut reached);
         while !level.is_empty() {
@@ -221,8 +226,10 @@ impl<'a> ChainSearch<'a> {
             // to reach a shape of the next level is its lowest neighbour.
             level.sort_unstable();
             for &node in &level {
-                if let Some(index) = self.first_target(&mut targets, node) {
-                    return Some((self.chain_to(node), index));
+                if let Some(end) = self.first_target(&mut targets, node) {
+                    let chain = self.chain_to(node);
+                    let &(_, start) = starts.iter().find(|(start, _)| chain.first() == Some(start))?;
+                    return Some((chain, [start, end]));
                 }
             }
             let mut next = Vec::new();

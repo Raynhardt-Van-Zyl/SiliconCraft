@@ -58,7 +58,8 @@ pub(super) static TOOLS: [Tool; 6] = [
         name: "verification.extract_nets",
         description: "Find the nets of a layout, with everything placed in it, from its conductors and cuts, and the shorts, opens and loose ends \
                       among them. Only names that labels of the layout itself give can show a short or an open: `status` is found, nothing_found, or \
-                      not_checked when there are too few names. `names_from_other_layers` has the names that only labels on a pin or label layer \
+                      not_checked when there are too few names. Names that differ only in the case of the letters A to Z are one \
+                      name, and so are gnd and 0, the ground. `names_from_other_layers` has the names that only labels on a pin or label layer \
                       give. A pin that is not wholly on the conductor that the PDK gives its layer is a loose end. Without one it is not \
                       checked. The tool does not look at transistors: see verification.run_lvs. Needs a project that was opened with its PDK.",
         effect: Effect::ReadOnly,

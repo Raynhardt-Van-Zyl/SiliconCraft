@@ -8,6 +8,7 @@ mod linked;
 mod members;
 mod model;
 mod moved;
+mod names;
 mod pins;
 mod separate;
 
@@ -410,10 +411,10 @@ fn a_short_reports_the_fewest_shapes_between_two_names() -> Result<()> {
 #[test]
 fn a_short_can_be_one_shape_and_starts_at_the_best_shape_under_its_name() -> Result<()> {
     let (mut design, view, [a]) = flat([(METAL1, rect(0, 0, 10, 10))])?;
-    design.label(view, METAL1, p(0, 0), "a")?;
-    design.label(view, METAL1, p(10, 10), "A")?;
+    design.label(view, METAL1, p(0, 0), "b")?;
+    design.label(view, METAL1, p(10, 10), "a")?;
     let [short] = &design.extract(view)?.shorts()?[..] else { panic!("expected one short") };
-    assert_eq!((ids(&short.path), &short.between), (vec![a], &["A".to_string(), "a".to_string()]), "names compare exactly");
+    assert_eq!((ids(&short.path), &short.between), (vec![a], &["a".to_string(), "b".to_string()]));
 
     // The second label sits where two squares meet at a point. They connect only the long way, and
     // the chain may start at either.
@@ -453,7 +454,7 @@ fn an_open_counts_the_islands_of_one_name() -> Result<()> {
     for (layer, x) in [(METAL1, 0), (METAL1, 1), (METAL1, 6), (METAL2, 0)] {
         design.label(view, layer, p(x, 0), "GND")?;
     }
-    design.label(view, METAL1, p(3, 2), "gnd")?;
+    design.label(view, METAL1, p(3, 2), "ground")?;
     let opens = design.extract(view)?.opens()?;
     assert_eq!(opens, [Open { name: "GND".into(), nets: vec![0, 1, 2] }]);
     assert_eq!(opens[0].islands(), 3);
