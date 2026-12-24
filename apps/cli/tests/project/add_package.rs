@@ -169,7 +169,7 @@ fn a_report_says_what_to_look_at_and_json_has_all_of_it() {
     let text = run(&sandbox, &format!("add-package chip --pdk {FOLDER} --dry-run"), 0);
     let cells: Vec<_> = (0..20).map(|index| format!("  cell \"OFF{index}\" of library \"work\": 1 shape(s)\n")).collect();
     let start = "\n  11 is \"metal1\", drawing, GDSII 11/0: 22 shape(s)\n  15 is \"metal1_label\", label, GDSII 11/2: 1 shape(s)\n\
-                 Off the manufacturing grid of the package, and snap moves them to it:\n";
+                 Off the manufacturing grid of the package. snap moves them to it, or says which one it can't move:\n";
     let end = "\nStand for the PDK device of the same name in schematics:\n  cell \"nmos_core\" of library \"work\"\n";
     assert!(
         text.contains(&format!("{start}{}  and 2 more, which --json lists\nNot compared with the manufacturing grid:\n", cells.join(""))),
@@ -195,6 +195,7 @@ fn a_report_says_what_to_look_at_and_json_has_all_of_it() {
         "layers": [layer(11, "metal1", "drawing", 0, 22), layer(15, "metal1_label", "label", 2, 1)],
         "off_grid": added["off_grid"],
         "grid_not_compared": added["grid_not_compared"],
+        "placed_instances": 0,
         "device_cells": [{ "library": "work", "cell": "nmos_core" }],
     });
     assert_eq!(added, expected);
@@ -203,6 +204,29 @@ fn a_report_says_what_to_look_at_and_json_has_all_of_it() {
     assert_eq!(dry, added);
     assert_eq!(add(""), json!({ "name": "chip", "revision": revision, "status": "already_added", "package": lock }));
     assert_eq!(summary(&sandbox.cli().args(["info", "chip", "--pdk", FOLDER, "--json"]).output().unwrap())["technology"], lock);
+}
+
+/// The grid check covers the shapes of each cell and not where cells are placed, and `snap` can't move a wire onto the grid
+/// whose width does not fit. The report must not read as if all of the layout were on the grid, or could be put there.
+#[test]
+fn a_report_says_what_the_grid_check_leaves_out() {
+    let sandbox = bare(|design, library| {
+        let [leaf, top, wire] = ["LEAF", "TOP", "WIRE"].map(|name| design.create_cell(library, name).unwrap());
+        let [in_leaf, in_top, in_wire] = [leaf, top, wire].map(|cell| design.add_view(cell, ViewKind::Layout).unwrap());
+        design.insert_shape(in_leaf, LayerId(11), rect(0, 0, 100, 100)).unwrap();
+        // One nanometre off a grid of five.
+        design.place_instance(in_top, leaf, "X1", Transform { offset: Point { x: 1, y: 0 }, ..Transform::default() }).unwrap();
+        design.insert_shape(in_wire, LayerId(11), vertical_wire(0, 7, PathEnd::Flush)).unwrap();
+    });
+    let text = run(&sandbox, &format!("add-package chip --pdk {FOLDER} --dry-run"), 0);
+    let end = "\nOff the manufacturing grid of the package. snap moves them to it, or says which one it can't move:\n\
+               \x20 cell \"WIRE\" of library \"work\": 1 shape(s)\n\
+               The positions of the 1 placed instance(s) in layouts are not compared with the grid\n";
+    assert!(text.ends_with(end), "{text}");
+    let report: Value = serde_json::from_str(&run(&sandbox, &format!("add-package chip --pdk {FOLDER} --json"), 0)).unwrap();
+    assert_eq!((&report["placed_instances"], &report["off_grid"][0]["cell"]), (&json!(1), &json!("WIRE")));
+    let refused = run(&sandbox, &format!("snap chip WIRE --library work --pdk {FOLDER}"), 1);
+    assert!(refused.contains("width 7"), "{refused}");
 }
 
 #[test]

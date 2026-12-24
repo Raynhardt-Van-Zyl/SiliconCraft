@@ -9,7 +9,7 @@
 //! | The layers of all shapes and labels, in every view of every cell | Refused: rules and nets go by these numbers |
 //! | Cells with a schematic or a symbol, against the names of the devices | Refused: a netlist could not tell the two apart |
 //! | The library with the name of the package, which gets the cells of the devices | Refused if a device could have no cell there |
-//! | Shapes off the manufacturing grid | Reported: [`Session::snap_shapes`] moves them and needs the package |
+//! | Shapes off the manufacturing grid | Reported: [`Session::snap_shapes`] moves most of them and needs the package |
 //!
 //! What a schematic places is not compared: the netlist says what is wrong with an instance, and it can be removed.
 
@@ -40,7 +40,8 @@ pub struct PackageFit {
     /// design was drawn with these is for the person to say: a layer with the same number and another meaning can't be
     /// told apart.
     pub layers: Vec<UsedLayer>,
-    /// Layouts with shapes off the manufacturing grid of the package. [`Session::off_grid_shapes`] lists these.
+    /// Layouts with shapes off the manufacturing grid of the package. [`Session::off_grid_shapes`] lists these. Like that
+    /// function, the comparison leaves out labels and the positions of placed instances.
     pub off_grid: Vec<OffGridLayout>,
     /// Layouts that could not be compared with the grid.
     pub grid_unknown: Vec<UncheckedLayout>,
@@ -90,17 +91,23 @@ impl Session {
     ///
     /// This is no edit of the design. Unsaved changes stay unsaved, and the revision, the IDs and the audit log stay as
     /// they are. Undo and redo go on too and never take the package away, so the designs that they can bring back are
-    /// compared as well. Every result that depends on a package names its lock, and there is none from before.
+    /// compared as well. Every result that depends on a package names its lock, and there is none from before. Only after
+    /// a save that failed can [`Self::saved_revision`] change, because this finds out what became of that save.
     ///
     /// It is a conflict if another program has saved something else since this session opened or saved the project. A
-    /// session that had the project open before the package was added can't save any more and has to open it again.
+    /// session that had the project open before the package was added can't save any more until it adds the same package
+    /// itself or opens the project again.
     ///
     /// After a file error the message and [`Self::summary`] say whether the project has the package.
     pub fn add_package(&mut self, package: &Path) -> Result<Option<PackageFit>> {
         let (technology, fit) = self.fit(package)?;
         let folder = absolute_dir(ADD_PACKAGE, package)?;
-        let had_one = self.project.technology().is_some();
+        let (had_one, earlier) = (self.project.technology().is_some(), self.saved.revision()?);
         let result = storage::add_technology(&self.dir, &mut self.project, &mut self.saved, &technology.lock);
+        let revision = self.saved.revision()?;
+        if revision != earlier && self.saved.opens() {
+            self.publish(Event::Saved { revision });
+        }
         let is_new = !had_one && self.project.technology().is_some();
         if result.is_ok() || is_new {
             self.technology = Some(technology);

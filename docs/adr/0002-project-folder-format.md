@@ -149,7 +149,7 @@ amplifier/
     renamed, and on Unix the folder is flushed. After a crash or a power loss at any moment the project has the whole
     lock or none.
   - A session that opened the project before can't save any more, because a checked save compares the lock. It has to
-    open the project again.
+    add the same package itself or open the project again.
   - A file error says that nothing was added, that the project has the package all the same, or that this is not
     known. Adding the same package again is no error, so doing that settles it.
   - No command replaces or removes a lock. Another version of a package can change what a layer or a device is, and

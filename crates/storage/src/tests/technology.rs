@@ -295,6 +295,32 @@ fn a_rename_that_fails_says_what_became_of_it() -> Result<()> {
     Ok(())
 }
 
+/// A disk or a network share goes away at the rename. What is on it then looks as if it did not exist, so a lock that is not
+/// found proves nothing.
+#[test]
+fn it_is_not_known_whether_a_lock_is_on_a_disk_that_is_gone() -> Result<()> {
+    for took_effect in [true, false] {
+        let dir = unbound(&design()?)?;
+        let mut program = Program::open(dir.path())?;
+        let root = dir.path().to_path_buf();
+        let goes_away = move |operation: &denials::Operation, path: &Path| {
+            if *operation != (Step::Rename, TECHNOLOGY_LOCK.into()) {
+                return Fault::None;
+            }
+            if took_effect {
+                fs::rename(folder::temporary_path(path), path).unwrap();
+            }
+            fs::remove_dir_all(&root).unwrap();
+            Fault::Denied(64)
+        };
+        let (mut patience, _) = rehearse(goes_away, |_| {});
+        let reason = reason(program.add_through(dir.path(), &mut patience));
+        assert!(!dir.path().exists() && reason.ends_with(UNKNOWN), "{took_effect}: {reason}");
+        assert_eq!(program.identity.technology(), None);
+    }
+    Ok(())
+}
+
 /// Git or an editor puts a lock there without asking for the lock on the project: while the design is read, and
 /// while the rename waits.
 #[test]

@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use serde_json::json;
-use siliconcraft_engine::{CellName, PackageFit, Result, Session};
+use siliconcraft_engine::{CellName, PackageFit, Result, Session, ViewKind};
 
 /// The most entries of a kind that the text report lists. The JSON report has them all.
 const LISTED: usize = 20;
@@ -14,6 +14,8 @@ pub(crate) fn add(dir: &Path, pdk: &Path, dry_run: bool, json: bool) -> Result<S
     let had_one = session.summary()?.technology;
     let fit = if dry_run { session.compare_package(pdk)? } else { session.add_package(pdk)? };
     let summary = session.summary()?;
+    let layouts = session.database()?.views().filter(|view| view.kind == ViewKind::Layout);
+    let placed: usize = layouts.map(|view| view.instances.len()).sum();
     // Without a comparison the project had this very package.
     let lock = fit.as_ref().map(|fit| &fit.lock).or(had_one.as_ref()).or(summary.technology.as_ref());
     let status = match fit {
@@ -43,6 +45,7 @@ pub(crate) fn add(dir: &Path, pdk: &Path, dry_run: bool, json: bool) -> Result<S
             output["layers"] = layers.collect();
             output["off_grid"] = off_grid.collect();
             output["grid_not_compared"] = not_compared.collect();
+            output["placed_instances"] = json!(placed);
             output["device_cells"] = fit.device_cells.iter().map(cell).collect();
         }
         return Ok(output.to_string());
@@ -55,12 +58,13 @@ pub(crate) fn add(dir: &Path, pdk: &Path, dry_run: bool, json: bool) -> Result<S
         _ => format!("Nothing to do: {project} has {package} already"),
     }];
     if let Some(fit) = fit {
-        lines.extend(fit_lines(&fit));
+        lines.extend(fit_lines(&fit, placed));
     }
     Ok(lines.join("\n"))
 }
 
-fn fit_lines(fit: &PackageFit) -> Vec<String> {
+/// The comparison in words. The layouts have this many placed instances, which the grid check leaves out.
+fn fit_lines(fit: &PackageFit, placed: usize) -> Vec<String> {
     let mut lines = Vec::new();
     if fit.layers.is_empty() {
         lines.push("The design uses no layers yet".to_owned());
@@ -87,9 +91,12 @@ fn fit_lines(fit: &PackageFit) -> Vec<String> {
         }
     };
     let off_grid = fit.off_grid.iter().map(|layout| format!("{}: {} shape(s)", layout.name, layout.shapes));
-    list("Off the manufacturing grid of the package, and snap moves them to it:", off_grid.collect());
+    list("Off the manufacturing grid of the package. snap moves them to it, or says which one it can't move:", off_grid.collect());
     let unknown = fit.grid_unknown.iter().map(|layout| format!("{}: {}", layout.name, layout.reason));
     list("Not compared with the manufacturing grid:", unknown.collect());
     list("Stand for the PDK device of the same name in schematics:", fit.device_cells.iter().map(CellName::to_string).collect());
+    if placed > 0 {
+        lines.push(format!("The positions of the {placed} placed instance(s) in layouts are not compared with the grid"));
+    }
     lines
 }

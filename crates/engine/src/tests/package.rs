@@ -586,6 +586,30 @@ fn a_session_follows_an_addition_that_failed() -> TestResult {
     Ok(())
 }
 
+/// Like a save, the addition first finds out what became of a save that failed. If that one was undone, its design is no
+/// longer the saved one, and whoever follows the events has to hear that.
+#[test]
+fn an_addition_tells_that_a_committed_save_was_undone() -> TestResult {
+    let scratch = Scratch::new()?;
+    let (mut session, package) = bare(&scratch, &design_of(&[("work", "TOP", &[ViewKind::Layout])])?)?;
+    let dir = session.dir.clone();
+    let earlier = session.saved_revision()?;
+    let events = session.subscribe()?;
+    let edited = draw(&mut session, 11)?.revision;
+    let is_committed = |step: &str| if step == "committed" { Err(Refusal::io("test", "disk removed")) } else { Ok(()) };
+    assert!(during_saves(is_committed, || session.save()).is_err());
+    assert_eq!((session.saved_revision()?, events.try_iter().last()), (edited, Some(Event::Saved { revision: edited })));
+
+    // Another program removes the new contents, so that save can only be undone.
+    fs::remove_file(dir.join("design.json.siliconcraft-tmp"))?;
+    let lock = session.add_package(&package)?.ok_or("the project had a package")?.lock;
+    assert_eq!((session.saved_revision()?, Session::open(&dir)?.summary()?.revision), (earlier, earlier));
+    assert_eq!(events.try_iter().collect::<Vec<_>>(), [Event::Saved { revision: earlier }, Event::PackageAdded { lock }]);
+    assert_eq!(session.save()?, edited);
+    assert_eq!(Session::open_with_pdk(&dir, &package)?.database()?, session.database()?);
+    Ok(())
+}
+
 /// A design by the layer and the kind of view of each shape, and the cell it is in.
 type Shapes = Vec<(usize, usize, u32)>;
 

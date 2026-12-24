@@ -668,12 +668,13 @@ fn add_technology_with(
         project.technology = Some(lock.clone());
         return Ok(());
     };
-    // Whatever failed, the file itself says what became of it.
+    // Whatever failed, the file itself says what became of it. On a disk that is gone there only seems to be none.
     let outcome = match read_technology_lock(WHAT, dir, &mut Patience::single_try()) {
         Ok(Some(found)) if found == *lock => {
             project.technology = Some(found);
             ADDED_ALL_THE_SAME
         }
+        Ok(None) if !journal::is_there(dir, &mut Patience::single_try()) => PERHAPS_ADDED,
         Ok(_) => NOTHING_ADDED,
         Err(_) => PERHAPS_ADDED,
     };
