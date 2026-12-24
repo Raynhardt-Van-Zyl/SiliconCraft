@@ -1,5 +1,7 @@
 //! The `probe` command on schematics and layouts of one project, with the package of docs/pdk-package-format.md.
 
+use siliconcraft_database::PortDirection;
+
 use super::lvs::{Labels, Shapes, has_lines, inverter};
 use super::schematic::{WORK, WORK_PDK, act, add_layout, load, project, run, schematic_of_the_drawn_inverter};
 use super::*;
@@ -347,6 +349,28 @@ fn a_supply_that_the_layout_calls_gnd_is_found_by_its_connections() {
             assert!(refusal.contains(&format!("there is no net {name:?}")), "{refusal}");
         }
     }
+}
+
+/// The layout declares a port that nothing is drawn for.
+#[test]
+fn a_layout_port_without_a_net_is_shown_as_one() {
+    let sandbox = schematic_of_the_drawn_inverter();
+    run(&sandbox, &format!("schematic wire chip INV 9000,9000 9400,9000 {WORK}"), 0);
+    run(&sandbox, &format!("schematic port chip INV EN input 9000,9000 {WORK}"), 0);
+    add_layout(&sandbox, "INV", inverter(), &[]);
+    let mut database = load(&sandbox);
+    let layout = database.cells().find_map(|cell| database.find_view(cell.id, ViewKind::Layout).unwrap()).unwrap();
+    for name in ["IN", "OUT", "VDD", "VSS", "EN"] {
+        let net = database.create_net(layout, name).unwrap();
+        database.create_port(layout, name, net, PortDirection::InOut).unwrap();
+    }
+    siliconcraft_storage::save(&sandbox.0.join("chip"), &database).unwrap();
+
+    let text = probe(&sandbox, "INV", "--net EN", 2);
+    has_lines(&text, &["In the schematic it is EN", "  layout: \"EN\", a port of the layout that is on no net of its own"]);
+    let report = probe_json(&sandbox, "INV", "--net EN", 2);
+    assert_eq!(report["link"]["layout"], json!([{ "name": "EN", "net": null, "bounds_nm": null }]));
+    assert_eq!((&report["basis"], &report["certain"], &report["findings"]), (&json!("match"), &json!(false), &json!(1)));
 }
 
 #[test]

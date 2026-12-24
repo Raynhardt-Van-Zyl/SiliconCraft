@@ -27,7 +27,7 @@ fn drawn_inverter() -> TestResult<(Chip, ViewId, ViewId)> {
 }
 
 fn placed_net(name: &str, number: usize, bounds: Rect) -> PlacedNet {
-    PlacedNet { name: name.into(), place: NetPlace::Conductors(number), bounds: Some(bounds) }
+    PlacedNet { name: name.into(), place: Some(NetPlace::Conductors(number)), bounds: Some(bounds) }
 }
 
 /// The number of a net in the extraction by its name.
@@ -527,6 +527,48 @@ fn a_shape_leads_to_its_channels_and_a_channel_to_its_shapes() -> TestResult {
         assert!(reason.contains(expected), "{reason}");
     }
     assert!(reason(chip.session.channel_shapes(&probe, "M_1_1")).contains("no transistor \"M_1_1\""));
+    Ok(())
+}
+
+/// An unfinished layout can have ports that nothing is drawn for.
+#[test]
+fn a_layout_port_without_a_net_is_named_and_spoils_no_answer() -> TestResult {
+    let mut chip = Chip::new()?;
+    let parts = [("MN", "nmos_core", "w=240n l=100n", "OUT IN VSS VSS"), ("MP", "pmos_low_vt", "w=300n l=150n", "OUT IN VDD VDD")];
+    let schematic = chip.schematic("INV", "IN OUT VDD VSS EN SEL", &parts)?;
+    let wire = rect(5000, 0, 5400, 100);
+    let bias = vec![(METAL1, Geometry::Rect(wire)), (METAL1, label(5200, 50, "BIAS"))];
+    // What is drawn beside the inverter, two more ports, and what the net EN leads to.
+    let cases = [
+        ("NONE", vec![], ["EN", "SEL"], Basis::Match, vec![("EN", None)]),
+        ("ONE", bias.clone(), ["BIAS", "gnd"], Basis::ExceptPorts, vec![("gnd", None), ("BIAS", Some(wire))]),
+        // The label puts the port on the net VSS, which keeps its name.
+        (
+            "SHORT",
+            [bias, vec![(METAL1, label(700, -150, "gnd"))]].concat(),
+            ["BIAS", "gnd"],
+            Basis::ExceptPorts,
+            vec![("gnd", None), ("BIAS", Some(wire))],
+        ),
+    ];
+    for (name, beside, ports, basis, expected) in cases {
+        let is_drawn = !beside.is_empty();
+        let layout = chip.layout(name, [inverter(), beside].concat(), &[])?;
+        for port in ["IN", "OUT", "VDD", "VSS"].into_iter().chain(ports) {
+            chip.port(layout, port)?;
+        }
+        let probe = chip.probe(layout, schematic)?;
+        assert_eq!(probe.basis(), basis, "{name}");
+        let (_, counterpart) = chip.session.probe_net(&probe, &net(&[], "EN"))?;
+        assert!(!counterpart.is_certain(), "{name}");
+        let link = linked(counterpart);
+        assert_eq!(link.layout.iter().map(|net| (&net.name[..], net.bounds)).collect::<Vec<_>>(), expected, "{name}");
+        assert!(link.layout.iter().all(|net| net.place.is_some() == net.bounds.is_some()), "{link:?}");
+        // The wire that is drawn leads to the same group.
+        let answer = chip.session.probe_point(&probe, p(5200, 50))?;
+        let nets: Vec<_> = answer.nets.into_iter().map(|(layers, net, to)| (layers, net.name, linked(to))).collect();
+        assert_eq!(nets, if is_drawn { vec![(vec![METAL1], "BIAS".to_owned(), link)] } else { vec![] }, "{name}");
+    }
     Ok(())
 }
 

@@ -360,7 +360,10 @@ impl Printer<'_> {
 
     fn placed_net_text(&self, net: &PlacedNet) -> String {
         match (&net.bounds, net.place) {
-            (Some(bounds), NetPlace::Conductors(number)) => format!("{} (net {number}), within {}", quoted(&net.name), box_text(bounds)),
+            (Some(bounds), Some(NetPlace::Conductors(number))) => {
+                format!("{} (net {number}), within {}", quoted(&net.name), box_text(bounds))
+            }
+            (_, None) => format!("{}, a port of the layout that is on no net of its own", quoted(&net.name)),
             _ => format!("{}, a well or the substrate whose taps do not say which net it is on", quoted(&net.name)),
         }
     }
@@ -429,7 +432,7 @@ impl Printer<'_> {
     }
 
     fn placed_net_json(&self, net: &PlacedNet) -> Value {
-        let number = if let NetPlace::Conductors(number) = net.place { Some(number) } else { None };
+        let number = if let Some(NetPlace::Conductors(number)) = net.place { Some(number) } else { None };
         json!({ "name": net.name, "net": number, "bounds_nm": net.bounds.as_ref().map(box_json) })
     }
 

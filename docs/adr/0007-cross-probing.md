@@ -75,7 +75,8 @@ net outside, so answers give the outermost place.
 
 Boxes are in the coordinates of the top layout and exact. The box of a transistor is its channel, which
 extraction knows exactly, and not an outline of the device. The box of a net is around what conducts, without
-the parts of a shape that are on another net.
+the parts of a shape that are on another net. A port of the layout view that is on no net of its own, because no
+label puts it on one or because that net is shorted and has another name, is given by its name and without a place.
 
 ### When an answer is out of date
 

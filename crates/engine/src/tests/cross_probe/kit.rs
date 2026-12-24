@@ -141,6 +141,14 @@ impl Chip {
         Ok(view)
     }
 
+    /// Declare a port of a layout. A label puts it on a net.
+    pub(super) fn port(&mut self, view: ViewId, name: &str) -> TestResult {
+        let made = self.run(vec![Command::CreateNet { view, name: name.to_owned() }])?;
+        let [Created::Net(net)] = made[..] else { return Err("no net".into()) };
+        self.run(vec![Command::CreatePort { view, name: name.to_owned(), net, direction: PortDirection::InOut }])?;
+        Ok(())
+    }
+
     pub(super) fn probe(&self, layout: ViewId, schematic: ViewId) -> Result<CrossProbe> {
         self.session.cross_probe(layout, schematic, &CompareOptions::default())
     }

@@ -205,10 +205,11 @@ impl InstanceAnswer {
 pub struct PlacedNet {
     /// Its name in the extraction, as its label spells it if it has one.
     pub name: String,
-    /// Where it is. Its shapes are in [`CrossProbe::extraction`].
-    pub place: NetPlace,
-    /// Around what conducts, without the parts of a shape that are on other nets. `None` for a well or the substrate
-    /// whose taps do not say which net it is on.
+    /// Where it is. Its shapes are in [`CrossProbe::extraction`]. `None` for a port of the view that is on no net of
+    /// its own: no label puts it on one, or the net has another name as well and is shown by that. Both are findings.
+    pub place: Option<NetPlace>,
+    /// Around what conducts, without the parts of a shape that are on other nets. `None` for a port without a place,
+    /// and for a well or the substrate whose taps do not say which net it is on.
     pub bounds: Option<Rect>,
 }
 
@@ -350,10 +351,10 @@ impl CrossProbe {
         self.extraction.device(name).ok_or_else(|| Refusal::invalid(what, format!("the layout has no transistor {name:?}")))
     }
 
-    fn placed_net(&self, what: &'static str, name: &str) -> Result<PlacedNet> {
-        let place = self.extraction.net(name).ok_or_else(|| Refusal::invalid(what, format!("the layout has no net {name:?}")))?;
+    fn placed_net(&self, name: &str) -> Result<PlacedNet> {
+        let place = self.extraction.net(name);
         let mut bounds = None;
-        if let NetPlace::Conductors(net) = place {
+        if let Some(NetPlace::Conductors(net)) = place {
             let layers = self.extraction.connectivity().net_rectangles(net)?;
             for rect in layers.into_values().flatten() {
                 bounds = around(bounds, rect)?;
@@ -378,7 +379,7 @@ impl CrossProbe {
         let link = Arc::new(NetLink {
             basis: self.links.basis(),
             findings: self.links.findings(),
-            layout: group.layout.iter().map(|name| self.placed_net(budget.what, name)).collect::<Result<_>>()?,
+            layout: group.layout.iter().map(|name| self.placed_net(name)).collect::<Result<_>>()?,
             schematic: group.schematic.iter().map(drawn).collect::<Result<_>>()?,
         });
         known.insert(at, Arc::clone(&link));
@@ -408,7 +409,7 @@ impl CrossProbe {
         let mut known = HashMap::new();
         for (net, layers) in nets {
             let name = self.extraction.net_name(net).ok_or_else(|| Refusal::invalid(what, format!("the layout has no net {net}")))?;
-            answer.nets.push((layers, self.placed_net(what, name)?, self.net_link(&mut budget, &mut known, Side::Layout, name)?));
+            answer.nets.push((layers, self.placed_net(name)?, self.net_link(&mut budget, &mut known, Side::Layout, name)?));
         }
         Ok(answer)
     }

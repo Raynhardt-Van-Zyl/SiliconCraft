@@ -26,7 +26,7 @@ fn a_supply_labelled_as_the_ground_is_linked_by_its_connections_and_shown_as_lab
         // Several of these labels on one net are one name. What is left is that VSS is on one side only.
         assert_eq!((probe.basis(), probe.extraction().findings()), (Basis::ExceptPorts, &[][..]), "{labels:?}");
         let ground = placed_net(spelled, number(&probe, spelled), rect(0, -200, 900, 240));
-        assert!(NAMES.iter().all(|name| probe.extraction().net(name) == Some(ground.place)));
+        assert!(NAMES.iter().all(|name| probe.extraction().net(name) == ground.place));
         let link = NetLink { basis: Basis::ExceptPorts, findings: 0, layout: vec![ground.clone()], schematic: vec![net(&[], "VSS")] };
         let (place, counterpart) = chip.session.probe_net(&probe, &net(&[], "VSS"))?;
         assert_eq!((place, linked(counterpart.clone())), (net(&[], "VSS"), link));
