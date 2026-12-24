@@ -23,6 +23,9 @@ use crate::{package_name, quoted};
 const WHAT: &str = "engine::merge_projects";
 /// The most things in the project folder that a message names because no version has them.
 const LISTED: usize = 20;
+/// The most bytes that these take together, but two are always named. A name with characters that are not printed as they
+/// are gets much longer, and the CLI shows only the start of a long message, without what to do.
+const MOST_LISTED: usize = 3000;
 
 /// The folders of a merge, and what to take where both sides changed one view.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,7 +176,14 @@ fn later_work(project: &str, files: &DatabaseParts, versions: Versions<'_>) -> R
         Other::Place(place) => describe(place),
         Other::View(kind, view) => storage::document_path(DocumentId::View(*kind, *view)),
     };
-    let others: Vec<_> = others.iter().map(describe).collect();
+    let mut others: Vec<_> = others.iter().map(describe).collect();
+    let mut length = 0;
+    let fitting = others.iter().take_while(|other| {
+        length += other.len();
+        length <= MOST_LISTED
+    });
+    let fitting = fitting.count().max(2);
+    others.truncate(fitting);
     if let Some((first, rest)) = others.split_first() {
         // The first can be a mixture that Git made, and the next one somebody's work.
         let more = if count > others.len() { format!(" and {} more", count - others.len()) } else { String::new() };

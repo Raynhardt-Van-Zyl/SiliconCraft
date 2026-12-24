@@ -95,8 +95,8 @@ message. With the copy, a wrong answer costs a look into a folder.
   it.
 - **It is whole or not there.** It is written and flushed under a name that is reserved for saving, and renamed.
   Only then the save begins. If the disk is full, nothing has changed. If the save is cut off after its commit,
-  the folder is there and the next command that opens the project finishes the save. If it is cut off before,
-  the folder can stay, and the next run makes another one.
+  the folder is there and the next command that opens the project finishes the save. If it fails there, the
+  message names the folder. If it is cut off before, the folder can stay, and the next run makes another one.
 - **It has what the save replaces.** A design file that changes between the copy and the save stops the save.
 - **No command removes or replaces it.** A second merge makes the next number. The person removes the folders.
 

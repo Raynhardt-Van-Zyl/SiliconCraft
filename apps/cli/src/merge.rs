@@ -70,8 +70,9 @@ the two. git worktree remove needs --force for a changed copy.
 No command removes or brings back a library, a cell or a view. If a branch took one back with Git, undo that on
 the branch, as with git revert, and merge the branches again.
 
-If <dir> has something that is in none of the three versions, such as an edit after the Git merge, or if it was
-saved since, nothing is written. With --replace the result takes its place, and it is only in the copy.
+If merge sees that <dir> was edited after the Git merge, or that it has something else that is in none of the
+three versions, nothing is written. With --replace the result takes its place, and it is only in the copy.
+merge cannot see every such edit, but the copy always has it.
 
 Ours keeps all its identifiers. Objects of theirs can get new ones, which are listed.
 The merge makes sure that the design fits together. It checks no electrical and no design rules, so it lists
@@ -293,8 +294,8 @@ fn capitalised(text: &str) -> String {
 }
 
 fn conflicts_text(request: &MergeRequest, conflicts: &[FileConflict]) -> String {
-    let count = if conflicts.len() == 1 { "1 conflict".to_owned() } else { format!("{} conflicts", conflicts.len()) };
-    let mut lines = vec![format!("Nothing was written to {}, because there is {count} between ours and theirs", request.project.display())];
+    let count = if conflicts.len() == 1 { "is 1 conflict".to_owned() } else { format!("are {} conflicts", conflicts.len()) };
+    let mut lines = vec![format!("Nothing was written to {}, because there {count} between ours and theirs", request.project.display())];
     let more = |left_out: usize| (left_out > 0).then(|| format!("and {left_out} more. Use --json to list them"));
     for FileConflict { problem, files } in conflicts.iter().take(LISTED) {
         lines.push(problem_text(problem));

@@ -451,8 +451,8 @@ pub fn save_checked(dir: &Path, project: &ProjectIdentity, saved: &mut SavedDesi
 /// Returns the name of that folder, or `None` if the project had this design already and nothing was written. `opened` is
 /// the project as this session knows it, if its design opens. The save is then a checked one, as [`save_checked`].
 ///
-/// If this fails before its commit, the project is as it was, without a copy. After any later error and after a crash the
-/// copy is there, and [`last_kept`] names it.
+/// If this fails before its commit, the project is as it was, without a copy. After any later error the copy is there, and the
+/// message names it. After a crash [`last_kept`] does.
 pub fn replace_design(dir: &Path, opened: Option<(&ProjectIdentity, &mut SavedDesign)>, database: &Database) -> Result<Option<String>> {
     save_and_keep(dir, opened, database, true, &mut Patience::new(), &at_step()).map(|(_, kept)| kept)
 }
@@ -512,11 +512,13 @@ fn save_and_keep(
             let copied = kept::keep(dir, &lock, &edits, patience, checkpoint);
             kept = Some(copied.map_err(|refusal| Outcome::NothingSaved.explain(what, refusal))?);
         }
+        // There is no result to name the copy if the save fails from here on, and it can have replaced files.
+        let with_copy = |refusal| kept.iter().fold(refusal, |refusal, name| kept::name_in(refusal, dir, name));
         let committed = match journal::commit(dir, &edits, patience, checkpoint) {
             Ok(committed) => committed,
             Err(Uncommitted { refusal, in_doubt: false }) => {
-                if let Some(kept) = kept {
-                    kept::discard(dir, &kept, patience);
+                if let Some(kept) = &kept {
+                    kept::discard(dir, kept, patience);
                 }
                 return Err(Outcome::NothingSaved.explain(what, refusal));
             }
@@ -524,7 +526,7 @@ fn save_and_keep(
                 if let Some(saved) = saved {
                     saved.leave_open(database);
                 }
-                return Err(Outcome::Unknown.explain(what, refusal));
+                return Err(with_copy(Outcome::Unknown.explain(what, refusal)));
             }
         };
         if let Err(refusal) = committed.finish(dir, patience, checkpoint) {
@@ -534,7 +536,7 @@ fn save_and_keep(
                     saved.doubt();
                 }
             }
-            return Err(Outcome::Committed.explain(what, refusal));
+            return Err(with_copy(Outcome::Committed.explain(what, refusal)));
         }
     }
     if let Some(saved) = saved {

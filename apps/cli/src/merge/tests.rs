@@ -181,7 +181,7 @@ fn conflicts_are_told_with_their_files_and_the_way_on() -> Result<()> {
     ];
     let text = conflicts_text(&request, &others);
     let lines: Vec<_> = text.lines().collect();
-    assert!(lines[0].ends_with("5 conflicts between ours and theirs"));
+    assert_eq!(lines[0], "Nothing was written to chip, because there are 5 conflicts between ours and theirs");
     assert_eq!(lines[1], "Cell \"BUF\" in library \"analog\" was removed in theirs and changed in ours");
     assert_eq!(lines[3], "The layout of cell \"BUF\" in library \"analog\" was removed in ours and changed in theirs");
     let places = "The layout of cell \"TOP\" in library \"analog\" places cell \"BUF\" in library \"analog\" as \"X3\", which was removed in theirs";

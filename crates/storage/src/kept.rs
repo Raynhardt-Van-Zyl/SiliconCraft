@@ -44,13 +44,24 @@ pub(crate) fn keep(root: &Path, manifest: &File, edits: &[Edit<'_>], patience: &
     }
 }
 
-/// Take the copy away after a save that has changed nothing. It gets another name first, so that a part of it is never
-/// taken for the whole. What cannot be removed is left for the next save.
+/// Say where the copy is, in the message of a save that failed after its commit or does not know of it.
+pub(crate) fn name_in(mut refusal: Refusal, root: &Path, name: &str) -> Refusal {
+    if let Refusal::Io { reason, .. } | Refusal::Conflict { reason, .. } = &mut refusal {
+        let end = if reason.ends_with('.') { "" } else { "." };
+        *reason += &format!("{end} The project as it was is in {}.", root.join(name).display());
+    }
+    refusal
+}
+
+/// Take the copy away after a save that has changed nothing. It gets another name first, and keeps that after a power
+/// loss, so that a part of it is never taken for the whole. What cannot be removed is left for the next save.
 pub(crate) fn discard(root: &Path, name: &str, patience: &mut Patience) {
     let Ok(stage) = folder::unused_name(root, STAGE_PREFIX, patience) else { return };
     let kept = root.join(name);
     patience.discard(&kept, || disk::rename(&kept, &stage));
-    patience.discard(&stage, || disk::remove_folder(&stage));
+    if disk::sync_folder(root).is_ok() {
+        patience.discard(&stage, || disk::remove_folder(&stage));
+    }
 }
 
 /// The folder of the last copy, if there is one.
@@ -58,9 +69,12 @@ pub(crate) fn last(root: &Path, patience: &mut Patience) -> Result<Option<(u64, 
     let list = || {
         let mut last = None;
         for entry in fs::read_dir(root)? {
-            let name = entry?.file_name();
+            let entry = entry?;
             let number = |name: &str| name.strip_prefix(PREFIX)?.parse().ok();
-            last = last.max(name.to_str().and_then(|name| Some((number(name)?, name.to_owned()))));
+            let found = entry.file_name().to_str().and_then(|name| Some((number(name)?, name.to_owned())));
+            if found.is_some() && entry.file_type()?.is_dir() {
+                last = last.max(found);
+            }
         }
         Ok(last)
     };
@@ -97,13 +111,17 @@ fn copy_project(root: &Path, mut manifest: &File, stage: &Path, edits: &[Edit<'_
 fn publish(root: &Path, stage: &Path, patience: &mut Patience) -> Result<String> {
     let mut number = last(root, patience)?.map_or(0, |(number, _)| number);
     let (name, path) = loop {
-        number = number.checked_add(1).ok_or(Refusal::overflow(SAVE))?;
+        number = number.checked_add(1).ok_or_else(|| {
+            let highest = root.join(format!("{PREFIX}{number}"));
+            let reason = format!("{} has the highest number that such a folder can have. Give it another name and save again", highest.display());
+            Refusal::invalid(SAVE, reason)
+        })?;
         let name = format!("{PREFIX}{number}");
         let path = root.join(&name);
         match patience.retry(Step::Read, &path, || fs::symlink_metadata(&path)) {
             Err(e) if e.kind() == ErrorKind::NotFound => break (name, path),
             Err(e) => return Err(io_error(SAVE, &path, e)),
-            // Such as a folder with the same name in capitals.
+            // Such as a file, or a folder with the same name in capitals.
             Ok(_) => {}
         }
     };

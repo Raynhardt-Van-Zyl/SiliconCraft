@@ -432,6 +432,18 @@ fn later_work_is_named_with_all_that_it_changed() -> TestResult {
         panic!("nothing was replaced")
     };
     assert!(reason.starts_with(&format!("{found}. ")), "{found}");
+
+    // A name can get eight times as long in a message. What to do comes at the end, and a program can show only so much.
+    let versions = Versions::new(LABEL_ONE, LABEL_TWO)?;
+    let mut design = opened(&versions.dir("ours"))?;
+    let names = (0..30).map(|n| "e\u{301}".repeat(35) + &n.to_string());
+    names.into_iter().try_for_each(|name| design.create_cell(LibraryId(1), &name).map(drop))?;
+    storage::save(&versions.dir("amplifier"), &design)?;
+    let reason = versions.refused(&versions.request());
+    let more = reason.split_once(" more. If the folder of a version").and_then(|(names, _)| names.rsplit_once(" and ")).ok_or("no number")?.1;
+    let named = reason.matches("cell \"e").count();
+    assert!(reason.len() < 3500 + versions.dir("amplifier").as_os_str().len() && named > 5, "{} bytes and {named} names", reason.len());
+    assert_eq!(more.parse::<usize>()? + named, 30);
     Ok(())
 }
 
@@ -681,6 +693,8 @@ fn a_save_that_fails_leaves_the_old_files_or_the_merged_design() -> TestResult {
             } else {
                 saved += 1;
                 assert_eq!(opened(&copy)?, merged.database, "{is_open} {stop}");
+                // The person who sees only this message has to learn where the files are that were replaced.
+                assert!(result.is_err_and(|refusal| refusal.to_string().contains("before-merge-1")), "{is_open} {stop}");
             }
         }
         assert!(failed > 0 && saved > 0, "{failed} {saved}");
@@ -807,6 +821,15 @@ fn a_package_of_one_branch_is_compared_with_the_design_of_the_other() -> TestRes
         assert_eq!(*session.database()?, merged.database);
         assert!(session.add_package(&package)?.is_none());
         assert_eq!(snapshot(&versions.dir("amplifier"))["before-merge-1/technology.lock"], lock);
+    }
+    // A branch that has drawn nothing has nothing to compare, so nobody is asked to add a package to it.
+    let idle: Edit = |_| Ok(());
+    for (with, [ours, theirs]) in [("ours", [LABEL_ONE, idle]), ("theirs", [idle, LABEL_ONE])] {
+        let versions = Versions::new(ours, theirs)?;
+        write_documented_pdk(&versions.dir("package"))?;
+        Session::open(&versions.dir(with))?.add_package(&versions.dir("package"))?.ok_or("it had one")?;
+        let reason = versions.refused(&versions.request());
+        assert!(reason.ends_with("hold the same design, so there is nothing to merge"), "{reason}");
     }
     Ok(())
 }

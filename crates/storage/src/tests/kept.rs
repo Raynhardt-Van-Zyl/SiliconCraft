@@ -77,6 +77,12 @@ fn a_replaced_design_is_in_a_project_of_its_own() -> Result<()> {
     expected.extend(before.into_iter().filter(|(path, _)| !folder::is_document_path(path) && !path.starts_with("before-merge-1/")));
     expected.sort();
     assert_eq!(found, expected);
+
+    // Somebody has removed the file that every design has. The others are still theirs.
+    fs::remove_file(dir.path().join("design.json")).map_err(|e| folder::io_error("test", dir.path(), e))?;
+    let before = snapshot(dir.path());
+    assert_eq!(replace_design(dir.path(), None, &new)?.as_deref(), Some("before-merge-3"));
+    assert_eq!(snapshot(&dir.path().join("before-merge-3")), copy_of(&before));
     Ok(())
 }
 
@@ -84,19 +90,23 @@ fn a_replaced_design_is_in_a_project_of_its_own() -> Result<()> {
 #[test]
 fn a_copy_gets_a_name_that_nothing_has() -> Result<()> {
     let dir = project(&design()?)?;
-    let (taken, file) = (dir.path().join("before-merge-7"), dir.path().join("before-merge-9"));
+    let (taken, file) = (dir.path().join("before-merge-7"), dir.path().join("before-merge-8"));
     fs::create_dir(&taken).map_err(|e| folder::io_error("test", &taken, e))?;
     write(&file, "a list")?;
-    let in_capitals = dir.path().join("BEFORE-MERGE-10");
+    assert_eq!(last_kept(dir.path())?.as_deref(), Some("before-merge-7"), "a file is no copy");
+    let in_capitals = dir.path().join("BEFORE-MERGE-9");
     write(&in_capitals, "of the person")?;
-    let expected = if dir.path().join("before-merge-10").exists() { "before-merge-11" } else { "before-merge-10" };
+    let expected = if dir.path().join("before-merge-9").exists() { "before-merge-10" } else { "before-merge-9" };
     assert_eq!(replace_design(dir.path(), None, &next(&design()?)?)?.as_deref(), Some(expected));
     assert_eq!((fs::read_dir(&taken).unwrap().count(), fs::read_to_string(&file).unwrap().as_str()), (0, "a list"));
     assert_eq!(fs::read_to_string(&in_capitals).unwrap(), "of the person");
 
-    write(&dir.path().join(format!("before-merge-{}", u64::MAX)), "")?;
+    let highest = dir.path().join(format!("before-merge-{}", u64::MAX));
+    fs::create_dir(&highest).map_err(|e| folder::io_error("test", &highest, e))?;
     let before = snapshot(dir.path());
-    assert_eq!(replace_design(dir.path(), None, &design()?), Err(Refusal::overflow("storage::save")));
+    let refused = replace_design(dir.path(), None, &design()?);
+    let expected = format!("{} has the highest number that such a folder can have. Give it another name and save again", highest.display());
+    assert_eq!(refused, Err(Refusal::invalid("storage::save", expected)));
     assert_eq!((snapshot(dir.path()), leftovers(dir.path())), (before, vec![]));
     Ok(())
 }
@@ -117,7 +127,10 @@ fn a_copy_stays_only_if_something_can_have_been_replaced() -> Result<()> {
     ] {
         let dir = project(&old)?;
         let before = snapshot(dir.path());
-        assert!(replace(dir.path(), &new, &mut Patience::new(), &crash_at(step)).is_err());
+        let refused = reason(replace(dir.path(), &new, &mut Patience::new(), &crash_at(step)));
+        // There is no report of such a save, so its message has to say where the copy is.
+        let place = format!(" The project as it was is in {}.", dir.path().join("before-merge-1").display());
+        assert_eq!(refused.ends_with(&place), is_committed, "{step}: {refused}");
         if is_committed {
             assert_eq!(snapshot(&dir.path().join("before-merge-1")), copy_of(&before), "{step}");
             assert_eq!((load(dir.path())?.1, last_kept(dir.path())?.as_deref()), (new.clone(), Some("before-merge-1")), "{step}");
@@ -128,6 +141,34 @@ fn a_copy_stays_only_if_something_can_have_been_replaced() -> Result<()> {
         replace_design(dir.path(), None, &new)?;
         assert_eq!(load(dir.path())?.1, new);
         assert_eq!(load(&dir.path().join("before-merge-1"))?.1, old, "{step}");
+    }
+    Ok(())
+}
+
+/// The rename that commits the save reports an error although it took effect. The next program finishes that save, or undoes it
+/// if its new contents are gone. So the copy stays, and the message names it.
+#[test]
+fn a_copy_stays_if_it_is_not_known_whether_the_save_is_committed() -> Result<()> {
+    let (old, new) = (design()?, next(&design()?)?);
+    for contents_stay in [false, true] {
+        let dir = project(&old)?;
+        let (before, copy) = (snapshot(dir.path()), dir.path().join("before-merge-1"));
+        let mut commits = false;
+        let (mut patience, _) = rehearse(
+            move |(step, path), _| match step {
+                Step::Rename if path == folder::JOURNAL_DIR => {
+                    commits = true;
+                    Fault::TookEffect(64)
+                }
+                Step::Discard if commits && contents_stay && path.ends_with(folder::TEMP_SUFFIX) => Fault::Denied(5),
+                _ => Fault::None,
+            },
+            |_| {},
+        );
+        let refused = reason(replace(dir.path(), &new, &mut patience, &|_| Ok(())));
+        assert!(refused.contains("it is not known whether the design was saved") && refused.contains(&copy.display().to_string()), "{refused}");
+        assert_eq!(load(dir.path())?.1, if contents_stay { new.clone() } else { old.clone() });
+        assert_eq!(snapshot(&copy), copy_of(&before));
     }
     Ok(())
 }
