@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use siliconcraft_adapters::{Analysis, ModelFile, NgspiceJob, Refusal, Result, RunOptions, Tool, detect, run_ngspice};
 use siliconcraft_netlist::{Dialect, Netlist, parse};
-use siliconcraft_waveform::{Values, WaveformSet};
+use siliconcraft_waveform::{Derivation, Measurement, Quantity, Values, WaveformSet, add_derived, derive, measure};
 
 /// Simulate the main circuit `netlist` with the given testbench and models.
 fn simulate_with(netlist: &str, testbench: &str, models: &[ModelFile], analysis: &Analysis) -> Result<WaveformSet> {
@@ -93,6 +93,40 @@ fn every_analysis_gives_the_calculated_values() -> Result<()> {
         // ngspice takes large steps where little changes.
         within(real(&set, "v(out)").last().copied().expect("a last point"), 1.0 - (-5.0_f64).exp(), 1e-2);
     }
+    Ok(())
+}
+
+/// With the names, types and phases that ngspice writes. The input is neither 1 V nor in phase, as only a quotient is right then.
+#[test]
+#[ignore = "needs an installed ngspice"]
+fn signals_are_derived_from_a_simulation() -> Result<()> {
+    let mut set = simulate(LOW_PASS, "V1 in 0 0 AC 2 30", &ac(50, "1k", "100meg"))?;
+    let texts = ["gain = v(out)/v(in)", "level = db20(gain)"];
+    let derivations = texts.map(|text| Derivation::parse(text).expect("a derivation"));
+    assert!(add_derived(&mut set, &derivations).iter().all(Result::is_ok));
+    let signal = |name: &str| set.signals.iter().find(|signal| signal.name == name).expect("the signal");
+    let Values::Complex(gain) = &signal("gain").values else { panic!("a gain is complex") };
+    let corner = 1.0 / (std::f64::consts::TAU * 1e-6);
+    for (frequency, gain) in sweep(&set).iter().zip(gain) {
+        let ratio = frequency / corner;
+        let square = 1.0 + ratio * ratio;
+        assert!((gain.re - 1.0 / square).hypot(gain.im + ratio / square) < 1e-9, "{gain:?} at {frequency}");
+    }
+    assert_eq!((&signal("gain").quantity, &signal("level").quantity), (&Quantity::Ratio, &Quantity::Decibels));
+    let bandwidth = measure(&set, &Measurement::Bandwidth3Db { signal: "gain".into() })?;
+    assert!((bandwidth / corner - 1.0).abs() < 1e-3, "{bandwidth} is not {corner}");
+
+    let set = simulate(DIVIDER, "V1 in 0 0", &dc("0", "1.8", "10m"))?;
+    // The voltage that a DC analysis sweeps has a minus in its name. The source delivers its power, so its current is negative.
+    for (text, quantity) in [("v(out) - 'v(v-sweep)'/2", Quantity::Voltage), ("deriv(v(out)) - 0.5", Quantity::Ratio)] {
+        let off = derive(&set, text)?;
+        let Values::Real(values) = off.values else { panic!("{text} is complex") };
+        assert!(off.quantity == quantity && values.iter().all(|value| value.abs() < 1e-9), "{text}: {:?} {values:?}", off.quantity);
+    }
+    let power = derive(&set, "-v(in)*i(v1)")?;
+    let Values::Real(values) = power.values else { panic!("a power is real") };
+    assert_eq!(power.quantity.unit().as_deref(), Some("W"));
+    sweep(&set).iter().zip(values).for_each(|(volt, watt)| assert!((watt - volt * volt / 2e3).abs() < 1e-9, "{watt} at {volt}"));
     Ok(())
 }
 

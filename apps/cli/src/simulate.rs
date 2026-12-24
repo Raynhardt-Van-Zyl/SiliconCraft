@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use siliconcraft_adapters::{RunOptions, TemporaryFolder, Tool, ToolVersion, detect};
-use siliconcraft_engine::{Refusal, Result, Session, SimulationJob};
+use siliconcraft_engine::{Derivation, Refusal, Result, Session, Simulation, SimulationJob, add_derived, read_derivations};
 
 use crate::nets::{listing, quoted};
 use crate::schematic::report::bounded_refusal;
@@ -21,6 +21,7 @@ mod report;
 mod tests;
 
 pub use measurement::AskedMeasurement;
+use measurement::Measured;
 
 const WHAT: &str = "cli::simulate";
 
@@ -33,8 +34,9 @@ const MOST_RESULT_BYTES: u64 = 128 << 20;
 const USAGE: &str = "\
 Usage
   siliconcraft-cli simulate <dir> <cell> --library <name> --pdk <dir> --testbench <file>
-      [--corner <name>] [--measure \"<measurement>\"]... [--waveforms <new file>]
-      [--ngspice <program>] [--timeout <seconds>] [--run-folder <new folder>] [--json]
+      [--corner <name>] [--derive \"<name> = <expression>\"]... [--measure \"<measurement>\"]...
+      [--waveforms <new file>] [--ngspice <program>] [--timeout <seconds>]
+      [--run-folder <new folder>] [--json]
   siliconcraft-cli simulate --help
 
 Simulates the schematic of a cell with ngspice, which you install yourself. The design does not change.
@@ -52,10 +54,27 @@ v(out), i(vdd) or v(x1.n1), and numbers are SPICE numbers, such as 0.9, 900m or 
 
 const USAGE_END: &str = "\
 Each is printed with every digit and its unit. Between two samples a signal is a straight line. In .ac the
-signals are complex numbers, so only bandwidth can be measured.
+signals are complex numbers, so only bandwidth can be measured on them. Derive their magnitude, level or phase
+to measure that.
+
+--derive calculates a signal from others for each point of the sweep, and can be repeated. --measure can use its
+name, and so can a later --derive:
+  --derive \"gain = v(out)/v(in)\" --derive \"level = db20(gain)\" --measure \"bandwidth gain\"
+  numbers    0.9, 900m, 1e-9, 1meg or pi. Leave units out. 1M is refused, because it is a thousandth in SPICE.
+  signals    v(out), i(vdd), time, frequency. A name with + - * / ^ or a comma in it goes in single quotes, such
+             as 'v(net-1)', and 'v(v-sweep)' for the voltage that .dc sweeps.
+  operators  + - * / and ^ for powers, in the usual order, and parentheses. -2^2 and 2^3^2 are refused.
+  functions  abs(x), re(x), im(x), phase_deg(x), unwrapped_phase_deg(x), db20(x) for voltages and currents,
+             db10(x) for powers, sqrt(x), exp(x), ln(x), log10(x), min(a, b), max(a, b), deriv(x), the slope
+             over the sweep, and integ(x), the area from its start.
+A name has letters, digits and _. It is in lower case, as the names of ngspice are. No unit is shown where a
+number in the expression could have one of its own, as in v(out)/50. A derived signal is exact at the points of
+the sweep only. Between them it is a straight line, which is not the product or quotient of two lines: a smaller
+step of the sweep makes that error smaller.
 
 --waveforms writes the result to a new file as comma-separated values, one line for each point and every number
-as exact as ngspice wrote it. It never replaces a file. A result can have up to 128 MiB.
+as exact as ngspice wrote it, with the derived signals behind the others. It never replaces a file. A result can
+have up to 128 MiB.
 
 ngspice is the program given with --ngspice, or in the environment variable SILICONCRAFT_NGSPICE, or the first
 one in PATH. On Windows it must be the console program, ngspice_con.exe. It is stopped after 600 seconds unless
@@ -64,9 +83,9 @@ The files of the run go to a new folder in the system's temporary folder. It is 
 went well, and kept with its log when ngspice failed. --run-folder names a new or empty folder instead, which
 is always kept.
 
-simulate exits with 0 when the cell was simulated, the check of the electrical rules passed and every
-measurement could be taken. It exits with 2 when one of the last two is not so. It prints the result all the
-same and says which. It exits with 1 when there is no result.
+simulate exits with 0 when the cell was simulated, the check of the electrical rules passed and every signal
+could be derived and every measurement taken. It exits with 2 when one of these is not so. It prints the result
+all the same and says which. It exits with 1 when there is no result.
 ";
 
 /// A command of `simulate`.
@@ -86,6 +105,8 @@ pub struct SimulateRequest {
     pub pdk: PathBuf,
     pub testbench: PathBuf,
     pub corner: Option<String>,
+    /// Signals to calculate from the result, in this order.
+    pub derivations: Vec<Derivation>,
     pub measurements: Vec<AskedMeasurement>,
     /// A new file for the waveforms.
     pub waveforms: Option<PathBuf>,
@@ -129,8 +150,8 @@ fn advised(mut refusal: Refusal, advice: &str) -> Refusal {
 
 /// Parse the arguments after `simulate`.
 pub(crate) fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<SimulateCommand> {
-    const OPTIONS: [&str; 9] =
-        ["--library", "--pdk", "--testbench", "--corner", "--measure", "--waveforms", "--ngspice", "--timeout", "--run-folder"];
+    const OPTIONS: [&str; 10] =
+        ["--library", "--pdk", "--testbench", "--corner", "--derive", "--measure", "--waveforms", "--ngspice", "--timeout", "--run-folder"];
     let mut options: BTreeMap<&str, Vec<&OsStr>> = BTreeMap::new();
     let mut positional: Vec<&OsStr> = Vec::new();
     let (mut json, mut positional_only) = (false, false);
@@ -155,7 +176,7 @@ pub(crate) fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<Sim
     if positional.first().is_some_and(|word| *word == "help") {
         return Ok(SimulateCommand::Help);
     }
-    if let Some((option, _)) = options.iter().find(|(option, values)| values.len() > 1 && **option != "--measure") {
+    if let Some((option, _)) = options.iter().find(|(option, values)| values.len() > 1 && !["--derive", "--measure"].contains(option)) {
         return Err(invalid(format!("{option} is given more than once")));
     }
     let [dir, cell] = positional[..] else { return Err(invalid("simulate takes <dir> <cell>. Use --help for usage.")) };
@@ -171,6 +192,9 @@ pub(crate) fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<Sim
             parsed.ok_or_else(|| invalid(format!("--timeout {} must be a whole number of seconds above 0", quoted(&seconds))))?
         }
     };
+    let derivations = options.get("--derive").into_iter().flatten().map(|value| text_of(value, "--derive")).collect::<Result<Vec<_>>>()?;
+    let derivations =
+        read_derivations(derivations.iter().map(String::as_str)).map_err(|refusal| invalid(format!("--derive {}", reason_of(refusal))))?;
     let measurements = options.get("--measure").into_iter().flatten().map(|value| AskedMeasurement::parse(&text_of(value, "--measure")?));
     Ok(SimulateCommand::Run(Box::new(SimulateRequest {
         dir: PathBuf::from(dir),
@@ -179,6 +203,7 @@ pub(crate) fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<Sim
         pdk: one("--pdk").map(PathBuf::from).ok_or_else(|| pdk_required(WHAT, "for the devices and models of the project's PDK"))?,
         testbench: one("--testbench").map(PathBuf::from).ok_or_else(|| required("--testbench", "for the sources and the analysis"))?,
         corner: text("--corner")?,
+        derivations,
         measurements: measurements.collect::<Result<_>>()?,
         waveforms: one("--waveforms").map(PathBuf::from),
         ngspice: one("--ngspice").map(PathBuf::from),
@@ -188,7 +213,7 @@ pub(crate) fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<Sim
     })))
 }
 
-/// Run a command. The report, and whether the check passed and every measurement could be taken.
+/// Run a command. The report, and whether the check passed and every signal could be derived and every measurement taken.
 pub(crate) fn run(command: &SimulateCommand) -> Result<(String, bool)> {
     match command {
         SimulateCommand::Help => Ok((format!("{USAGE}{}{USAGE_END}", measurement::FORMS).trim_end().to_owned(), true)),
@@ -227,6 +252,20 @@ impl Folder {
     }
 }
 
+/// What came out of a run, and what was made of it.
+struct Outcome<'a> {
+    result: &'a Simulation,
+    /// How many signals ngspice wrote. The derived ones are behind them.
+    written: usize,
+    derived: Vec<Derived<'a>>,
+    measured: Vec<(&'a AskedMeasurement, Measured)>,
+    /// The folder of the run if it is still there.
+    kept: Option<&'a Path>,
+}
+
+/// A signal that was asked for, and the reason if there is none.
+type Derived<'a> = (&'a Derivation, std::result::Result<(), String>);
+
 fn simulate(request: &SimulateRequest) -> Result<(String, bool)> {
     let session = Session::open_with_pdk(&request.dir, &request.pdk)?;
     // What is wrong with the request is said before anything runs, and before ngspice has to be installed.
@@ -250,11 +289,14 @@ fn simulate(request: &SimulateRequest) -> Result<(String, bool)> {
     let tool = find_ngspice(request.ngspice.as_deref())?;
     let options = RunOptions { timeout: request.timeout, max_output_bytes: MOST_RESULT_BYTES, ..RunOptions::default() };
     let folder = Folder::new(request.run_folder.as_deref())?;
-    let result = match prepared.run(&tool, folder.path(), &options) {
+    let mut result = match prepared.run(&tool, folder.path(), &options) {
         Ok(result) => result,
         Err(refusal) => return Err(failed(bounded_refusal(refusal), folder, request.timeout)),
     };
-    let measured: Vec<_> = request.measurements.iter().map(|asked| (asked, asked.take(&result.waveforms))).collect();
+    let written = result.waveforms.signals.len();
+    let answers = add_derived(&mut result.waveforms, &request.derivations);
+    let derived: Vec<_> = request.derivations.iter().zip(answers.into_iter().map(|answer| answer.map_err(reason_of))).collect();
+    let measured = request.measurements.iter().map(|asked| (asked, asked.take(&result.waveforms, &derived))).collect();
     if let Some(file) = &request.waveforms
         && let Err(refusal) = session.export_waveforms_file(&result.waveforms, file)
     {
@@ -262,7 +304,7 @@ fn simulate(request: &SimulateRequest) -> Result<(String, bool)> {
         return Err(advised(bounded_refusal(refusal), &advice));
     }
     let kept = request.run_folder.is_some().then(|| folder.path());
-    report::simulation(session.database()?, request, &result, &measured, kept)
+    report::simulation(session.database()?, request, &Outcome { result: &result, written, derived, measured, kept })
 }
 
 /// Refuse a file that cannot be written later on. Writing it checks this again.

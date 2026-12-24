@@ -13,10 +13,12 @@ use std::path::Path;
 
 use siliconcraft_adapters::{self as adapters, Analysis, FileRecord, ModelFile, NgspiceJob, RunOptions, ToolRun, ToolVersion};
 use siliconcraft_database::Provenance;
-use siliconcraft_netlist::{self as netlist, Dialect, Directive, FrequencySpacing, Netlist, Subcircuit, SubcircuitInstance, parse_spice_number};
+use siliconcraft_netlist::{
+    self as netlist, Dialect, Directive, FrequencySpacing, Netlist, Subcircuit, SubcircuitInstance, is_ground, parse_spice_number,
+};
 use siliconcraft_pdk::{self as pdk, Corner};
 use siliconcraft_storage as storage;
-use siliconcraft_waveform::{WaveformSet, write_csv};
+use siliconcraft_waveform::{Derivation, WaveformSet, check_derivations, write_csv};
 
 use crate::{Refusal, Result, SchematicErc, Session, ViewId, quoted};
 
@@ -83,6 +85,32 @@ fn listing<'a>(names: impl ExactSizeIterator<Item = &'a str>) -> String {
     let more = names.len().saturating_sub(LISTED);
     let shown = names.take(LISTED).map(quoted).collect::<Vec<_>>().join(", ");
     if more > 0 { format!("{shown} and {more} more") } else { shown }
+}
+
+/// Read what to calculate from the result of a simulation, such as `gain = v(out)/v(in)`, and check what can be checked
+/// without the result. [`siliconcraft_waveform::add_derived`] then does it.
+///
+/// [`Derivation::parse`] says how each is written. ngspice writes all names in lower case, so they are read in that case
+/// here, the new ones too. The voltage of the ground is refused, because it is 0 V and ngspice has no signal for it.
+pub fn read_derivations<'a>(texts: impl IntoIterator<Item = &'a str>) -> Result<Vec<Derivation>> {
+    const WHAT: &str = "engine::read_derivations";
+    let mut derivations = Vec::new();
+    for text in texts {
+        let derivation = Derivation::parse(text).map_err(|refusal| match refusal {
+            Refusal::Unsupported { reason, .. } => Refusal::unsupported(WHAT, format!("{}: {reason}", quoted(text))),
+            Refusal::Invalid { reason, .. } => Refusal::invalid(WHAT, format!("{}: {reason}", quoted(text))),
+            other => other,
+        })?;
+        let derivation = derivation.in_lower_case();
+        let is_the_ground = |name: &&String| name.strip_prefix("v(").and_then(|name| name.strip_suffix(')')).is_some_and(is_ground);
+        if let Some(ground) = derivation.expression().names().iter().find(is_the_ground) {
+            let reason = format!("{} uses {}, which is the ground: it is 0 V and has no signal", quoted(derivation.name()), quoted(ground));
+            return Err(Refusal::invalid(WHAT, reason));
+        }
+        derivations.push(derivation);
+    }
+    check_derivations(&derivations)?;
+    Ok(derivations)
 }
 
 /// Simulating the drawn circuit.

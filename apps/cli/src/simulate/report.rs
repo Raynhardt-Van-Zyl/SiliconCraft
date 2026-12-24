@@ -2,14 +2,13 @@
 //! and complete in JSON.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use serde_json::{Value, json};
 use siliconcraft_adapters::FileRecord;
-use siliconcraft_engine::{Database, ErcStatus, Result, Signal, Simulation, Values};
+use siliconcraft_engine::{Database, ErcStatus, Quantity, Result, Signal, Simulation, Values};
 
-use super::SimulateRequest;
 use super::measurement::{AskedMeasurement, Measured, exact};
+use super::{Derived, Outcome, SimulateRequest};
 use crate::nets::{JSON_LISTS, Lists, listing, object, quoted, section};
 use crate::schematic::report::{erc_json, erc_lines};
 
@@ -21,30 +20,34 @@ fn only_value(signal: &Signal) -> Option<f64> {
     if let Values::Real(values) = &signal.values { values.first().copied() } else { None }
 }
 
-/// The report, and whether the check of the electrical rules passed and every measurement was taken. `kept` is the
-/// folder of the run if it is still there.
-pub(super) fn simulation(
-    database: &Database,
-    request: &SimulateRequest,
-    result: &Simulation,
-    measured: &[(&AskedMeasurement, Measured)],
-    kept: Option<&Path>,
-) -> Result<(String, bool)> {
-    let passed = result.erc.found.status() == ErcStatus::PassedCheckedRules && measured.iter().all(|(_, value)| value.is_ok());
+/// The report, and whether the check of the electrical rules passed, every signal was derived and every measurement taken.
+pub(super) fn simulation(database: &Database, request: &SimulateRequest, outcome: &Outcome) -> Result<(String, bool)> {
+    let done = outcome.derived.iter().all(|(_, answer)| answer.is_ok()) && outcome.measured.iter().all(|(_, value)| value.is_ok());
+    let passed = done && outcome.result.erc.found.status() == ErcStatus::PassedCheckedRules;
     let render = if request.json { in_json } else { in_text };
-    Ok((render(database, request, result, measured, kept)?, passed))
+    Ok((render(database, request, outcome)?, passed))
 }
 
-fn in_text(
-    database: &Database,
-    request: &SimulateRequest,
-    result: &Simulation,
-    measured: &[(&AskedMeasurement, Measured)],
-    kept: Option<&Path>,
-) -> Result<String> {
+/// The derived signal with a name. It is behind those of ngspice, of which none has the name.
+fn derived_signal<'a>(outcome: &Outcome<'a>, name: &str) -> Option<&'a Signal> {
+    outcome.result.waveforms.signals[outcome.written..].iter().find(|signal| signal.name == name)
+}
+
+/// What the values of a derived signal are.
+fn kind(signal: &Signal) -> String {
+    let unit = match (&signal.quantity, signal.quantity.unit()) {
+        (_, Some(unit)) => format!("in {unit}"),
+        (Quantity::Ratio, _) => "a number without a unit".to_owned(),
+        _ => "in a unit that the expression does not say".to_owned(),
+    };
+    if matches!(signal.values, Values::Complex(_)) { format!("complex, {unit}") } else { unit }
+}
+
+fn in_text(database: &Database, request: &SimulateRequest, outcome: &Outcome) -> Result<String> {
+    let Outcome { result, written, derived, measured, kept } = outcome;
     let Simulation { waveforms, run, corner, analysis, testbench, erc, provenance } = result;
     let (cell, library) = (quoted(&request.cell), quoted(&request.library));
-    let signals = &waveforms.signals;
+    let signals = &waveforms.signals[..*written];
     let mut lines = vec![
         format!("Simulated cell {cell} of library {library} at revision {} with ngspice {}", provenance.revision.0, provenance.tool_version),
         format!("Testbench {}: {}", request.testbench.display(), quoted(&waveforms.title)),
@@ -53,21 +56,35 @@ fn in_text(
     ];
     match &waveforms.sweep {
         Some(sweep) => {
-            let end = |value: Option<&f64>| value.map(|value| exact(*value, sweep.quantity.unit())).unwrap_or_default();
+            let end = |value: Option<&f64>| value.map(|value| exact(*value, sweep.quantity.unit().as_deref())).unwrap_or_default();
             let (points, first, last) = (sweep.values.len(), end(sweep.values.first()), end(sweep.values.last()));
             lines.push(format!("{points} point(s) of {} from {first} to {last}", quoted(&sweep.name)));
             lines.push(format!("{} signal(s): {}", signals.len(), listing(signals.iter().map(|signal| quoted(&signal.name)))));
         }
         None => section(&mut lines, "Operating point", signals, |signal| {
-            let value = only_value(signal).map(|value| exact(value, signal.quantity.unit())).unwrap_or_default();
+            let value = only_value(signal).map(|value| exact(value, signal.quantity.unit().as_deref())).unwrap_or_default();
             Ok(format!("{} = {value}", quoted(&signal.name)))
         })?,
+    }
+    if !derived.is_empty() {
+        lines.push("Derived signals".to_owned());
+        lines.extend(derived.iter().map(|(derivation, answer)| {
+            let asked = printable(&derivation.to_string());
+            match (answer, derived_signal(outcome, derivation.name())) {
+                (Err(reason), _) => format!("  {asked}: not derived, {}", printable(reason)),
+                (_, Some(signal)) => match only_value(signal).filter(|_| waveforms.sweep.is_none()) {
+                    Some(value) => format!("  {asked} = {}", exact(value, signal.quantity.unit().as_deref())),
+                    None => format!("  {asked}, {}", kind(signal)),
+                },
+                _ => format!("  {asked}"),
+            }
+        }));
     }
     if !measured.is_empty() {
         // All of them: whoever asks for a value gets it.
         lines.push("Measured".to_owned());
         lines.extend(measured.iter().map(|(asked, value)| match value {
-            Ok((value, unit)) => format!("  {} = {}", printable(&asked.text), exact(*value, *unit)),
+            Ok((value, unit)) => format!("  {} = {}", printable(&asked.text), exact(*value, unit.as_deref())),
             Err(reason) => format!("  {}: not measured, {}", printable(&asked.text), printable(reason)),
         }));
     }
@@ -104,13 +121,8 @@ fn printable(text: &str) -> String {
     shown
 }
 
-fn in_json(
-    database: &Database,
-    request: &SimulateRequest,
-    result: &Simulation,
-    measured: &[(&AskedMeasurement, Measured)],
-    kept: Option<&Path>,
-) -> Result<String> {
+fn in_json(database: &Database, request: &SimulateRequest, outcome: &Outcome) -> Result<String> {
+    let Outcome { result, written, derived, measured, kept } = outcome;
     let Simulation { waveforms, run, corner, analysis, testbench, erc, provenance } = result;
     let mut lists = Lists { room: JSON_LISTS, left_out: BTreeMap::new() };
     let file = |file: &FileRecord| json!({ "path": file.path, "sha256": file.sha256 });
@@ -130,9 +142,25 @@ fn in_json(
         }
         Ok(entry.to_string())
     };
+    let derivation = |_: &mut Lists, (derivation, answer): &Derived| {
+        let mut entry = json!({ "name": derivation.name(), "expression": derivation.expression().text(), "unit": null });
+        if let Err(reason) = answer {
+            entry["reason"] = json!(reason);
+        } else if let Some(signal) = derived_signal(outcome, derivation.name()) {
+            // Without a unit it is a number, or the expression does not say.
+            entry["unit"] = json!(signal.quantity.unit());
+            entry["unit_is_known"] = json!(signal.quantity.unit().is_some() || signal.quantity == Quantity::Ratio);
+            entry["complex"] = json!(matches!(signal.values, Values::Complex(_)));
+            if has_values {
+                entry["value"] = json!(only_value(signal));
+            }
+        }
+        Ok(entry.to_string())
+    };
     let arrays = [
+        ("derived", lists.array("derived", derived, derivation)?),
         ("measurements", lists.array("measurements", measured, measurement)?),
-        ("signals", lists.array("signals", &waveforms.signals, signal)?),
+        ("signals", lists.array("signals", &waveforms.signals[..*written], signal)?),
         ("warnings", lists.array("warnings", &run.warnings, |_, warning| Ok(json!(warning).to_string()))?),
         ("erc", erc_json(database, &mut lists, erc)?),
     ];

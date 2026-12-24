@@ -190,7 +190,7 @@ fn an_operating_point_has_one_value_and_no_other_measurement() -> Result<()> {
     let value = |signal: &str| Measurement::Value { signal: signal.into() };
     let point = WaveformSet { sweep: None, ..set(Quantity::Voltage, &[], &[("v", &[0.9]), ("w", &[1.0, 2.0]), ("n", &[f64::NAN])]) };
     assert_eq!(measure(&point, &value("v"))?, 0.9);
-    assert_eq!(value("v").unit(&point), Some("V"));
+    assert_eq!(value("v").unit(&point).as_deref(), Some("V"));
     assert!(reason(&point, &value("w")).contains("has 2 samples for 1 sweep points"));
     assert!(reason(&point, &value("n")).contains("is NaN"));
     assert!(reason(&point, &value("x")).contains("no signal \"x\""));
@@ -207,7 +207,10 @@ fn a_result_has_the_unit_of_what_it_measures() {
     let point = Measurement::Crossing { crossing: crossing("v", 0.5, Edge::Rising), after: None };
     let delay = Measurement::Delay { from: crossing("v", 0.5, Edge::Rising), to: crossing("v", 0.5, Edge::Rising), after: None };
     let units = [value_at(0.0), max("v"), max("n"), max("none"), point.clone(), rise(0.1, 0.9), delay, bandwidth()];
-    assert_eq!(units.map(|measurement| measurement.unit(&curve)), [Some("V"), Some("V"), None, None, Some("A"), Some("s"), Some("s"), Some("Hz")]);
+    assert_eq!(
+        units.map(|measurement| measurement.unit(&curve)).each_ref().map(Option::as_deref),
+        [Some("V"), Some("V"), None, None, Some("A"), Some("s"), Some("s"), Some("Hz")]
+    );
     curve.sweep = None;
     assert_eq!(point.unit(&curve), None);
 }
@@ -226,11 +229,11 @@ fn a_duration_never_overflows_into_an_infinity() {
 fn crossings_arrive_from_the_named_side() {
     let times = [0.0, 1.0, 2.0, 3.0, 4.0];
     let first = |values: &[f64], edge| first_crossing(&times, values, 1.0, edge, 0.0);
-    assert_eq!(first(&[1.0, 2.0, 0.0, 1.0, 1.0], Edge::Rising), Some(3.0));
-    assert_eq!(first(&[1.0, 0.0, 2.0, 1.0, 0.0], Edge::Falling), Some(3.0));
+    assert_eq!(first(&[1.0, 2.0, 0.0, 1.0, 1.0], Edge::Rising), Some((2, 3.0)));
+    assert_eq!(first(&[1.0, 0.0, 2.0, 1.0, 0.0], Edge::Falling), Some((2, 3.0)));
     assert_eq!(first(&[1.0, 1.0, 2.0, 2.0, 2.0], Edge::Rising), None);
     assert_eq!(first(&[2.0, 2.0, 2.0, 2.0, 1.5], Edge::Falling), None);
-    assert_eq!(first_crossing(&[0.0, 1.0], &[-f64::MAX, f64::MAX], 0.0, Edge::Rising, 0.0), Some(0.5));
+    assert_eq!(first_crossing(&[0.0, 1.0], &[-f64::MAX, f64::MAX], 0.0, Edge::Rising, 0.0), Some((0, 0.5)));
 }
 
 /// `points` per decade from 1 Hz over `decades`.

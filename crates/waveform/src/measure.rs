@@ -3,7 +3,7 @@
 use std::f64::consts::FRAC_1_SQRT_2;
 
 use crate::samples::{Direction, check_finite, check_sweep, describe, find_signal, fraction, interpolate};
-use crate::{Quantity, Refusal, Result, Values, WaveformSet};
+use crate::{Quantity, Refusal, Result, Signal, Values, WaveformSet};
 
 const WHAT: &str = "waveform::measure";
 /// A one-pole response has lost 0.5% of its low-frequency magnitude a decade below its corner, so
@@ -75,14 +75,14 @@ pub enum Edge {
 
 impl Measurement {
     /// The SI unit of the result, when the quantities of the measured signals settle it.
-    pub fn unit(&self, set: &WaveformSet) -> Option<&'static str> {
+    pub fn unit(&self, set: &WaveformSet) -> Option<String> {
         match self {
             Self::Value { signal } | Self::ValueAt { signal, .. } | Self::Min { signal } | Self::Max { signal } | Self::Average { signal } => {
                 set.signals.iter().find(|found| found.name == *signal)?.quantity.unit()
             }
             Self::Crossing { .. } => set.sweep.as_ref()?.quantity.unit(),
-            Self::RiseTime { .. } | Self::Delay { .. } => Some("s"),
-            Self::Bandwidth3Db { .. } => Some("Hz"),
+            Self::RiseTime { .. } | Self::Delay { .. } => Quantity::Time.unit(),
+            Self::Bandwidth3Db { .. } => Quantity::Frequency.unit(),
         }
     }
 }
@@ -96,6 +96,12 @@ impl Measurement {
 /// frequency. Except for the bandwidth, complex signals are refused. A value outside the sweep, a
 /// missing crossing and a constant signal's rise time are refused too: nothing is extrapolated or
 /// guessed. So is a duration beyond the finite range.
+///
+/// A phase from -180 to 180 degrees jumps by up to 360 where it passes one of them, and no value lies on a line across that
+/// jump. So a measurement that would need one is refused.
+///
+/// A signal from [`derive`](crate::derive()) is exact at its samples only. The line between two of them is not the
+/// calculation on the lines between the samples of its operands. The crate documentation says how far they are apart.
 ///
 /// Results carry `f64` rounding. For an average of `n` samples it stays near `n * 2^-53` of the
 /// largest magnitude.
@@ -124,10 +130,10 @@ pub fn measure(set: &WaveformSet, measurement: &Measurement) -> Result<f64> {
     };
     match measurement {
         Measurement::Value { .. } => Err(Refusal::invalid(WHAT, "the result has a sweep")),
-        Measurement::ValueAt { signal, at } => value_at(points, direction, real_values(set, signal, points)?, *at),
+        Measurement::ValueAt { signal, at } => value_at(points, direction, real_signal(set, signal, points)?, *at),
         Measurement::Min { signal } => Ok(extremes(real_values(set, signal, points)?).0),
         Measurement::Max { signal } => Ok(extremes(real_values(set, signal, points)?).1),
-        Measurement::Average { signal } => average(points, real_values(set, signal, points)?),
+        Measurement::Average { signal } => average(points, real_signal(set, signal, points)?),
         Measurement::Crossing { crossing, after } => {
             increasing()?;
             find_crossing(set, points, crossing, starting_at(points, *after)?)
@@ -155,10 +161,28 @@ pub fn measure(set: &WaveformSet, measurement: &Measurement) -> Result<f64> {
 }
 
 fn real_values<'a>(set: &'a WaveformSet, name: &str, sweep: &[f64]) -> Result<&'a [f64]> {
-    match &find_signal(WHAT, set, name, sweep.len())?.values {
-        Values::Real(values) => Ok(values),
+    real_signal(set, name, sweep).map(|(_, values)| values)
+}
+
+fn real_signal<'a>(set: &'a WaveformSet, name: &str, sweep: &[f64]) -> Result<(&'a Signal, &'a [f64])> {
+    let signal = find_signal(WHAT, set, name, sweep.len())?;
+    match &signal.values {
+        Values::Real(values) => Ok((signal, values)),
         Values::Complex(_) => Err(Refusal::unsupported(WHAT, format!("the signal {name:?} is complex, and only its bandwidth can be measured"))),
     }
+}
+
+/// Refuse a value on the line between two samples if there is no line: the phase went around between them.
+fn check_line(signal: &Signal, at: &[f64], values: &[f64]) -> Result<()> {
+    let jump = (values[1] - values[0]).abs();
+    if signal.quantity != Quantity::WrappedPhase || jump <= 180.0 {
+        return Ok(());
+    }
+    let reason = format!(
+        "the phase {:?} jumps by {jump} degrees between {} and {}, where it passes 180. Derive it with unwrapped_phase_deg",
+        signal.name, at[0], at[1]
+    );
+    Err(Refusal::unsupported(WHAT, reason))
 }
 
 fn ends(sweep: &[f64]) -> Result<(f64, f64)> {
@@ -191,7 +215,7 @@ fn extremes(values: &[f64]) -> (f64, f64) {
     values.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(min, max), &value| (min.min(value), max.max(value)))
 }
 
-fn value_at(sweep: &[f64], direction: Direction, values: &[f64], at: f64) -> Result<f64> {
+fn value_at(sweep: &[f64], direction: Direction, (signal, values): (&Signal, &[f64]), at: f64) -> Result<f64> {
     let (first, last) = ends(sweep)?;
     let passed = match direction {
         Direction::Ascending => sweep.partition_point(|&point| point <= at),
@@ -208,15 +232,17 @@ fn value_at(sweep: &[f64], direction: Direction, values: &[f64], at: f64) -> Res
         return Ok(values[index]);
     }
     let Some(&next) = sweep.get(passed) else { return at_end(index) };
+    check_line(signal, &sweep[index..], &values[index..])?;
     Ok(interpolate(values[index], values[passed], fraction(sweep[index], next, at)))
 }
 
-fn average(sweep: &[f64], values: &[f64]) -> Result<f64> {
+fn average(sweep: &[f64], (signal, values): (&Signal, &[f64])) -> Result<f64> {
     let (first, last) = ends(sweep)?;
     let extent = last - first;
     if extent == 0.0 || !extent.is_finite() {
         return Err(Refusal::invalid(WHAT, "an average needs a sweep over a finite, nonzero extent"));
     }
+    sweep.windows(2).zip(values.windows(2)).try_for_each(|(at, value)| check_line(signal, at, value))?;
     let mean: f64 = sweep.windows(2).zip(values.windows(2)).map(|(at, value)| (at[1] - at[0]) / extent * (value[0] / 2.0 + value[1] / 2.0)).sum();
     // The weights add up to 1, so only rounding can carry the mean past the extremes.
     let (min, max) = extremes(values);
@@ -253,24 +279,37 @@ fn find_crossing(set: &WaveformSet, sweep: &[f64], crossing: &Crossing, after: f
     if !level.is_finite() {
         return Err(Refusal::invalid(WHAT, format!("the level {level} is not finite")));
     }
-    first_crossing(sweep, real_values(set, signal, sweep)?, *level, *edge, after).ok_or_else(|| {
+    let (measured, values) = real_signal(set, signal, sweep)?;
+    let found = first_crossing(sweep, values, *level, *edge, after);
+    // Where a phase goes around, a level beyond both samples may have been crossed on the way, and one between them was not.
+    let last = found.map_or(sweep.len().saturating_sub(1), |(index, _)| index);
+    for index in (0..last).filter(|index| sweep[index + 1] >= after) {
+        let ends = [index, index + 1].map(|index| values[index]);
+        if *level < ends[0].min(ends[1]) || *level > ends[0].max(ends[1]) {
+            check_line(measured, &sweep[index..], &ends)?;
+        }
+    }
+    let (index, at) = found.ok_or_else(|| {
         let direction = match edge {
             Edge::Rising => "rise",
             Edge::Falling => "fall",
         };
         Refusal::invalid(WHAT, format!("{signal:?} does not {direction} through {level} at or after {after}"))
-    })
+    })?;
+    check_line(measured, &sweep[index..], &values[index..])?;
+    Ok(at)
 }
 
 /// The first sweep value at or after `after` at which the signal arrives at `level` from the side
-/// the edge names. A signal that starts at the level has not crossed it.
-fn first_crossing(sweep: &[f64], values: &[f64], level: f64, edge: Edge, after: f64) -> Option<f64> {
-    sweep.windows(2).zip(values.windows(2)).find_map(|(at, value)| {
+/// the edge names, with the index of the sample before it. A signal that starts at the level has not crossed it.
+fn first_crossing(sweep: &[f64], values: &[f64], level: f64, edge: Edge, after: f64) -> Option<(usize, f64)> {
+    sweep.windows(2).zip(values.windows(2)).enumerate().find_map(|(index, (at, value))| {
         let crosses = match edge {
             Edge::Rising => value[0] < level && value[1] >= level,
             Edge::Falling => value[0] > level && value[1] <= level,
         };
-        crosses.then(|| interpolate(at[0], at[1], fraction(value[0], value[1], level))).filter(|&crossing| crossing >= after)
+        let crossing = crosses.then(|| interpolate(at[0], at[1], fraction(value[0], value[1], level))).filter(|&crossing| crossing >= after);
+        crossing.map(|crossing| (index, crossing))
     })
 }
 
@@ -292,7 +331,7 @@ fn bandwidth(set: &WaveformSet, name: &str, frequencies: &[f64]) -> Result<f64> 
         let reason = format!("the bandwidth of {name:?}: its magnitude rises more than 3 dB above the value at {lowest} Hz");
         return Err(Refusal::unsupported(WHAT, reason));
     }
-    let result = first_crossing(frequencies, &magnitudes, reference * FRAC_1_SQRT_2, Edge::Falling, lowest)
+    let (_, result) = first_crossing(frequencies, &magnitudes, reference * FRAC_1_SQRT_2, Edge::Falling, lowest)
         .ok_or_else(|| Refusal::invalid(WHAT, format!("the magnitude of {name:?} does not fall by 3 dB inside the sweep")))?;
     if result < REFERENCE_MARGIN * lowest {
         let reason = format!("{name:?} falls by 3 dB at {result} Hz, less than a decade above the start of the sweep at {lowest} Hz");

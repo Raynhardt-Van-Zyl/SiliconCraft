@@ -3,11 +3,11 @@
 
 use siliconcraft_adapters::{Analysis, RunOptions, Tool, ToolVersion};
 use siliconcraft_netlist::{Dialect, write};
-use siliconcraft_waveform::Quantity;
+use siliconcraft_waveform::{Quantity, derive};
 
 use super::schematics::{inverter, project, reason_of};
 use super::*;
-use crate::{PreparedSimulation, SimulationJob};
+use crate::{PreparedSimulation, SimulationJob, add_derived, parse_spice_number, read_derivations};
 
 type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 
@@ -335,6 +335,46 @@ fn a_large_testbench_is_checked_without_deep_recursion_or_long_refusals() -> Tes
     let analyses = ".op\n".repeat(1000);
     let reason = lab.refused(&format!("title\nX1 a y vdd 0 INV\n{analyses}"));
     assert!(reason.contains("1000 analyses") && reason.len() < 1000, "{reason}");
+    Ok(())
+}
+
+/// An expression and a testbench never disagree on what a number means.
+#[test]
+fn a_number_in_an_expression_is_the_number_of_spice() {
+    let one = WaveformSet::default();
+    let mut read = 0;
+    for digits in ["1", "0.9", "4.70", ".5", "3.", "0", "123456789.123456789"] {
+        for suffix in
+            ["", "e3", "e-9", "E+2", "t", "g", "G", "meg", "MEG", "k", "K", "m", "u", "U", "n", "p", "f", "M", "F", "mil", "a", "V", "Hz", "pF", "x"]
+        {
+            let text = format!("{digits}{suffix}");
+            // What is refused here can be read there, because units and capitals are left to those who know SPICE.
+            let Ok(signal) = derive(&one, &text) else { continue };
+            read += 1;
+            let expected: f64 = parse_spice_number(&text).unwrap().parse().unwrap();
+            assert_eq!(signal.values, Values::Real(vec![expected]), "{text}");
+        }
+    }
+    assert_eq!(read, 7 * 17, "digits and suffixes that both read");
+}
+
+#[test]
+fn derivations_have_the_names_of_ngspice() -> TestResult {
+    let signal = |name: &str| Signal { name: name.into(), quantity: Quantity::Voltage, attributes: Vec::new(), values: Values::Real(vec![2.0, 4.0]) };
+    let sweep = Sweep { name: "time".into(), quantity: Quantity::Time, attributes: Vec::new(), values: vec![0.0, 1.0] };
+    let mut set = WaveformSet { sweep: Some(sweep), signals: vec![signal("v(out)"), signal("v(net-1)")], ..WaveformSet::default() };
+    let derivations = read_derivations(["Sum = V(OUT) + 'V(Net-1)'", "Half = SUM / 2"])?;
+    assert!(add_derived(&mut set, &derivations).iter().all(Result::is_ok));
+    assert_eq!((set.signals[3].name.as_str(), &set.signals[3].values), ("half", &Values::Real(vec![2.0, 4.0])));
+
+    let refused = |texts: &[&str]| reason_of(read_derivations(texts.iter().copied()));
+    assert!(refused(&["a = 1", "b = v(x)+"]).starts_with("\"b = v(x)+\": at the end of the expression"));
+    assert!(refused(&["a = 1", "A = 2"]).contains("two derived signals have the name \"a\""));
+    assert!(refused(&["a = v(0)*2"]).contains("\"v(0)\", which is the ground"));
+    assert!(refused(&["a = 'V(gnd)'"]).contains("the ground"));
+    assert!(read_derivations(["a = i(0)", "b = 'v(gnd!)'"]).is_ok());
+    let long = refused(&[&format!("a = {}", "1+".repeat(5000))]);
+    assert!(long.contains("at most 4096 are read") && long.len() < 300, "{long}");
     Ok(())
 }
 

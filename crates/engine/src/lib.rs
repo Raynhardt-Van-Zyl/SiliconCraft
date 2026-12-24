@@ -58,7 +58,7 @@ pub use siliconcraft_schematic::{
     SchematicNet, SchematicNetPlace, Symbol, SymbolPin,
 };
 use siliconcraft_storage::{self as storage, ProjectIdentity, ProjectManifest, SavedDesign};
-pub use siliconcraft_waveform::{Crossing, Edge, Measurement, Quantity, Signal, Sweep, Values, WaveformSet, measure};
+pub use siliconcraft_waveform::{Crossing, Derivation, Edge, Measurement, Quantity, Signal, Sweep, Values, WaveformSet, add_derived, measure};
 
 /// The most shapes one layer boolean adds. Each takes about a hundred bytes in the design and more on its way
 /// there, as a command, so this is far below the limit on the rectangles of a region.
@@ -90,7 +90,7 @@ pub use lef::{LefExport, LefImport};
 pub use package::{CellName, OffGridLayout, PackageFit, UncheckedLayout, UsedLayer};
 pub use schematics::{PinTouch, Placement, SchematicDraft, SchematicErc, SchematicNetlist, SchematicObject};
 #[cfg(not(target_family = "wasm"))]
-pub use simulation::{PreparedSimulation, Simulation, SimulationJob};
+pub use simulation::{PreparedSimulation, Simulation, SimulationJob, read_derivations};
 
 /// Something that happened in a session, for the UI, the MCP server and result invalidation.
 #[derive(Debug, Clone, PartialEq, Eq)]
