@@ -12,7 +12,8 @@
 //! on request). Other versions of ngspice, ngspice on Windows and macOS, and every version of KLayout
 //! have not been tried. Their command lines, version texts and log messages are those published for
 //! their users, and the tests use a stand-in. A program that prints its version in another form is
-//! refused by [`detect`](fn@detect).
+//! refused by [`detect`](fn@detect). Which cards ngspice reads in another way than they are written was measured with
+//! ngspice 42 only. [`run_ngspice`] lists them.
 //!
 //! # How a tool is run
 //!

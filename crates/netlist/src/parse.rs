@@ -15,6 +15,8 @@ const WHAT: &str = "netlist::parse";
 ///   with `.` is refused, because reading a file without a title would lose that card.
 /// - A line starting with `+` continues the card on the line above. After a comment, a blank line
 ///   or the title it is refused, because the card it belongs to is not certain.
+/// - A comment at the end of a line that starts or ends in the middle of an expression in quotes is refused. ngspice 42 reads
+///   it as a part of the card.
 /// - `.end` may be missing, as it is from files made to be included. No card may follow it.
 /// - `.include` files are recorded and not opened, so an instance may name a subcircuit that is not
 ///   in the result. An `.include` inside a subcircuit is refused.
@@ -41,6 +43,11 @@ pub fn parse(text: &str, dialect: Dialect) -> Result<Netlist> {
             continue;
         }
         let comment = comment_markers(line).find(|&at| dialect == Dialect::Ngspice && (at == 0 || line[..at].ends_with(BLANKS)));
+        let is_open_before = |at: usize| line[..at].matches('\'').count() % 2 == 1;
+        if comment.is_some_and(is_open_before) && !line.trim_start_matches(BLANKS).starts_with('*') {
+            let reason = "ngspice 42 does not start a comment inside quotes, also if they start or end on another line; put it on a line of its own";
+            return Err(Refusal::unsupported(WHAT, format!("line {number}: {reason}")));
+        }
         let line = line[..comment.unwrap_or(line.len())].trim_matches(BLANKS);
         if let Some(rest) = line.strip_prefix('+') {
             let Some(card) = &mut reader.card else {
