@@ -67,7 +67,8 @@ fn a_name_from_another_layer_is_listed_once_in_any_spelling() -> Result<()> {
         (&[(METAL1_TEXT, 1, "b"), (METAL1_TEXT, 2, "C"), (METAL1_TEXT, 21, "a")], vec![linked(METAL1_TEXT, METAL1, &["a", "b", "C"])]),
         // The metal calls the first net the ground, and only the text layer the second one.
         (&[(METAL1, 1, "gnd"), (METAL1_TEXT, 2, "0"), (METAL1_TEXT, 21, "a")], vec![linked(METAL1_TEXT, METAL1, &["a"])]),
-        (&[(METAL1, 1, "0"), (METAL1_TEXT, 2, "GND"), (METAL1, 21, "a")], vec![]),
+        // A net that is only labelled 0 is no port, so this one is a port because of the text layer.
+        (&[(METAL1, 1, "0"), (METAL1_TEXT, 2, "GND"), (METAL1, 21, "a")], vec![linked(METAL1_TEXT, METAL1, &["GND"])]),
         (&[(METAL1_TEXT, 1, "gnd"), (METAL1_TEXT, 2, "0"), (METAL1, 21, "a")], vec![linked(METAL1_TEXT, METAL1, &["0", "gnd"])]),
         // What cannot be a name is a finding, and names no net.
         (&[(METAL1_TEXT, 1, "a b"), (METAL1, 21, "c")], vec![]),
@@ -76,6 +77,28 @@ fn a_name_from_another_layer_is_listed_once_in_any_spelling() -> Result<()> {
         let (bench, view) = drawn(documented(), &shapes, &labels)?;
         assert_eq!(bench.extract(view)?.scope().linked_names, expected, "{labels:?}");
     }
+    Ok(())
+}
+
+/// No port is called `0`, so a net that its metal only labels `0` is a port because of `gnd` on the text layer. A
+/// comparison can depend on that, so it is listed.
+#[test]
+fn a_port_gnd_from_the_text_layer_is_listed_beside_a_0_on_the_metal() -> Result<()> {
+    // A plate without a device.
+    let mut drawing = inverter();
+    drawing.shapes.push((METAL1, rect(5000, 5000, 5400, 5400)));
+    drawing.labels.push((METAL1, p(5100, 5200), "0"));
+    let without = drawing.extract()?;
+    drawing.labels.push((METAL1_TEXT, p(5300, 5200), "gnd"));
+    let with = drawing.extract()?;
+    let ports = |extraction: &Extraction| extraction.partial_netlist().subcircuits[0].ports.clone();
+    assert_eq!(
+        (ports(&without), ports(&with)),
+        (["IN", "OUT", "VDD", "VSS"].map(str::to_owned).to_vec(), ["IN", "OUT", "VDD", "VSS", "gnd"].map(str::to_owned).to_vec())
+    );
+    let schematic = inverter_netlist('X');
+    assert_eq!((matched(&without, &schematic), matched(&with, &schematic)), (true, false));
+    assert_eq!((&without.scope().linked_names[..], &with.scope().linked_names[..]), (&[][..], &[linked(METAL1_TEXT, METAL1, &["gnd"])][..]));
     Ok(())
 }
 
