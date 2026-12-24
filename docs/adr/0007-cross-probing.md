@@ -31,6 +31,16 @@ comparison chooses any pair. Every possible pairing keeps each object in its gro
 Transistors that were merged before the comparison are one member of a group, with all of their names. Which
 finger belongs to which of several merged instances is not known, and the answer does not claim it.
 
+Members are counted in channels. A drawn gate finger is one channel. An instance stands for as many as its width has
+fingers, times `m`, its own and that of the blocks around it. The comparison splits the width into those fingers first.
+So an instance with `ng=2` and its two fingers are a group of two against one, which only a merge turns into one against
+one. A merge can hide a finger that is missing, because the group is one against one then as well. So off a match an
+answer says that it lists all channels of an instance only if both sides of each of its groups have as many. With the
+basis `Connections` the members of a group can be on different nets, and a finger too many on one doesn't stand for one
+that is missing on another. There every member of both sides needs the same number. On a match none is missing. If the
+merge added widths, the number of channels in the schematic is not known: the comparison asked for the total width and
+not for a number of fingers.
+
 ### What a link rests on
 
 Every answer names its basis and the number of places in the layout that were not understood.
@@ -53,14 +63,15 @@ For the first three, a port whose labels contradict each other is not used to te
 
 An answer is certain only with the basis `Match`, no place that was not understood, and one on each side. A
 block is certain too if each of its groups lies wholly in it and has as many members on both sides. Several
-devices of a PDK can share a model, and only models are compared. So each group also needs as many of each PDK
-device on both sides, and none that was merged from different ones.
+devices of a PDK can share a model, and only models are compared. So each group also needs as many channels of each
+PDK device on both sides, as many transistors if the number of channels is not known, and none that was merged from
+different ones.
 
 ### When there is no counterpart
 
 - `NoneOfModel` is "not drawn", or "extra" from the layout. It is only said if no finding can hide a transistor.
 - `NoneConnectedAlike`: transistors of the model are drawn, and none has these connections. This is not called
-  "not drawn", because one of them may be the transistor with a wrong wire.
+  "not drawn", because one of them may be the transistor with a wrong wire. They are counted before any merge.
 - `NotExtracted`: the PDK does not say how the device looks in a layout.
 - `NotCompared`: a piece of metal or a wire without a transistor or port.
 - `Undetermined`: everything else. A net never gets a proven "none".
@@ -77,6 +88,7 @@ Boxes are in the coordinates of the top layout and exact. The box of a transisto
 extraction knows exactly, and not an outline of the device. The box of a net is around what conducts, without
 the parts of a shape that are on another net. A port of the layout view that is on no net of its own, because no
 label puts it on one or because that net is shorted and has another name, is given by its name and without a place.
+A source and a tap that abuts it are one net if the PDK says that such a tap counts. The net of the bulk is that net.
 
 ### When an answer is out of date
 

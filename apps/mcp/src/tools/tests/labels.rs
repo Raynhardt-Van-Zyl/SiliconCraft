@@ -619,7 +619,8 @@ fn assert_same_comparison(scratch: &Scratch, view: ViewId) {
 fn assert_same_comparison_with(scratch: &Scratch, compare: &Value) {
     let file = scratch.0.join("other.cir");
     fs::write(&file, compare["netlist"].as_str().unwrap()).unwrap();
-    let (report, matched) = cli(scratch, "lvs", &["--netlist", file.to_str().unwrap(), "--top", "inverter"]);
+    let merge: Vec<_> = compare["merge_parallel"].as_str().map(|by| ["--merge", by]).into_iter().flatten().collect();
+    let (report, matched) = cli(scratch, "lvs", &[&["--netlist", file.to_str().unwrap(), "--top", "inverter"], &merge[..]].concat());
     let client = scratch.serve(Permission::ReadOnly);
     let answer = client.call("verification.run_lvs", compare.clone());
     let problems = pages(&client, "verification.run_lvs", compare, "problems").concat();
@@ -632,12 +633,14 @@ fn assert_same_comparison_with(scratch: &Scratch, compare: &Value) {
         "layout_merges",
         "left_out",
         "library",
+        "m_lines_for_subcircuits",
         // Which device and net is which is not in the tool's answer, nor what each merged one is made of.
         "matched_devices",
         "matched_nets",
         "merge",
         "mismatches",
         "netlist",
+        "netlist_fingers",
         "netlist_merges",
         "not_covered",
         "parameter_rules",
@@ -672,6 +675,14 @@ fn assert_same_comparison_with(scratch: &Scratch, compare: &Value) {
     let devices: serde_json::Map<_, _> =
         list(&answer["layout_transistors"]).iter().map(|entry| (entry["device"].as_str().unwrap().to_owned(), entry["count"].clone())).collect();
     assert_eq!(report["layout_devices_by_name"], Value::Object(devices));
+    assert_eq!(answer.get("m_lines_read_as_subcircuit_transistors").unwrap_or(&json!(0)), &report["m_lines_for_subcircuits"]);
+    let fingers = each(&report["netlist_fingers"], |entry| json!({"device": entry["netlist_name"], "finger_count": entry["fingers"]}));
+    let (used, other) = if compare["merge_parallel"] == "widths" {
+        ("compared_by_total_width", "compared_finger_by_finger")
+    } else {
+        ("compared_finger_by_finger", "compared_by_total_width")
+    };
+    assert_eq!((answer.get(used).unwrap_or(&json!([])), answer.get(other)), (&fingers, None));
     // The nets of the taps are in the finding if there are several of them.
     let (body, substrate) = (&report["substrate"], &answer["substrate"]);
     assert_eq!(keys(body), BTreeSet::from(["devices", "net", "tap_nets", "taps"]));
@@ -688,6 +699,7 @@ fn assert_same_comparison_with(scratch: &Scratch, compare: &Value) {
         ("models_shared_by_devices", "shared_models"),
         ("layer_ids_not_read", "unread_layers"),
         ("idle_diffusion_count", "idle_diffusion"),
+        ("junction_shorted_by_abutting_tap_count", "shorted_junctions"),
         ("idle_well_count", "idle_wells"),
         ("label_on_other_layers_count", "labels_on_other_layers"),
         ("label_in_placed_cells_count", "labels_in_placed_cells"),
@@ -759,6 +771,33 @@ fn a_port_gnd_on_another_net_is_told_beside_the_match() {
     let answer = scratch.serve(Permission::ReadOnly).lvs(view);
     assert_eq!(answer.get("ports_named_gnd_on_other_nets"), None);
     assert!(!answer["scope"].as_str().unwrap().contains("ngspice"), "{answer}");
+}
+
+/// The PMOS of the netlist has two fingers of 1 um, and one of 2 um is drawn. With widths added up that is a match, and
+/// then the answer may not say that fingers were compared.
+#[test]
+fn an_answer_says_whether_fingers_were_compared_or_only_their_total_width() {
+    let (shapes, labels) = inverter();
+    let counting = [
+        ("\"ad\", \"as\", \"m\"]", "\"ad\", \"as\", \"ng\", \"m\"]\nfinger_count = \"ng\""),
+        ("optional_parameters = [\"ad\", \"as\"]", "optional_parameters = [\"ad\", \"as\", \"ng\"]"),
+    ];
+    let (scratch, _, view) = alone(&counting, &shapes, &labels);
+    let netlist = OTHER.replace("gnd!", "vss").replace("w=2u", "w=2u ng=2");
+    let mut compare = json!({"view_id": view.0, "netlist": netlist, "top": "inverter"});
+    let fingers = json!([{"device": "MP", "finger_count": 2}]);
+    for (merge, matched, key) in [
+        (None, false, "compared_finger_by_finger"),
+        (Some("multipliers"), false, "compared_finger_by_finger"),
+        (Some("widths"), true, "compared_by_total_width"),
+    ] {
+        if let Some(merge) = merge {
+            compare["merge_parallel"] = json!(merge);
+        }
+        let answer = scratch.serve(Permission::ReadOnly).call("verification.run_lvs", compare.clone());
+        assert_eq!((&answer["matched"], &answer[key]), (&json!(matched), &fingers), "{merge:?}: {answer}");
+        assert_same_comparison_with(&scratch, &compare);
+    }
 }
 
 /// With ports in the layout view, and with a different number for each count, so that none can stand for another.

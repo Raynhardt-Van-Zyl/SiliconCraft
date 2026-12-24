@@ -173,7 +173,20 @@ fn comment_markers_never_hide_text_in_other_dialects() -> Result<()> {
         refused(&format!("t\nX1 a inv {comment}"), Dialect::Spice3, "line 2", "only in ngspice");
         refused(&format!("X1 a inv {comment}"), Dialect::Cdl, "line 1", "only in ngspice");
     }
-    refused("t\nR1 a b 'x ; y'", Dialect::Ngspice, "line 2", "not closed");
+    Ok(())
+}
+
+/// ngspice 42 sets `k` in all of these, so what looks like a comment is none.
+#[test]
+fn a_comment_that_a_quote_hides_from_ngspice_is_refused() -> Result<()> {
+    for text in [".param w='1 +\n+ 1' ; k=5", ".param w='1 +\n+ 1' $ k=5", "X1 a s w='1 +\n+ 1' // k=5"] {
+        refused(&format!("t\n{text}"), Dialect::Ngspice, "line 3", "ngspice 42 does not start a comment inside quotes");
+    }
+    refused("t\nR1 a b 'x ; y'", Dialect::Ngspice, "line 2", "does not start a comment inside quotes");
+    let expected = parse("t\nX1 a s w='1 + 1'", Dialect::Ngspice)?;
+    for text in ["X1 a s w='1 + 1' ; it's", "* it's ; a note\nX1 a s w='1 + 1' $ k=5", "X1 a s ; it's\n+ w='1 + 1' // it's"] {
+        assert_eq!(parse(&format!("t\n{text}"), Dialect::Ngspice)?, expected);
+    }
     Ok(())
 }
 

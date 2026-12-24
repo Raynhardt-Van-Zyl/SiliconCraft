@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use siliconcraft_database::{Database, ViewId};
-use siliconcraft_geometry::{Point, Rect, intersection};
+use siliconcraft_geometry::{Point, Rect, Region, intersection};
 use siliconcraft_layout::merged_layer;
 use siliconcraft_pdk::LayerId;
 
@@ -64,6 +64,7 @@ impl Silicon {
 struct Well {
     layer: LayerId,
     n_type: bool,
+    region: Region,
     islands: Islands,
     /// The position of its first island among the bodies.
     first: usize,
@@ -89,12 +90,12 @@ impl Wells {
         let mut bodies = vec![silicon(BodyKind::Substrate, None, Point::default())];
         let mut wells = Vec::new();
         for (layer, n_type, region) in regions {
-            let (islands, first) = (Islands::new(region)?, bodies.len());
+            let (islands, first) = (Islands::new(vec![region.clone()])?, bodies.len());
             for island in 0..islands.len() {
                 let corner = islands.rectangles_of(island).first().map_or_else(Point::default, |rect| rect.min);
                 bodies.push(silicon(BodyKind::Well(layer), Some(islands.bounds(island)), corner));
             }
-            wells.push(Well { layer, n_type, islands, first });
+            wells.push(Well { layer, n_type, region, islands, first });
         }
         Ok(Self { wells, bodies })
     }
@@ -121,7 +122,7 @@ impl Wells {
         for (at, one) in n_wells.iter().enumerate() {
             for other in &n_wells[at + 1..] {
                 for step in [Point::default()].into_iter().chain(STEPS) {
-                    let shared = moved(other.islands.region(), step).and_then(|other| intersection(one.islands.region(), &other));
+                    let shared = moved(&other.region, step).and_then(|other| intersection(&one.region, &other));
                     let shared = on(format_args!("well layer {} against well layer {}", one.layer.0, other.layer.0), shared)?;
                     for rect in shared.rectangles() {
                         // Both squares are in their layers, so the way back does not leave the range.

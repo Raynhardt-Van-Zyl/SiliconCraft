@@ -12,6 +12,7 @@ use siliconcraft_pdk::{LayerDef, MosLayout};
 use super::*;
 use crate::{CompareOptions, LvsReport, Mismatch, Source, Verdict, compare_layout, correspond};
 
+mod abutted;
 mod bodies;
 mod definitions;
 mod generated;

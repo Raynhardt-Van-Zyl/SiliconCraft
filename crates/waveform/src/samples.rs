@@ -67,6 +67,11 @@ pub(crate) fn describe(quantity: &Quantity) -> &str {
         Quantity::Frequency => "frequency",
         Quantity::Voltage => "voltage",
         Quantity::Current => "current",
+        Quantity::Ratio => "ratio",
+        Quantity::Decibels => "level",
+        Quantity::Phase | Quantity::WrappedPhase => "phase",
+        Quantity::Product(_) => "calculated quantity",
+        Quantity::Untracked => "a unit without a name",
         Quantity::Other(name) => name,
     }
 }

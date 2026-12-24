@@ -670,6 +670,35 @@ XNB out n1 vss vss nfet_lib w=400n l=150n m=2
     assert!(with(LIBRARY, &flat.replace("w=400n", "w=wrong"), &CompareOptions { parameters, ..options }).unwrap().matched());
 }
 
+/// Schematic tools write CDL with `M` lines for transistors that are subcircuits of the model library.
+#[test]
+fn an_m_line_can_call_a_library_transistor() {
+    let options = library(&["PFET_LIB", "nfet_lib"]);
+    let on_m = LIBRARY.replace("XP y", "MP y").replace("XN y", "MN y");
+    for (layout, schematic, lines) in [(LIBRARY, LIBRARY, 0), (LIBRARY, &on_m, 2), (&on_m, LIBRARY, 2), (&on_m, &on_m, 4)] {
+        let result = with(layout, schematic, &options).unwrap();
+        assert!(result.matched(), "{:?}", result.verdict);
+        // One line of a subcircuit that is placed twice is one line.
+        assert_eq!(result.model_lines, lines);
+    }
+    // They differ as any two transistors do, in a size, a net or the model.
+    for (from, to) in [("l=150n m={k}", "l=151n m={k}"), ("MN y a vss vss", "MN y a vss vdd"), ("MN y a vss vss nfet_lib", "MN y a vss vss pfet_lib")]
+    {
+        assert!(!with(LIBRARY, &on_m.replace(from, to), &options).unwrap().matched(), "{from}");
+    }
+    // Lines of a circuit that the top does not use, and of other models, are not counted.
+    let unused = format!("{on_m}\n.subckt spare d g s b\nM1 d g s b nfet_lib w=1u\n.ends");
+    assert_eq!(with(LIBRARY, &unused, &options).unwrap().model_lines, 2);
+    let other = ".subckt top d g s b\nM1 d g s b nch w=1u\nX1 d g s b nfet_lib w=1u\n.ends";
+    assert_eq!(with(other, other, &options).unwrap().model_lines, 0);
+    // An X line needs no .model card, and one that the netlist has anyway does not make it ambiguous.
+    let with_card = format!(".model nfet_lib nmos level=1\n{other}");
+    assert!(with(&with_card, other, &options).unwrap().matched());
+    // Without the option the name is a model like any other.
+    let report = with(&on_m, &on_m, &CompareOptions::default()).unwrap();
+    assert_eq!((report.matched(), report.model_lines), (true, 0));
+}
+
 #[test]
 fn a_library_transistor_that_a_netlist_contradicts_is_refused() {
     let options = library(&["nfet_lib"]);
@@ -686,7 +715,12 @@ fn a_library_transistor_that_a_netlist_contradicts_is_refused() {
         &format!(".subckt NFET_LIB d g s b\nM1 d g s b nch\n.ends\n{good}"),
         "the netlist defines subcircuit \"NFET_LIB\", which the options list as one transistor of a model library",
     );
-    refused_with(&circuit("M1 d g s b Nfet_Lib w=1u"), "\"M1\" in \"top\" uses \"Nfet_Lib\" as a model, but it is a subcircuit and needs an X line");
+    // An M line of the same name is that transistor, unless the netlist says what else it is.
+    let model = |place: &str| format!("{place}\nM1 d g s b Nfet_Lib w=1u\n.ends");
+    let reason = "\"M1\" in \"top\" uses the model \"Nfet_Lib\", for which the netlist has a .model card, but the options list it as a subcircuit";
+    refused_with(&model(".model nfet_lib nmos level=1\n.subckt top d g s b"), reason);
+    refused_with(&model(".subckt top d g s b\n.model NFET_LIB nmos level=1"), reason);
+    refused_with(&model(".subckt other a b\n.model nfet_lib nmos level=1\nR1 a b 1\n.ends\n.subckt top d g s b"), reason);
     refused_with(&circuit("X1 d g s nfet_lib w=1u"), "\"X1\" in \"top\" connects 3 nets to the transistor \"nfet_lib\", which has 4");
     refused_with(&circuit("X1 d g s b b nfet_lib w=1u"), "\"X1\" in \"top\" connects 5 nets to the transistor \"nfet_lib\", which has 4");
     // Without the option, or for any other name, nothing has changed.

@@ -117,6 +117,9 @@ pub struct DrawnDevice {
     pub path: Vec<InstanceId>,
     /// The PDK device.
     pub device: String,
+    /// How many channels a layout has to have for it: its `m`, times its gate fingers. `None` if the comparison does not
+    /// say, as [`Correspondence::channels`] explains.
+    pub channels: Option<u64>,
 }
 
 /// Transistors of both sides that belong together as a group. Each inner list is one device of the comparison: the
@@ -125,6 +128,10 @@ pub struct DrawnDevice {
 /// With one on each side, no other pair is possible. In a larger group the comparison cannot tell the members apart,
 /// so the counterpart of each is one of the other side. It does not say that they can be exchanged. Groups depend
 /// on each other: if `M1` is one of `{a, b}` and `M2` one of `{c, d}`, not every combination has to be possible.
+///
+/// A transistor of the layout is one channel, and an instance of the schematic can stand for several. So the lengths of
+/// the two lists say nothing about how much is drawn, unless the values agree. [`Self::channels`] and
+/// [`Self::is_whole`] do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceLink {
     pub basis: Basis,
@@ -132,8 +139,8 @@ pub struct DeviceLink {
     pub findings: usize,
     /// The bulk was not compared, because the taps in the layout do not decide which net it is on.
     pub bulk_open: bool,
-    /// The sides have different PDK devices, or not as many of each, or several were merged into one. A comparison does
-    /// not see that: devices can share a model, and [`Basis::Connections`] ignores models.
+    /// The sides have different PDK devices, or not as many of each, or different ones were merged into one. A comparison
+    /// does not see that: devices can share a model, and [`Basis::Connections`] ignores models.
     pub other_type: bool,
     /// In the order of the extraction.
     pub layout: Vec<Vec<PlacedDevice>>,
@@ -147,9 +154,41 @@ impl DeviceLink {
         self.basis == Basis::Match && self.findings == 0 && !self.other_type
     }
 
+    /// How many channels the layout has here, and how many all instances here ask for together. That is not known if one of
+    /// them does not say.
+    pub fn channels(&self) -> (u64, Option<u64>) {
+        let drawn = self.layout.iter().map(|merged| merged.len() as u64).sum();
+        (drawn, self.schematic.iter().flatten().try_fold(0_u64, |sum, device| sum.checked_add(device.channels?)))
+    }
+
+    /// Whether the layout is known to have all channels of these instances and no more.
+    ///
+    /// - With [`Basis::NamedNets`] all members are on the same nets, so both sides need the same number together.
+    /// - Otherwise they can be on different ones, where a channel too many does not stand for one that is missing elsewhere.
+    ///   Nothing says which is which, so every member of both sides needs the same number.
+    /// - If a number is not known, the values still agree with [`Basis::Match`] and [`Basis::ExceptPorts`]. So the added
+    ///   widths do, and it is all there. A comparison that ignores `m` or `w` says as little about it here as anywhere.
+    pub fn is_whole(&self) -> bool {
+        if self.basis == Basis::NamedNets {
+            let (drawn, asked) = self.channels();
+            return asked == Some(drawn);
+        }
+        let of_one = |merged: &Vec<DrawnDevice>| merged.iter().try_fold(0_u64, |sum, device| sum.checked_add(device.channels?));
+        let asked: Option<Vec<u64>> = self.schematic.iter().map(of_one).collect();
+        let is_equal = match asked {
+            Some(asked) => {
+                let mut each = self.layout.iter().map(|merged| merged.len() as u64).chain(asked);
+                let first = each.next();
+                each.all(|channels| Some(channels) == first)
+            }
+            None => self.basis != Basis::Connections,
+        };
+        self.layout.len() == self.schematic.len() && is_equal
+    }
+
     /// Whether a match leaves one instance and what is drawn for it, which can be several merged fingers.
     pub fn is_certain(&self) -> bool {
-        self.is_match() && self.layout.len() == 1 && matches!(&self.schematic[..], [only] if only.len() == 1)
+        self.is_match() && self.is_whole() && matches!(&self.schematic[..], [only] if only.len() == 1)
     }
 }
 
@@ -188,8 +227,8 @@ pub struct InstanceAnswer {
     pub unlinked: Vec<(DrawnDevice, NoLink)>,
     /// Around the channels of all groups that belong to the asked instance alone. `None` if there are none.
     pub bounds: Option<Rect>,
-    /// Whether `bounds` is around all transistors of the asked instance and no others: each of its devices has a
-    /// counterpart, each group belongs to it alone, and has as many devices on one side as on the other.
+    /// Whether `bounds` is known to be around all transistors of the asked instance and no others: each of its devices has
+    /// a counterpart, and each group belongs to it alone and [is whole](DeviceLink::is_whole).
     pub complete: bool,
 }
 
@@ -306,18 +345,39 @@ impl Budget {
 }
 
 /// Whether the sides of a group can differ in their PDK devices, whatever their models. In a group with as many compared
-/// devices on both sides, each PDK device has to be there as often. One that was merged from several PDK devices does
-/// not say how much of each it has.
+/// devices on both sides, each PDK device has to be there as often. In every group each needs as many channels, if the
+/// sides have as many in all: `m=2` of one device stands for two of its channels. If something is missing or extra, only
+/// a device that one side does not have at all counts. One that was merged from several PDK devices does not say how
+/// much of each it has.
 fn have_other_types(layout: &[Vec<PlacedDevice>], schematic: &[Vec<DrawnDevice>]) -> bool {
     let mut types: [Vec<BTreeSet<&str>>; 2] = [
         layout.iter().map(|merged| merged.iter().map(|device| device.device.as_str()).collect()).collect(),
         schematic.iter().map(|merged| merged.iter().map(|device| device.device.as_str()).collect()).collect(),
     ];
-    types.iter_mut().for_each(|side| side.sort_unstable());
-    if layout.len() != schematic.len() {
-        types.iter_mut().for_each(Vec::dedup);
+    if types.iter().flatten().any(|merged| merged.len() > 1) {
+        return true;
     }
-    types[0] != types[1] || types.iter().flatten().any(|merged| merged.len() > 1)
+    if layout.len() == schematic.len() {
+        types.iter_mut().for_each(|side| side.sort_unstable());
+        if types[0] != types[1] {
+            return true;
+        }
+    }
+    let mut drawn: BTreeMap<&str, u64> = BTreeMap::new();
+    layout.iter().flatten().for_each(|device| *drawn.entry(&device.device).or_default() += 1);
+    let asked = schematic.iter().flatten().try_fold(BTreeMap::new(), |mut asked: BTreeMap<&str, u64>, device| {
+        let count = asked.entry(&device.device).or_default();
+        *count = count.checked_add(device.channels?)?;
+        Some(asked)
+    });
+    let total = |counts: &BTreeMap<&str, u64>| counts.values().map(|&count| u128::from(count)).sum::<u128>();
+    match asked {
+        Some(asked) if total(&asked) == total(&drawn) => asked != drawn,
+        _ => {
+            let [drawn, asked] = types.map(|side| side.into_iter().flatten().collect::<BTreeSet<_>>());
+            drawn != asked
+        }
+    }
 }
 
 impl CrossProbe {
@@ -334,7 +394,7 @@ impl CrossProbe {
         let layout = group.layout.iter().map(|merged| merged.iter().map(placed).collect()).collect::<Result<Vec<Vec<_>>>>()?;
         let drawn = |name: &String| {
             let path = self.names.device_path(name).ok_or_else(|| no_object(budget.what, "device", name))?;
-            session.drawn_device(self.schematic, path)
+            session.drawn_device(self, name, path)
         };
         let schematic = group.schematic.iter().map(|merged| merged.iter().map(drawn).collect()).collect::<Result<Vec<Vec<_>>>>()?;
         Ok(DeviceLink {
@@ -429,7 +489,11 @@ impl Session {
     ///
     /// The circuits do not have to match. Every link says what it rests on ([`Basis`]), and a layout that is half
     /// drawn has links where its labels support them. What a link says holds under `options`: with fingers merged by
-    /// width, nothing was said about the width of one of them.
+    /// width, nothing was said about how many there are or the width of one of them.
+    ///
+    /// An extracted transistor is one gate finger. So an instance with several fingers, or an `m` above 1, matches its
+    /// drawn channels only if `options` merge parallel transistors. Without that its fingers are found by the names of
+    /// their nets.
     ///
     /// The electrical rules are not checked. Everything that [`Self::extract_layout_netlist`], the
     /// [netlist](siliconcraft_schematic::to_netlist) of the schematic and [`siliconcraft_lvs::compare_layout`] refuse
@@ -493,7 +557,8 @@ impl Session {
         let mut answer = InstanceAnswer { links: Vec::new(), unlinked: Vec::new(), bounds: None, complete: true };
         let (mut seen, mut groups) = (HashSet::new(), Vec::new());
         for device in probe.names.devices_under(path, probe.limits.listed)? {
-            match probe.links.device(Side::Schematic, &probe.names.device_name(&device)?) {
+            let name = probe.names.device_name(&device)?;
+            match probe.links.device(Side::Schematic, &name) {
                 Linked::Group(group) => {
                     if seen.insert(group) {
                         groups.push(group);
@@ -501,7 +566,7 @@ impl Session {
                 }
                 Linked::None(reason) => {
                     budget.list(1)?;
-                    let device = self.drawn_device(probe.schematic, device)?;
+                    let device = self.drawn_device(probe, &name, device)?;
                     let is_extracted = !probe.extraction.scope().unrecognised.iter().any(|other| other.device == device.device);
                     answer.unlinked.push((device, if is_extracted { reason.into() } else { NoLink::NotExtracted }));
                 }
@@ -511,7 +576,7 @@ impl Session {
         for group in groups {
             let link = probe.device_link(self, &mut budget, group)?;
             let is_own = link.schematic.iter().flatten().all(|device| device.path.starts_with(path));
-            answer.complete &= is_own && link.layout.len() == link.schematic.len();
+            answer.complete &= is_own && link.is_whole();
             if is_own {
                 for device in link.layout.iter().flatten() {
                     answer.bounds = around(answer.bounds, device.channel)?;
@@ -649,12 +714,12 @@ impl Session {
         Ok((path, view))
     }
 
-    /// The PDK device at the end of a path of the schematic, whose cell has its name.
-    fn drawn_device(&self, schematic: ViewId, path: Vec<InstanceId>) -> Result<DrawnDevice> {
+    /// The PDK device with this flat name, at the end of a path of the schematic. Its cell has the name of the device.
+    fn drawn_device(&self, probe: &CrossProbe, name: &str, path: Vec<InstanceId>) -> Result<DrawnDevice> {
         let steps: Vec<_> = path.iter().map(|&instance| PathStep { instance, column: 0, row: 0 }).collect();
-        let instances = self.instances_on_path(schematic, &steps)?;
+        let instances = self.instances_on_path(probe.schematic, &steps)?;
         let last = instances.last().ok_or_else(|| Refusal::invalid("engine::Session::cross_probe", "an empty path leads to no device"))?;
-        Ok(DrawnDevice { device: self.database.cell(last.master)?.name.clone(), path })
+        Ok(DrawnDevice { device: self.database.cell(last.master)?.name.clone(), channels: probe.links.channels(name), path })
     }
 
     /// A shape as it is drawn in the cell that a path of the layout leads to, and how that cell is placed at the top.

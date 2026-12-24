@@ -58,7 +58,8 @@ pub struct NetGroup {
 pub enum Unlinked {
     /// The other side has no device of this element and model.
     NoneOfModel,
-    /// No device of the other side is on these named nets. It has `same_model` devices of the model.
+    /// No device of the other side is on these named nets. It has `same_model` devices of the model, with those that
+    /// were merged counted one by one.
     NoneConnectedAlike { same_model: usize },
     /// It took no part in the comparison.
     NotCompared,
@@ -82,6 +83,10 @@ pub enum Linked {
 /// not independent either. If `M1` is one of `{a, b}` and `M2` one of `{c, d}`, not every combination has to
 /// be possible.
 ///
+/// One device can stand for several channels on the side of the schematic, and never on that of the layout. So the
+/// numbers of devices in a group are the same on both sides only if the values are. [`Self::channels`] gives what can
+/// be compared without that.
+///
 /// What a group says holds under the options of the comparison, and only for the layout that was understood:
 /// look at [`Self::findings`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +99,8 @@ pub struct Correspondence {
     devices: [HashMap<String, Linked>; 2],
     /// By side, then by [`net_key`].
     nets: [HashMap<String, Linked>; 2],
+    /// The schematic devices that do not stand for one channel. Nothing if channels were not compared.
+    several_channels: Option<HashMap<String, Option<u64>>>,
 }
 
 impl Correspondence {
@@ -121,6 +128,20 @@ impl Correspondence {
     /// in [`Self::device_groups`]. A name that neither side has is [`Unlinked::NotCompared`].
     pub fn device(&self, side: Side, name: &str) -> Linked {
         self.devices[side as usize].get(&folded(name)).copied().unwrap_or(Linked::None(Unlinked::NotCompared))
+    }
+
+    /// How many channels of a layout a transistor of the schematic stands for, by its flat name in any case: its `m`,
+    /// times its gate fingers if its model has [a number of them](CompareOptions::finger_counts). Each transistor of a
+    /// layout is one channel.
+    ///
+    /// Nothing if the comparison does not say. That is so for all of them if widths are added up
+    /// ([`AddWidths`](crate::ParallelTransistors::AddWidths)), because one width can be drawn as any number of channels
+    /// then. It is also so for an `m` that is ignored or no whole number below 10^18, for a number of fingers that is
+    /// ignored, for other elements, and for a name that the schematic does not have.
+    pub fn channels(&self, name: &str) -> Option<u64> {
+        let (name, several) = (folded(name), self.several_channels.as_ref()?);
+        let is_there = self.devices[Side::Schematic as usize].contains_key(&name);
+        several.get(&name).copied().unwrap_or(is_there.then_some(1))
     }
 
     /// The group of a net by its flat name in any case. `0` and `gnd` both stand for the ground, whichever of them the
@@ -249,7 +270,7 @@ struct Links {
 
 impl Correspondence {
     fn new(compared: &Compared<'_, '_>, evidence: &Evidence<'_>) -> Self {
-        let Compared { problem, decision, merges, .. } = compared;
+        let Compared { problem, decision, merges, channels, .. } = compared;
         let circuits = &problem.circuits;
         let merged = merges.map(|merges| merges.iter().map(|merge| (merge.device.as_str(), merge)).collect::<HashMap<&str, &Merge>>());
         // What a compared device was made from.
@@ -262,7 +283,7 @@ impl Correspondence {
             Some(cells) => by_cells(problem, cells, evidence),
             None => {
                 let has_open_bulk = |device: u32| parts(0, device).iter().any(|name| evidence.open_bulks.contains(&folded(name)));
-                by_names(problem, decision, evidence, &has_open_bulk)
+                by_names(problem, decision, evidence, &has_open_bulk, &|side, device| parts(side, device).len())
             }
         };
 
@@ -297,7 +318,7 @@ impl Correspondence {
             }
             net_groups.push(NetGroup { layout, schematic });
         }
-        Self { basis, findings: evidence.findings, device_groups, net_groups, devices, nets }
+        Self { basis, findings: evidence.findings, device_groups, net_groups, devices, nets, several_channels: channels.cloned() }
     }
 }
 
@@ -383,8 +404,14 @@ type Name = u32;
 /// left out.
 type Key = (u32, Name, [Name; 2], Option<Name>);
 
-/// What the labels alone say.
-fn by_names(problem: &Problem<'_>, decision: &Decision, evidence: &Evidence<'_>, has_open_bulk: &dyn Fn(u32) -> bool) -> Links {
+/// What the labels alone say. `parts` gives the number of devices that a compared one was made from.
+fn by_names(
+    problem: &Problem<'_>,
+    decision: &Decision,
+    evidence: &Evidence<'_>,
+    has_open_bulk: &dyn Fn(u32) -> bool,
+    parts: &dyn Fn(usize, u32) -> usize,
+) -> Links {
     let circuits = &problem.circuits;
     // Under each label name by its key, the nets with it, and whether one of them has another name too.
     let mut labels: BTreeMap<&str, (bool, Vec<&str>)> = BTreeMap::new();
@@ -443,7 +470,7 @@ fn by_names(problem: &Problem<'_>, decision: &Decision, evidence: &Evidence<'_>,
     let mut without_key: [Vec<u32>; 2] = Default::default();
     for side in [0, 1] {
         for device in devices(side) {
-            counts[side][model(side, device) as usize] += 1;
+            counts[side][model(side, device) as usize] += parts(side, device);
             match full_key(side, device) {
                 Some(key) => keyed.add(key, side, device),
                 None => without_key[side].push(device),

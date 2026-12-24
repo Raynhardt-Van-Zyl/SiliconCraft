@@ -7,7 +7,7 @@ const WHAT: &str = "lvs::compare_layout";
 
 /// Decide whether a layout has the transistors of a netlist, connected in the same way.
 ///
-/// This is [`compare`](crate::compare) with the extracted netlist as the layout side, and three additions:
+/// This is [`compare`](crate::compare) with the extracted netlist as the layout side, and four additions:
 ///
 /// - If the extraction has findings, the verdict is [`Verdict::Incomplete`] with the result of the comparison
 ///   inside, so it is never a match. A mismatch is not proven then either: a device that the layout seems to
@@ -15,6 +15,7 @@ const WHAT: &str = "lvs::compare_layout";
 /// - Transistors that the technology declares as subcircuits of its model library are compared as
 ///   transistors ([`CompareOptions::device_subcircuits`]), whether the schematic writes them as `X` lines or not
 ///   at all.
+/// - A transistor whose model counts its fingers is divided into them first ([`CompareOptions::finger_counts`]).
 /// - If the labels are the ports of the layout, they do not say whether the ground is a port. So a net labelled `gnd` or
 ///   `0` corresponds to the ground of the netlist whether or not that has a port for it. A layout view with ports
 ///   has to have one for the ground exactly if the netlist does.
@@ -47,6 +48,11 @@ pub(crate) fn compare_extracted<T>(
     for model in layout.device_subcircuits() {
         if !options.device_subcircuits.iter().any(|listed| listed.eq_ignore_ascii_case(model)) {
             options.device_subcircuits.push(model.clone());
+        }
+    }
+    for count in layout.finger_counts() {
+        if !options.finger_counts.contains(count) {
+            options.finger_counts.push(count.clone());
         }
     }
     let extracted = Source { netlist: layout.partial_netlist(), top: layout.top() };

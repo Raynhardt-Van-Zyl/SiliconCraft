@@ -7,6 +7,7 @@
 //! was made without. Combine the designs of two Git branches. Draw a schematic, check it and write its netlist, one
 //! edit for each command, and simulate it with ngspice. Ask where an instance or a net of the schematic is in the
 //! layout, and what a point of the layout belongs to. Import and export layouts as GDSII and cell abstracts as LEF.
+//! Build a PDK package from a downloaded copy of a public PDK.
 
 use siliconcraft_engine::{
     Command, DrcReport, DrcStatus, GdsImport, GdsLayer, GdsLimits, LayerId, Origin, ProjectSummary, Session, Transaction, UnsupportedRecord,
@@ -19,6 +20,7 @@ use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod build_pdk;
 mod lef;
 mod lvs;
 mod merge;
@@ -29,6 +31,7 @@ mod schematic;
 mod shapes;
 mod simulate;
 
+pub use build_pdk::BuildPdkArgs;
 pub use lef::LefCommand;
 pub use lvs::LvsArgs;
 pub use merge::MergeCommand;
@@ -46,10 +49,10 @@ Usage
   siliconcraft-cli add-package <dir> --pdk <dir> [--dry-run] [--json]
   siliconcraft-cli add-library <dir> <name> [--json]
   siliconcraft-cli import-gds <dir> <file> --library <name>
-      [--layer-map <native-id>=<layer>/<datatype>]... [--json]
+      [--pdk <dir> | --layer-map <native-id>=<layer>/<datatype>...] [--json]
   siliconcraft-cli export-gds <dir> <cell> <file> --library <name>
       [--gds-library <name>] [--gds-limits <release-6|current|long-records>]
-      [--layer-map <native-id>=<layer>/<datatype>]... [--json]
+      [--pdk <dir> | --layer-map <native-id>=<layer>/<datatype>...] [--json]
   siliconcraft-cli import-lef <dir> <file> --library <name>
       [--layer-map <native-id>=<lef-layer>]... [--skip-layer <lef-layer>]... [--json]
   siliconcraft-cli export-lef <dir> <file> --library <name> [--cell <name>]...
@@ -57,12 +60,14 @@ Usage
   siliconcraft-cli drc <dir> <cell> --library <name> --pdk <dir> [--json]
   siliconcraft-cli nets <dir> <cell> --library <name> --pdk <dir> [--json]
   siliconcraft-cli lvs <dir> <cell> --library <name> --pdk <dir> --netlist <file> --top <name>
-      [--merge <multipliers|widths>] [--json]
+      [--merge <multipliers|widths>] [--ignore <parameter>]... [--json]
   siliconcraft-cli probe <dir> <cell> --library <name> --pdk <dir>
-      (--instance <A/B/M1> | --net <A/B/net> | --at <x>,<y>) [--merge <multipliers|widths>] [--json]
+      (--instance <A/B/M1> | --net <A/B/net> | --at <x>,<y>)
+      [--merge <multipliers|widths>] [--ignore <parameter>]... [--json]
   siliconcraft-cli shapes <dir> <cell> --library <name> [--layer <native-id>] [--json]
   siliconcraft-cli off-grid <dir> <cell> --library <name> --pdk <dir> [--json]
   siliconcraft-cli snap <dir> <cell> --library <name> --pdk <dir> [--shape <id>]... [--json]
+  siliconcraft-cli build-pdk ihp-sg13g2 <pdk-dir> --into <packages-dir> [--revision <commit>] [--json]
   siliconcraft-cli schematic --help
   siliconcraft-cli simulate --help
   siliconcraft-cli merge --help
@@ -80,6 +85,7 @@ Check the names: a layer with the same number and another meaning looks the same
 lists all this and adds nothing. A package cannot be taken away again or replaced by another version.
 GDSII import requires an existing destination library and a mapping for every GDSII pair in use.
 GDSII export requires a new output file and a mapping for every native layer in use.
+With --pdk both take the mapping of every layer that the project's package declares.
 A label's text type takes the place of the datatype in a mapping.
 GDSII import lists every kind of record in the file that the design could not keep, except the
 library name and the dates, which every file has.
@@ -111,7 +117,10 @@ between two names and an open for a name in two places. The report says which of
 lvs finds the MOS transistors of the cell and the cells placed in it, and compares them and their nets
 with the subcircuit --top of an ngspice netlist file. The devices of the PDK say what is a transistor.
 Its first line is the title. Each finger is a transistor of its own. --merge combines parallel ones on both
-sides, by adding their multipliers if they are equal or by adding their widths.
+sides, by adding their multipliers if they are equal or by adding their widths. A netlist transistor that has
+the width of several fingers needs it, and a PDK that names the parameter for their number.
+--ignore leaves a parameter of the netlist's transistors out, such as ad, which covers as too. The layout gives
+only w and l, so a netlist that sets another parameter differs without it. The report names what was left out.
 lvs exits with 0 only for a match, 2 when the two differ, when it cannot decide, or when a part of the
 layout is not understood, such as a bent gate or a well without a tap, and 1 when it could not run.
 The report lists what the verdict depends on and what the layout does not say. It is not a sign-off result.
@@ -120,6 +129,8 @@ probe compares the schematic of a cell with its layout and leads from one to the
 It lists the transistors and nets on both sides, with the box of each channel and the shapes that form it. Where
 the comparison cannot tell several apart, it lists all of them and picks none. A layout that is not finished
 has answers where its labels support them. Each answer says what it rests on.
+--merge and --ignore are those of lvs. An instance with several fingers, or with an m above 1, is certain only
+with --merge.
 probe exits with 0 when the answer is certain: the layout matches, and only one counterpart is possible. It exits
 with 2 for every other answer, also when nothing is there, and with 1 when it could not run or the cell has
 no layout, instance or net of that name.
@@ -128,6 +139,8 @@ off-grid exits with 0 when no shape is off the manufacturing grid, 2 when one is
 check could not run. It does not check labels.
 snap moves the given shapes, or every shape off the grid, to the grid and saves the project.
 It changes nothing when one of the shapes cannot be snapped.
+build-pdk makes a package for --pdk from a copy of the public IHP Open PDK that you downloaded. It names the
+revision, the rules that nothing checks and the layers left out. A copy without .git needs --revision.
 schematic draws, checks and netlists the schematic of a cell. Its own help lists the actions.
 simulate runs the schematic of a cell in ngspice with a testbench of yours. Its own help says how.
 merge combines the designs of two Git branches. Run it after a Git merge of two branches that both changed the
@@ -170,6 +183,8 @@ pub enum CliCommand {
         dir: PathBuf,
         file: PathBuf,
         library: String,
+        /// The package whose layers are the mapping. `layer_map` is empty then.
+        pdk: Option<PathBuf>,
         layer_map: BTreeMap<GdsLayer, LayerId>,
         json: bool,
     },
@@ -179,6 +194,8 @@ pub enum CliCommand {
         file: PathBuf,
         library: String,
         gds_library: Option<String>,
+        /// The package whose layers are the mapping. `layer_map` is empty then.
+        pdk: Option<PathBuf>,
         layer_map: BTreeMap<LayerId, GdsLayer>,
         limits: GdsLimits,
         json: bool,
@@ -220,6 +237,7 @@ pub enum CliCommand {
         selected: Vec<siliconcraft_engine::ShapeId>,
         json: bool,
     },
+    BuildPdk(BuildPdkArgs),
     Lef(LefCommand),
     Schematic(SchematicCommand),
     Lvs(LvsArgs),
@@ -271,6 +289,7 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
         Some("shapes") => Subcommand::Shapes,
         Some("off-grid") => Subcommand::OffGrid,
         Some("snap") => Subcommand::Snap,
+        Some("build-pdk") => return build_pdk::parse(args),
         Some(name @ ("import-lef" | "export-lef")) => return lef::parse(name, args),
         Some("schematic") => return schematic::parse(args).map(CliCommand::Schematic),
         Some("help" | "--help" | "-h") => return Ok(CliCommand::Help),
@@ -284,18 +303,7 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
     };
 
     let is_gds = matches!(subcommand, Subcommand::ImportGds | Subcommand::ExportGds);
-    let takes_pdk = matches!(
-        subcommand,
-        Subcommand::New
-            | Subcommand::Info
-            | Subcommand::AddPackage
-            | Subcommand::Drc
-            | Subcommand::Nets
-            | Subcommand::Lvs
-            | Subcommand::Probe
-            | Subcommand::OffGrid
-            | Subcommand::Snap
-    );
+    let takes_pdk = !matches!(subcommand, Subcommand::AddLibrary | Subcommand::Shapes);
     let takes_cell = matches!(
         subcommand,
         Subcommand::ExportGds
@@ -320,6 +328,7 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
     let mut top = None;
     let mut merge = None;
     let mut target = None;
+    let mut ignore = Vec::new();
     let mut layer = None;
     let mut selected = Vec::new();
     let mut dry_run = false;
@@ -369,6 +378,9 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
                     return Err(Refusal::invalid(WHAT, "only one of --instance, --net and --at can be given, and only once"));
                 }
             }
+            Some("--ignore") if matches!(subcommand, Subcommand::Lvs | Subcommand::Probe) => {
+                ignore.push(lvs::parse_ignored(text_option(&mut args, "--ignore")?, &ignore)?);
+            }
             Some("--layer") if subcommand == Subcommand::Shapes && layer.is_none() => {
                 layer = Some(shapes::parse_layer(text_option(&mut args, "--layer")?)?);
             }
@@ -395,6 +407,9 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
     }
 
     let dir = dir.ok_or_else(|| Refusal::invalid(WHAT, "a project folder is required. Use --help for usage."))?;
+    if pdk.is_some() && !layer_map.is_empty() {
+        return Err(Refusal::invalid(WHAT, "--pdk already maps the layers that its package declares, so it cannot be given with --layer-map"));
+    }
     match subcommand {
         Subcommand::New => Ok(CliCommand::New { dir, name, pdk, json }),
         Subcommand::Info => match pdk {
@@ -418,13 +433,13 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
                     return Err(Refusal::invalid(WHAT, format!("GDSII pair {}/{} is mapped more than once", gds.layer, gds.datatype)));
                 }
             }
-            Ok(CliCommand::ImportGds { dir, file, library, layer_map: input_layers, json })
+            Ok(CliCommand::ImportGds { dir, file, library, pdk, layer_map: input_layers, json })
         }
         Subcommand::ExportGds => {
             let cell = name.ok_or_else(|| Refusal::invalid(WHAT, "a cell name is required. Use --help for usage."))?;
             let file = file.ok_or_else(|| Refusal::invalid(WHAT, "an output file is required. Use --help for usage."))?;
             let library = library.ok_or_else(|| Refusal::invalid(WHAT, "--library is required to select a cell's library"))?;
-            Ok(CliCommand::ExportGds { dir, cell, file, library, gds_library, layer_map, limits: gds_limits.unwrap_or_default(), json })
+            Ok(CliCommand::ExportGds { dir, cell, file, library, gds_library, pdk, layer_map, limits: gds_limits.unwrap_or_default(), json })
         }
         Subcommand::Drc => {
             let cell = name.ok_or_else(|| Refusal::invalid(WHAT, "a cell name is required. Use --help for usage."))?;
@@ -444,14 +459,14 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
             let pdk = pdk.ok_or_else(|| pdk_required(WHAT, "to load the project's devices"))?;
             let netlist = netlist.ok_or_else(|| Refusal::invalid(WHAT, "--netlist is required to select the netlist file"))?;
             let top = top.ok_or_else(|| Refusal::invalid(WHAT, "--top is required to select a subcircuit of the netlist"))?;
-            Ok(CliCommand::Lvs(LvsArgs { dir, cell, library, pdk, netlist, top, merge: merge.unwrap_or_default(), json }))
+            Ok(CliCommand::Lvs(LvsArgs { dir, cell, library, pdk, netlist, top, merge: merge.unwrap_or_default(), ignore, json }))
         }
         Subcommand::Probe => {
             let cell = name.ok_or_else(|| Refusal::invalid(WHAT, "a cell name is required. Use --help for usage."))?;
             let library = library.ok_or_else(|| Refusal::invalid(WHAT, "--library is required to select a cell's library"))?;
-            let pdk = pdk.ok_or_else(|| Refusal::invalid(WHAT, "--pdk is required to load the project's devices"))?;
+            let pdk = pdk.ok_or_else(|| pdk_required(WHAT, "to load the project's devices"))?;
             let target = target.ok_or_else(|| Refusal::invalid(WHAT, "one of --instance, --net and --at is required to say what to look for"))?;
-            Ok(CliCommand::Probe(ProbeArgs { dir, cell, library, pdk, target, merge: merge.unwrap_or_default(), json }))
+            Ok(CliCommand::Probe(ProbeArgs { dir, cell, library, pdk, target, merge: merge.unwrap_or_default(), ignore, json }))
         }
         Subcommand::Shapes | Subcommand::OffGrid | Subcommand::Snap => {
             let cell = name.ok_or_else(|| Refusal::invalid(WHAT, "a cell name is required. Use --help for usage."))?;
@@ -586,6 +601,7 @@ fn drc_text(library: &str, cell: &str, report: &DrcReport) -> String {
     let mut lines = vec![
         format!("DRC of cell {cell:?} in library {library:?} at revision {}", provenance.revision.0),
         verdict,
+        format!("{} rule(s) checked, {} not checked", coverage.checked.len(), coverage.unsupported.len()),
         format!("Checked rules {}", rules(coverage.checked.iter().map(String::as_str).collect())),
     ];
     // What the package allows, so a pass says nothing about it.
@@ -649,6 +665,14 @@ fn import_text(library: &str, file: &Path, cells: &[(u64, String)], revision: u6
     lines.join("\n")
 }
 
+/// Open a project, with the GDSII pair of every layer that its package declares if that is given.
+fn open_with_layers(dir: &Path, pdk: Option<&Path>) -> Result<(Session, Option<BTreeMap<LayerId, GdsLayer>>)> {
+    let Some(pdk) = pdk else { return Ok((Session::open(dir)?, None)) };
+    let session = Session::open_with_pdk(dir, pdk)?;
+    let layers = session.technology()?.layers.iter().map(|layer| (layer.id, layer.gds)).collect();
+    Ok((session, Some(layers)))
+}
+
 /// Run a command and write its result to standard output. The exit code is a failure when a check
 /// ran to completion without passing. A command that could not run returns its refusal.
 pub fn execute(command: &CliCommand) -> Result<ExitCode> {
@@ -683,8 +707,9 @@ pub fn execute(command: &CliCommand) -> Result<ExitCode> {
             let revision = session.save()?;
             if *json { summary_json(&session.summary()?) } else { format!("Added library {name:?} at revision {}", revision.0) }
         }
-        CliCommand::ImportGds { dir, file, library, layer_map, json } => {
-            let mut session = Session::open(dir)?;
+        CliCommand::ImportGds { dir, file, library, pdk, layer_map, json } => {
+            let (mut session, declared) = open_with_layers(dir, pdk.as_deref())?;
+            let layer_map = &declared.map_or_else(|| layer_map.clone(), |layers| layers.into_iter().map(|(native, gds)| (gds, native)).collect());
             let base = session.database()?.revision()?;
             let source = File::open(file).map_err(|error| Refusal::io("cli::import_gds", format!("{}: {error}", file.display())))?;
             let origin = Origin::Script { name: "siliconcraft-cli".to_owned() };
@@ -696,11 +721,12 @@ pub fn execute(command: &CliCommand) -> Result<ExitCode> {
             let render = if *json { import_json } else { import_text };
             render(library, file, &cells, revision.0, &import)
         }
-        CliCommand::ExportGds { dir, cell, file, library, gds_library, layer_map, limits, json } => {
-            let session = Session::open(dir)?;
+        CliCommand::ExportGds { dir, cell, file, library, gds_library, pdk, layer_map, limits, json } => {
+            let (session, declared) = open_with_layers(dir, pdk.as_deref())?;
             let revision = session.database()?.revision()?;
             let gds_library = gds_library.as_deref().unwrap_or(library);
-            let bytes = session.export_gds_file(library, cell, gds_library, layer_map.clone(), *limits, file)?;
+            let layer_map = declared.unwrap_or_else(|| layer_map.clone());
+            let bytes = session.export_gds_file(library, cell, gds_library, layer_map, *limits, file)?;
             if *json {
                 serde_json::json!({
                     "library": library,
@@ -753,6 +779,7 @@ pub fn execute(command: &CliCommand) -> Result<ExitCode> {
             report
         }
         CliCommand::Snap { dir, cell, library, pdk, selected, json } => shapes::snap(dir, library, cell, pdk, selected, *json)?,
+        CliCommand::BuildPdk(args) => build_pdk::run(args)?,
         CliCommand::Lef(command) => lef::run(command)?,
         CliCommand::Schematic(command) => {
             let (report, passed) = schematic::run(command)?;

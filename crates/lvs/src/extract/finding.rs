@@ -44,7 +44,8 @@ pub enum Problem {
     /// diffusion that is beside no channel.
     DiffusionLayersMeet { other: LayerId },
     /// These layers cover only a part of the channel with its source and drain, or of a connected piece
-    /// of diffusion beside no channel.
+    /// of diffusion beside no channel. A source or drain counts with the diffusion that abuts it under another
+    /// implant, so a well that covers only one of the two is one of these layers.
     PartlyCovered { by: Vec<LayerId> },
     /// No device is declared for this active and gate layer under exactly these implants, wells and markers.
     NoSuchDevice { covers: Vec<LayerId> },

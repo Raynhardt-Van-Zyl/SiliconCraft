@@ -80,17 +80,22 @@ fn read_netlist(sandbox: &Sandbox, file: &str) -> Netlist {
 /// The cell INV of `chip` with the schematic of the inverter in [`lvs::inverter`], and without a layout.
 pub(super) fn schematic_of_the_drawn_inverter() -> Sandbox {
     let sandbox = project();
-    act(&sandbox, "create", "INV", WORK_PDK, 0);
-    act(&sandbox, "device", "INV", &format!("MN nmos_core --at 0,0 --set w=240n --set l=100n {WORK_PDK}"), 0);
+    draw_the_inverter(&sandbox, "--set w=240n --set l=100n");
+    sandbox
+}
+
+/// Draw that schematic with an NMOS of these sizes.
+pub(super) fn draw_the_inverter(sandbox: &Sandbox, sizes: &str) {
+    act(sandbox, "create", "INV", WORK_PDK, 0);
+    act(sandbox, "device", "INV", &format!("MN nmos_core --at 0,0 {sizes} {WORK_PDK}"), 0);
     // The model library defines this one as a subcircuit, so the netlist has an X line for it.
-    act(&sandbox, "device", "INV", &format!("MP pmos_low_vt --at 0,600 --set w=300n --set l=150n {WORK_PDK}"), 0);
+    act(sandbox, "device", "INV", &format!("MP pmos_low_vt --at 0,600 --set w=300n --set l=150n {WORK_PDK}"), 0);
     for wire in ["MN.d MP.d", "MN.g MP.g", "MP.s MP.b", "MN.s MN.b"] {
-        act(&sandbox, "wire", "INV", &format!("{wire} {WORK}"), 0);
+        act(sandbox, "wire", "INV", &format!("{wire} {WORK}"), 0);
     }
     for port in ["IN input MN.g", "OUT output MN.d", "VDD supply MP.s", "VSS ground MN.s"] {
-        act(&sandbox, "port", "INV", &format!("{port} {WORK}"), 0);
+        act(sandbox, "port", "INV", &format!("{port} {WORK}"), 0);
     }
-    sandbox
 }
 
 /// Add the layout of a cell of `chip` that has a schematic, with other cells placed in it by name.

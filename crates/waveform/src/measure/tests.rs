@@ -190,7 +190,7 @@ fn an_operating_point_has_one_value_and_no_other_measurement() -> Result<()> {
     let value = |signal: &str| Measurement::Value { signal: signal.into() };
     let point = WaveformSet { sweep: None, ..set(Quantity::Voltage, &[], &[("v", &[0.9]), ("w", &[1.0, 2.0]), ("n", &[f64::NAN])]) };
     assert_eq!(measure(&point, &value("v"))?, 0.9);
-    assert_eq!(value("v").unit(&point), Some("V"));
+    assert_eq!(value("v").unit(&point).as_deref(), Some("V"));
     assert!(reason(&point, &value("w")).contains("has 2 samples for 1 sweep points"));
     assert!(reason(&point, &value("n")).contains("is NaN"));
     assert!(reason(&point, &value("x")).contains("no signal \"x\""));
@@ -207,7 +207,10 @@ fn a_result_has_the_unit_of_what_it_measures() {
     let point = Measurement::Crossing { crossing: crossing("v", 0.5, Edge::Rising), after: None };
     let delay = Measurement::Delay { from: crossing("v", 0.5, Edge::Rising), to: crossing("v", 0.5, Edge::Rising), after: None };
     let units = [value_at(0.0), max("v"), max("n"), max("none"), point.clone(), rise(0.1, 0.9), delay, bandwidth()];
-    assert_eq!(units.map(|measurement| measurement.unit(&curve)), [Some("V"), Some("V"), None, None, Some("A"), Some("s"), Some("s"), Some("Hz")]);
+    assert_eq!(
+        units.map(|measurement| measurement.unit(&curve)).each_ref().map(Option::as_deref),
+        [Some("V"), Some("V"), None, None, Some("A"), Some("s"), Some("s"), Some("Hz")]
+    );
     curve.sweep = None;
     assert_eq!(point.unit(&curve), None);
 }
@@ -226,11 +229,43 @@ fn a_duration_never_overflows_into_an_infinity() {
 fn crossings_arrive_from_the_named_side() {
     let times = [0.0, 1.0, 2.0, 3.0, 4.0];
     let first = |values: &[f64], edge| first_crossing(&times, values, 1.0, edge, 0.0);
-    assert_eq!(first(&[1.0, 2.0, 0.0, 1.0, 1.0], Edge::Rising), Some(3.0));
-    assert_eq!(first(&[1.0, 0.0, 2.0, 1.0, 0.0], Edge::Falling), Some(3.0));
+    assert_eq!(first(&[1.0, 2.0, 0.0, 1.0, 1.0], Edge::Rising), Some((2, 3.0)));
+    assert_eq!(first(&[1.0, 0.0, 2.0, 1.0, 0.0], Edge::Falling), Some((2, 3.0)));
     assert_eq!(first(&[1.0, 1.0, 2.0, 2.0, 2.0], Edge::Rising), None);
     assert_eq!(first(&[2.0, 2.0, 2.0, 2.0, 1.5], Edge::Falling), None);
-    assert_eq!(first_crossing(&[0.0, 1.0], &[-f64::MAX, f64::MAX], 0.0, Edge::Rising, 0.0), Some(0.5));
+    assert_eq!(first_crossing(&[0.0, 1.0], &[-f64::MAX, f64::MAX], 0.0, Edge::Rising, 0.0), Some((0, 0.5)));
+}
+
+fn phase(path: &[f64]) -> WaveformSet {
+    let wrapped: Vec<f64> = path.iter().map(|degrees| 180.0 - (180.0 - degrees).rem_euclid(360.0)).collect();
+    let mut set = set(Quantity::Frequency, &(1..=path.len()).map(|index| index as f64).collect::<Vec<_>>(), &[("ph", &wrapped)]);
+    set.signals[0].quantity = Quantity::WrappedPhase;
+    set
+}
+
+/// A phase that rises through 180 arrives at -100 from below, although the sample before is at 100.
+#[test]
+fn a_phase_that_goes_around_can_arrive_at_a_sample() {
+    let crossing = |set: &WaveformSet, level, edge, after| measure(set, &Measurement::Crossing { crossing: crossing("ph", level, edge), after });
+    let refused = |answer: Result<f64>| answer.expect_err("the phase goes around").to_string();
+    let rising = phase(&[-50.0, 100.0, 260.0, 220.0, 370.0]);
+    assert!(refused(crossing(&rising, -100.0, Edge::Rising, None)).contains("jumps by 200 degrees between 2 and 3"), "not the one after 4");
+    assert!((crossing(&rising, -100.0, Edge::Rising, Some(3.5)).unwrap() - (4.0 + 40.0 / 150.0)).abs() < 1e-12);
+    let falling = phase(&[-170.0, -190.0, -210.0]);
+    assert!(refused(crossing(&falling, 170.0, Edge::Falling, None)).contains("jumps by 340 degrees between 1 and 2"));
+    assert_eq!(crossing(&falling, 160.0, Edge::Falling, None), Ok(2.5));
+}
+
+/// This phase only falls. Its samples are -170, 170, 150 and 130, and the first step looks like a rise.
+#[test]
+fn a_phase_that_goes_around_does_not_rise() {
+    let mut set = phase(&[-170.0, -190.0, -210.0, -230.0]);
+    set.sweep.as_mut().unwrap().quantity = Quantity::Time;
+    let rise = |set: &WaveformSet| measure(set, &Measurement::RiseTime { signal: "ph".into(), low_fraction: 0.1, high_fraction: 0.9 });
+    assert!(rise(&set).unwrap_err().to_string().contains("the phase \"ph\" jumps by 340 degrees between 1 and 2"));
+    let mut rising = phase(&[0.0, 100.0]);
+    rising.sweep.as_mut().unwrap().quantity = Quantity::Time;
+    assert!((rise(&rising).unwrap() - 0.8).abs() < 1e-12);
 }
 
 /// `points` per decade from 1 Hz over `decades`.
@@ -415,6 +450,34 @@ proptest! {
                 let exact = start.and_then(|start| Some(end? - start));
                 prop_assert!(near(measured.clone(), exact), "{measured:?} is not {exact:?}");
             }
+        }
+    }
+
+    /// Against the turns of the phase itself, a crossing of the wrapped one is found where it is, or refused.
+    #[test]
+    fn a_wrapped_phase_is_crossed_where_it_turns_or_the_measurement_is_refused(
+        steps in prop::collection::vec(-17_i32..=17, 2..8),
+        level in -17_i32..=17,
+        rising in any::<bool>(),
+        after in prop::option::of(0.0..1.0_f64),
+    ) {
+        let path: Vec<f64> = steps.iter().scan(0, |at, step| { *at += step; Some(f64::from(*at * 10)) }).collect();
+        let (set, level) = (phase(&path), f64::from(level * 10));
+        let after = after.map(|part| 1.0 + part * (path.len() - 1) as f64);
+        let turns = |from: f64, to: f64| {
+            // The level is there once in each turn, and one step is less than half of a turn.
+            let first = (from.min(to) / 360.0).floor() as i32 - 1;
+            (first..first + 4).map(|turn| level + 360.0 * f64::from(turn)).find(|&at| if rising { from < at && at <= to } else { to <= at && at < from })
+        };
+        let exact = path.windows(2).enumerate().find_map(|(index, ends)| {
+            let at = index as f64 + 1.0 + (turns(ends[0], ends[1])? - ends[0]) / (ends[1] - ends[0]);
+            (at >= after.unwrap_or(1.0)).then_some(at)
+        });
+        let edge = if rising { Edge::Rising } else { Edge::Falling };
+        match (measure(&set, &Measurement::Crossing { crossing: crossing("ph", level, edge), after }), exact) {
+            (Err(Refusal::Unsupported { .. }), _) | (Err(Refusal::Invalid { .. }), None) => {}
+            (Ok(measured), Some(exact)) => prop_assert!((measured - exact).abs() < 1e-9, "{measured} is not {exact} in {path:?}"),
+            (measured, exact) => prop_assert!(false, "{measured:?} is not {exact:?} in {path:?}"),
         }
     }
 }

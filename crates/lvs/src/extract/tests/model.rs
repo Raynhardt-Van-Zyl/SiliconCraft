@@ -42,7 +42,7 @@ fn small() -> Technology {
     add(&nmos, "nmos_thick", &|layout| layout.markers = vec![THICK]);
     add(&nmos, "nmos_tap", &|layout| {
         layout.markers = vec![LOW_VT];
-        layout.bulk_tap = Some(BulkTap { active: TAP, implant: Some(PPLUS), via: "tap_contact".into() });
+        layout.bulk_tap = Some(BulkTap { active: TAP, implant: Some(PPLUS), via: "tap_contact".into(), abutted_min: None });
     });
     add(&nmos, "nmos_in_well", &|layout| layout.well = Some(PWELL));
     add(&pmos, "pmos_deep", &|layout| layout.well = Some(DEEP_NWELL));
@@ -53,6 +53,22 @@ fn small() -> Technology {
         }
         if device.name == "nmos_in_well" {
             device.parameters = vec!["W".into()];
+        }
+    }
+    technology
+}
+
+/// The same devices, of which two kinds of tap may abut other diffusion. That of a p-well may not, on the same layer.
+fn small_abutted() -> Technology {
+    let mut technology = small();
+    for layout in technology.devices.iter_mut().filter_map(|device| device.layout.as_mut()) {
+        let min = match layout.well {
+            None => Some(2),
+            Some(NWELL) => Some(3),
+            Some(_) => None,
+        };
+        if let Some(tap) = layout.bulk_tap.as_mut().filter(|tap| tap.active == layout.active) {
+            tap.abutted_min = min;
         }
     }
     technology
@@ -108,6 +124,7 @@ struct Expected {
     /// Every connected piece of active under gates, by its box.
     channels: Vec<Place>,
     idle: usize,
+    shorted: usize,
     sites: BTreeMap<(LayerId, Square), Net>,
 }
 
@@ -226,7 +243,21 @@ fn model(shapes: &[Shape], labels: &[(LayerId, Point, &str)], technology: &Techn
         let other = if active == ACTIVE { TAP } else { ACTIVE };
         let meets =
             |group: &Squares| group.iter().any(|&square| on(other).contains(&square) || beside(square).iter().any(|next| on(other).contains(next)));
-        let pieces = groups(&on(active).difference(&gated).copied().collect());
+        // Each conductor, and for each of its pieces under one set of implants which conductor it is of.
+        let conductors = groups(&on(active).difference(&gated).copied().collect());
+        let may_abut =
+            layouts.iter().any(|(_, layout)| layout.bulk_tap.as_ref().is_some_and(|tap| tap.active == active && tap.abutted_min.is_some()));
+        let mut pieces: Vec<Squares> = Vec::new();
+        let mut conductor_of = Vec::new();
+        for (conductor, all) in conductors.iter().enumerate() {
+            let mut by_implants: BTreeMap<Vec<bool>, Squares> = BTreeMap::new();
+            for &square in all {
+                let implants = [NPLUS, PPLUS].map(|implant| may_abut && on(implant).contains(&square));
+                by_implants.entry(implants.to_vec()).or_default().insert(square);
+            }
+            pieces.extend(by_implants.values().flat_map(groups));
+            conductor_of.resize(pieces.len(), conductor);
+        }
         let mut used = BTreeSet::new();
         for channel in groups(&on(active).intersection(&gated).copied().collect()) {
             let area = bounds(&channel);
@@ -260,14 +291,18 @@ fn model(shapes: &[Shape], labels: &[(LayerId, Point, &str)], technology: &Techn
                 }
             };
             let (source, drain) = (&pieces[sides[low].1[0]], &pieces[sides[high].1[0]]);
-            let parts = [&channel, source, drain];
+            let ends: BTreeSet<usize> = sides[low].1.iter().chain(&sides[high].1).copied().collect();
+            // All that is one conductor with the source or the drain has to be in one body.
+            let around: Vec<_> = ends.iter().map(|&piece| &conductors[conductor_of[piece]]).collect();
+            let parts: Vec<_> = ends.into_iter().map(|piece| &pieces[piece]).chain([&channel]).collect();
             if parts.iter().any(|part| meets(part)) {
                 report(Problem::DiffusionLayersMeet { other });
                 continue;
             }
-            let (whole, part) = state(&parts, &COVERS);
+            let (whole, mut part) = state(&parts, &COVERS);
+            part.extend(around.iter().flat_map(|conductor| state(&[conductor], &WELLS).1));
             if !part.is_empty() {
-                report(Problem::PartlyCovered { by: part });
+                report(Problem::PartlyCovered { by: sorted(part.into_iter().map(Some).collect()) });
                 continue;
             }
             let fits = |(_, layout): &&(&DeviceDef, &MosLayout)| {
@@ -296,28 +331,62 @@ fn model(shapes: &[Shape], labels: &[(LayerId, Point, &str)], technology: &Techn
             let device = device.name.clone();
             devices.push((ExtractedDevice { name: String::new(), device, active, gate, channel: area, width, length, body }, nets));
         }
-        for (_, piece) in pieces.iter().enumerate().filter(|(number, _)| !used.contains(number)) {
+        // Every piece alone, then those that need a tap beside them.
+        let mut idle = BTreeSet::new();
+        let (mut abutted, mut junctions) = (Vec::new(), Vec::new());
+        for (number, piece) in pieces.iter().enumerate().filter(|(number, _)| !used.contains(number)) {
             let net = net_at(active, piece);
-            if !is_connected(net) {
-                expected.idle += 1;
+            let own = |other: &usize| conductor_of[*other] == conductor_of[number];
+            if !is_connected(net) && !used.iter().any(own) {
+                idle.insert(conductor_of[number]);
                 continue;
             }
             let place = Place { layer: active, area: bounds(piece) };
             let mut report = |problem| findings.push(Finding { problem, places: vec![place] });
             let (whole, part) = state(&[piece], &[NPLUS, PPLUS, NWELL, DEEP_NWELL, PWELL]);
-            let is_tap = |(_, layout): &(&DeviceDef, &MosLayout)| {
+            let tap = layouts.iter().find_map(|(_, layout)| {
                 let tap = layout.bulk_tap.as_ref().unwrap();
-                tap.active == active && sorted(vec![tap.implant, layout.well]) == whole
+                (tap.active == active && sorted(vec![tap.implant, layout.well]) == whole).then_some(tap.abutted_min)
+            });
+            let well = whole.iter().copied().find(|layer| WELLS.contains(layer));
+            let is_alone = conductors[conductor_of[number]].len() == piece.len();
+            let holds = |side: Coord| piece.iter().any(|&(x, y)| squares(&rect(x, y, x + side, y + side)).all(|square| piece.contains(&square)));
+            let (exact, unsure) = state(&[piece], &COVERS);
+            let source = |(_, layout): &(&DeviceDef, &MosLayout)| {
+                let layers = [layout.implant, layout.well].into_iter().chain(layout.markers.iter().map(|&marker| Some(marker)));
+                layout.active == active && sorted(layers.collect()) == exact && unsure.is_empty()
             };
             if meets(piece) {
                 report(Problem::DiffusionLayersMeet { other });
             } else if !part.is_empty() {
                 report(Problem::PartlyCovered { by: part });
-            } else if layouts.iter().any(is_tap) {
-                let well = whole.iter().copied().find(|layer| WELLS.contains(layer));
-                taps[body_at(well, piece.first().unwrap())].push((net, place));
+            } else if let Some(min) = tap {
+                if is_alone || min.is_some_and(holds) {
+                    let body = body_at(well, piece.first().unwrap());
+                    taps[body].push((net, place));
+                    if !is_alone {
+                        abutted.push((piece, body));
+                    }
+                } else {
+                    // Every layer over some whole pieces of the conductor and not over others.
+                    let all: Vec<_> =
+                        pieces.iter().zip(&conductor_of).filter(|(_, of)| **of == conductor_of[number]).map(|(piece, _)| piece).collect();
+                    let over = |layer: &LayerId| all.iter().filter(|piece| state(&[piece], &[*layer]).0 == [*layer]).count();
+                    report(Problem::PartlyCovered { by: COVERS.into_iter().filter(|layer| (1..all.len()).contains(&over(layer))).collect() });
+                }
+            } else if !is_alone && layouts.iter().any(source) {
+                junctions.push((piece, body_at(well, piece.first().unwrap()), whole, place));
             } else {
                 report(Problem::UnexplainedDiffusion { covers: whole });
+            }
+        }
+        expected.idle += idle.len();
+        for (piece, body, covers, place) in junctions {
+            let touches = |tap: &Squares| piece.iter().any(|&square| beside(square).iter().any(|next| tap.contains(next)));
+            if abutted.iter().any(|(tap, of)| *of == body && touches(tap)) {
+                expected.shorted += 1;
+            } else {
+                findings.push(Finding { problem: Problem::UnexplainedDiffusion { covers }, places: vec![place] });
             }
         }
     }
@@ -430,7 +499,7 @@ fn check(case: &Case, technology: &Technology, seen: &mut BTreeMap<String, usize
         texts
     };
     prop_assert_eq!(sorted(extraction.findings()), sorted(&expected.findings));
-    prop_assert_eq!(extraction.scope().idle_diffusion, expected.idle);
+    prop_assert_eq!((extraction.scope().idle_diffusion, extraction.scope().shorted_junctions), (expected.idle, expected.shorted));
     let idle_wells = expected.bodies[1..].iter().filter(|(taps, devices, _)| taps + devices == 0).count();
     prop_assert_eq!(extraction.scope().idle_wells, idle_wells);
 
@@ -541,6 +610,14 @@ fn check(case: &Case, technology: &Technology, seen: &mut BTreeMap<String, usize
     let kinds: BTreeSet<_> = extraction.findings().iter().map(|finding| kind(&finding.problem)).collect();
     let devices = extraction.devices().iter().map(|device| device.device.clone());
     let clean = (extraction.is_complete() && !extraction.devices().is_empty()).then(|| "clean".to_owned());
+    if extraction.scope().shorted_junctions > 0 {
+        *seen.entry("shorted".to_owned()).or_default() += 1;
+    }
+    // A transistor whose source and bulk are one net without a contact, by a tap that abuts the source.
+    let is_tied = |device: &ExtractedDevice| written(&device.name).is_some_and(|(nets, _)| nets[2] == nets[3] || nets[0] == nets[3]);
+    if extraction.is_complete() && extraction.devices().iter().any(is_tied) && !case.shapes.iter().any(|(layer, _)| *layer == METAL1) {
+        *seen.entry("tied".to_owned()).or_default() += 1;
+    }
     let ring = extraction.devices().iter().any(|device| written(&device.name).is_some_and(|(nets, _)| nets[0] == nets[2])).then(|| "ring".to_owned());
     for kind in kinds.into_iter().chain(devices.collect::<BTreeSet<_>>()).chain(clean).chain(ring) {
         *seen.entry(kind).or_default() += 1;
@@ -591,7 +668,28 @@ fn starts() -> Vec<Vec<Shape>> {
         device(active, GATE2, NPLUS, ACTIVE, PPLUS, &[]),
         two,
         ring,
+        abutted(NPLUS, PPLUS, 9, &[]),
+        abutted(PPLUS, NPLUS, 8, &[NWELL, LOW_VT]),
+        abutted(NPLUS, PPLUS, 9, &[PWELL]),
+        // A tap with a spur that leaves its implant, without a transistor.
+        vec![
+            (ACTIVE, rect(2, 2, 12, 6)),
+            (ACTIVE, rect(4, 6, 6, 9)),
+            (PPLUS, rect(1, 1, 13, 6)),
+            (NPLUS, rect(1, 6, 13, 11)),
+            (CONTACT, rect(8, 3, 9, 4)),
+            (METAL1, rect(7, 2, 10, 5)),
+        ],
     ]
+}
+
+/// A device whose diffusion goes on under the implant of its tap from `edge` on.
+fn abutted(implant: LayerId, tap_implant: LayerId, edge: Coord, more: &[LayerId]) -> Vec<Shape> {
+    let whole = rect(0, 0, 14, 14);
+    let mut shapes =
+        vec![(ACTIVE, rect(3, 7, 13, 12)), (GATE, rect(5, 6, 7, 13)), (implant, rect(2, 6, edge, 13)), (tap_implant, rect(edge, 6, 14, 13))];
+    shapes.extend(more.iter().map(|&layer| (layer, if WELLS.contains(&layer) { whole } else { rect(2, 6, edge, 13) })));
+    shapes
 }
 
 #[derive(Debug, Clone)]
@@ -616,7 +714,7 @@ fn cases() -> impl Strategy<Value = Case> {
     // On a shape, or at its edge, if the layer of the shape conducts.
     let label = (0usize..16, 0i64..14, 0i64..14, 0usize..7);
     let placed = (0usize..8, -20i64..20, -20i64..20, prop::collection::vec(any::<bool>(), 24));
-    (0usize..12, prop::collection::vec(edit, 0..5), prop::collection::vec(label, 0..4), placed).prop_map(|(start, edits, labels, placed)| {
+    (0usize..16, prop::collection::vec(edit, 0..5), prop::collection::vec(label, 0..4), placed).prop_map(|(start, edits, labels, placed)| {
         let mut shapes = starts().swap_remove(start);
         for edit in edits {
             let count = shapes.len();
@@ -655,15 +753,34 @@ fn cases() -> impl Strategy<Value = Case> {
     })
 }
 
-#[test]
-fn random_layouts_agree_with_a_model_of_unit_squares() {
-    let technology = small();
+/// Compare random layouts with the model, and count what they showed.
+fn compare_with_model(technology: &Technology) -> BTreeMap<String, usize> {
     let seen = RefCell::new(BTreeMap::new());
     // A fixed seed, so that the counts below hold on every run. More cases come from PROPTEST_CASES.
     let config = Config { cases: Config::default().cases.max(4096), failure_persistence: None, ..Config::default() };
     let mut runner = TestRunner::new_with_rng(config, TestRng::deterministic_rng(RngAlgorithm::ChaCha));
-    runner.run(&cases(), |case| check(&case, &technology, &mut seen.borrow_mut())).unwrap_or_else(|error| panic!("{error}"));
-    let seen = seen.into_inner();
+    runner.run(&cases(), |case| check(&case, technology, &mut seen.borrow_mut())).unwrap_or_else(|error| panic!("{error}"));
+    seen.into_inner()
+}
+
+fn has_seen(seen: &BTreeMap<String, usize>, kinds: &[&str]) {
+    for kind in kinds {
+        let count = seen.get(*kind).copied().unwrap_or(0);
+        assert!(count >= 5, "{kind} was seen {count} times: {seen:?}");
+    }
+}
+
+#[test]
+fn random_layouts_with_abutted_taps_agree_with_a_model_of_unit_squares() {
+    let seen = compare_with_model(&small_abutted());
+    has_seen(&seen, &["shorted", "tied", "clean", "PartlyCovered", "UnexplainedDiffusion", "TapsDisagree", "BodyWithoutTap", "nmos_core"]);
+    has_seen(&seen, &["pmos_low_vt", "nmos_in_well", "DiffusionLayersMeet", "NoSuchDevice", "ring"]);
+}
+
+#[test]
+fn random_layouts_agree_with_a_model_of_unit_squares() {
+    let seen = compare_with_model(&small());
+    assert!(!seen.contains_key("shorted") && !seen.contains_key("tied"), "{seen:?}");
     let kinds = [
         "ChannelNotRectangle",
         "SeveralGates",
@@ -685,8 +802,7 @@ fn random_layouts_agree_with_a_model_of_unit_squares() {
         "DanglingCut",
     ];
     let devices = ["nmos_core", "pmos_low_vt", "pmos_deep", "nmos_tap", "nmos_thick", "nmos_in_well"];
-    for kind in kinds.into_iter().chain(devices).chain(["clean", "ring", "linked"]) {
-        let count = seen.get(kind).copied().unwrap_or(0);
-        assert!(count >= 5, "{kind} was seen {count} times: {seen:?}");
-    }
+    has_seen(&seen, &kinds);
+    has_seen(&seen, &devices);
+    has_seen(&seen, &["clean", "ring", "linked"]);
 }

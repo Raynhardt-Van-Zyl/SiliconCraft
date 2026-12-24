@@ -10,11 +10,11 @@ use siliconcraft_netlist::{DeviceInstance, Netlist, Subcircuit, SubcircuitInstan
 use siliconcraft_pdk::{DeviceDef, DeviceKind, LayerId, SizeLimits, SpiceDefinition, Technology};
 
 use crate::circuit::{folded, locate};
-use crate::{Refusal, Result};
+use crate::{FingerCount, Refusal, Result};
 
 use bodies::Wells;
 pub use bodies::{Body, BodyKind};
-use diffusion::{Channel, Divided, Shape, divide};
+use diffusion::{Channel, Diffusion, Divided, Shape, divide};
 pub use finding::{Finding, Place, Problem};
 pub use names::PortSource;
 use names::{Names, compare_folded, linked_names, loose_labels};
@@ -145,8 +145,8 @@ pub struct LayoutScope {
     pub ports: PortSource,
     /// Every declared device without a layout. One that is drawn is read as wires, or not at all.
     pub unrecognised: Vec<Unrecognised>,
-    /// For each device that was found, the parameters it declares besides `w` and `l`. The layout netlist does
-    /// not give them.
+    /// For each device that was found, the parameters it declares besides `w`, `l` and the number of fingers. The layout
+    /// netlist does not give them.
     pub not_given: Vec<(String, Vec<String>)>,
     /// Each model of a device that was found and that several declared devices use, with all of them. The
     /// netlist only has the model, so a comparison cannot tell these devices apart.
@@ -156,6 +156,10 @@ pub struct LayoutScope {
     pub unread_layers: Vec<LayerId>,
     /// Pieces of diffusion that nothing connects to and that are beside no channel, such as fill.
     pub idle_diffusion: usize,
+    /// Pieces of diffusion under the layers of a source and drain that are beside no channel and abut a tap of the well or
+    /// substrate they are in. Each is a junction with both sides on one net, so it is no device. This rests on
+    /// [`BulkTap::abutted_min`](siliconcraft_pdk::BulkTap), which says that the surface of the diffusion connects the two.
+    pub shorted_junctions: usize,
     /// Wells with no transistor and no connected tap. Nothing says which net they are on. [`Extraction::bodies`]
     /// has their places.
     pub idle_wells: usize,
@@ -187,6 +191,7 @@ pub struct Extraction {
     connectivity: Connectivity,
     scope: LayoutScope,
     device_subcircuits: Vec<String>,
+    finger_counts: Vec<FingerCount>,
 }
 
 impl Extraction {
@@ -294,6 +299,11 @@ impl Extraction {
     pub(crate) fn device_subcircuits(&self) -> &[String] {
         &self.device_subcircuits
     }
+
+    /// How the technology counts the fingers of its transistor models.
+    pub(crate) fn finger_counts(&self) -> &[FingerCount] {
+        &self.finger_counts
+    }
 }
 
 /// A place in words, for refusals.
@@ -352,7 +362,7 @@ fn extract_within(database: &Database, view: ViewId, technology: &Technology, li
     divided.cover(database, view, &roles, &mut findings.room)?;
 
     let found = recognise(&divided, &roles, &connectivity, &mut wells, &mut findings)?;
-    let idle_diffusion = read_diffusion(&divided, &roles, &connectivity, &mut wells, &mut findings)?;
+    let Beside { idle: idle_diffusion, shorted: shorted_junctions } = read_diffusion(&divided, &roles, &connectivity, &mut wells, &mut findings)?;
     drop(divided);
     findings.all.sort_by_key(|finding| finding.places.first().map(by_place));
     for found in &found {
@@ -433,6 +443,7 @@ fn extract_within(database: &Database, view: ViewId, technology: &Technology, li
         shared_models: shared_models(technology, &recognised),
         unread_layers: unread_layers(database, view, technology, &roles)?,
         idle_diffusion,
+        shorted_junctions,
         idle_wells: bodies.iter().filter(|body| body.kind != BodyKind::Substrate && body.taps == 0 && body.devices == 0).count(),
         labels_not_read,
         linked_names: linked_names(&connectivity),
@@ -455,6 +466,7 @@ fn extract_within(database: &Database, view: ViewId, technology: &Technology, li
         connectivity,
         scope,
         device_subcircuits: device_subcircuits.into_iter().collect(),
+        finger_counts: finger_counts(technology),
     })
 }
 
@@ -475,6 +487,7 @@ fn recognise<'a>(
     let mut all = Vec::new();
     for diffusion in &divided.diffusions {
         let active = diffusion.layer;
+        let conductors = Conductors::of(diffusion, roles);
         let net = |layer: LayerId, corner: Point| {
             let net = connectivity.net_on_square(layer, corner)?;
             net.ok_or_else(|| Refusal::invalid(WHAT, format!("layer {} has no conductor at {corner:?}, where its merged area is", layer.0)))
@@ -485,11 +498,16 @@ fn recognise<'a>(
                 Shape::NotRectangle => Problem::ChannelNotRectangle,
                 Shape::SeveralGates(gates) => Problem::SeveralGates { gates },
                 Shape::Sides { full, partial } => Problem::ChannelSides { full, partial },
-                Shape::Good { gate, channel } => {
-                    let cover = diffusion.cover(number, channel.ends);
-                    if let Some(other) = diffusion.meets(number, channel.ends) {
+                Shape::Good { gate, channel, beside } => {
+                    let mut cover = diffusion.cover(number, &beside);
+                    // No piece shows a well that ends where an implant does, and there the source or drain touches another body.
+                    cover.part.extend(beside.iter().filter_map(|&piece| conductors.crossed.get(&diffusion.conductors[piece])).flatten());
+                    cover.part.sort_unstable();
+                    cover.part.dedup();
+                    if let Some(other) = diffusion.meets(number, &beside) {
                         Problem::DiffusionLayersMeet { other }
-                    } else if !cover.part.is_empty() {
+                    } else if !cover.part.is_empty() || beside.len() > channel.ends.len() {
+                        // An implant that ends along a side of the channel divides the diffusion there, and covers a part.
                         Problem::PartlyCovered { by: cover.part }
                     } else {
                         match roles.devices_with(active, gate, &cover.whole)[..] {
@@ -516,10 +534,26 @@ fn recognise<'a>(
     Ok(all)
 }
 
-/// Read the diffusion beside no channel: taps, what cannot be explained, and what nothing connects to, which is
-/// only counted.
-fn read_diffusion(divided: &Divided, roles: &Roles<'_>, connectivity: &Connectivity, wells: &mut Wells, findings: &mut Findings) -> Result<usize> {
-    let mut idle = 0;
+/// How much of the diffusion beside no channel is no tap and no finding.
+struct Beside {
+    /// Conductors that nothing connects to.
+    idle: usize,
+    /// Pieces that a tap beside them shorts to their body.
+    shorted: usize,
+}
+
+/// Read the diffusion beside no channel: taps, junctions that a tap shorts, what cannot be explained, and what nothing
+/// connects to, which is only counted.
+///
+/// A tap may abut other diffusion if the technology says how large it has to be there. Then the pieces were divided at
+/// the edges of implants, and a conductor can have several. The rules for its pieces beside no channel are:
+///
+/// - One under exactly the layers of a tap is a tap if it holds the square that the technology asks for. A smaller one is
+///   reported, because a sliver of implant over a source would tie the body to it.
+/// - One under exactly the layers of a source and drain has to share an edge with such a tap in the same body.
+/// - Everything else is reported.
+fn read_diffusion(divided: &Divided, roles: &Roles<'_>, connectivity: &Connectivity, wells: &mut Wells, findings: &mut Findings) -> Result<Beside> {
+    let (mut idle, mut shorted) = (0, 0);
     // Whether anything besides diffusion of its own layer is on a net, or a label names it.
     let is_connected = |net: &ExtractedNet| {
         let layer = net.shapes.first().map(|shape| shape.layer);
@@ -527,12 +561,20 @@ fn read_diffusion(divided: &Divided, roles: &Roles<'_>, connectivity: &Connectiv
     };
     let is_connected: Vec<bool> = connectivity.nets().iter().map(is_connected).collect();
     for diffusion in &divided.diffusions {
+        let conductors = Conductors::of(diffusion, roles);
+        let mut is_idle = BTreeSet::new();
+        // The body of each tap that abuts something, and the pieces that need one beside them.
+        let mut abutted: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut junctions = Vec::new();
         for piece in (0..diffusion.pieces.len()).filter(|&piece| !diffusion.beside_channel[piece]) {
             let Some(corner) = diffusion.pieces.rectangles_of(piece).first().map(|rect| rect.min) else {
                 continue;
             };
-            let Some(net) = connectivity.net_on_square(diffusion.layer, corner)?.filter(|&net| is_connected[net]) else {
-                idle += 1;
+            let conductor = diffusion.conductors[piece];
+            // A transistor connects what abuts its source, with or without metal.
+            let net = connectivity.net_on_square(diffusion.layer, corner)?;
+            let Some(net) = net.filter(|&net| is_connected[net] || conductors.has_channel[conductor]) else {
+                is_idle.insert(conductor);
                 continue;
             };
             let place = Place { layer: diffusion.layer, area: diffusion.pieces.bounds(piece) };
@@ -540,21 +582,86 @@ fn read_diffusion(divided: &Divided, roles: &Roles<'_>, connectivity: &Connectiv
             // Markers are about devices, and a generated guard ring has none.
             let without_markers = |layers: &[LayerId]| layers.iter().copied().filter(|&layer| !roles.is_marker(layer)).collect::<Vec<_>>();
             let (whole, part) = (without_markers(&cover.whole), without_markers(&cover.part));
+            let divided_by = conductors.divided_by.get(&conductor);
             let problem = if let Some(other) = diffusion.piece_meets[piece] {
                 Problem::DiffusionLayersMeet { other }
             } else if !part.is_empty() {
                 Problem::PartlyCovered { by: part }
-            } else if !roles.is_tap(diffusion.layer, &whole) {
-                Problem::UnexplainedDiffusion { covers: whole }
             } else {
-                let body = wells.body_at(whole.iter().copied().find(|&layer| roles.is_well(layer)), corner)?;
-                wells.bodies[body].add_tap(net, place);
-                continue;
+                let body = || wells.body_at(whole.iter().copied().find(|&layer| roles.is_well(layer)), corner);
+                match (roles.tap(diffusion.layer, &whole), divided_by) {
+                    (Some(_), None) => {
+                        let body = body()?;
+                        wells.bodies[body].add_tap(net, place);
+                        continue;
+                    }
+                    (Some(min), Some(layers)) => {
+                        if min.map(|min| diffusion.holds_square(piece, min)).transpose()? == Some(true) {
+                            let body = body()?;
+                            wells.bodies[body].add_tap(net, place);
+                            abutted.insert(piece, body);
+                            continue;
+                        }
+                        Problem::PartlyCovered { by: layers.clone() }
+                    }
+                    (None, Some(_)) if cover.part.is_empty() && roles.is_source(diffusion.layer, &cover.whole) => {
+                        junctions.push((piece, body()?, whole, place));
+                        continue;
+                    }
+                    (None, _) => Problem::UnexplainedDiffusion { covers: whole },
+                }
             };
             findings.add(problem, vec![place])?;
         }
+        idle += is_idle.len();
+        for (piece, body, covers, place) in junctions {
+            if diffusion.abutting(piece)?.iter().any(|beside| abutted.get(beside) == Some(&body)) {
+                shorted += 1;
+            } else {
+                findings.add(Problem::UnexplainedDiffusion { covers }, vec![place])?;
+            }
+        }
     }
-    Ok(idle)
+    Ok(Beside { idle, shorted })
+}
+
+/// What the pieces of each conductor have in common.
+struct Conductors {
+    /// Whether a piece of it is beside a channel.
+    has_channel: Vec<bool>,
+    /// For each conductor of several pieces, the layers that cover some of them and not others. They are the implants that
+    /// divide it, and others that end at the same edges.
+    divided_by: BTreeMap<usize, Vec<LayerId>>,
+    /// For each conductor of several pieces, the wells that cover a part of it.
+    crossed: BTreeMap<usize, BTreeSet<LayerId>>,
+}
+
+impl Conductors {
+    fn of(diffusion: &Diffusion, roles: &Roles<'_>) -> Self {
+        let mut has_channel = vec![false; diffusion.conductors.iter().max().map_or(0, |last| last + 1)];
+        // The number of pieces of each conductor, and of those that each layer covers. Layers that cover a part of a piece
+        // did not divide it.
+        let mut pieces = vec![0_usize; has_channel.len()];
+        for (piece, &conductor) in diffusion.conductors.iter().enumerate() {
+            has_channel[conductor] |= diffusion.beside_channel[piece];
+            pieces[conductor] += 1;
+        }
+        let mut covered: BTreeMap<usize, BTreeMap<LayerId, usize>> = BTreeMap::new();
+        let mut crossed: BTreeMap<usize, BTreeSet<LayerId>> = BTreeMap::new();
+        for (piece, &conductor) in diffusion.conductors.iter().enumerate().filter(|(_, conductor)| pieces[**conductor] > 1) {
+            let (layers, cover) = (covered.entry(conductor).or_default(), diffusion.piece_cover(piece));
+            cover.whole.iter().for_each(|&layer| *layers.entry(layer).or_default() += 1);
+            crossed.entry(conductor).or_default().extend(cover.part.iter().filter(|&&layer| roles.is_well(layer)));
+        }
+        for (&conductor, layers) in &covered {
+            let ends = layers.iter().filter(|&(&layer, &count)| count < pieces[conductor] && roles.is_well(layer));
+            crossed.entry(conductor).or_default().extend(ends.map(|(&layer, _)| layer));
+        }
+        let divided = |(conductor, layers): (usize, BTreeMap<LayerId, usize>)| {
+            (conductor, layers.into_iter().filter(|&(_, count)| count < pieces[conductor]).map(|(layer, _)| layer).collect())
+        };
+        Self { divided_by: covered.into_iter().map(divided).collect(), crossed, has_channel }
+    }
 }
 
 /// What the netlist would not show about the size of a device.
@@ -649,8 +756,18 @@ fn unrecognised(device: &DeviceDef) -> Unrecognised {
     Unrecognised { device: device.name.clone(), kind: device.kind }
 }
 
+/// How each model counts its fingers, once for all devices that share it.
+fn finger_counts(technology: &Technology) -> Vec<FingerCount> {
+    let counted = technology.devices.iter().filter_map(|device| {
+        let parameter = device.finger_count.clone()?;
+        Some((folded(&device.spice_model), FingerCount { model: device.spice_model.clone(), parameter }))
+    });
+    counted.collect::<BTreeMap<_, _>>().into_values().collect()
+}
+
+/// The fingers of a layout are devices of their own, so their number is not missing.
 fn not_given(device: &DeviceDef) -> Option<(String, Vec<String>)> {
-    let is_given = |name: &&String| name.eq_ignore_ascii_case("w") || name.eq_ignore_ascii_case("l");
+    let is_given = |name: &&String| name.eq_ignore_ascii_case("w") || name.eq_ignore_ascii_case("l") || device.finger_count.as_ref() == Some(*name);
     let others: Vec<_> = device.parameters.iter().filter(|name| !is_given(name)).cloned().collect();
     (!others.is_empty()).then(|| (device.name.clone(), others))
 }

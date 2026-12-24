@@ -122,6 +122,7 @@ fn device(name: &str, kind: DeviceKind, layout: Option<MosLayout>) -> DeviceDef 
         terminals: terminals.iter().map(|&name| name.to_owned()).collect(),
         parameters: Vec::new(),
         optional_parameters: Vec::new(),
+        finger_count: None,
         layout,
     }
 }
@@ -174,7 +175,7 @@ pub fn page_deck() -> Technology {
         markers: Vec::new(),
         source_drain_via: "active_contact".to_owned(),
         gate_via: "gate_contact".to_owned(),
-        bulk_tap: Some(BulkTap { active: ACTIVE, implant: Some(tap_implant), via: "active_contact".to_owned() }),
+        bulk_tap: Some(BulkTap { active: ACTIVE, implant: Some(tap_implant), via: "active_contact".to_owned(), abutted_min: None }),
         width: SizeLimits { min: 200, max: Some(10_000) },
         length: SizeLimits { min: 100, max: None },
     };
@@ -204,7 +205,7 @@ pub fn separate_tap_deck() -> Technology {
     let mut technology = page_deck();
     technology.vias.push(via("tap_contact", [TAP, TAP_CUT, METAL1], 50, 60));
     let layout = technology.devices[0].layout.as_mut().unwrap();
-    layout.bulk_tap = Some(BulkTap { active: TAP, implant: Some(PPLUS), via: "tap_contact".to_owned() });
+    layout.bulk_tap = Some(BulkTap { active: TAP, implant: Some(PPLUS), via: "tap_contact".to_owned(), abutted_min: None });
     technology.rules.extend([
         rule("tap.width", width(TAP, 100)),
         rule("tap.space", spacing(TAP, TAP, 120)),
@@ -405,7 +406,7 @@ pub fn random_deck(dice: &mut Dice) -> Technology {
         markers,
         source_drain_via: "sd".to_owned(),
         gate_via: "g".to_owned(),
-        bulk_tap: Some(BulkTap { active: tap, implant: tap_implant, via: "t".to_owned() }),
+        bulk_tap: Some(BulkTap { active: tap, implant: tap_implant, via: "t".to_owned(), abutted_min: None }),
         width: SizeLimits { min: dice.roll(1, 10) * grid, max: None },
         length: SizeLimits { min: dice.roll(1, 10) * grid, max: None },
     };

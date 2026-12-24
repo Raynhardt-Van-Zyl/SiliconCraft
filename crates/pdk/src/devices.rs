@@ -26,6 +26,7 @@ struct DeviceRecord {
     parameters: Vec<String>,
     #[serde(default)]
     optional_parameters: Vec<String>,
+    finger_count: Option<String>,
     layout: Option<toml::Table>,
 }
 
@@ -53,6 +54,7 @@ struct TapRecord {
     active: LayerId,
     implant: Option<LayerId>,
     via: String,
+    abutted_min_nm: Option<Coord>,
 }
 
 /// Whether every SPICE dialect reads this as one word: ASCII letters, digits and underscores.
@@ -145,6 +147,24 @@ impl Device<'_> {
         Ok(())
     }
 
+    /// The number of fingers divides `w`, so both have to be parameters, and different ones.
+    fn check_finger_count(&self, parameters: &[String], count: Option<&str>) -> Result<()> {
+        let Some(name) = count else { return Ok(()) };
+        if !matches!(self.kind, DeviceKind::Nmos | DeviceKind::Pmos) {
+            return Err(self.unsupported("has a finger_count, but only MOS devices have fingers"));
+        }
+        if !parameters.iter().any(|parameter| parameter == name) {
+            return Err(self.invalid(format!("has the finger_count {name:?}, which is not in its parameters")));
+        }
+        if ["w", "l", "m"].iter().any(|other| name.eq_ignore_ascii_case(other)) {
+            return Err(self.invalid(format!("has the finger_count {name:?}, which has another meaning for every transistor")));
+        }
+        if !parameters.iter().any(|parameter| parameter.eq_ignore_ascii_case("w")) {
+            return Err(self.invalid(format!("has the finger_count {name:?} and no parameter w for it to divide")));
+        }
+        Ok(())
+    }
+
     fn size_limits(&self, dimension: &str, min: Coord, max: Option<Coord>, grid: Coord) -> Result<SizeLimits> {
         if min <= 0 {
             return Err(self.invalid(format!("layout: min_{dimension}_nm must be positive")));
@@ -179,7 +199,17 @@ impl Process<'_> {
             .bulk_tap
             .map(|tap| {
                 self.check_via(device, "bulk_tap.via", &tap.via, tap.active, &roles)?;
-                Ok(BulkTap { active: tap.active, implant: tap.implant, via: tap.via })
+                if let Some(min) = tap.abutted_min_nm {
+                    if tap.active != record.active {
+                        return Err(device.invalid("layout: bulk_tap.abutted_min_nm needs a tap on the active layer of the device"));
+                    }
+                    if min <= 0 || !is_on_grid(Point { x: min, y: 0 }, self.grid)? {
+                        let grid = self.grid;
+                        return Err(device
+                            .invalid(format!("layout: bulk_tap.abutted_min_nm must be a positive multiple of the {grid} nm manufacturing grid")));
+                    }
+                }
+                Ok(BulkTap { active: tap.active, implant: tap.implant, via: tap.via, abutted_min: tap.abutted_min_nm })
             })
             .transpose()?;
         Ok(MosLayout {
@@ -257,6 +287,7 @@ impl Process<'_> {
 struct ModelUse {
     spelling: String,
     kind: DeviceKind,
+    finger_count: Option<String>,
     device: String,
 }
 
@@ -270,6 +301,7 @@ pub(super) fn parse_devices(what: &'static str, text: &str, grid: Coord, layers:
     let mut names = BTreeMap::new();
     let mut models = BTreeMap::new();
     let mut dopings = BTreeMap::new();
+    let mut taps = BTreeMap::new();
     devices
         .into_iter()
         .enumerate()
@@ -294,13 +326,15 @@ pub(super) fn parse_devices(what: &'static str, text: &str, grid: Coord, layers:
                     device.invalid(format!("has invalid spice_model {model:?}: use ASCII letters, digits and underscores, with no digit first"))
                 );
             }
-            check_model(&device, &record.spice_model, &mut models)?;
+            check_model(&device, &record, &mut models)?;
             device.check_terminals(&record.terminals)?;
             device.check_parameters(&record.parameters)?;
             device.check_optional_parameters(&record.parameters, &record.optional_parameters)?;
+            device.check_finger_count(&record.parameters, record.finger_count.as_deref())?;
             let layout = record.layout.map(|layout| read_layout(&process, &device, layout)).transpose()?;
             if let Some(layout) = &layout {
                 check_doping(&device, layout, &mut dopings)?;
+                check_abutted(&device, layout, &mut taps)?;
             }
             Ok(DeviceDef {
                 kind: record.kind,
@@ -309,6 +343,7 @@ pub(super) fn parse_devices(what: &'static str, text: &str, grid: Coord, layers:
                 terminals: record.terminals,
                 parameters: record.parameters,
                 optional_parameters: record.optional_parameters,
+                finger_count: record.finger_count,
                 layout,
                 name,
             })
@@ -317,11 +352,15 @@ pub(super) fn parse_devices(what: &'static str, text: &str, grid: Coord, layers:
 }
 
 /// Devices may share a model, spelled the same way each time. A shared model has one polarity, so
-/// it can't serve two kinds: SPICE would simulate one of them as the other without an error.
-fn check_model(device: &Device, model: &str, models: &mut BTreeMap<String, ModelUse>) -> Result<()> {
+/// it can't serve two kinds: SPICE would simulate one of them as the other without an error. It also reads
+/// each parameter in one way, so its devices count fingers alike.
+fn check_model(device: &Device, record: &DeviceRecord, models: &mut BTreeMap<String, ModelUse>) -> Result<()> {
+    let model = record.spice_model.as_str();
+    let finger_count = record.finger_count.as_ref().map(|name| name.to_ascii_lowercase());
     let first = models.entry(model.to_ascii_lowercase()).or_insert_with(|| ModelUse {
         spelling: model.to_owned(),
         kind: device.kind,
+        finger_count: finger_count.clone(),
         device: device.name.to_owned(),
     });
     if first.spelling != model {
@@ -329,6 +368,9 @@ fn check_model(device: &Device, model: &str, models: &mut BTreeMap<String, Model
     }
     if first.kind != device.kind {
         return Err(device.invalid(format!("shares spice_model {model:?} with device {:?} of another kind", first.device)));
+    }
+    if first.finger_count != finger_count {
+        return Err(device.invalid(format!("shares spice_model {model:?} with device {:?}, which has another finger_count", first.device)));
     }
     Ok(())
 }
@@ -351,6 +393,16 @@ fn check_doping(device: &Device, layout: &MosLayout, dopings: &mut BTreeMap<Laye
         if *first != doping {
             return Err(device.invalid(format!("layout: {role} uses layer ID {} as {doping}, but device {other:?} uses it as {first}", layer.0)));
         }
+    }
+    Ok(())
+}
+
+/// Taps with the same layers look the same in a layout, so they have one smallest size.
+fn check_abutted(device: &Device, layout: &MosLayout, taps: &mut BTreeMap<[Option<LayerId>; 3], (Option<Coord>, String)>) -> Result<()> {
+    let Some(tap) = &layout.bulk_tap else { return Ok(()) };
+    let (first, other) = taps.entry([Some(tap.active), tap.implant, layout.well]).or_insert_with(|| (tap.abutted_min, device.name.to_owned()));
+    if *first != tap.abutted_min {
+        return Err(device.invalid(format!("layout: the bulk_tap has the layers of that of device {other:?} and another abutted_min_nm")));
     }
     Ok(())
 }
