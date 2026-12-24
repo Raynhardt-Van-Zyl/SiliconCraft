@@ -2,20 +2,22 @@
 
 **An open-source semiconductor design suite, from transistor to tapeout. Built in Rust.**
 
-> **Status: engineering foundations.** The headless engine supports project creation, editing,
-> undo, redo and saves. The CLI can create and inspect project folders, draw, check and netlist a
-> schematic, and simulate it with ngspice. An AI agent can work on a layout over MCP. The desktop app
-> shows layouts and cannot change them yet. See [CAPABILITIES.md](CAPABILITIES.md) for implemented
-> features and [ARCHITECTURE.md](ARCHITECTURE.md) for planned work.
+> **Status: early version.** On the command line you can draw a transistor circuit, check it, write its
+> netlist and simulate it with ngspice. You can import and export layouts, check their design rules, find
+> their nets, compare them with a netlist and look at them in a window. An AI agent can draw schematics and
+> layouts and compare them over MCP. You can't draw in a window yet, and there is no routing, placement,
+> synthesis or parasitic extraction. No real PDK has been tried, and the checks have not been compared with
+> other tools, so don't rely on them for a tapeout. [CAPABILITIES.md](CAPABILITIES.md) lists what works and
+> its limits, and [ARCHITECTURE.md](ARCHITECTURE.md) what is planned.
 
 SiliconCraft aims to be a free, cross-platform EDA platform for designing, simulating, verifying and
 laying out integrated circuits: schematic capture, physical layout, circuit simulation, DRC/LVS/PEX
 and, later, digital implementation. Its first target is custom transistor-level design on open
 process design kits (IHP SG13G2 first, then SKY130 and GF180MCU).
 
-Like the Craft projects it builds on, it has one headless Rust engine that the desktop app, the
-browser build, the command line and an MCP server all drive, so people and AI agents work on the same
-design through the same commands and undo history.
+Like the Craft projects it builds on, it has one headless Rust engine that the desktop app, the command
+line and an MCP server all drive, so people and AI agents work on the same design through the same
+commands and undo history. A browser build is planned.
 
 ## Built on the Tangency Labs Craft projects
 
@@ -34,35 +36,57 @@ SiliconCraft is an independent project and is not made or endorsed by Tangency L
 
 ## Building
 
+You need [Rust](https://rustup.rs) 1.95 or later and Git.
+
 ```sh
-cargo test --workspace
+git clone https://github.com/Raynhardt-Van-Zyl/SiliconCraft
+cd SiliconCraft
+cargo build --release
 ```
 
-Rust 1.95 or later.
+The programs are then in `target/release`: `siliconcraft-cli`, `siliconcraft`, which is the window that shows
+layouts, and `siliconcraft-mcp`. On Windows their names end in `.exe`. `cargo test --workspace` runs the tests.
+
+The commands on this page work in Bash and in PowerShell. Run them in this folder and in this order, because
+later ones use what earlier ones made. They start the programs with `cargo run`, which builds them first if it
+has to. A check that finds something ends with exit code 2, and `cargo run` then adds an error message of its own.
 
 ## Creating and editing a project
 
+Most commands need a PDK package, with the layers, rules, devices and models of a process. None comes with
+SiliconCraft, but the page about the [package format](docs/pdk-package-format.md) has a small made-up one. Save
+each block of that page in the folder `pdks/example/1.0.0`, as the file that its first line names. Then make a
+project with it:
+
 ```sh
-cargo run -p siliconcraft-cli -- new ./amplifier --name "Amplifier"
+cargo run -p siliconcraft-cli -- new ./amplifier --name "Amplifier" --pdk ./pdks/example/1.0.0
 cargo run -p siliconcraft-cli -- add-library ./amplifier analog
-cargo run -p siliconcraft-cli -- info ./amplifier --json
-```
-
-`new` accepts a new or empty folder and defaults to its directory name. `add-library` saves an
-empty library to an existing project. All three commands accept `--json`, which reports the
-project name, design revision, technology lock and library names.
-
-To create a project with an installed package and verify it again when reopening, pass the
-package directory explicitly. `info` can display the recorded lock when the package is unavailable.
-
-```sh
-cargo run -p siliconcraft-cli -- new ./amplifier --pdk ./pdks/example/1.0.0
 cargo run -p siliconcraft-cli -- info ./amplifier --pdk ./pdks/example/1.0.0 --json
 ```
 
-[Installed package format](docs/pdk-package-format.md)
+`new` accepts a new or empty folder, and names the project after it if there is no `--name`. Without `--pdk`
+it makes a project without a package, and a package can't be added later. `add-library` saves an empty library
+to an existing project. `info` with `--pdk` verifies that the package has not changed. Without it, `info`
+shows the recorded lock, also when the package is unavailable. All three commands accept `--json`, which
+reports the project name, design revision, technology lock and library names.
+
+A project is a folder of text files, and a finished command can't be undone. So keep the folder in Git to go
+back. Don't merge two branches that both changed the project: Git can report a clean merge although both gave
+the same ID to different objects, and then the project doesn't open
+([#132](https://github.com/Raynhardt-Van-Zyl/SiliconCraft/issues/132)).
 
 ## Looking at a layout
+
+SiliconCraft has no command or window for drawing a layout yet. [Import one](#importing-a-layout-hierarchy),
+or let an [AI agent](#connecting-an-ai-agent) draw it. For this page, a
+[text file](docs/example-layout.jsonl) has the messages that an agent would send to draw a CMOS inverter. This
+command passes them on, and so draws the cell `Amp` in the new project:
+
+```sh
+cat ./docs/example-layout.jsonl | cargo run -p siliconcraft-mcp -- ./amplifier --edit
+```
+
+It worked if the last answer has a `saved_revision`. Now look at the layout:
 
 ```sh
 cargo run --release -p siliconcraft-desktop -- ./amplifier --cell Amp --library analog --pdk ./pdks/example/1.0.0
@@ -95,27 +119,27 @@ an 8K screen, is drawn only in part and says so.
 `--picture` writes the same drawing to a PNG file and opens no window. It needs no display:
 
 ```sh
-cargo run --release -p siliconcraft-desktop -- ./amplifier --cell Amp --picture amp.png --size 1600x1000 --area "0,0,5000,3000"
+cargo run --release -p siliconcraft-desktop -- ./amplifier --cell Amp --picture amp.png --size 1600x1000 --area "-500,-600,1100,1300"
 ```
 
-`--area` is in nanometres. Labels are dots in a picture. An existing file is never replaced. The exit code is 0
-when the picture shows everything, 2 when something is missing in it, which the output names, and 1 when
-nothing was written. `siliconcraft --help` lists all options.
+`--area` is in nanometres. In a picture a label is one pixel in the colour of its layer, so on a shape of that
+layer it can't be seen. An existing file is never replaced. The exit code is 0 when the picture shows
+everything, 2 when something is missing in it, which the output names, and 1 when nothing was written.
+`siliconcraft --help` lists all options.
 
 The window needs OpenGL 2.0 and a font of the system (`--font` names another one). It has been tried on
 Windows only.
 
 ## Exporting a layout hierarchy
 
-For an existing layout cell `Amp` in the `analog` library, export it and its reachable masters to a
-new GDSII file with explicit layer mappings:
+Export the layout cell `Amp` of the `analog` library and its reachable masters to a new GDSII file, with
+explicit layer mappings:
 
 ```sh
-cargo run -p siliconcraft-cli -- export-gds ./amplifier Amp ./amplifier.gds \
-  --library analog --layer-map 11=5/0 --json
+cargo run -p siliconcraft-cli -- export-gds ./amplifier Amp ./amplifier.gds --library analog --layer-map 1=1/0 --layer-map 2=2/0 --layer-map 3=3/0 --layer-map 4=4/0 --layer-map 5=5/0 --layer-map 10=10/0 --layer-map 11=11/0 --json
 ```
 
-The example maps native layer 11 to GDSII layer 5 and datatype 0. Repeat `--layer-map` for every
+`11=11/0` maps native layer 11 to GDSII layer 11 and datatype 0. Repeat `--layer-map` for every
 native layer used in the hierarchy. A label's text type is the mapped datatype. `--gds-library` sets
 the name written to the stream when the native library name has spaces or other characters that GDSII
 names cannot have. Use `--library=<name>` for native names that start with `--`. The destination
@@ -134,12 +158,12 @@ written.
 
 ## Importing a layout hierarchy
 
-Import an existing GDSII file into a library in an existing project. Use the same layer mapping
-syntax as export. Here, GDSII layer 5 and datatype 0 become native layer 11.
+Import a GDSII file into a library in an existing project, with the same layer mapping syntax as export. These
+commands read the file from above into a new library:
 
 ```sh
-cargo run -p siliconcraft-cli -- import-gds ./amplifier ./reference.gds \
-  --library analog --layer-map 11=5/0 --json
+cargo run -p siliconcraft-cli -- add-library ./amplifier copies
+cargo run -p siliconcraft-cli -- import-gds ./amplifier ./amplifier.gds --library copies --layer-map 1=1/0 --layer-map 2=2/0 --layer-map 3=3/0 --layer-map 4=4/0 --layer-map 5=5/0 --layer-map 10=10/0 --layer-map 11=11/0 --json
 ```
 
 The import keeps the named structures and their placements as editable cells, with polygons at any
@@ -167,31 +191,30 @@ The file may end with null bytes, which some tools use to fill the last block. T
 
 ## Importing and exporting cell abstracts
 
-A LEF file has the abstracts of cells: the area of each, its pins and the areas it blocks. Import one into a
-library with a native layer for every LEF layer that the cells use:
+A LEF file has the abstracts of cells: the area of each, its pins and the areas it blocks. Save the example of
+the page about [LEF abstracts](docs/lef-abstracts.md) as `./cells.lef`. Import it into a library with a native
+layer for every LEF layer that the cells use:
 
 ```sh
-cargo run -p siliconcraft-cli -- import-lef ./amplifier ./cells.lef \
-  --library analog --layer-map 11=met1 --layer-map 12=met2 --skip-layer OVERLAP
+cargo run -p siliconcraft-cli -- import-lef ./amplifier ./cells.lef --library analog --layer-map 11=met1
 ```
 
 A cell that the library has by the same name keeps its layout and gets an abstract beside it. Other names become
 new cells. If there are layouts, import them first. The file then has to say with `FOREIGN` that both use the same
 coordinates, or its cell has to start at 0 0. The command warns about pins with no layout shape under them.
-`--skip-layer` leaves out the geometry on a layer.
+`--skip-layer OVERLAP` leaves out the geometry on the layer `OVERLAP`.
 
 The whole file is imported or nothing is. Coordinates are kept exactly, and one that is not a whole number of
 nanometres is refused with its line. Statements without a place in the design, such as antenna values and the
 technology part, are counted and listed in the report. Unknown ones are refused.
 
 ```sh
-cargo run -p siliconcraft-cli -- export-lef ./amplifier ./out.lef \
-  --library analog --layer-map 11=met1 --layer-map 12=met2
+cargo run -p siliconcraft-cli -- export-lef ./amplifier ./out.lef --library analog --layer-map 11=met1
 ```
 
 This writes every abstract of the library to a new file, or only the cells given with `--cell`. The file has no
 technology part and no `UNITS`, so read it with a technology file that has at least 1000 units per micrometre.
-Both commands accept `--json`. [What is kept, counted and refused](docs/lef-abstracts.md)
+Both commands accept `--json`. The [same page](docs/lef-abstracts.md) says what is kept, counted and refused.
 
 ## Checking design rules
 
@@ -248,8 +271,9 @@ library is added when it is not the listed cell's.
 
 This is not LVS, which has [a command of its own](#comparing-a-layout-with-a-netlist). It follows
 conductors and knows no devices: diffusion stays connected under a gate, so a chain of shapes through a
-transistor counts as a short. A cell that places this one can still connect the pieces of an open. Labels
-inside placed cells name no net, so run the command on those cells too.
+transistor counts as a short. So the example has one, and the command ends with 2. A cell that places this one
+can still connect the pieces of an open. Labels inside placed cells name no net, so run the command on those
+cells too.
 
 The exit code is 0 when nothing was found, 2 when there is a short, an open or a loose end, and 1 when
 the command could not run. It is also 2 when labels name a net in fewer than two places, because no
@@ -268,51 +292,6 @@ shape count and first shape, whole chains and paths, and every finding. It stops
 The shared Rust session returns the same nets for a design that is not saved yet. It can look up the net
 at a point or of a placed shape, and the rectangles or merged geometry of a net on each layer.
 
-## Comparing a layout with a netlist
-
-Find the MOS transistors of a layout cell and the cells placed in it, and compare them and their nets with a
-subcircuit of an ngspice netlist file (layout versus schematic):
-
-```sh
-cargo run -p siliconcraft-cli -- lvs ./amplifier Amp --library analog --pdk ./pdks/example/1.0.0 --netlist ./amp.cir --top amp
-```
-
-The package's devices say which layers make a transistor. Its channel has to be a rectangle with diffusion
-along two opposite sides, under exactly the implants, wells and markers of one device. The net of its bulk
-comes from the taps in its well or in the substrate. The cell's own labels name the nets, by the same rule as
-for [`nets`](#finding-nets-shorts-and-opens) but without regard to case. The ports are those of the layout
-view, or every labelled net if it has none.
-
-`gnd` and `0` are two names of one net, the ground, in the netlist and on labels. Pieces of metal with these
-labels that do not connect are reported. A cell of the netlist with a port `gnd` on a supply such as `vss` is
-compared as the netlist connects it. The report says so, because ngspice connects that port to the ground instead.
-
-Everything that this leaves open is a finding with its place and reason, such as a bent gate, a layer that
-covers half a transistor, a transistor in a well without a tap, a pin that is not on its metal, or one name on
-two nets. While there is a finding the result is incomplete and never a match. The report then shows how the
-rest compares, which proves nothing.
-
-Each finger is one transistor. If the schematic has one transistor for all fingers, `--merge multipliers`
-combines equal ones for `m=2`, and `--merge widths` adds up their widths. Only `w` and `l` are compared, and a
-schematic that sets another parameter, such as `nf`, mismatches.
-
-The report lists what the verdict depends on, such as merges, default parameters, the ports, names from labels
-on another layer than their conductor, and the net of the substrate. It also lists what it does not cover:
-declared devices that cannot be recognised, models that several devices share, layers that took no part, and
-wells with neither a transistor nor a tap. Differences come with the channels of the layout transistors they are
-about, or of the first one after a merge. The text has up to 20 entries of each kind and `--json` up to 64 MiB
-of them. The first line of the netlist is its title and is shown, because a device on that line is not read.
-
-The netlist may be a testbench: models, sources and analyses beside the compared subcircuit play no part, and
-models are compared by name alone. A source inside it is refused, because no layout has one.
-
-The exit code is 0 only for a match. It is 2 when the two differ, when the comparison is undecided or when the
-layout is not understood, and 1 when the command could not run, as for a netlist of more than 16 MiB.
-
-Resistors, capacitors, diodes and bipolar devices are not recognised, and a drawn resistor counts as a wire. A
-gate that does not reach beyond the active still counts as a transistor, so run `drc` as well. The results have
-not been compared with a reference LVS tool, and a match is not a sign-off result.
-
 ## Editing shapes
 
 List a layout cell's shapes with their IDs, check them against the manufacturing grid of the project's
@@ -321,22 +300,19 @@ installed package, and snap them to it:
 ```sh
 cargo run -p siliconcraft-cli -- shapes ./amplifier Amp --library analog
 cargo run -p siliconcraft-cli -- off-grid ./amplifier Amp --library analog --pdk ./pdks/example/1.0.0
-cargo run -p siliconcraft-cli -- snap ./amplifier Amp --library analog --pdk ./pdks/example/1.0.0 --shape 42
+cargo run -p siliconcraft-cli -- snap ./amplifier Amp --library analog --pdk ./pdks/example/1.0.0 --shape 29
 ```
 
 `shapes` prints each shape's ID, layer, kind and bounds in nanometres. `--layer` limits it to one native
-layer. `snap` moves the shapes given with `--shape`, or without it every shape that `off-grid` reports,
-and saves the project. Snapped shapes keep their ID, layer and net. If one of them cannot be snapped,
-the command names it and changes nothing.
+layer. Shape 29 of the example is off the grid, so `off-grid` ends with 2. `snap` moves the shapes given with
+`--shape`, or without it every shape that `off-grid` reports, and saves the project. Snapped shapes keep their
+ID, layer and net. If one of them cannot be snapped, the command names it and changes nothing.
 
 These commands cover the cell's own shapes. Run them on the cells placed in it too: the shapes and
 positions of placed cells are not checked, and neither are labels. `off-grid` exits with 0 when no
 shape is off the grid, 2 when one is, and 1 when the check could not run. A path whose outline is
 unsupported, for example one with round ends, can stop `off-grid` and a `snap` without `--shape`. The
 error names it, and the other shapes can still be snapped with `--shape`. `--json` works for all three.
-
-Undo lasts as long as an open session, so a finished CLI command can't be undone. Keep the project
-folder in Git to go back.
 
 The shared Rust session makes the same edits with undo and redo. It can also align shapes on an edge or
 centre line, change a shape's geometry or layer, place arrays, remove instances, and create or remove
@@ -345,8 +321,7 @@ ports. GDSII export refuses a layout with nets or ports.
 ## Drawing a schematic and writing its netlist
 
 There is no schematic window yet, but the CLI can draw a transistor-level schematic, check it and write its
-netlist. These commands make a CMOS inverter from nothing. They use the example package of the
-[package format](docs/pdk-package-format.md), saved as `./pdks/example/1.0.0`:
+netlist. These commands make a CMOS inverter from nothing, in a project of its own:
 
 ```sh
 cargo run -p siliconcraft-cli -- new ./inverter --pdk ./pdks/example/1.0.0
@@ -408,8 +383,7 @@ only defines subcircuits and has no `.end`. Add the models of the PDK, sources a
 your own that includes it, or let [`simulate`](#simulating-a-drawn-circuit) put them together.
 
 The devices are cells in a library that has the name of the PDK. A cell of yours can't have the name of a
-device. A CLI command can't be undone, so keep the project folder in Git. The shared Rust session makes the
-same edits with undo and redo.
+device. The shared Rust session makes the same edits with undo and redo.
 
 ## Simulating a drawn circuit
 
@@ -477,11 +451,60 @@ The report names the revision, the corner, the version of ngspice and the SHA-25
 the circuit that ran. `erc` runs too. The exit code is 0 when it passed and every measurement was taken, 2 when
 the result is there but one of the two is not so, and 1 when there is no result.
 
+## Comparing a layout with a netlist
+
+Find the MOS transistors of a layout cell and the cells placed in it, and compare them and their nets with a
+subcircuit of an ngspice netlist file (layout versus schematic). The layout `Amp` matches the netlist of the
+inverter drawn above:
+
+```sh
+cargo run -p siliconcraft-cli -- lvs ./amplifier Amp --library analog --pdk ./pdks/example/1.0.0 --netlist ./inverter.cir --top INV
+```
+
+The package's devices say which layers make a transistor. Its channel has to be a rectangle with diffusion
+along two opposite sides, under exactly the implants, wells and markers of one device. The net of its bulk
+comes from the taps in its well or in the substrate. The cell's own labels name the nets, by the same rule as
+for [`nets`](#finding-nets-shorts-and-opens) but without regard to case. The ports are those of the layout
+view, or every labelled net if it has none.
+
+`gnd` and `0` are two names of one net, the ground, in the netlist and on labels. Pieces of metal with these
+labels that do not connect are reported. A cell of the netlist with a port `gnd` on a supply such as `vss` is
+compared as the netlist connects it. The report says so, because ngspice connects that port to the ground instead.
+
+Everything that this leaves open is a finding with its place and reason, such as a bent gate, a layer that
+covers half a transistor, a transistor in a well without a tap, a pin that is not on its metal, or one name on
+two nets. While there is a finding the result is incomplete and never a match. The report then shows how the
+rest compares, which proves nothing.
+
+Each finger is one transistor. If the schematic has one transistor for all fingers, `--merge multipliers`
+combines equal ones for `m=2`, and `--merge widths` adds up their widths. Only `w` and `l` are compared, and a
+schematic that sets another parameter, such as `nf`, mismatches.
+
+The report lists what the verdict depends on, such as merges, default parameters, the ports, names from labels
+on another layer than their conductor, and the net of the substrate. It also lists what it does not cover:
+declared devices that cannot be recognised, models that several devices share, layers that took no part, and
+wells with neither a transistor nor a tap. Differences come with the channels of the layout transistors they are
+about, or of the first one after a merge. The text has up to 20 entries of each kind and `--json` up to 64 MiB
+of them. The first line of the netlist is its title and is shown, because a device on that line is not read.
+
+The netlist may be a testbench: models, sources and analyses beside the compared subcircuit play no part, and
+models are compared by name alone. A source inside it is refused, because no layout has one.
+
+The exit code is 0 only for a match. It is 2 when the two differ, when the comparison is undecided or when the
+layout is not understood, and 1 when the command could not run, as for a netlist of more than 16 MiB.
+
+Resistors, capacitors, diodes and bipolar devices are not recognised, and a drawn resistor counts as a wire. A
+gate that does not reach beyond the active still counts as a transistor, so run `drc` as well. The results have
+not been compared with a reference LVS tool, and a match is not a sign-off result.
+
 ## Reading a SPICE testbench
 
-`simulate` reads a testbench with the Rust crate `siliconcraft-netlist`, which other programs can use too. The
-crate reads a whole testbench in SPICE3 or ngspice syntax, with its sources, models, analyses and options,
-works out the parameters exactly, and writes it again:
+`simulate` reads a testbench with the Rust crate `siliconcraft-netlist`, which other programs can use too. It is
+not on crates.io, so add it with
+`cargo add siliconcraft-netlist --git https://github.com/Raynhardt-Van-Zyl/SiliconCraft`. The crate reads a
+whole testbench in SPICE3 or ngspice syntax, with its sources, models, analyses and options, works out the
+parameters exactly, and writes it again. The lines after the first one go in a function that
+returns `Result<(), Refusal>` and ends with `Ok(())`:
 
 ```rust
 use siliconcraft_netlist::{Dialect, Refusal, TimeFunction, parse, parse_spice_number, resolve_parameters, write};
@@ -508,9 +531,9 @@ blocks and code models stay refused, because they can run programs.
 
 ## Connecting an AI agent
 
-`siliconcraft-mcp` serves one project to an MCP client over standard input and output. Build it with
-`cargo build --release -p siliconcraft-mcp` and add it to your client's list of servers. Many clients read
-this form:
+`siliconcraft-mcp` serves one project to an MCP client over standard input and output. It has been tested with
+a scripted client, but not with an AI client yet. Build it with `cargo build --release -p siliconcraft-mcp` and
+add it to your client's list of servers. Many clients read this form:
 
 ```json
 {
@@ -523,16 +546,31 @@ this form:
 }
 ```
 
-The agent can read the design and run DRC, and change nothing. You decide what else it may do:
+The agent can read the design, run DRC and the electrical rule check, find the nets of a layout, and
+compare a layout with a schematic of the project or with a netlist that it passes as text. It changes
+nothing. You decide what else it may do:
 
 - `--edit` lets it change the design and save it. Its edits stay in memory until it calls `project.save`,
   and edits that are not saved are lost when it disconnects. Undo takes back up to 200 edits since the
   server started, and fewer when those edits replaced more than about 1 GiB of the design.
-- `--export-dir <dir>` lets it write new GDSII files in that folder. It never replaces a file.
+- `--export-dir <dir>` lets it write new GDSII and netlist files in that folder. It never replaces a
+  file.
 
-`--pdk` loads the project's installed package, which DRC, grid snapping and the layer list need. The
-server reads the project when it starts, and doesn't see what another program saves later. If one did,
-the agent's save is refused and yours is kept. As with every SiliconCraft program, opening a project
+An agent draws a circuit with the same edits as [the CLI](#drawing-a-schematic-and-writing-its-netlist),
+and names places the same way, as `INSTANCE.PIN` or a point. It cannot see the drawing, so each answer
+says where the pins of a placed part are and what the edit connected. `schematic.commit_edits` makes up to
+200 edits as one step to undo.
+
+A comparison only reads as a match if it is one. When a part of the layout was not understood, or no answer
+was found, the result says that this is no match, as the `lvs` command does. The results of all checks are
+stale after any edit. No tool reads a file that the agent names: a netlist to compare with has at most
+262,144 characters, and one that includes another file is refused. The agent cannot run simulations or import
+GDSII yet.
+
+`--pdk` loads the project's installed package. Every check, PDK devices, netlists, grid snapping and the
+layer list need it. The server does one call at a time, so a check of a large layout keeps the agent waiting.
+It reads the project when it starts, and doesn't see what another program saves later. If one did, the
+agent's save is refused and yours is kept. As with every SiliconCraft program, opening a project
 finishes a save that was interrupted, also without `--edit`.
 
 ## Contributing

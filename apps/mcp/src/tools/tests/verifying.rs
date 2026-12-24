@@ -88,8 +88,10 @@ fn an_agent_cannot_mark_a_design_as_verified() {
     client.edit("transaction.commit", json!({"label": "DRC passed", "commands": [{"library.create": {"name": "passed_covered_rules"}}]}));
     assert_eq!(status(), "not_verified");
     for tool in all().filter(|tool| tool.name.starts_with("verification.")) {
+        // All that a call can say is what to check and which page to show.
         let schema = tool.definition()["inputSchema"]["properties"].clone();
-        assert_eq!(schema.as_object().unwrap().keys().collect::<Vec<_>>(), ["first", "limit", "view_id"]);
+        let known = ["first", "limit", "merge_parallel", "netlist", "schematic_view_id", "show", "top", "view_id"];
+        assert!(schema.as_object().unwrap().keys().all(|key| known.contains(&key.as_str())), "{}: {schema}", tool.name);
     }
     // A check that is refused names the shape to change, and leaves no result either.
     let (kind, message) = client.refused("verification.run_drc", json!({"view_id": sample.view.0}));

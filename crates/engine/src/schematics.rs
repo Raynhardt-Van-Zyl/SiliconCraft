@@ -2,25 +2,25 @@
 //!
 //! Each edit is tried on a copy of the design first, and `siliconcraft-schematic` compares the nets of the
 //! two. The edit is then committed as one undoable transaction, or refused with nothing changed. The rules
-//! are in that crate. This file orders the steps, finds the cells of the PDK devices and names results.
+//! are in that crate. The steps of each edit are in `draft`. This file commits them and names results.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use siliconcraft_commands::{Created, Draft};
-use siliconcraft_database::{LibraryId, NetId, Provenance};
+use siliconcraft_database::Provenance;
 use siliconcraft_netlist::{self as netlist, Dialect, Netlist};
 use siliconcraft_pdk::DeviceDef;
 use siliconcraft_schematic as schematic;
 use siliconcraft_storage as storage;
 
 use crate::{
-    Anchor, CellId, ChangeSet, Command, Device, ErcHierarchy, InstanceId, Item, Nets, Origin, Point, PortDirection, PortId, Refusal, Result,
-    Revision, Session, ShapeId, Symbol, Transform, ViewId, ViewKind,
+    Anchor, CellId, ChangeSet, Command, ErcHierarchy, ErcViolation, InstanceId, Nets, Origin, PortDirection, PortId, Refusal, Result, Revision,
+    Session, ShapeId, Symbol, SymbolPin, Transform, ViewId, ViewKind,
 };
 
-/// The most devices that the refusal of an unknown one lists.
-const DEVICES_LISTED: usize = 20;
+mod draft;
+
+pub use draft::SchematicDraft;
 
 /// What to do when a pin of a placed or moved part touches a wire, a pin or a label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,84 +82,6 @@ fn created<T>(objects: Vec<Created>, pick: impl Fn(Created) -> Option<T>) -> Res
     objects.into_iter().find_map(pick).ok_or_else(|| Refusal::invalid("engine::schematics::created", "a command did not create what it is for"))
 }
 
-/// Makes ports in this order, each on the net record with its name. A record that is missing is made too. No
-/// command removes one, so there can be records from earlier ports.
-fn create_ports<'a>(draft: &mut Draft, view: ViewId, ports: impl IntoIterator<Item = (&'a str, PortDirection)>) -> Result<()> {
-    let records: BTreeMap<String, NetId> = draft.design().view(view)?.nets.values().map(|net| (net.name.clone(), net.id)).collect();
-    for (name, direction) in ports {
-        let net = match records.get(name) {
-            Some(&net) => net,
-            None => {
-                let made = draft.run(Command::CreateNet { view, name: name.to_owned() })?;
-                created(made, |object| if let Created::Net(id) = object { Some(id) } else { None })?
-            }
-        };
-        draft.run(Command::CreatePort { view, name: name.to_owned(), net, direction })?;
-    }
-    Ok(())
-}
-
-/// Fills an empty symbol view. The ports are made in the order of the pins, because that order is kept.
-fn store_symbol(draft: &mut Draft, view: ViewId, symbol: &Symbol) -> Result<()> {
-    for (layer, geometry) in symbol.shapes()? {
-        draft.run(Command::AddShape { view, layer, geometry })?;
-    }
-    create_ports(draft, view, symbol.pins.iter().map(|pin| (pin.name.as_str(), pin.direction)))
-}
-
-fn add_item(draft: &mut Draft, view: ViewId, item: &Item) -> Result<()> {
-    let (layer, geometry) = item.to_shape()?;
-    draft.run(Command::AddShape { view, layer, geometry }).map(drop)
-}
-
-/// The library that holds the cells of a package's devices, and what is in it for one device.
-fn device_cell(draft: &mut Draft, library: &str, device: &DeviceDef) -> Result<CellId> {
-    const WHAT: &str = "engine::Session::add_device";
-    let about = |refusal: Refusal| match refusal {
-        Refusal::Invalid { reason, .. } => Refusal::invalid(WHAT, format!("library {library:?} holds the devices of the PDK: {reason}")),
-        Refusal::Unsupported { reason, .. } => Refusal::unsupported(WHAT, format!("library {library:?} holds the devices of the PDK: {reason}")),
-        other => other,
-    };
-    let found = draft.design().libraries().find(|found| found.name == library).map(|found| found.id);
-    let library_id: LibraryId = match found {
-        Some(id) => id,
-        None => {
-            let made = draft.run(Command::CreateLibrary { name: library.to_owned() })?;
-            created(made, |object| if let Created::Library(id) = object { Some(id) } else { None })?
-        }
-    };
-    if let Ok(cell) = draft.design().find_cell(library_id, &device.name) {
-        schematic::check_device_cell(draft.design(), cell, device).map_err(about)?;
-        return Ok(cell);
-    }
-    let made = draft.run(Command::CreateCell { library: library_id, name: device.name.clone() }).map_err(about)?;
-    let cell = created(made, |object| if let Created::Cell(id) = object { Some(id) } else { None })?;
-    let made = draft.run(Command::AddView { cell, kind: ViewKind::Symbol })?;
-    let view = created(made, |object| if let Created::View(id) = object { Some(id) } else { None })?;
-    store_symbol(draft, view, &schematic::device_symbol(cell, device)?)?;
-    Ok(cell)
-}
-
-/// Each value must be one that a netlist takes, and each name may occur once.
-fn check_parameters(what: &'static str, device: &Device, values: &[(String, String)]) -> Result<()> {
-    let mut seen = BTreeSet::new();
-    for (name, value) in values {
-        if !seen.insert(name) {
-            return Err(Refusal::invalid(what, format!("parameter {name:?} is given twice")));
-        }
-        device.check_parameter(name, value)?;
-    }
-    Ok(())
-}
-
-/// The reason of a refusal without its origin.
-fn reason(refusal: Refusal) -> String {
-    match refusal {
-        Refusal::Invalid { reason, .. } | Refusal::Unsupported { reason, .. } => reason,
-        other => other.to_string(),
-    }
-}
-
 /// Editing schematics and symbols.
 ///
 /// Every method takes the revision that the edit was written against and refuses any other. It then changes
@@ -219,29 +141,9 @@ impl Session {
         base: Revision,
         origin: Origin,
     ) -> Result<ChangeSet> {
-        const WHAT: &str = "engine::Session::add_device";
-        self.check_base(WHAT, "the new device", base)?;
-        self.check_schematic(WHAT, view)?;
-        let technology = self.technology()?;
-        let Some(declared) = technology.devices.iter().find(|declared| declared.name == device) else {
-            let names: Vec<&str> = technology.devices.iter().take(DEVICES_LISTED).map(|device| device.name.as_str()).collect();
-            let more = technology.devices.len() - names.len();
-            let more = if more > 0 { format!(" and {more} more") } else { String::new() };
-            return Err(Refusal::invalid(WHAT, format!("PDK {:?} has no device {device:?}, only {names:?}{more}", technology.lock.name)));
-        };
-        schematic::check_instance_name(&placement.name)?;
-        check_parameters(WHAT, &Device::from_pdk(declared), parameters)?;
-
-        let mut draft = Draft::new(&self.database)?;
-        let master = device_cell(&mut draft, &technology.lock.name, declared)?;
-        let label = format!("Place device {:?} of {device:?}", placement.name);
-        let instance = place(&mut draft, view, master, &placement)?;
-        for (name, value) in parameters {
-            draft.run(Command::SetParameter { view, instance, name: name.clone(), value: value.clone() })?;
-        }
-        schematic::check_edit(&self.database, draft.design(), view, placement.touch.asked(instance))?;
-        schematic::check_placed(&self.database, draft.design(), view, instance, Some(&technology.devices))?;
-        self.execute(draft.into_transaction(label, origin)?)
+        self.edit_schematic("engine::Session::add_device", "the new device", view, base, origin, |draft| {
+            draft.add_device(device, parameters, &placement).map(drop)
+        })
     }
 
     /// Place a cell, which needs a symbol. It may be the cell of a device, if it has exactly its terminals and no
@@ -251,17 +153,9 @@ impl Session {
     /// [`siliconcraft_schematic::check_placed`] says. If the project has a PDK lock and is open without its
     /// package, the netlist line of a device is unknown. Its name and its terminals are then not compared.
     pub fn add_instance(&mut self, view: ViewId, master: CellId, placement: Placement, base: Revision, origin: Origin) -> Result<ChangeSet> {
-        const WHAT: &str = "engine::Session::add_instance";
-        self.check_base(WHAT, "the new instance", base)?;
-        self.check_schematic(WHAT, view)?;
-        schematic::check_instance_name(&placement.name)?;
-        let cell = &self.database.cell(master)?.name;
-        let label = format!("Place instance {:?} of {cell:?}", placement.name);
-        let mut draft = Draft::new(&self.database)?;
-        let instance = place(&mut draft, view, master, &placement)?;
-        schematic::check_edit(&self.database, draft.design(), view, placement.touch.asked(instance))?;
-        schematic::check_placed(&self.database, draft.design(), view, instance, self.known_devices())?;
-        self.execute(draft.into_transaction(label, origin)?)
+        self.edit_schematic("engine::Session::add_instance", "the new instance", view, base, origin, |draft| {
+            draft.add_instance(master, &placement).map(drop)
+        })
     }
 
     /// Move an instance to a new place and orientation. Wires and labels stay where they are, so pins can come
@@ -276,15 +170,9 @@ impl Session {
         base: Revision,
         origin: Origin,
     ) -> Result<ChangeSet> {
-        const WHAT: &str = "engine::Session::move_schematic_instance";
-        self.check_base(WHAT, "the move", base)?;
-        self.check_schematic(WHAT, view)?;
-        let label = format!("Move instance {:?}", self.instance_in(WHAT, view, instance)?.name);
-        let mut draft = Draft::new(&self.database)?;
-        draft.run(Command::MoveInstance { view, instance, transform })?;
-        self.drop_loose_dots(WHAT, &mut draft, view)?;
-        schematic::check_edit(&self.database, draft.design(), view, touch.asked(instance))?;
-        self.execute(draft.into_transaction(label, origin)?)
+        self.edit_schematic("engine::Session::move_schematic_instance", "the move", view, base, origin, |draft| {
+            draft.move_schematic_instance(instance, transform, touch)
+        })
     }
 
     /// Set parameters of a placed device of the verified package: all of the values or none.
@@ -297,27 +185,9 @@ impl Session {
         base: Revision,
         origin: Origin,
     ) -> Result<ChangeSet> {
-        const WHAT: &str = "engine::Session::set_device_parameters";
-        self.check_base(WHAT, "the parameters", base)?;
-        self.check_schematic(WHAT, view)?;
-        let placed = self.instance_in(WHAT, view, instance)?;
-        let technology = self.technology()?;
-        let cell = &self.database.cell(placed.master)?.name;
-        let refuse = |reason: &str| Refusal::invalid(WHAT, format!("instance {:?} places cell {cell:?}, {reason}", placed.name));
-        if self.database.find_view(placed.master, ViewKind::Schematic)?.is_some() {
-            return Err(refuse("which has a schematic, and such cells have no parameters"));
-        }
-        let declared = technology.devices.iter().find(|device| device.name == *cell);
-        let declared = declared.ok_or_else(|| refuse(&format!("which is not a device of PDK {:?}", technology.lock.name)))?;
-        check_parameters(WHAT, &Device::from_pdk(declared), values)?;
-        schematic::nets(&self.database, view)?;
-
-        let label = format!("Set {} parameter(s) of {:?}", values.len(), placed.name);
-        let mut draft = Draft::new(&self.database)?;
-        for (name, value) in values {
-            draft.run(Command::SetParameter { view, instance, name: name.clone(), value: value.clone() })?;
-        }
-        self.execute(draft.into_transaction(label, origin)?)
+        self.edit_schematic("engine::Session::set_device_parameters", "the parameters", view, base, origin, |draft| {
+            draft.set_device_parameters(instance, values)
+        })
     }
 
     /// Draw a wire between two places, with one bend if they are not on one line. The bend goes where it
@@ -327,61 +197,17 @@ impl Session {
     /// Afterwards the nets at the two ends are one, and no other net has changed. Dots are added in the same
     /// transaction wherever the drawing needs them to show what the wire joins.
     pub fn draw_wire(&mut self, view: ViewId, from: &Anchor, to: &Anchor, base: Revision, origin: Origin) -> Result<ChangeSet> {
-        const WHAT: &str = "engine::Session::draw_wire";
-        self.check_base(WHAT, "the wire", base)?;
-        self.check_schematic(WHAT, view)?;
-        let (from, to) = (from.resolve(&self.database, view)?, to.resolve(&self.database, view)?);
-        let routes = schematic::wire_routes(&self.database, view, from, to)?;
-        let mut refusals = Vec::with_capacity(routes.len());
-        for route in routes {
-            let mut draft = Draft::new(&self.database)?;
-            for &wire in &route {
-                add_item(&mut draft, view, &Item::Wire(wire))?;
-            }
-            for at in schematic::missing_dots(draft.design(), view, &route)? {
-                add_item(&mut draft, view, &Item::Junction(at))?;
-            }
-            match schematic::check_edit(&self.database, draft.design(), view, schematic::Asked::Wire { from, to }) {
-                Ok(()) => {
-                    let label = format!("Draw a wire from {} to {}", place_text(from), place_text(to));
-                    return self.execute(draft.into_transaction(label, origin)?);
-                }
-                Err(refusal) => refusals.push((route.first().map(|wire| wire.to), refusal)),
-            }
-        }
-        let reasons: Vec<String> = match <[_; 1]>::try_from(refusals) {
-            Ok([(_, refusal)]) => return Err(refusal),
-            Err(refusals) => refusals
-                .into_iter()
-                .map(|(bend, refusal)| format!("with the bend at {}, {}", bend.map(place_text).unwrap_or_default(), reason(refusal)))
-                .collect(),
-        };
-        let ends = format!("no wire with one bend joins only {} and {}", place_text(from), place_text(to));
-        Err(Refusal::invalid(WHAT, format!("{ends}; {}; draw two wires through a free point", reasons.join("; "))))
+        self.edit_schematic("engine::Session::draw_wire", "the wire", view, base, origin, |draft| draft.draw_wire(from, to))
     }
 
     /// Name the net at a place. If another net has the name already, the two become one.
     pub fn add_net_label(&mut self, view: ViewId, name: &str, at: &Anchor, base: Revision, origin: Origin) -> Result<ChangeSet> {
-        const WHAT: &str = "engine::Session::add_net_label";
-        self.check_base(WHAT, "the label", base)?;
-        self.check_schematic(WHAT, view)?;
-        let at = at.resolve(&self.database, view)?;
-        let mut draft = Draft::new(&self.database)?;
-        add_item(&mut draft, view, &Item::Label { at, name: name.to_owned() })?;
-        schematic::check_edit(&self.database, draft.design(), view, schematic::Asked::Label { at, name })?;
-        self.execute(draft.into_transaction(format!("Label a net {name:?}"), origin)?)
+        self.edit_schematic("engine::Session::add_net_label", "the label", view, base, origin, |draft| draft.add_net_label(name, at))
     }
 
     /// Put a dot where wires cross, or where a pin is on a wire, and connect everything there.
     pub fn add_junction(&mut self, view: ViewId, at: &Anchor, base: Revision, origin: Origin) -> Result<ChangeSet> {
-        const WHAT: &str = "engine::Session::add_junction";
-        self.check_base(WHAT, "the junction", base)?;
-        self.check_schematic(WHAT, view)?;
-        let at = at.resolve(&self.database, view)?;
-        let mut draft = Draft::new(&self.database)?;
-        add_item(&mut draft, view, &Item::Junction(at))?;
-        schematic::check_edit(&self.database, draft.design(), view, schematic::Asked::Junction(at))?;
-        self.execute(draft.into_transaction(format!("Add a junction at {}", place_text(at)), origin)?)
+        self.edit_schematic("engine::Session::add_junction", "the junction", view, base, origin, |draft| draft.add_junction(at))
     }
 
     /// Give the cell a port on the net at a place: its net record, the port and a label, in one transaction.
@@ -390,20 +216,7 @@ impl Session {
     /// Ports are in the order they were made, and so are the nodes of the subcircuit in a netlist. A port that
     /// is removed and added again is the last one.
     pub fn add_port(&mut self, view: ViewId, name: &str, direction: PortDirection, at: &Anchor, base: Revision, origin: Origin) -> Result<ChangeSet> {
-        const WHAT: &str = "engine::Session::add_port";
-        self.check_base(WHAT, "the port", base)?;
-        self.check_schematic(WHAT, view)?;
-        let at = at.resolve(&self.database, view)?;
-        // Checks the name before a net record takes it.
-        let label = Item::Label { at, name: name.to_owned() };
-        label.to_shape()?;
-        let mut draft = Draft::new(&self.database)?;
-        create_ports(&mut draft, view, [(name, direction)])?;
-        if schematic::needs_label(&self.database, view, at, name)? {
-            add_item(&mut draft, view, &label)?;
-        }
-        schematic::check_edit(&self.database, draft.design(), view, schematic::Asked::Label { at, name })?;
-        self.execute(draft.into_transaction(format!("Add port {name:?}"), origin)?)
+        self.edit_schematic("engine::Session::add_port", "the port", view, base, origin, |draft| draft.add_port(name, direction, at))
     }
 
     /// Remove instances, ports and shapes from a schematic: all of them or none. A net may fall apart.
@@ -413,28 +226,7 @@ impl Session {
     ///
     /// A view that cannot be read is not checked, so that whatever makes it unreadable can be removed.
     pub fn remove_from_schematic(&mut self, view: ViewId, objects: &[SchematicObject], base: Revision, origin: Origin) -> Result<ChangeSet> {
-        const WHAT: &str = "engine::Session::remove_from_schematic";
-        self.check_base(WHAT, "the removal", base)?;
-        self.check_schematic(WHAT, view)?;
-        if objects.is_empty() {
-            return Err(Refusal::invalid(WHAT, "nothing is named to be removed"));
-        }
-        let mut seen = BTreeSet::new();
-        let mut draft = Draft::new(&self.database)?;
-        for &object in objects {
-            if !seen.insert(object) {
-                return Err(Refusal::invalid(WHAT, format!("{object:?} is named twice")));
-            }
-            draft.run(match object {
-                SchematicObject::Instance(instance) => Command::RemoveInstance { view, instance },
-                SchematicObject::Port(port) => Command::RemovePort { view, port },
-                SchematicObject::Shape(shape) => Command::RemoveShape { view, shape },
-            })?;
-        }
-        if schematic::nets(&self.database, view).is_ok() {
-            self.drop_loose_dots(WHAT, &mut draft, view)?;
-        }
-        self.execute(draft.into_transaction(format!("Remove {} object(s) from a schematic", objects.len()), origin)?)
+        self.edit_schematic("engine::Session::remove_from_schematic", "the removal", view, base, origin, |draft| draft.remove_from_schematic(objects))
     }
 
     /// Make the symbol of a cell from the ports of its schematic, as
@@ -446,40 +238,19 @@ impl Session {
     /// instance in it. A first symbol is not checked in this way, because without one a schematic that places
     /// the cell has no nets to keep.
     pub fn generate_symbol(&mut self, cell: CellId, replace: bool, base: Revision, origin: Origin) -> Result<ChangeSet> {
-        const WHAT: &str = "engine::Session::generate_symbol";
-        self.check_base(WHAT, "the symbol", base)?;
-        let symbol = schematic::generate_symbol(&self.database, cell)?;
-        let name = &self.database.cell(cell)?.name;
+        self.check_base("engine::Session::generate_symbol", "the symbol", base)?;
         let mut draft = Draft::new(&self.database)?;
-        let stored = self.database.find_view(cell, ViewKind::Symbol)?;
-        let view = match stored {
-            Some(_) if schematic::symbol(&self.database, cell).is_ok_and(|stored| stored == symbol) => {
-                return Ok(ChangeSet { revision: base, ..ChangeSet::default() });
-            }
-            Some(_) if !replace => {
-                return Err(Refusal::invalid(WHAT, format!("cell {name:?} has another symbol, which is only replaced on request")));
-            }
-            Some(view) => {
-                let old = self.database.view(view)?;
-                let instances = old.instances.keys().map(|&instance| Command::RemoveInstance { view, instance });
-                let ports = old.ports.keys().map(|&port| Command::RemovePort { view, port });
-                let shapes = old.shapes.keys().map(|&shape| Command::RemoveShape { view, shape });
-                instances.chain(ports).chain(shapes).try_for_each(|command| draft.run(command).map(drop))?;
-                view
-            }
-            None => {
-                let made = draft.run(Command::AddView { cell, kind: ViewKind::Symbol })?;
-                created(made, |object| if let Created::View(id) = object { Some(id) } else { None })?
-            }
-        };
-        store_symbol(&mut draft, view, &symbol)?;
-        // An old view can hold net records that make any symbol in it unreadable.
-        schematic::symbol(draft.design(), cell)?;
-        if stored.is_some() {
-            schematic::check_symbol_edit(&self.database, draft.design(), cell)?;
-        }
-        let label = format!("Make the symbol of {name:?}");
-        self.execute(draft.into_transaction(label, origin)?)
+        draft::make_symbol(&self.database, &mut draft, cell, replace)?;
+        self.execute(draft.into_transaction(draft::symbol_label(&self.database.cell(cell)?.name), origin)?)
+    }
+
+    /// Several edits of one schematic as one undoable step. The draft is tried on a copy of the design, so the
+    /// session changes only when [`Session::execute`] gets its transaction.
+    pub fn draft_schematic(&self, view: ViewId, base: Revision) -> Result<SchematicDraft<'_>> {
+        const WHAT: &str = "engine::Session::draft_schematic";
+        self.check_base(WHAT, "the draft", base)?;
+        self.check_schematic(WHAT, view)?;
+        SchematicDraft::new(self, view)
     }
 
     /// The schematic view of an exact cell in the named library.
@@ -498,9 +269,37 @@ impl Session {
         schematic::nets(&self.database, view)
     }
 
+    /// What stops the netlist of a schematic in the drawing itself: the violations of the electrical rules that
+    /// leave a net or an instance without a certain name. It needs no package.
+    ///
+    /// None does not promise a netlist. [`Session::schematic_netlist`] also looks at the parameters, at the
+    /// symbols and at the cells below.
+    pub fn netlist_faults(&self, view: ViewId) -> Result<Vec<ErcViolation>> {
+        let mut found = schematic::erc(&self.database, view)?.violations;
+        found.retain(|violation| violation.rule.stops_netlist());
+        Ok(found)
+    }
+
     /// The symbol of a cell, including unsaved edits.
     pub fn symbol(&self, cell: CellId) -> Result<Symbol> {
         schematic::symbol(&self.database, cell)
+    }
+
+    /// The pins of the part that [`Session::add_device`] places for a device of the verified package, before it is
+    /// turned and moved. They are those of its cell, or those that the first use would give it.
+    pub fn device_pins(&self, device: &str) -> Result<Vec<SymbolPin>> {
+        let technology = self.technology()?;
+        let declared = technology.device(device)?;
+        let library = self.database.libraries().find(|library| library.name == technology.lock.name);
+        let symbol = match library.and_then(|library| self.database.find_cell(library.id, device).ok()) {
+            Some(cell) => {
+                schematic::check_device_cell(&self.database, cell, declared)?;
+                schematic::symbol(&self.database, cell)?
+            }
+            // The ID is not in the pins.
+            None => schematic::device_symbol(CellId(0), declared)?,
+        };
+        Ok(symbol.pins)
     }
 
     /// Check the electrical rules in a schematic and every schematic under it, including unsaved edits. A
@@ -569,36 +368,26 @@ impl Session {
         })
     }
 
+    /// One edit of a schematic as one undoable step.
+    fn edit_schematic(
+        &mut self,
+        what: &'static str,
+        request: &str,
+        view: ViewId,
+        base: Revision,
+        origin: Origin,
+        edit: impl FnOnce(&mut SchematicDraft<'_>) -> Result<()>,
+    ) -> Result<ChangeSet> {
+        self.check_base(what, request, base)?;
+        self.check_schematic(what, view)?;
+        let mut draft = SchematicDraft::new(self, view)?;
+        edit(&mut draft)?;
+        let transaction = draft.into_transaction(None, origin)?;
+        self.execute(transaction)
+    }
+
     fn check_schematic(&self, what: &'static str, view: ViewId) -> Result<()> {
         let kind = self.database.view(view)?.kind;
         if kind == ViewKind::Schematic { Ok(()) } else { Err(Refusal::invalid(what, format!("{view:?} is a {kind:?} view, expected a schematic"))) }
     }
-
-    fn instance_in(&self, what: &'static str, view: ViewId, instance: InstanceId) -> Result<&crate::Instance> {
-        self.database.view(view)?.instances.get(&instance).ok_or_else(|| Refusal::invalid(what, format!("{view:?} has no {instance:?}")))
-    }
-
-    /// Remove the dots that the commands so far left without effect. A label they left on nothing is refused.
-    fn drop_loose_dots(&self, what: &'static str, draft: &mut Draft, view: ViewId) -> Result<()> {
-        let loosened = schematic::loosened(&self.database, draft.design(), view)?;
-        if let Some(&label) = loosened.labels.first() {
-            let name = match self.database.view(view)?.shapes.get(&label).map(|shape| &shape.geometry) {
-                Some(crate::Geometry::Label { at, text }) => format!(" {text:?} at {}", place_text(*at)),
-                _ => String::new(),
-            };
-            let count = loosened.labels.len();
-            let more = if count > 1 { format!(", and {} more labels too", count - 1) } else { String::new() };
-            return Err(Refusal::invalid(what, format!("label {}{name} would be on nothing{more}; remove it as well", label.0)));
-        }
-        loosened.dots.into_iter().try_for_each(|shape| draft.run(Command::RemoveShape { view, shape }).map(drop))
-    }
-}
-
-fn place(draft: &mut Draft, view: ViewId, master: CellId, placement: &Placement) -> Result<InstanceId> {
-    let made = draft.run(Command::PlaceInstance { view, master, name: placement.name.clone(), transform: placement.transform })?;
-    created(made, |object| if let Created::Instance(id) = object { Some(id) } else { None })
-}
-
-fn place_text(at: Point) -> String {
-    format!("({}, {})", at.x, at.y)
 }

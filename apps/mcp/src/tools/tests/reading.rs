@@ -307,7 +307,10 @@ fn tools_that_need_the_pdk_say_so() {
         ("technology.list_layers", json!({})),
         ("technology.list_rules", json!({})),
         ("layout.list_off_grid_shapes", view.clone()),
-        ("verification.run_drc", view),
+        ("verification.run_drc", view.clone()),
+        ("verification.extract_nets", view.clone()),
+        ("verification.run_lvs", json!({"view_id": sample.view.0, "netlist": "t\n.subckt a b\n.ends", "top": "a"})),
+        ("technology.list_devices", json!({})),
     ];
     let snap = json!({"view_id": sample.view.0, "shape_ids": [sample.shapes[0].0]});
     let export = json!({"cell_id": sample.top.0, "file_name": "top.gds"});
@@ -328,6 +331,23 @@ fn tools_that_need_the_pdk_say_so() {
         "the technology of the project is not loaded: open the project with its installed PDK package, --pdk <folder> of \"example\" version \"1\"",
         "with --pdk",
     );
+
+    // A schematic can be drawn and listed without the PDK, except for its devices. The name of a new one cannot
+    // be told from that of a device.
+    let created = json!({"library_id": sample.library.0, "cell_name": "SHEET"});
+    assert!(client.refused_edit("schematic.create", created).1.contains("installed PDK"));
+    let view = client.edit("cell.add_view", json!({"cell_id": sample.top.0, "kind": "schematic"}))["created"][0]["id"].clone();
+    let sheet = json!({"view_id": view});
+    let mut wire = sheet.clone();
+    wire.as_object_mut().unwrap().extend(json!({"from": [0, 0], "to": [100, 0]}).as_object().unwrap().clone());
+    client.edit("schematic.draw_wire", wire);
+    assert_eq!(client.call("schematic.list_nets", sheet.clone())["net_count"], 1);
+    let device = json!({"view_id": view, "device": "nmos", "name": "M1", "offset": [0, 0]});
+    assert!(client.refused_edit("schematic.place_device", device).1.contains("installed PDK"));
+    let export = json!({"view_id": view, "file_name": "sheet.cir"});
+    for (tool, arguments) in [("verification.run_erc", sheet.clone()), ("schematic.get_netlist", sheet), ("export.write_netlist", export)] {
+        assert!(client.refused(tool, arguments).1.contains("installed PDK"), "{tool}");
+    }
 
     // A project that was made without a package has none to load, and the server would refuse --pdk for it.
     let bare = scratch.0.join("bare");
