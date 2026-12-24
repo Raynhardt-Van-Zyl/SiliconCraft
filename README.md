@@ -5,7 +5,7 @@
 > **Status: early version.** On the command line you can draw a transistor circuit, check it, write its
 > netlist and simulate it with ngspice. You can import and export layouts, check their design rules, find
 > their nets, compare them with a netlist and look at them in a window. An AI agent can draw a layout over
-> MCP. No window draws anything yet, and there is no routing, placement, synthesis or parasitic
+> MCP. You can't draw in a window yet, and there is no routing, placement, synthesis or parasitic
 > extraction. No real PDK has been tried, and the checks have not been compared with other tools, so don't
 > rely on them for a tapeout. [CAPABILITIES.md](CAPABILITIES.md) lists what works and its limits, and
 > [ARCHITECTURE.md](ARCHITECTURE.md) what is planned.
@@ -503,7 +503,8 @@ not been compared with a reference LVS tool, and a match is not a sign-off resul
 not on crates.io, so add it with
 `cargo add siliconcraft-netlist --git https://github.com/Raynhardt-Van-Zyl/SiliconCraft`. The crate reads a
 whole testbench in SPICE3 or ngspice syntax, with its sources, models, analyses and options, works out the
-parameters exactly, and writes it again. This is the body of a function that returns `Result<(), Refusal>`:
+parameters exactly, and writes it again. The lines after the first one go in a function that
+returns `Result<(), Refusal>` and ends with `Ok(())`:
 
 ```rust
 use siliconcraft_netlist::{Dialect, Refusal, TimeFunction, parse, parse_spice_number, resolve_parameters, write};

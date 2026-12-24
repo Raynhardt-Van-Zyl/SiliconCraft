@@ -59,14 +59,17 @@ fn named<'a>(prose: &'a str, words: &str) -> Vec<&'a str> {
 }
 
 /// Whether Bash, PowerShell 7 and Windows PowerShell 5.1 read a line as the same words. A backslash at its end, an
-/// apostrophe, a dollar sign or a comma outside of quotes are some that they do not.
+/// apostrophe, a dollar sign or a comma outside of quotes are some that they do not. PowerShell also splits `-a.b` and
+/// `"a"b` in two, version 5.1 drops `""`, and Git Bash puts its own folder before a path that starts with a slash.
 fn is_the_same_in_every_shell(line: &str) -> bool {
-    let mut quoted = false;
-    let known = line.chars().all(|c| {
-        quoted ^= c == '"';
-        c.is_ascii_alphanumeric() || "\"-_./:= ".contains(c) || if quoted { ",()".contains(c) } else { c == '|' }
-    });
-    known && !quoted
+    let line = format!(" {line} ");
+    let known = |text: &str, more: &str| text.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:= ".contains(c) || more.contains(c));
+    let word = |word: &str| !word.starts_with('-') || word.starts_with("--") || !word.contains(['.', ':', '=']);
+    let plain = |text: &str| known(text, "|") && text.starts_with(' ') && text.ends_with(' ') && text.split(' ').all(word);
+    let quoted = |text: &str| known(text, ",()") && !text.is_empty();
+    let slashes = line.split('/').rev().skip(1).all(|before| before.ends_with(|c: char| c.is_ascii_alphanumeric() || "-_.".contains(c)));
+    let parts: Vec<_> = line.split('"').collect();
+    parts.len() % 2 == 1 && slashes && parts.iter().enumerate().all(|(index, part)| if index % 2 == 0 { plain(part) } else { quoted(part) })
 }
 
 /// The steps of a page in its order. What the tests neither do nor list is an error, and so is a command that some
@@ -79,7 +82,7 @@ fn steps(page: &str) -> Result<Vec<Step<'_>>, String> {
     }
     for (index, part) in parts.iter().enumerate() {
         if index % 2 == 0 {
-            if part.contains(CLI) || part.contains(SERVER) {
+            if part.contains("cargo run -") {
                 return Err(format!("a command outside of a block of commands: {part}"));
             }
             steps.extend(named(part, "in the folder").into_iter().map(Step::Package));
@@ -92,6 +95,9 @@ fn steps(page: &str) -> Result<Vec<Step<'_>>, String> {
         let step = match (language, named(before, "Save it as").pop(), held) {
             ("sh", ..) => {
                 for line in text.lines() {
+                    if NOT_RUN.iter().any(|(command, _)| *command == line) {
+                        continue;
+                    }
                     if !is_the_same_in_every_shell(line) {
                         return Err(format!("shells read this command in different ways: {line}"));
                     }
@@ -100,7 +106,7 @@ fn steps(page: &str) -> Result<Vec<Step<'_>>, String> {
                         steps.push(Step::Cli(command));
                     } else if let Some((file, args)) = messages.and_then(|(file, server)| Some((file, server.strip_prefix(SERVER)?))) {
                         steps.push(Step::Messages { file, args });
-                    } else if NOT_RUN.iter().all(|(command, _)| *command != line) {
+                    } else {
                         return Err(format!("a command that this test neither runs nor lists with a reason: {line}"));
                     }
                 }
@@ -267,11 +273,13 @@ fn the_other_blocks_and_the_list_of_this_test_are_up_to_date() {
     let args: Vec<_> = args.iter().map(|arg| OsString::from(arg.as_str().unwrap())).collect();
     let options = siliconcraft_mcp::parse_args(&args).unwrap().unwrap();
     assert!(!options.edit && options.exports.is_none() && options.pdk.is_some(), "the page says that such an agent changes nothing");
-    // The crate has the same code in its own documentation, where a test runs it.
+    // The crate has the same code in its own documentation, where a test runs it as a function that returns a result. The
+    // hidden line there is what a reader has to add.
     let code = steps.iter().find_map(|step| if let Step::Code(text) = step { Some(*text) } else { None });
     let documentation: Vec<_> = include_str!("../../../../crates/netlist/src/lib.rs").lines().map_while(|line| line.strip_prefix("//!")).collect();
     let documentation: Vec<_> = documentation.iter().map(|line| line.strip_prefix(' ').unwrap_or(line)).collect();
-    assert!(documentation.join("\n").contains(code.unwrap()));
+    assert!(documentation.join("\n").contains(&format!("```\n{}# Ok::<(), Refusal>(())\n```\n", code.unwrap())));
+    assert!(PAGE.contains("returns `Result<(), Refusal>` and ends with `Ok(())`:\n\n```rust\n"));
 }
 
 #[test]
@@ -294,10 +302,16 @@ fn a_page_with_something_that_the_test_does_not_do_is_an_error() {
         (commands(&format!("{new} --name \"A chip")), "different ways"),
         (commands(&format!("{new} --name \"$HOME\"")), "different ways"),
         (commands("cargo run -p siliconcraft-cli -- schematic wire ./chip INV 0,300 400,300"), "different ways"),
+        (commands(&format!("{new} --name \"\"")), "different ways"),
+        (commands(&format!("{new} --name \"A\"chip")), "different ways"),
+        (commands(&format!("{new} -n.a")), "different ways"),
+        (commands(&format!("{new} --pdk /pdks/example")), "different ways"),
+        (commands(&format!("{new} --pdk \"/pdks/example\"")), "different ways"),
         (format!("Text.\n\n```powershell\n{new}\n```\n"), "does not know"),
         (format!("Text.\n\n```\n{new}\n```\n"), "does not know"),
         (format!("Text.\n\n```sh\n{new}\n"), "without an end"),
         (format!("Type `{new}`."), "outside of a block"),
+        ("Type `cargo run --release -p siliconcraft-cli -- new ./chip`.".into(), "outside of a block"),
         ("Text.\n\n```text\nPassed\n```\n".into(), "does not know"),
         ("Text.\n\n```spice\n.end\n```\n".into(), "does not know"),
     ] {

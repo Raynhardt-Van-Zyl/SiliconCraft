@@ -21,7 +21,7 @@ Every planned crate exists. Functions awaiting implementation return `Refusal::N
 # Every stub, with the spec section it implements:
 git grep -n "Err(Refusal::not_implemented(" -- "*.rs"
 # Stubs of one milestone, here M0:
-git grep -n "TODO(M0"
+git grep -n "TODO(M0" -- "*.rs"
 ```
 
 Good first stubs are small and self-contained: `layout::symmetric_copy`,
