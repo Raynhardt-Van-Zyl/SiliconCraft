@@ -263,7 +263,6 @@ impl<R: Read> Elements<'_, R> {
         if ring.len() != points.len() {
             self.note(Finding::Cleaned, element.offset);
         }
-        let degenerate = || xy.invalid("BOUNDARY is a degenerate or non-simple polygon");
         let mut polygon = Polygon { points: ring };
         if polygon.is_simple()? {
             // In the range of the format, twice the area is below 2^126.
@@ -273,7 +272,8 @@ impl<R: Read> Elements<'_, R> {
             return Ok(vec![Geometry::Polygon(polygon)]);
         }
         let (finding, pieces): (_, Vec<_>) = if outline::is_manhattan(&polygon.points) {
-            let rectangles = outline::rectangles(&polygon.points).ok_or_else(degenerate)?;
+            let rectangles = outline::rectangles(&polygon.points)
+                .ok_or_else(|| xy.invalid("BOUNDARY winds more than once around an area or around areas in opposite directions"))?;
             (Finding::Split, rectangles.into_iter().map(Geometry::Rect).collect())
         } else {
             let polygons = decompose_contour(&polygon.points).map_err(|refusal| match refusal {
@@ -283,7 +283,7 @@ impl<R: Read> Elements<'_, R> {
             (Finding::SplitSloped, polygons.into_iter().map(Geometry::Polygon).collect())
         };
         if pieces.is_empty() {
-            return Err(degenerate());
+            return Err(xy.invalid("BOUNDARY encloses no area"));
         }
         self.note(finding, element.offset);
         Ok(pieces)

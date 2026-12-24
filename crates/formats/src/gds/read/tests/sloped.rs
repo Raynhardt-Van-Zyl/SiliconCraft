@@ -173,7 +173,7 @@ fn what_programs_fill_differently_is_refused_by_name_and_place() -> Result<()> {
         // A ring whose hole runs the same way as the outside is filled in the middle, once or twice.
         (&[(0, 0), (30, 0), (15, 30), (15, 20), (10, 10), (20, 10), (15, 20), (15, 30)], "the contour winds more than once around an area"),
         (&[(0, 0), (0, 9), (6, 0), (0, 0), (0, 9), (6, 0)], "the contour winds more than once around an area"),
-        (&[(0, 0), (4, 1), (2, 3), (4, 1), (0, 0), (-3, 5)], "degenerate or non-simple"),
+        (&[(0, 0), (4, 1), (2, 3), (4, 1), (0, 0), (-3, 5)], "BOUNDARY encloses no area"),
     ];
     for (points, reason) in cases {
         let mut stream = header(&CONVENTIONAL_UNITS);
