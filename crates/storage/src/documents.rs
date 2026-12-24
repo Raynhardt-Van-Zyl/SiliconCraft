@@ -7,13 +7,14 @@
 //! no copy of the design, neither as records nor as text.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::io::{self, Write};
 use std::ptr;
 
 use serde::{Deserialize, Serialize, Serializer, de::DeserializeOwned};
 use siliconcraft_database::{
     AbstractInfo, Cell, CellId, CellView, Database, DatabaseParts, Instance, Library, LibraryId, Net, Port, Refusal, Result, Revision, Shape,
-    SharedMap, ViewId, ViewKind,
+    SharedMap, ViewId, ViewKind, merge::DocumentId,
 };
 
 /// The format tag of `design.json`. A new tag means a new schema version and a migration.
@@ -21,6 +22,11 @@ pub const DESIGN_FORMAT: &str = "siliconcraft-design/1";
 
 const LOAD: &str = "storage::load";
 pub(crate) const DESIGN_FILE: &str = "design.json";
+
+/// Follows a report that files do not fit together although each of them can be read. A person who sees this right after
+/// `git merge` has said that all is well needs to know that nothing is lost.
+const AFTER_A_MERGE: &str = "If Git merged two branches of this project, that can be the cause, also when it reported no conflict. Each branch still \
+     has its own design, and siliconcraft-cli merge --help says how to combine them.";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -127,6 +133,14 @@ fn folder(kind: ViewKind) -> &'static str {
     }
 }
 
+/// The path of a library or a view in a project folder, such as `layouts/V4.json`.
+pub fn document_path(document: DocumentId) -> String {
+    match document {
+        DocumentId::Library(library) => format!("libraries/L{}.json", library.0),
+        DocumentId::View(kind, view) => format!("{}/V{}.json", folder(kind), view.0),
+    }
+}
+
 /// The documents of a database by their path in the project folder.
 pub(crate) fn documents(database: &Database) -> Result<BTreeMap<String, Document<'_>>> {
     let mut documents = BTreeMap::new();
@@ -137,10 +151,10 @@ pub(crate) fn documents(database: &Database) -> Result<BTreeMap<String, Document
     }
     for library in database.libraries() {
         let cells = cells_by_library.remove(&library.id).unwrap_or_default();
-        documents.insert(format!("libraries/L{}.json", library.id.0), Document::Library { library, cells });
+        documents.insert(document_path(DocumentId::Library(library.id)), Document::Library { library, cells });
     }
     for view in database.views() {
-        documents.insert(format!("{}/V{}.json", folder(view.kind), view.id.0), Document::View(view));
+        documents.insert(document_path(DocumentId::View(view.kind, view.id)), Document::View(view));
     }
     Ok(documents)
 }
@@ -152,8 +166,60 @@ pub(crate) enum Contents {
     View(CellView),
 }
 
+impl Contents {
+    pub(crate) fn add_to(self, parts: &mut DatabaseParts) {
+        match self {
+            Self::Design(design) => (parts.next_id, parts.revision) = (design.next_id, design.revision),
+            Self::Library(file) => {
+                parts.libraries.push(file.library);
+                parts.cells.extend(file.cells);
+            }
+            Self::View(view) => parts.views.push(view),
+        }
+    }
+}
+
 fn parse<T: DeserializeOwned>(path: &str, bytes: &[u8]) -> Result<T> {
-    serde_json::from_slice(bytes).map_err(|e| Refusal::invalid(LOAD, format!("{path}: {e}")))
+    serde_json::from_slice(bytes).map_err(|e| {
+        let reason = conflict_marks(path, bytes).map_or_else(
+            || format!("{path}: {e}"),
+            |marks| format!("{marks} Don't edit design files to solve it: siliconcraft-cli merge --help says how to combine both versions."),
+        );
+        Refusal::invalid(LOAD, reason)
+    })
+}
+
+/// Say that Git left both versions of some lines in a file, if it did. Only a file that cannot be read has to be looked at,
+/// because a text in a design may hold anything.
+pub(crate) fn conflict_marks(path: impl fmt::Display, bytes: &[u8]) -> Option<String> {
+    let line = bytes.split(|&byte| byte == b'\n').position(|line| line.starts_with(b"<<<<<<< "))?;
+    Some(format!("{path} has the marks of a Git conflict from line {} on.", line + 1))
+}
+
+/// `design.json` with the higher counter and the higher revision of the two versions that Git has left in it, if both can be
+/// read without the marks.
+pub(crate) fn design_with_marks(bytes: &[u8]) -> Option<Contents> {
+    let (mut versions, mut in_version) = ([Vec::new(), Vec::new()], [true; 2]);
+    for line in bytes.split_inclusive(|&byte| byte == b'\n') {
+        in_version = match line.get(..7) {
+            Some(b"<<<<<<<") => [true, false],
+            Some(b"|||||||") => [false; 2],
+            Some(b"=======") => [false, true],
+            Some(b">>>>>>>") => [true; 2],
+            _ => {
+                versions.iter_mut().zip(in_version).filter(|(_, has_it)| *has_it).for_each(|(version, _)| version.extend(line));
+                in_version
+            }
+        };
+    }
+    let [ours, theirs] = versions.map(|version| serde_json::from_slice::<DesignFile>(&version).ok());
+    let (ours, theirs) = (ours?, theirs?);
+    Some(Contents::Design(DesignFile { next_id: ours.next_id.max(theirs.next_id), revision: ours.revision.max(theirs.revision), ..ours }))
+}
+
+/// Files that can each be read do not fit together.
+fn inconsistent(reason: impl fmt::Display) -> Refusal {
+    Refusal::invalid(LOAD, format!("{reason}. {AFTER_A_MERGE}"))
 }
 
 /// A list keyed by id, refusing an id that appears twice instead of keeping only one of them.
@@ -162,7 +228,7 @@ fn keyed<K: Ord + Copy + std::fmt::Debug, V: Clone>(path: &str, items: Vec<V>, i
     for item in items {
         let key = id(&item);
         if map.insert(key, item).is_some() {
-            return Err(Refusal::invalid(LOAD, format!("{path} lists {key:?} twice")));
+            return Err(inconsistent(format_args!("{path} lists {key:?} twice")));
         }
     }
     Ok(map)
@@ -181,16 +247,16 @@ pub(crate) fn decode(path: &str, bytes: &[u8]) -> Result<Contents> {
     if dir == "libraries" {
         let file: LibraryFile<Library, Cell> = parse(path, bytes)?;
         if Some(file.library.id.0) != id {
-            return Err(Refusal::invalid(LOAD, format!("{path} holds library {:?}", file.library.id)));
+            return Err(inconsistent(format_args!("{path} holds library {:?}", file.library.id)));
         }
         if let Some(cell) = file.cells.iter().find(|c| c.library != file.library.id) {
-            return Err(Refusal::invalid(LOAD, format!("{path} holds cell {:?} of another library", cell.name)));
+            return Err(inconsistent(format_args!("{path} holds cell {:?} of another library", cell.name)));
         }
         return Ok(Contents::Library(file));
     }
     let file: ViewFile<Vec<Shape>, Vec<Instance>, Vec<Net>, Vec<Port>, AbstractInfo> = parse(path, bytes)?;
     if Some(file.id.0) != id || folder(file.kind) != dir {
-        return Err(Refusal::invalid(LOAD, format!("{path} holds {:?} view {:?}", file.kind, file.id)));
+        return Err(inconsistent(format_args!("{path} holds {:?} view {:?}", file.kind, file.id)));
     }
     Ok(Contents::View(CellView {
         id: file.id,
@@ -211,17 +277,10 @@ pub(crate) fn assemble(mut documents: BTreeMap<String, Result<Contents>>) -> Res
     let Contents::Design(design) = documents.remove(DESIGN_FILE).ok_or_else(missing)?? else { return Err(missing()) };
     let mut parts = DatabaseParts { next_id: design.next_id, revision: design.revision, libraries: Vec::new(), cells: Vec::new(), views: Vec::new() };
     for contents in documents.into_values() {
-        match contents? {
-            Contents::Design(_) => {}
-            Contents::Library(file) => {
-                parts.libraries.push(file.library);
-                parts.cells.extend(file.cells);
-            }
-            Contents::View(view) => parts.views.push(view),
-        }
+        contents?.add_to(&mut parts);
     }
     Database::from_parts(parts).map_err(|e| match e {
-        Refusal::Invalid { reason, .. } => Refusal::invalid(LOAD, format!("the saved design is inconsistent: {reason}")),
+        Refusal::Invalid { reason, .. } => inconsistent(format_args!("the saved design is inconsistent: {reason}")),
         other => other,
     })
 }

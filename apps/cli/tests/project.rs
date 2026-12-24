@@ -20,6 +20,8 @@ mod labels;
 mod lef;
 #[path = "project/lvs.rs"]
 mod lvs;
+#[path = "project/merge.rs"]
+mod merge;
 #[path = "project/nets.rs"]
 mod nets;
 #[path = "project/packages.rs"]
@@ -1390,6 +1392,7 @@ fn every_command_says_the_version_and_does_nothing_else() {
         "schematic create chip INV --library work --version",
         "simulate --version",
         "simulate chip INV --version --help",
+        "merge chip --version",
     ] {
         let output = run(line);
         assert_eq!((output.status.code(), stdout(&output)), (Some(0), concat!("siliconcraft-cli ", env!("CARGO_PKG_VERSION"), "\n")), "{line}");

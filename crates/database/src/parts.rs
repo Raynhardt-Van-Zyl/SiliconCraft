@@ -10,13 +10,42 @@ use std::ops::ControlFlow;
 use crate::abstracts::check_record;
 use crate::store::{check_geometry, check_name};
 use crate::tables::Tables;
-use crate::{Cell, CellView, Database, Library, Refusal, Result, Revision};
+use crate::{Cell, CellView, Database, InstanceId, Library, LibraryId, NetId, PortId, Refusal, Result, Revision, ShapeId};
 
 fn with_record_context(error: Refusal, record: fmt::Arguments<'_>) -> Refusal {
     match error {
         Refusal::Invalid { what, reason } => Refusal::invalid(what, format!("invalid {record} ({reason})")),
         other => other,
     }
+}
+
+/// The first two objects with an identifier, for the message about one that is used twice.
+fn holders(parts: &DatabaseParts, id: u64) -> String {
+    let library = |id: LibraryId| match parts.libraries.iter().find(|library| library.id == id) {
+        Some(library) => format!("library {:?}", library.name),
+        None => format!("a missing library {}", id.0),
+    };
+    let cell = |cell: &Cell| format!("cell {:?} in {}", cell.name, library(cell.library));
+    let view = |view: &CellView| {
+        let cell = parts.cells.iter().find(|cell| cell.id == view.cell).map_or_else(|| format!("a missing cell {}", view.cell.0), cell);
+        format!("{} view {} of {cell}", view.kind, view.id.0)
+    };
+    let mut found = Vec::new();
+    found.extend(parts.libraries.iter().filter(|library| library.id.0 == id).take(2).map(|library| format!("library {:?}", library.name)));
+    found.extend(parts.cells.iter().filter(|cell| cell.id.0 == id).take(2).map(cell));
+    // The names around an object can be long, so there are never more descriptions than needed.
+    for here in &parts.views {
+        if found.len() >= 2 {
+            break;
+        }
+        found.extend((here.id.0 == id).then(|| view(here)));
+        found.extend(here.shapes.get(&ShapeId(id)).map(|_| format!("a shape in {}", view(here))));
+        found.extend(here.instances.get(&InstanceId(id)).map(|instance| format!("instance {:?} in {}", instance.name, view(here))));
+        found.extend(here.nets.get(&NetId(id)).map(|net| format!("net {:?} in {}", net.name, view(here))));
+        found.extend(here.ports.get(&PortId(id)).map(|port| format!("port {:?} in {}", port.name, view(here))));
+    }
+    found.truncate(2);
+    found.join(" and by ")
 }
 
 /// Everything a database holds, as lists in id order.
@@ -49,7 +78,8 @@ impl Database {
 
         // Every id is unique across all kinds of object, because one counter hands them all out.
         let mut ids = BTreeSet::new();
-        let mut claim = |id: u64| if ids.insert(id) { Ok(()) } else { Err(invalid(format!("identifier {id} is used twice"))) };
+        let mut claim =
+            |id: u64| if ids.insert(id) { Ok(()) } else { Err(invalid(format!("identifier {id} is used twice, by {}", holders(&parts, id)))) };
         for library in &parts.libraries {
             claim(library.id.0)?;
             let mut cells = BTreeSet::new();

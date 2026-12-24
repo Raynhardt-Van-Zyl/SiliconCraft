@@ -18,6 +18,7 @@
 //! [`Session::cross_probe`] leads from an instance or net of a schematic to its place in a layout, and from a point or
 //! a shape of the layout back. The links come from one comparison and are stored nowhere. [`CrossProbe`] says when
 //! they are out of date.
+//! [`merge_projects`] combines the designs of two Git branches in the project folder that Git has merged.
 //!
 //! `Session::simulate` runs a drawn cell in a testbench with an installed ngspice and a corner of the verified PDK.
 //! It is not part of a build for the browser, which cannot start another program.
@@ -73,6 +74,7 @@ const OPEN_WITH_PDK: &str = "engine::Session::open_with_pdk";
 mod cross_probe;
 mod lef;
 mod lvs;
+mod merging;
 mod nets;
 mod package;
 mod schematics;
@@ -87,7 +89,11 @@ pub use cross_probe::{
     PlacedNet,
 };
 pub use lef::{LefExport, LefImport};
-pub use package::{CellName, OffGridLayout, PackageFit, UncheckedLayout, UsedLayer};
+pub use merging::{
+    CellName, Change, CheckAgain, FileConflict, IdRun, MergeProblem, MergeRequest, Merged, Place, ProjectMerge, Side, Version, ViewName,
+    merge_projects,
+};
+pub use package::{OffGridLayout, PackageFit, UncheckedLayout, UsedLayer};
 pub use schematics::{PinTouch, Placement, SchematicDraft, SchematicErc, SchematicNetlist, SchematicObject};
 #[cfg(not(target_family = "wasm"))]
 pub use simulation::{PreparedSimulation, Simulation, SimulationJob, read_derivations};

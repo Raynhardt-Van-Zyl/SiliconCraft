@@ -12,6 +12,7 @@ use super::*;
 mod cross_probe;
 mod lef;
 mod lvs;
+mod merging;
 mod nets;
 mod package;
 mod saves;

@@ -51,6 +51,9 @@ A net without a label or port gets a name made of ids: `_n31_Y` for pin `Y` of i
 wire 8. Ids are never reused (ADR 0001), so a saved name can stop existing but never means another pin or
 wire. It goes with its pin: when an edit connects the pin somewhere else, the name is on that net. What
 must stay with one net needs a label. Labels and schematic ports cannot start with `_`.
+Amended on 2026-12-24 by [ADR 0008](0008-merging-branches.md): a merge of two branches can give objects of one branch
+new ids, and with them such nets new names. A name saved on that branch can then mean another pin. The merge lists
+the new ids.
 
 ### Names
 

@@ -37,11 +37,13 @@ pub(crate) fn add(dir: &Path, pdk: &Path, dry_run: bool, json: bool) -> Result<S
                     "shapes": used.shapes,
                 })
             });
-            let cell = |name: &CellName| json!({ "library": name.library, "cell": name.cell });
+            let cell = |name: &CellName| json!({ "library": &*name.library, "cell": &*name.cell });
             let off_grid =
-                fit.off_grid.iter().map(|layout| json!({ "library": layout.name.library, "cell": layout.name.cell, "shapes": layout.shapes }));
-            let not_compared =
-                fit.grid_unknown.iter().map(|layout| json!({ "library": layout.name.library, "cell": layout.name.cell, "reason": layout.reason }));
+                fit.off_grid.iter().map(|layout| json!({ "library": &*layout.name.library, "cell": &*layout.name.cell, "shapes": layout.shapes }));
+            let not_compared = fit
+                .grid_unknown
+                .iter()
+                .map(|layout| json!({ "library": &*layout.name.library, "cell": &*layout.name.cell, "reason": layout.reason }));
             output["layers"] = layers.collect();
             output["off_grid"] = off_grid.collect();
             output["grid_not_compared"] = not_compared.collect();

@@ -4,10 +4,10 @@
 //! - Milestone: M0
 //!
 //! Create, inspect, edit or check a native project folder using the shared engine, and add a PDK package to one that
-//! was made without. Draw a schematic, check it and write its netlist, one edit for each command, and simulate it with
-//! ngspice. Ask where an instance or a net of the schematic is in the layout, and what a point of the layout belongs
-//! to. Import and export layouts as GDSII and cell abstracts as LEF. Build a PDK package from a downloaded copy of a
-//! public PDK.
+//! was made without. Combine the designs of two Git branches. Draw a schematic, check it and write its netlist, one
+//! edit for each command, and simulate it with ngspice. Ask where an instance or a net of the schematic is in the
+//! layout, and what a point of the layout belongs to. Import and export layouts as GDSII and cell abstracts as LEF.
+//! Build a PDK package from a downloaded copy of a public PDK.
 
 use siliconcraft_engine::{
     Command, DrcReport, DrcStatus, GdsImport, GdsLayer, GdsLimits, LayerId, Origin, ProjectSummary, Session, Transaction, UnsupportedRecord,
@@ -23,6 +23,7 @@ use std::process::ExitCode;
 mod build_pdk;
 mod lef;
 mod lvs;
+mod merge;
 mod nets;
 mod package;
 mod probe;
@@ -33,6 +34,7 @@ mod simulate;
 pub use build_pdk::BuildPdkArgs;
 pub use lef::LefCommand;
 pub use lvs::LvsArgs;
+pub use merge::MergeCommand;
 pub use probe::{ProbeArgs, ProbeTarget};
 pub use schematic::{NamedAnchor, SchematicAction, SchematicCommand, SchematicRequest};
 pub use simulate::{AskedMeasurement, SimulateCommand, SimulateRequest};
@@ -68,6 +70,7 @@ Usage
   siliconcraft-cli build-pdk ihp-sg13g2 <pdk-dir> --into <packages-dir> [--revision <commit>] [--json]
   siliconcraft-cli schematic --help
   siliconcraft-cli simulate --help
+  siliconcraft-cli merge --help
   siliconcraft-cli --help
   siliconcraft-cli --version
 
@@ -140,6 +143,8 @@ build-pdk makes a package for --pdk from a copy of the public IHP Open PDK that 
 revision, the rules that nothing checks and the layers left out. A copy without .git needs --revision.
 schematic draws, checks and netlists the schematic of a cell. Its own help lists the actions.
 simulate runs the schematic of a cell in ngspice with a testbench of yours. Its own help says how.
+merge combines the designs of two Git branches. Run it after a Git merge of two branches that both changed the
+project, also when Git reports no conflict. Its own help has the commands.
 ";
 
 /// A CLI command.
@@ -238,6 +243,7 @@ pub enum CliCommand {
     Lvs(LvsArgs),
     Probe(ProbeArgs),
     Simulate(SimulateCommand),
+    Merge(MergeCommand),
     Tools,
 }
 
@@ -289,6 +295,7 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
         Some("help" | "--help" | "-h") => return Ok(CliCommand::Help),
         Some("--version") => return Ok(CliCommand::Version),
         Some("simulate") => return simulate::parse(args).map(CliCommand::Simulate),
+        Some("merge") => return merge::parse(args).map(CliCommand::Merge),
         Some("tools") => {
             return Err(Refusal::unsupported(WHAT, format!("{command:?} is planned")));
         }
@@ -784,6 +791,13 @@ pub fn execute(command: &CliCommand) -> Result<ExitCode> {
         CliCommand::Simulate(command) => {
             let (report, passed) = simulate::run(command)?;
             if !passed {
+                exit = ExitCode::from(2);
+            }
+            report
+        }
+        CliCommand::Merge(command) => {
+            let (report, is_saved) = merge::run(command)?;
+            if !is_saved {
                 exit = ExitCode::from(2);
             }
             report

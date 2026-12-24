@@ -18,7 +18,8 @@ thread_local! {
 /// A save calls it from several threads. The steps are named `sibling` (once for each file that changes),
 /// `changes`, `journal`, `prepared` and `checked`. Then the save is committed, and `renamed`, `committed`,
 /// `published` (once for each of these files), `durable`, `retirement-renamed`, `retirement-synced` and
-/// `completed` follow. A save that first finishes an interrupted one begins with the steps from `published` on.
+/// `completed` follow. A save that first finishes an interrupted one begins with the steps from `published` on. One that
+/// keeps what it replaces has the step `kept` before all of these, when the copy is whole.
 ///
 /// The addition of a package can finish an interrupted save too. Its own steps are `package-checked`, before it writes
 /// anything, and `package-added`.

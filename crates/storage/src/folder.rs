@@ -124,6 +124,21 @@ fn read_documents_once<R: Send>(
     Ok(Found { documents, abandoned })
 }
 
+/// Copy every document to a folder that has the folders for them, flush the copies and return their fingerprints.
+pub(crate) fn copy_documents(root: &Path, to: &Path, patience: &mut Patience) -> Result<BTreeMap<String, Fingerprint>> {
+    let copy = |relative: &str, path: &Path| {
+        match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+            Ok(metadata) if !metadata.is_file() => return Err(not_a_regular_file()),
+            Ok(_) => {}
+        }
+        let contents = |output: &mut Output<&File>| io::copy(&mut File::open(path)?, output).map(drop);
+        Ok(Some((create_anew(&document_path(to, relative), &contents)?, ())))
+    };
+    Ok(read_documents(root, patience, copy)?.fingerprints())
+}
+
 /// Write a new file that only this call uses, and flush it to disk.
 pub(crate) fn write_synced(what: &'static str, path: &Path, bytes: &[u8], patience: &mut Patience) -> Result<()> {
     write_new(what, path, patience, |output| output.write_all(bytes)).map(drop)
@@ -157,6 +172,17 @@ fn create_and_flush(path: &Path, contents: &impl Fn(&mut Output<&File>) -> io::R
     Ok(fingerprint)
 }
 
+/// As [`create_and_flush`], in place of a file that is there from an earlier try.
+fn create_anew(path: &Path, contents: &impl Fn(&mut Output<&File>) -> io::Result<()>) -> io::Result<Fingerprint> {
+    match create_and_flush(path, contents) {
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            disk::remove_file(path)?;
+            create_and_flush(path, contents)
+        }
+        result => result,
+    }
+}
+
 /// Write and flush the sibling that holds the new contents of a document, in place of one that a save left
 /// behind when it was cut off. The names of these siblings are reserved for saves.
 pub(crate) fn write_sibling(
@@ -165,14 +191,7 @@ pub(crate) fn write_sibling(
     patience: &mut Patience,
     contents: impl Fn(&mut Output<&File>) -> io::Result<()>,
 ) -> Result<Fingerprint> {
-    let write = || match create_and_flush(path, &contents) {
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-            disk::remove_file(path)?;
-            create_and_flush(path, &contents)
-        }
-        result => result,
-    };
-    patience.retry(Step::Write, path, write).map_err(|e| io_error(what, path, e))
+    patience.retry(Step::Write, path, || create_anew(path, &contents)).map_err(|e| io_error(what, path, e))
 }
 
 pub(crate) fn sync_folder(path: &Path) -> Result<()> {
