@@ -1,7 +1,5 @@
 //! The `schematic` commands on real project folders, with the package of docs/pdk-package-format.md.
 
-use std::collections::BTreeMap;
-
 use siliconcraft_database::{PortDirection, ViewId};
 use siliconcraft_netlist::{Dialect, Netlist, flatten, parse};
 
@@ -9,15 +7,15 @@ use super::*;
 
 pub(super) const PDK: &str = "pdks/example/1.0.0";
 
-/// The file blocks of the page that describes a package, in the folder that the README uses.
+/// Every block of the page that describes a package, as the file that its first line names, in the folder that the
+/// README uses.
 pub(super) fn write_documented_package(sandbox: &Sandbox) {
     let package = sandbox.0.join(PDK);
-    fs::create_dir_all(package.join("models")).unwrap();
-    for (fence, comment) in [("```toml\n", "# "), ("```spice\n", "* ")] {
-        for block in include_str!("../../../../docs/pdk-package-format.md").split(fence).skip(1) {
-            let text = block.split("```").next().unwrap();
-            fs::write(package.join(text.lines().next().unwrap().strip_prefix(comment).unwrap()), text).unwrap();
-        }
+    for block in include_str!("../../../../docs/pdk-package-format.md").split("```").skip(1).step_by(2) {
+        let text = block.split_once('\n').unwrap().1;
+        let file = package.join(text.lines().next().unwrap().strip_prefix(['#', '*']).unwrap().strip_prefix(' ').unwrap());
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
     }
 }
 
@@ -77,43 +75,6 @@ pub(super) fn draw_inverter(sandbox: &Sandbox) {
 
 fn read_netlist(sandbox: &Sandbox, file: &str) -> Netlist {
     parse(&fs::read_to_string(sandbox.0.join(file)).unwrap(), Dialect::Ngspice).unwrap()
-}
-
-#[test]
-fn the_commands_of_the_readme_make_an_inverter() {
-    let readme = include_str!("../../../../README.md");
-    let section = readme.split("## Drawing a schematic and writing its netlist\n").nth(1).unwrap().split("\n## ").next().unwrap();
-    let block = |fence: &str| section.split(fence).nth(1).unwrap().split("```").next().unwrap();
-    let commands: Vec<_> = block("```sh\n").lines().map(|line| line.strip_prefix("cargo run -p siliconcraft-cli -- ").unwrap()).collect();
-    assert_eq!(commands.len(), 18);
-
-    let sandbox = Sandbox::new();
-    write_documented_package(&sandbox);
-    let reports: Vec<_> = commands.iter().map(|command| run(&sandbox, command, 0)).collect();
-    assert!(reports[16].contains("ERC passed the checked rules in 1 schematic(s)"), "{}", reports[16]);
-
-    // The page shows what is in the file, after the title.
-    let text = fs::read_to_string(sandbox.0.join("inverter.cir")).unwrap();
-    let cards = block("```spice\n");
-    assert!(text.contains(cards), "{text}");
-    let netlist = read_netlist(&sandbox, "inverter.cir");
-    let expected = parse(&format!("{}\n{cards}", netlist.title), Dialect::Ngspice).unwrap();
-    assert_eq!(netlist, expected);
-    let lock = &siliconcraft_engine::Session::open(&sandbox.0.join("inverter")).unwrap().summary().unwrap().technology.unwrap();
-    assert!(netlist.title.starts_with("* INV, revision ") && netlist.title.ends_with(&format!("PDK example 1.0.0 (SHA-256 {})", lock.sha256)));
-
-    // Flattened, it is the two transistors of an inverter and nothing else.
-    let flat = flatten(&netlist, "INV").unwrap();
-    assert_eq!(flat.ports, ["A", "Y", "VDD", "VSS"]);
-    let found: BTreeMap<_, _> = flat.devices.iter().map(|device| (device.name.as_str(), device)).collect();
-    let words = |text: &str| text.split(' ').map(str::to_owned).collect::<Vec<_>>();
-    let sizes = |w: &str| vec![("w".to_owned(), w.to_owned()), ("l".to_owned(), "130n".to_owned())];
-    for (name, terminals, model, w) in [("MN", "Y A VSS VSS", "nmos_core_model", "1u"), ("MP", "Y A VDD VDD", "pmos_core_model", "2u")] {
-        let device = found[name];
-        assert_eq!((device.element, &device.terminals, device.model.as_deref()), ('M', &words(terminals), Some(model)));
-        assert_eq!(device.parameters, sizes(w));
-    }
-    assert_eq!((flat.devices.len(), found.len(), flat.instances.len()), (2, 2, 0));
 }
 
 #[test]

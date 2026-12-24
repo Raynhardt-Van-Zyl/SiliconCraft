@@ -2614,6 +2614,7 @@ dependencies = [
  "siliconcraft-formats",
  "siliconcraft-geometry",
  "siliconcraft-lvs",
+ "siliconcraft-mcp",
  "siliconcraft-netlist",
  "siliconcraft-pdk",
  "siliconcraft-refusal",
