@@ -438,14 +438,16 @@ impl Connectivity {
 }
 
 impl ExtractedNet {
-    /// The labels that name the net: those of the extracted view itself.
+    /// The labels that name the net: those of the extracted view itself. They come first in `labels`, so
+    /// the labels of placed cells, which can be very many, are not looked at.
     pub fn naming_labels(&self) -> impl Iterator<Item = &PlacedLabel> {
-        self.labels.iter().filter(|label| label.placed.path.is_empty())
+        let naming = self.labels.partition_point(|label| label.placed.path.is_empty());
+        self.labels.iter().take(naming)
     }
 
     /// The labels that give the net this name, however they write it. [`net_key`] says which do.
     ///
-    /// This looks at every label of the net.
+    /// This looks at every label that names the net.
     pub fn labels_named(&self, name: &str) -> impl Iterator<Item = &PlacedLabel> {
         let key = net_key(name);
         self.naming_labels().filter(move |label| net_key(&label.text) == key)

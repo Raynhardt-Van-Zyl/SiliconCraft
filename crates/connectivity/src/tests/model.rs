@@ -380,6 +380,7 @@ fn check_separated(design: &Design, view: ViewId, separations: &[Separation]) ->
     let repeated = places.values().filter(|places| places.len() > 1).count();
     prop_assert_eq!(extracted.coverage(), NameCoverage { names: places.len(), repeated });
     for net in 0..names.len() {
+        prop_assert!(extracted.nets()[net].naming_labels().eq(on_a_net(net)));
         let (linked, own): (Vec<_>, Vec<_>) = on_a_net(net).partition(|label| LINKED.contains(&label.placed.layer));
         let mut expected: BTreeMap<&str, BTreeSet<LayerId>> = BTreeMap::new();
         for label in linked.iter().filter(|label| own.iter().all(|own| name_of(&own.text) != name_of(&label.text))) {

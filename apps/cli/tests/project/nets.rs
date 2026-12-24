@@ -374,12 +374,14 @@ fn the_ground_is_one_name_however_its_labels_write_it() {
     let mut design = Design::new();
     // Labels by their place, on wires at 0 to 10, 20 to 30 and 40 to 50.
     type Labels = &'static [(i64, &'static str)];
-    let cases: [(&str, Labels); 5] = [
+    let cases: [(&str, Labels); 7] = [
         ("JOINED", &[(0, "gnd"), (10, "0")]),
         ("APART", &[(0, "gnd"), (20, "0"), (25, "GND"), (40, "Gnd")]),
         ("SUPPLY", &[(0, "vdd"), (20, "VDD"), (21, "vdd")]),
         ("SHORT", &[(0, "0"), (2, "gnd"), (5, "out"), (7, "OUT")]),
         ("ONE POINT", &[(0, "0"), (0, "gnd")]),
+        ("ONE WAY", &[(0, "gnd"), (20, "gnd"), (40, "vdd")]),
+        ("ACCENT", &[(0, "\u{e9}"), (2, "\u{c9}"), (20, "vdd"), (22, "VDD")]),
     ];
     for (cell, labels) in cases {
         let (_, view) = design.cell(cell);
@@ -391,7 +393,7 @@ fn the_ground_is_one_name_however_its_labels_write_it() {
         }
     }
     design.save(&sandbox);
-    let note = "Names that differ only in letter case are one name, and so are 0 and gnd, the ground.";
+    let note = "Names that differ only in the case of the letters A to Z are one name, and so are 0 and gnd, the ground.";
     let has_note = |text: &str| text.lines().any(|line| line == note);
 
     // One net with both is no short, and its two labels are one name in two places.
@@ -430,6 +432,16 @@ fn the_ground_is_one_name_however_its_labels_write_it() {
     let text = nets(&sandbox, "ONE POINT", &[], 2);
     assert!(text.contains("Not checked: the labels of this cell name a net in fewer than two places"), "{text}");
     assert_eq!(nets_json(&sandbox, "ONE POINT", 2)["coverage"], json!({"names": 1, "names_in_several_places": 0}));
+
+    // Nothing is explained if every name is written in one way.
+    let text = nets(&sandbox, "ONE WAY", &[], 2);
+    assert_eq!(section(&text, "Opens"), ["  \"gnd\" is in 2 pieces: net 0 at (0, 0) nm, net 1 at (20, 0) nm"]);
+    assert!(!text.contains("are one name"), "{text}");
+
+    // Letters beyond A to Z keep their case, as in LVS, so the note must not say that these two are one name.
+    let text = nets(&sandbox, "ACCENT", &[], 2);
+    assert_eq!(section(&text, "Shorts")[0], "  net 0 has the names \"\u{c9}\", \"\u{e9}\". 1 shape(s) from \"\u{c9}\" to \"\u{e9}\":");
+    assert!(has_note(&text), "{text}");
 }
 
 #[test]

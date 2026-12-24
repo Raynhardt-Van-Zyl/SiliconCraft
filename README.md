@@ -229,9 +229,9 @@ cargo run -p siliconcraft-cli -- nets ./amplifier Amp --library analog --pdk ./p
 The package's conducting layers and vias decide what connects. Each of the cell's own labels names the
 net of the conductor under it. That conductor is on the label's layer, or on the layer that the package
 [gives as its conductor](docs/pdk-package-format.md#labels-and-pins-on-their-own-layers). Names that
-differ only in letter case are one name, and so are `gnd` and `0`, the ground, as in a netlist. The report
-shows them as the labels write them. A name that no label on the conductor's own layer gives is listed with
-the layer it comes from. The command reports:
+differ only in the case of the letters A to Z are one name, and so are `gnd` and `0`, the ground, as in a
+netlist. The report shows them as the labels write them. A name that no label on the conductor's own layer
+gives is listed with the layer it comes from. The command reports:
 
 - a short, which is a net with several names, with the shortest chain of shapes between its first name
   and the nearest other one;

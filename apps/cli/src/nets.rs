@@ -26,7 +26,7 @@ const SCOPE: &str = "This is the connectivity of the drawn conductors and the cu
 const UNCOVERED_PINS: &str = "Pins off their conductor. A pin shape is not read as conductor, so if the process makes metal from it, draw it \
                               on the conductor's layer as well";
 /// Added if a name of the cell is written in several ways.
-const ONE_NAME: &str = "Names that differ only in letter case are one name, and so are 0 and gnd, the ground.";
+const ONE_NAME: &str = "Names that differ only in the case of the letters A to Z are one name, and so are 0 and gnd, the ground.";
 const HIGHER_CELLS: &str = "A cell that places this one could still connect the pieces of an open, or complete the via of a cut.";
 
 /// A report of the nets of a cell, and whether the names could be checked and nothing was found.

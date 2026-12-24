@@ -44,8 +44,8 @@ fn a_name_on_separate_metal_is_an_open_however_it_is_written() -> Result<()> {
         assert_eq!((extracted.coverage(), extracted.status()), (NameCoverage { names: 1, repeated: 1 }, Status::Found), "{labels:?}");
     }
     // They are sorted as they are written, and not as they are compared.
-    let extracted = labelled(&[(0, "b"), (1, "a"), (2, "0"), (10, "B"), (11, "A"), (12, "gnd"), (20, "a")])?;
-    assert_eq!(extracted.opens()?, [open("0", &[0, 1]), open("A", &[0, 1, 2]), open("B", &[0, 1])]);
+    let extracted = labelled(&[(0, "b"), (1, "a"), (2, "0"), (10, "B"), (11, "a"), (12, "gnd"), (20, "a")])?;
+    assert_eq!(extracted.opens()?, [open("0", &[0, 1]), open("B", &[0, 1]), open("a", &[0, 1, 2])]);
     Ok(())
 }
 
@@ -142,5 +142,28 @@ fn the_ground_of_a_placed_cell_names_no_net() -> Result<()> {
     let extracted = design.extract(view)?;
     assert_eq!((extracted.opens()?, extracted.shorts()?), (vec![], vec![]));
     assert_eq!((extracted.nets()[0].labels_named("gnd").count(), extracted.nets()[1].labels_named("gnd").count()), (1, 0));
+    Ok(())
+}
+
+/// A small design can place a million labels on one net. Whoever asks for the labels of each open does not go through
+/// them every time: no more labels are looked at than the upper bound that the iterator gives.
+#[test]
+fn the_labels_of_a_name_are_found_without_those_of_placed_cells() -> Result<()> {
+    let mut design = Design::new()?;
+    let (leaf, leaf_view) = design.cell("leaf")?;
+    design.label(leaf_view, METAL1, p(1, 1), "gnd")?;
+    let (_, view) = design.cell("top")?;
+    let array = ArraySpec { columns: 30, rows: 30, column_pitch: p(2, 0), row_pitch: p(0, 2) };
+    design.database.place_array_instance(view, leaf, "labels", Transform::default(), array)?;
+    // The labels of the view come after the instance in the design, and before its labels on the net.
+    design.add(view, METAL1, rect(0, 0, 100, 100))?;
+    for text in ["0", "vdd", "gnd"] {
+        design.label(view, METAL1, p(1, 1), text)?;
+    }
+    let extracted = design.extract(view)?;
+    let net = &extracted.nets()[0];
+    assert_eq!((net.labels.len(), net.names.len()), (903, 3));
+    assert_eq!((net.labels_named("GND").count(), net.labels_named("GND").size_hint().1), (2, Some(3)));
+    assert_eq!((net.naming_labels().count(), net.naming_labels().size_hint().1), (3, Some(3)));
     Ok(())
 }
