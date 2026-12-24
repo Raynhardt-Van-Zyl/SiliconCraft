@@ -21,18 +21,21 @@ pub const MAX_EXACT: i64 = (1 << 53) - 1;
 pub const NAME_PATTERN: &str = r"^\S([\s\S]*\S)?$";
 /// A plain file name that ends in `.gds`: no folders, drives or streams.
 pub const GDS_FILE_PATTERN: &str = r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}\.gds$";
+/// The same for `.cir`.
+pub const NETLIST_FILE_PATTERN: &str = r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}\.cir$";
 
 /// A pattern a schema may use, with the check it stands for.
 type Pattern = (&'static str, fn(&str) -> bool);
-pub const PATTERNS: [Pattern; 2] = [(NAME_PATTERN, is_trimmed), (GDS_FILE_PATTERN, is_gds_file)];
+pub const PATTERNS: [Pattern; 3] =
+    [(NAME_PATTERN, is_trimmed), (GDS_FILE_PATTERN, |text| is_plain_file(text, ".gds")), (NETLIST_FILE_PATTERN, |text| is_plain_file(text, ".cir"))];
 
 fn is_trimmed(text: &str) -> bool {
     !text.is_empty() && text.trim() == text
 }
 
-fn is_gds_file(text: &str) -> bool {
+fn is_plain_file(text: &str, extension: &str) -> bool {
     let word = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
-    text.strip_suffix(".gds").is_some_and(|stem| {
+    text.strip_suffix(extension).is_some_and(|stem| {
         stem.len() <= 96 && stem.as_bytes().first().is_some_and(word) && stem.bytes().all(|byte| word(&byte) || b".-".contains(&byte))
     })
 }

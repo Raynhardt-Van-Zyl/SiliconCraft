@@ -4,11 +4,11 @@
 
 > **Status: early version.** On the command line you can draw a transistor circuit, check it, write its
 > netlist and simulate it with ngspice. You can import and export layouts, check their design rules, find
-> their nets, compare them with a netlist and look at them in a window. An AI agent can draw a layout over
-> MCP. You can't draw in a window yet, and there is no routing, placement, synthesis or parasitic
-> extraction. No real PDK has been tried, and the checks have not been compared with other tools, so don't
-> rely on them for a tapeout. [CAPABILITIES.md](CAPABILITIES.md) lists what works and its limits, and
-> [ARCHITECTURE.md](ARCHITECTURE.md) what is planned.
+> their nets, compare them with a netlist and look at them in a window. An AI agent can draw schematics and
+> layouts and compare them over MCP. You can't draw in a window yet, and there is no routing, placement,
+> synthesis or parasitic extraction. No real PDK has been tried, and the checks have not been compared with
+> other tools, so don't rely on them for a tapeout. [CAPABILITIES.md](CAPABILITIES.md) lists what works and
+> its limits, and [ARCHITECTURE.md](ARCHITECTURE.md) what is planned.
 
 SiliconCraft aims to be a free, cross-platform EDA platform for designing, simulating, verifying and
 laying out integrated circuits: schematic capture, physical layout, circuit simulation, DRC/LVS/PEX
@@ -546,16 +546,31 @@ add it to your client's list of servers. Many clients read this form:
 }
 ```
 
-The agent can read the design and run DRC, and change nothing. You decide what else it may do:
+The agent can read the design, run DRC and the electrical rule check, find the nets of a layout, and
+compare a layout with a schematic of the project or with a netlist that it passes as text. It changes
+nothing. You decide what else it may do:
 
 - `--edit` lets it change the design and save it. Its edits stay in memory until it calls `project.save`,
   and edits that are not saved are lost when it disconnects. Undo takes back up to 200 edits since the
   server started, and fewer when those edits replaced more than about 1 GiB of the design.
-- `--export-dir <dir>` lets it write new GDSII files in that folder. It never replaces a file.
+- `--export-dir <dir>` lets it write new GDSII and netlist files in that folder. It never replaces a
+  file.
 
-`--pdk` loads the project's installed package, which DRC, grid snapping and the layer list need. The
-server reads the project when it starts, and doesn't see what another program saves later. If one did,
-the agent's save is refused and yours is kept. As with every SiliconCraft program, opening a project
+An agent draws a circuit with the same edits as [the CLI](#drawing-a-schematic-and-writing-its-netlist),
+and names places the same way, as `INSTANCE.PIN` or a point. It cannot see the drawing, so each answer
+says where the pins of a placed part are and what the edit connected. `schematic.commit_edits` makes up to
+200 edits as one step to undo.
+
+A comparison only reads as a match if it is one. When a part of the layout was not understood, or no answer
+was found, the result says that this is no match, as the `lvs` command does. The results of all checks are
+stale after any edit. No tool reads a file that the agent names: a netlist to compare with has at most
+262,144 characters, and one that includes another file is refused. The agent cannot run simulations or import
+GDSII yet.
+
+`--pdk` loads the project's installed package. Every check, PDK devices, netlists, grid snapping and the
+layer list need it. The server does one call at a time, so a check of a large layout keeps the agent waiting.
+It reads the project when it starts, and doesn't see what another program saves later. If one did, the
+agent's save is refused and yours is kept. As with every SiliconCraft program, opening a project
 finishes a save that was interrupted, also without `--edit`.
 
 ## Contributing

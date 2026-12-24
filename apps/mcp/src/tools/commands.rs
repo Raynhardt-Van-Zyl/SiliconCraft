@@ -9,7 +9,7 @@ use super::{Run, Tool};
 use crate::protocol::{Effect, object};
 
 const VIEW_KINDS: [&str; 6] = ["schematic", "symbol", "layout", "abstract", "behavioural", "extracted_netlist"];
-const DIRECTIONS: [&str; 5] = ["input", "output", "in_out", "supply", "ground"];
+pub(super) const DIRECTIONS: [&str; 5] = ["input", "output", "in_out", "supply", "ground"];
 
 pub(super) static TOOLS: [Tool; 16] = [
     Tool {
@@ -185,15 +185,20 @@ fn master(args: Args) -> Result<CellId> {
 }
 
 /// A value that the design files name with the same words.
-fn named<T: serde::de::DeserializeOwned>(args: Args, key: &str) -> Result<T> {
+pub(super) fn named<T: serde::de::DeserializeOwned>(args: Args, key: &str) -> Result<T> {
     serde_json::from_value(json!(args.text(key)?)).map_err(|error| Refusal::invalid(READER, error.to_string()))
 }
 
-/// One command of a transaction: an object with the tool's name as its only key and the tool's
-/// arguments as the value, without the base revision.
-pub(super) fn command_schema() -> Value {
-    let commands = TOOLS.iter().map(|tool| (tool.name.to_owned(), object((tool.arguments)(), tool.required))).collect();
-    let mut schema = object(Value::Object(commands), &[]);
+/// The tools that can be one step of a call that takes several.
+fn steps(tools: &[Tool]) -> impl Iterator<Item = &Tool> {
+    tools.iter().filter(|tool| matches!(tool.run, Run::Command(_) | Run::Schematic(_)))
+}
+
+/// One step of a call that takes several: an object with the name of one of these tools as its only key, and
+/// the tool's own arguments as the value.
+pub(super) fn steps_schema(tools: &[Tool]) -> Value {
+    let steps = steps(tools).map(|tool| (tool.name.to_owned(), object((tool.arguments)(), tool.required))).collect();
+    let mut schema = object(Value::Object(steps), &[]);
     schema["minProperties"] = json!(1);
     schema["maxProperties"] = json!(1);
     without_descriptions(&mut schema);
@@ -214,13 +219,18 @@ fn without_descriptions(schema: &mut Value) {
     }
 }
 
-/// Read one command of a transaction that matches [`command_schema`].
+/// The tool and the arguments of a step that matches [`steps_schema`].
+pub(super) fn step<'a>(tools: &'static [Tool], value: &'a Value) -> Result<(&'static Tool, Args<'a>)> {
+    let (name, args) = value.as_object().and_then(|step| step.iter().next()).ok_or_else(mismatch)?;
+    let tool = steps(tools).find(|tool| tool.name == name).ok_or_else(mismatch)?;
+    Ok((tool, Args(args.as_object().ok_or_else(mismatch)?)))
+}
+
+fn mismatch() -> Refusal {
+    Refusal::invalid(READER, "a step does not match its schema")
+}
+
 pub(super) fn read_command(value: &Value) -> Result<Command> {
-    let mismatch = || Refusal::invalid(READER, "a command does not match its schema");
-    let (name, args) = value.as_object().and_then(|command| command.iter().next()).ok_or_else(mismatch)?;
-    let tool = TOOLS.iter().find(|tool| tool.name == name).ok_or_else(mismatch)?;
-    match (tool.run, args.as_object()) {
-        (Run::Command(read), Some(args)) => read(Args(args)),
-        _ => Err(mismatch()),
-    }
+    let (tool, args) = step(&TOOLS, value)?;
+    if let Run::Command(read) = tool.run { read(args) } else { Err(mismatch()) }
 }
