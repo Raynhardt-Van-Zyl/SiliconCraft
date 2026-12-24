@@ -12,8 +12,8 @@
 //! It imports and exports layouts as GDSII and the abstracts of cells as LEF.
 //!
 //! It draws schematics too: devices of the PDK, wires, labels, ports and symbols, each edit as one undoable
-//! transaction that connects only what was asked for. It checks the electrical rules of a schematic
-//! hierarchy and writes its netlist for ngspice.
+//! transaction that connects only what was asked for. A `SchematicDraft` makes several edits one step. It checks
+//! the electrical rules of a schematic hierarchy and writes its netlist for ngspice.
 //!
 //! `Session::simulate` runs a drawn cell in a testbench with an installed ngspice and a corner of the verified PDK.
 //! It is not part of a build for the browser, which cannot start another program.
@@ -26,7 +26,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use siliconcraft_commands::{AuditEntry, ChangeSet, History, LayoutDefinition, LayoutPlacement, Preview};
 pub use siliconcraft_commands::{Command, Origin, Transaction, UndoReach};
 pub use siliconcraft_connectivity::{
-    Connectivity, DanglingCut, ExtractedNet, NameCoverage, Open, PlacedLabel, PlacedShape, Short, Status as NetStatus, UnattachedLabel,
+    Connectivity, DanglingCut, ExtractedNet, LooseEnds, NameCoverage, Open, PlacedLabel, PlacedShape, Short, Status as NetStatus, UnattachedLabel,
     UnattachedReason, UncoveredPin,
 };
 pub use siliconcraft_database::{
@@ -46,7 +46,8 @@ use siliconcraft_pdk::{self as pdk, PdkLock, Technology};
 pub use siliconcraft_pdk::{GdsLayer, LayerId};
 pub use siliconcraft_refusal::{Refusal, Result};
 pub use siliconcraft_schematic::{
-    Anchor, Device, ErcHierarchy, ErcObject, ErcReport, ErcStatus, ErcViolation, Item, Loose, NetName, Nets, PinRef, PlacedPin, SchematicNet, Symbol,
+    Anchor, Device, ErcHierarchy, ErcObject, ErcReport, ErcRule, ErcStatus, ErcViolation, Item, Loose, NetName, Nets, PinRef, PlacedPin,
+    SchematicNet, Symbol, SymbolPin,
 };
 use siliconcraft_storage::{self as storage, ProjectIdentity, ProjectManifest, SavedDesign};
 pub use siliconcraft_waveform::{Crossing, Edge, Measurement, Quantity, Signal, Sweep, Values, WaveformSet, measure};
@@ -54,6 +55,14 @@ pub use siliconcraft_waveform::{Crossing, Edge, Measurement, Quantity, Signal, S
 /// The most shapes one layer boolean adds. Each takes about a hundred bytes in the design and more on its way
 /// there, as a command, so this is far below the limit on the rectangles of a region.
 const MAX_BOOLEAN_SHAPES: usize = 1 << 20;
+
+/// What to tell someone who needs the technology of a project that has none. All programs show this. It names the
+/// command line because no other program makes projects. From Rust, [`Session::create`] does. Adding a package to a
+/// project is issue #133.
+const NO_PACKAGE: &str = "the project was made without a PDK package, and one cannot be added later. To work with a package, make a new \
+                          project with it: siliconcraft-cli new <new folder> --pdk <package folder>";
+
+const OPEN_WITH_PDK: &str = "engine::Session::open_with_pdk";
 
 mod lef;
 mod lvs;
@@ -66,7 +75,7 @@ mod simulation;
 mod tests;
 
 pub use lef::{LefExport, LefImport};
-pub use schematics::{PinTouch, Placement, SchematicErc, SchematicNetlist, SchematicObject};
+pub use schematics::{PinTouch, Placement, SchematicDraft, SchematicErc, SchematicNetlist, SchematicObject};
 #[cfg(not(target_family = "wasm"))]
 pub use simulation::{PreparedSimulation, Simulation, SimulationJob};
 
@@ -159,27 +168,40 @@ impl Session {
         Self::open_project(absolute_dir("engine::Session::open", dir)?)
     }
 
-    /// Open the project and load the supplied package if it matches the recorded lock.
+    /// Open the project and load the supplied package if it matches the recorded lock. A project that was made without
+    /// a package is refused before the package is read, because no package fits it.
     pub fn open_with_pdk(dir: &Path, package: &Path) -> Result<Session> {
-        Self::open(dir)?.with_technology(pdk::load(package)?, package)
+        let session = Self::open(dir)?;
+        session.recorded_lock()?;
+        session.with_technology(pdk::load(package)?, package)
     }
 
     fn with_technology(mut self, technology: Technology, package: &Path) -> Result<Self> {
-        const WHAT: &str = "engine::Session::with_technology";
-        let expected = self.technology_lock.as_ref().ok_or_else(|| Refusal::unsupported(WHAT, "the project has no technology lock"))?;
-        let actual = &technology.lock;
-        if expected.name != actual.name || expected.version != actual.version || !expected.sha256.eq_ignore_ascii_case(&actual.sha256) {
-            return Err(Refusal::conflict(
-                WHAT,
-                format!(
-                    "expected locked PDK {}/{} (SHA-256 {}), found {}/{} (SHA-256 {})",
-                    expected.name, expected.version, expected.sha256, actual.name, actual.version, actual.sha256
-                ),
-            ));
+        let (expected, actual) = (self.recorded_lock()?, &technology.lock);
+        let same_name = expected.name == actual.name && expected.version == actual.version;
+        if !same_name || !expected.sha256.eq_ignore_ascii_case(&actual.sha256) {
+            let folder = package.display();
+            let found = if same_name {
+                format!("the package in {folder} has the same name and version, but not the same files")
+            } else {
+                format!("{folder} holds another one, {}", package_name(actual))
+            };
+            let reason = format!(
+                "the project was made with the PDK package {} (SHA-256 {}), and {found} (SHA-256 {}). Open the project with the package that it was \
+                 made with, unchanged. It cannot change to another one",
+                package_name(expected),
+                expected.sha256.escape_debug(),
+                actual.sha256
+            );
+            return Err(Refusal::invalid(OPEN_WITH_PDK, reason));
         }
-        self.package = Some(absolute_dir(WHAT, package)?);
+        self.package = Some(absolute_dir(OPEN_WITH_PDK, package)?);
         self.technology = Some(technology);
         Ok(self)
+    }
+
+    fn recorded_lock(&self) -> Result<&PdkLock> {
+        self.technology_lock.as_ref().ok_or_else(|| Refusal::unsupported(OPEN_WITH_PDK, NO_PACKAGE))
     }
 
     fn open_project(dir: PathBuf) -> Result<Session> {
@@ -310,14 +332,18 @@ impl Session {
 
     /// The loaded and verified technology. Lock metadata is available in [`Self::summary`].
     pub fn technology(&self) -> Result<&Technology> {
-        self.technology.as_ref().ok_or_else(|| {
-            let reason = if self.technology_lock.is_some() {
-                "open the project with its installed PDK to load the technology"
-            } else {
-                "the project has no technology lock"
-            };
-            Refusal::unsupported("engine::Session::technology", reason)
-        })
+        self.technology.as_ref().ok_or_else(|| Refusal::unsupported("engine::Session::technology", self.why_no_technology()))
+    }
+
+    /// Why a session has no technology, and what to do about it.
+    fn why_no_technology(&self) -> String {
+        match &self.technology_lock {
+            Some(lock) => {
+                let name = package_name(lock);
+                format!("the technology of the project is not loaded: open the project with its installed PDK package, --pdk <folder> of {name}")
+            }
+            None => NO_PACKAGE.to_owned(),
+        }
     }
 
     /// The layout view of an exact cell in the named library.
@@ -504,6 +530,12 @@ fn decode_layouts<R: Read>(input: R, layer_map: &BTreeMap<GdsLayer, LayerId>) ->
         })
         .collect::<Result<Vec<_>>>()?;
     Ok((layouts, report))
+}
+
+/// The name and the version of a package, each in quotes, because both can have spaces. A lock is a file of the project,
+/// so they can hold anything.
+fn package_name(lock: &PdkLock) -> String {
+    format!("{:?} version {:?}", lock.name, lock.version)
 }
 
 fn absolute_dir(what: &'static str, dir: &Path) -> Result<PathBuf> {

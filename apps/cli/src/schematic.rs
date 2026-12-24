@@ -13,7 +13,7 @@ use siliconcraft_engine::{
 };
 
 use crate::nets::{listing, quoted};
-use crate::{option_value, shapes};
+use crate::{VERSION, option_value, pdk_required, shapes};
 
 pub(crate) mod report;
 
@@ -97,6 +97,7 @@ const REPEATED: [&str; 4] = ["--set", "--instance", "--port", "--shape"];
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SchematicCommand {
     Help,
+    Version,
     Run(Box<SchematicRequest>),
 }
 
@@ -254,6 +255,9 @@ pub(crate) fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<Sch
     let Some(name) = args.next().filter(|name| !["help", "--help", "-h"].iter().any(|help| name == help)) else {
         return Ok(SchematicCommand::Help);
     };
+    if name == "--version" {
+        return Ok(SchematicCommand::Version);
+    }
     let Some(form) = FORMS.iter().find(|form| name == form.name) else {
         let names = FORMS.map(|form| form.name).join(", ");
         return Err(invalid(format!("unknown schematic action {name:?}, use one of {names}")));
@@ -266,6 +270,7 @@ pub(crate) fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<Sch
         match text {
             Some("--") => positional_only = true,
             Some("--help" | "-h") => return Ok(SchematicCommand::Help),
+            Some("--version") => return Ok(SchematicCommand::Version),
             Some(text) if text.starts_with("--library=") => {
                 options.0.entry("--library").or_default().push(OsStr::new(&text["--library=".len()..]));
             }
@@ -299,7 +304,7 @@ pub(crate) fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<Sch
     };
     let library = options.text("--library")?.ok_or_else(|| invalid("--library is required to select the cell's library"))?;
     if form.needs_pdk && !options.has("--pdk") {
-        return Err(invalid(format!("--pdk is required for schematic {}, which needs the devices of the project's PDK", form.name)));
+        return Err(pdk_required(WHAT, &format!("for schematic {}, which needs the devices of the project's PDK", form.name)));
     }
     Ok(SchematicCommand::Run(Box::new(SchematicRequest {
         dir: PathBuf::from(dir),
@@ -368,8 +373,10 @@ pub(crate) fn run(command: &SchematicCommand) -> Result<(String, bool)> {
 }
 
 fn run_unbounded(command: &SchematicCommand) -> Result<(String, bool)> {
-    let SchematicCommand::Run(request) = command else {
-        return Ok((HELP.trim_end().to_owned(), true));
+    let request = match command {
+        SchematicCommand::Help => return Ok((HELP.trim_end().to_owned(), true)),
+        SchematicCommand::Version => return Ok((VERSION.to_owned(), true)),
+        SchematicCommand::Run(request) => request,
     };
     let session = match &request.pdk {
         Some(pdk) => Session::open_with_pdk(&request.dir, pdk)?,

@@ -40,4 +40,5 @@ siliconcraft-adapters = { workspace = true }
 [dev-dependencies]
 siliconcraft-storage = { workspace = true, features = ["fault-injection"] }
 siliconcraft-database = { workspace = true }
+siliconcraft-mcp = { path = "../mcp" }
 siliconcraft-pdk = { workspace = true }

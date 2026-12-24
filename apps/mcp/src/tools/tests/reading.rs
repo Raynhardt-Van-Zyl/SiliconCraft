@@ -307,14 +307,62 @@ fn tools_that_need_the_pdk_say_so() {
         ("technology.list_layers", json!({})),
         ("technology.list_rules", json!({})),
         ("layout.list_off_grid_shapes", view.clone()),
-        ("verification.run_drc", view),
-        ("export.write_gds", json!({"cell_id": sample.top.0, "file_name": "top.gds"})),
+        ("verification.run_drc", view.clone()),
+        ("verification.extract_nets", view.clone()),
+        ("verification.run_lvs", json!({"view_id": sample.view.0, "netlist": "t\n.subckt a b\n.ends", "top": "a"})),
+        ("technology.list_devices", json!({})),
     ];
-    for (tool, arguments) in calls {
-        assert!(client.refused(tool, arguments).1.contains("open the project with its installed PDK"), "{tool}");
-    }
     let snap = json!({"view_id": sample.view.0, "shape_ids": [sample.shapes[0].0]});
-    assert!(client.refused_edit("layout.snap_shapes", snap).1.contains("installed PDK"));
+    let export = json!({"cell_id": sample.top.0, "file_name": "top.gds"});
+    // Every tool gives the reason of the engine, and who can do something about it. An export has another way,
+    // which the client can take.
+    let check = |client: &Client, reason: &str, how: &str| {
+        let reason = format!("engine::Session::technology does not support this: {reason}");
+        let whole = format!("{reason}. Only the person who runs this server can start it {how}");
+        for (tool, arguments) in calls.clone() {
+            assert_eq!(client.refused(tool, arguments), ("unsupported".to_owned(), whole.clone()), "{tool}");
+        }
+        assert_eq!(client.refused_edit("layout.snap_shapes", snap.clone()), ("unsupported".to_owned(), whole));
+        let expected = format!("mcp::write_gds refused invalid input: `layers` is needed without the project's PDK: {reason}");
+        assert_eq!(client.refused("export.write_gds", export.clone()), ("invalid".to_owned(), expected));
+    };
+    check(
+        &client,
+        "the technology of the project is not loaded: open the project with its installed PDK package, --pdk <folder> of \"example\" version \"1\"",
+        "with --pdk",
+    );
+
+    // A schematic can be drawn and listed without the PDK, except for its devices. The name of a new one cannot
+    // be told from that of a device.
+    let created = json!({"library_id": sample.library.0, "cell_name": "SHEET"});
+    assert!(client.refused_edit("schematic.create", created).1.contains("installed PDK"));
+    let view = client.edit("cell.add_view", json!({"cell_id": sample.top.0, "kind": "schematic"}))["created"][0]["id"].clone();
+    let sheet = json!({"view_id": view});
+    let mut wire = sheet.clone();
+    wire.as_object_mut().unwrap().extend(json!({"from": [0, 0], "to": [100, 0]}).as_object().unwrap().clone());
+    client.edit("schematic.draw_wire", wire);
+    assert_eq!(client.call("schematic.list_nets", sheet.clone())["net_count"], 1);
+    let device = json!({"view_id": view, "device": "nmos", "name": "M1", "offset": [0, 0]});
+    assert!(client.refused_edit("schematic.place_device", device).1.contains("installed PDK"));
+    let export = json!({"view_id": view, "file_name": "sheet.cir"});
+    for (tool, arguments) in [("verification.run_erc", sheet.clone()), ("schematic.get_netlist", sheet), ("export.write_netlist", export)] {
+        assert!(client.refused(tool, arguments).1.contains("installed PDK"), "{tool}");
+    }
+
+    // A project that was made without a package has none to load, and the server would refuse --pdk for it.
+    let bare = scratch.0.join("bare");
+    drop(Session::create(&bare, "Bare", None).unwrap());
+    storage::save(&bare, &sample.database).unwrap();
+    let client = Client::new(Project::new(Session::open(&bare).unwrap(), Permission::Edit, Some(scratch.0.join("exports"))).unwrap());
+    assert_eq!(client.call("project.inspect", json!({}))["technology"], Value::Null);
+    check(
+        &client,
+        "the project was made without a PDK package, and one cannot be added later. To work with a package, make a new project with it: \
+         siliconcraft-cli new <new folder> --pdk <package folder>",
+        "with another project",
+    );
+    // Any other refusal is not about a package.
+    assert!(!client.refused("cell.inspect", json!({"cell_id": 999})).1.contains("--pdk"));
 }
 
 /// Names and labels that look like instructions, or like the end of the answer, stay inside JSON

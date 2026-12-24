@@ -25,6 +25,7 @@ Usage: siliconcraft <project> [options]
   --area <x0>,<y0>,<x1>,<y1>
                         The area to show in the picture, in nanometres. Default: the whole layout
   --help                Show this text
+  --version             Show the version of the program
 
 In the window: drag to move, turn the wheel to zoom at the pointer, click a shape to select it, and click again
 for the one below it. The arrow keys move, + and - zoom, F shows everything and Esc clears the selection.
@@ -36,7 +37,15 @@ Exit codes: 0 when the window was closed or the picture shows everything. 2 when
 something is missing in it, which the output names. 1 when nothing was done.
 ";
 
-/// What the person who starts the app asks for.
+/// What the person who starts the program asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Request {
+    Help,
+    Version,
+    Show(Box<Options>),
+}
+
+/// Which project to show, and how.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
     pub project: PathBuf,
@@ -73,11 +82,11 @@ fn split(arg: &OsStr) -> (Option<&str>, Option<OsString>) {
     }
 }
 
-/// Parse the arguments, excluding the executable name. `None` is a request for help, and so is no argument at
-/// all.
-pub fn parse_args(args: &[OsString]) -> Result<Option<Options>> {
+/// Parse the arguments, excluding the executable name. No argument at all is a request for help. The first of
+/// `--help` and `--version` ends the reading, so nothing after it is looked at.
+pub fn parse_args(args: &[OsString]) -> Result<Request> {
     if args.is_empty() {
-        return Ok(None);
+        return Ok(Request::Help);
     }
     const NAMES: [&str; 8] = ["--pdk", "--library", "--cell", "--theme", "--font", "--picture", "--size", "--area"];
     let mut values: [Option<OsString>; NAMES.len()] = Default::default();
@@ -97,7 +106,8 @@ pub fn parse_args(args: &[OsString]) -> Result<Option<Options>> {
                 options_ended = true;
                 continue;
             }
-            Some("--help" | "-h") if joined.is_none() => return Ok(None),
+            Some("--help" | "-h") if joined.is_none() => return Ok(Request::Help),
+            Some("--version") if joined.is_none() => return Ok(Request::Version),
             _ => {}
         }
         let Some(position) = NAMES.iter().position(|&known| Some(known) == name) else {
@@ -131,7 +141,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Option<Options>> {
         None if size.is_some() || area.is_some() => return refuse("--size and --area need --picture".into()),
         None => None,
     };
-    Ok(Some(Options {
+    Ok(Request::Show(Box::new(Options {
         project,
         pdk: pdk.map(PathBuf::from),
         library: text("--library", library)?,
@@ -139,7 +149,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Option<Options>> {
         theme,
         font: font.map(PathBuf::from),
         picture,
-    }))
+    })))
 }
 
 fn parse_size(text: &str) -> Result<(u32, u32)> {
@@ -162,8 +172,15 @@ fn parse_area(text: &str) -> Result<Rect> {
 mod tests {
     use super::*;
 
-    fn parse(args: &[&str]) -> Result<Option<Options>> {
+    fn request(args: &[&str]) -> Result<Request> {
         parse_args(&args.iter().map(OsString::from).collect::<Vec<_>>())
+    }
+
+    fn parse(args: &[&str]) -> Result<Options> {
+        match request(args)? {
+            Request::Show(options) => Ok(*options),
+            other => panic!("{args:?}: {other:?}"),
+        }
     }
 
     #[test]
@@ -183,7 +200,7 @@ mod tests {
         };
         let apart = ["--pdk", "kit", "chip", "--library", "a=b", "--cell", "top", "--theme", "light", "--font", "f.ttf"];
         let picture = ["--picture", "out.png", "--size", "640x480", "--area", "-10,40,30,-20"];
-        assert_eq!(parse(&[&apart[..], &picture].concat())?, Some(expected.clone()));
+        assert_eq!(parse(&[&apart[..], &picture].concat())?, expected);
         let joined = [
             "chip",
             "--pdk=kit",
@@ -195,20 +212,25 @@ mod tests {
             "--size=640x480",
             "--area=-10,-20,30,40",
         ];
-        assert_eq!(parse(&joined)?, Some(expected));
-        let plain = parse(&["--", "--odd"])?;
-        assert_eq!(plain.map(|options| (options.project, options.theme, options.picture)), Some(("--odd".into(), Theme::Dark, None)));
-        let default = parse(&["chip", "--picture", "a.png"])?.and_then(|options| options.picture);
+        assert_eq!(parse(&joined)?, expected);
+        for odd in ["--odd", "--version"] {
+            let plain = parse(&["--", odd])?;
+            assert_eq!((plain.project, plain.theme, plain.picture), (odd.into(), Theme::Dark, None));
+        }
+        let default = parse(&["chip", "--picture", "a.png"])?.picture;
         assert_eq!(default.map(|picture| (picture.size, picture.area)), Some(((1024, 768), None)));
         Ok(())
     }
 
     #[test]
-    fn help_is_asked_for_in_three_ways() -> Result<()> {
-        for args in [&[][..], &["--help"], &["-h"], &["chip", "--pdk", "x", "--help"]] {
-            assert_eq!(parse(args)?, None);
+    fn help_and_the_version_come_before_everything_that_follows_them() -> Result<()> {
+        for args in [&[][..], &["--help"], &["-h"], &["chip", "--pdk", "x", "--help"], &["--help", "--version", "--zoom"]] {
+            assert_eq!(request(args)?, Request::Help);
         }
-        for name in ["--pdk", "--library", "--cell", "--theme", "--font", "--picture", "--size", "--area", "--help"] {
+        for args in [&["--version"][..], &["chip", "--pdk", "x", "--version"], &["--version", "--help", "--zoom"]] {
+            assert_eq!(request(args)?, Request::Version);
+        }
+        for name in ["--pdk", "--library", "--cell", "--theme", "--font", "--picture", "--size", "--area", "--help", "--version"] {
             assert!(HELP.contains(name), "{name}");
         }
         assert!(HELP.lines().all(|line| line.len() <= 120));
@@ -222,6 +244,9 @@ mod tests {
             (&["a", "b"], "unexpected argument \"b\""),
             (&["a", ""], "unexpected argument"),
             (&["a", "--zoom", "3"], "unknown option \"--zoom\""),
+            (&["--zoom", "--version"], "unknown option \"--zoom\""),
+            (&["--version=1"], "unknown option \"--version=1\""),
+            (&["a", "--cell", "--version"], "--cell needs a value"),
             (&["a", "-x"], "unknown option"),
             (&["a", "--cell"], "--cell needs a value"),
             (&["a", "--cell="], "--cell needs a value"),

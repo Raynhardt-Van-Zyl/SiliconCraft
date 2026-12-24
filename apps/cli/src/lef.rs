@@ -52,6 +52,7 @@ pub(crate) fn parse<'a>(command: &str, mut args: impl Iterator<Item = &'a OsStr>
         match if positional_only { None } else { arg.to_str() } {
             Some("--") => positional_only = true,
             Some("--help" | "-h") => return Ok(CliCommand::Help),
+            Some("--version") => return Ok(CliCommand::Version),
             Some("--json") => json = true,
             Some("--library") if library.is_none() => library = Some(text_option(&mut args, "--library")?.to_owned()),
             Some(value) if library.is_none() && value.starts_with("--library=") => library = Some(value["--library=".len()..].to_owned()),

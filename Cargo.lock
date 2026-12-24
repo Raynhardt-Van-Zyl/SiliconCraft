@@ -2593,7 +2593,7 @@ dependencies = [
 
 [[package]]
 name = "siliconcraft-adapters"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "proptest",
  "sha2",
@@ -2604,7 +2604,7 @@ dependencies = [
 
 [[package]]
 name = "siliconcraft-cli"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "serde_json",
  "siliconcraft-adapters",
@@ -2614,6 +2614,7 @@ dependencies = [
  "siliconcraft-formats",
  "siliconcraft-geometry",
  "siliconcraft-lvs",
+ "siliconcraft-mcp",
  "siliconcraft-netlist",
  "siliconcraft-pdk",
  "siliconcraft-refusal",
@@ -2622,7 +2623,7 @@ dependencies = [
 
 [[package]]
 name = "siliconcraft-commands"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "proptest",
  "siliconcraft-database",
@@ -2633,7 +2634,7 @@ dependencies = [
 
 [[package]]
 name = "siliconcraft-connectivity"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "proptest",
  "siliconcraft-database",
@@ -2645,7 +2646,7 @@ dependencies = [
 
 [[package]]
 name = "siliconcraft-database"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "proptest",
  "serde",
@@ -2656,7 +2657,7 @@ dependencies = [
 
 [[package]]
 name = "siliconcraft-desktop"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "eframe",
  "egui_kittest",
@@ -2672,7 +2673,7 @@ dependencies = [
 
 [[package]]
 name = "siliconcraft-drc"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "proptest",
  "siliconcraft-database",
@@ -2684,7 +2685,7 @@ dependencies = [
 
 [[package]]
 name = "siliconcraft-engine"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "siliconcraft-adapters",
  "siliconcraft-commands",
@@ -2715,7 +2716,7 @@ dependencies = [
 
 [[package]]
 name = "siliconcraft-floorplan"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "siliconcraft-database",
  "siliconcraft-geometry",
@@ -2726,7 +2727,7 @@ dependencies = [
 
 [[package]]
 name = "siliconcraft-formats"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "proptest",
  "siliconcraft-database",
@@ -2737,7 +2738,7 @@ dependencies = [
 
 [[package]]
 name = "siliconcraft-geometry"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "proptest",
  "serde",
@@ -2746,7 +2747,7 @@ dependencies = [
 
 [[package]]
 name = "siliconcraft-layout"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "proptest",
  "siliconcraft-database",
@@ -2758,7 +2759,7 @@ dependencies = [
 
 [[package]]
 name = "siliconcraft-lvs"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "proptest",
  "siliconcraft-connectivity",
@@ -2775,16 +2776,19 @@ dependencies = [
 
 [[package]]
 name = "siliconcraft-mcp"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "proptest",
  "serde",
  "serde_json",
+ "siliconcraft-cli",
  "siliconcraft-commands",
  "siliconcraft-database",
  "siliconcraft-engine",
  "siliconcraft-geometry",
  "siliconcraft-layout",
+ "siliconcraft-lvs",
+ "siliconcraft-netlist",
  "siliconcraft-pdk",
  "siliconcraft-refusal",
  "siliconcraft-storage",
@@ -2792,7 +2796,7 @@ dependencies = [
 
 [[package]]
 name = "siliconcraft-netlist"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "proptest",
  "siliconcraft-refusal",
@@ -2802,7 +2806,7 @@ dependencies = [
 
 [[package]]
 name = "siliconcraft-optimisation"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "proptest",
  "siliconcraft-refusal",
@@ -2810,7 +2814,7 @@ dependencies = [
 
 [[package]]
 name = "siliconcraft-pcell"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "proptest",
  "siliconcraft-database",
@@ -2822,7 +2826,7 @@ dependencies = [
 
 [[package]]
 name = "siliconcraft-pdk"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "proptest",
  "serde",
@@ -2835,7 +2839,7 @@ dependencies = [
 
 [[package]]
 name = "siliconcraft-pex"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "proptest",
  "siliconcraft-connectivity",
@@ -2848,7 +2852,7 @@ dependencies = [
 
 [[package]]
 name = "siliconcraft-placement"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "siliconcraft-floorplan",
  "siliconcraft-geometry",
@@ -2858,18 +2862,18 @@ dependencies = [
 
 [[package]]
 name = "siliconcraft-plugins"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "siliconcraft-refusal",
 ]
 
 [[package]]
 name = "siliconcraft-refusal"
-version = "0.0.1"
+version = "0.1.0"
 
 [[package]]
 name = "siliconcraft-rendering"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "proptest",
  "siliconcraft-database",
@@ -2881,7 +2885,7 @@ dependencies = [
 
 [[package]]
 name = "siliconcraft-routing"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "siliconcraft-database",
  "siliconcraft-floorplan",
@@ -2894,7 +2898,7 @@ dependencies = [
 
 [[package]]
 name = "siliconcraft-schematic"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "proptest",
  "siliconcraft-database",
@@ -2907,7 +2911,7 @@ dependencies = [
 
 [[package]]
 name = "siliconcraft-spatial"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "proptest",
  "siliconcraft-geometry",
@@ -2916,7 +2920,7 @@ dependencies = [
 
 [[package]]
 name = "siliconcraft-spice"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "siliconcraft-netlist",
  "siliconcraft-refusal",
@@ -2925,7 +2929,7 @@ dependencies = [
 
 [[package]]
 name = "siliconcraft-storage"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "proptest",
  "serde",
@@ -2941,14 +2945,14 @@ dependencies = [
 
 [[package]]
 name = "siliconcraft-synthesis"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "siliconcraft-refusal",
 ]
 
 [[package]]
 name = "siliconcraft-timing"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "siliconcraft-pex",
  "siliconcraft-refusal",
@@ -2957,14 +2961,14 @@ dependencies = [
 
 [[package]]
 name = "siliconcraft-units"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "siliconcraft-waveform"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "proptest",
  "siliconcraft-refusal",
@@ -2972,7 +2976,7 @@ dependencies = [
 
 [[package]]
 name = "siliconcraft-web"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "siliconcraft-engine",
  "siliconcraft-refusal",

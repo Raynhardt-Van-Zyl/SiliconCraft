@@ -9,7 +9,7 @@ mod server;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use schema::{Effect, GDS_FILE_PATTERN, MAX_EXACT, NAME_PATTERN, exact_integer, object, tool};
+pub(crate) use schema::{Effect, GDS_FILE_PATTERN, MAX_EXACT, NAME_PATTERN, NETLIST_FILE_PATTERN, exact_integer, object, tool};
 pub(crate) use server::{Info, Server, Tools, text_result};
 
 #[cfg(test)]

@@ -18,6 +18,10 @@ mod lef;
 mod lvs;
 #[path = "project/nets.rs"]
 mod nets;
+#[path = "project/packages.rs"]
+mod packages;
+#[path = "project/readme.rs"]
+mod readme;
 #[path = "project/saves.rs"]
 mod saves;
 #[path = "project/schematic.rs"]
@@ -33,7 +37,8 @@ impl Sandbox {
         // On the volume of the programs under test, because some tests link to one of them. The temporary folder of the
         // system can be on another one.
         let name = format!("siliconcraft-cli-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
-        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+        // Absolute, so that a target folder with forward slashes has on Windows the form that the programs print.
+        let path = std::path::absolute(Path::new(env!("CARGO_TARGET_TMPDIR")).join(name)).unwrap();
         fs::create_dir(&path).unwrap();
         Self(path)
     }
@@ -808,7 +813,7 @@ fn binds_and_verifies_an_installed_package_from_the_cli() {
 
     fs::write(input, "modified test model\n").unwrap();
     let mismatch = sandbox.cli().args(["info", "bound", "--pdk", "example-process"]).output().unwrap();
-    assert!(stderr(&mismatch).contains("expected locked PDK example/1.0"));
+    assert!(stderr(&mismatch).contains("the same name and version, but not the same files"));
     assert_eq!(fs::read(lock).unwrap(), locked_bytes);
     let info = sandbox.cli().args(["info", "bound", "--json"]).output().unwrap();
     assert_eq!(summary(&info), opened);
@@ -1009,7 +1014,7 @@ fn drc_refusals_exit_with_an_error_instead_of_a_report() {
     assert!(stderr(&no_library).contains("--library is required"));
 
     fs::write(sandbox.0.join("process/rules.toml"), area_rules(2)).unwrap();
-    assert!(stderr(&drc(&sandbox, "AMP", &[])).contains("expected locked PDK example/1.0"));
+    assert!(stderr(&drc(&sandbox, "AMP", &[])).contains("the same name and version, but not the same files"));
 }
 
 fn rect(x0: i64, y0: i64, x1: i64, y1: i64) -> Geometry {
@@ -1225,7 +1230,7 @@ fn a_grid_check_that_cannot_run_is_an_error_and_not_a_result() {
     for command in ["off-grid", "snap"] {
         let mismatch = on_cell(&sandbox, command, "AMP", &PDK);
         assert_eq!(mismatch.status.code(), Some(1));
-        assert!(stderr(&mismatch).contains("expected locked PDK example/1.0"));
+        assert!(stderr(&mismatch).contains("the same name and version, but not the same files"));
     }
 }
 
@@ -1294,6 +1299,42 @@ fn shows_help_and_refuses_invalid_usage() {
     let unknown = sandbox.cli().args(["info", "test", "--bogus"]).output().unwrap();
     assert!(stderr(&unknown).contains("unexpected option"));
     assert!(!sandbox.0.join("test").exists());
+}
+
+/// `--version` is read where `--help` is: nothing after it counts, and what comes before it has to be right.
+#[test]
+fn every_command_says_the_version_and_does_nothing_else() {
+    let sandbox = Sandbox::new();
+    let run = |line: &str| sandbox.cli().args(line.split(' ')).output().unwrap();
+    for line in [
+        "--version",
+        "--version chip --bogus",
+        "new chip --version",
+        "info --json --version",
+        "drc chip TOP --version",
+        "import-lef chip --version",
+        "schematic --version",
+        "schematic create chip INV --library work --version",
+        "simulate --version",
+        "simulate chip INV --version --help",
+    ] {
+        let output = run(line);
+        assert_eq!((output.status.code(), stdout(&output)), (Some(0), concat!("siliconcraft-cli ", env!("CARGO_PKG_VERSION"), "\n")), "{line}");
+    }
+    assert!(fs::read_dir(&sandbox.0).unwrap().next().is_none(), "no project is made");
+
+    for (line, reason) in [
+        ("info --bogus --version", "unexpected option \"--bogus\""),
+        ("new chip --name --version", "--name requires a value"),
+        ("info -- --version", "--version is not a SiliconCraft project"),
+        ("version", "unknown command \"version\""),
+        ("--version=1", "unknown command \"--version=1\""),
+    ] {
+        let output = run(line);
+        assert_eq!(output.status.code(), Some(1), "{line}");
+        assert!(stderr(&output).contains(reason), "{line}: {}", stderr(&output));
+    }
+    assert!(stdout(&run("--help --version")).contains("\n  siliconcraft-cli --version\n"));
 }
 
 // The fixture uses arbitrary filename bytes, which APFS does not accept.

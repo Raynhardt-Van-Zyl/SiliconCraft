@@ -619,8 +619,8 @@ fn nets_that_cannot_be_extracted_are_an_error_and_not_a_report() {
     stdout(&sandbox.cli().args(["new", "unbound"]).output().unwrap());
     siliconcraft_storage::save(&sandbox.0.join("unbound"), &design.database).unwrap();
     let unbound = sandbox.cli().args(["nets", "unbound", "TOP", "--library", "analog"]).args(PDK).output().unwrap();
-    failure(unbound, "the project has no technology lock");
+    failure(unbound, "the project was made without a PDK package");
 
     fs::write(sandbox.0.join("process/vias.toml"), "vias = []").unwrap();
-    failure(on_cell(&sandbox, "nets", "TOP", &PDK), "expected locked PDK example/1.0");
+    failure(on_cell(&sandbox, "nets", "TOP", &PDK), "the same name and version, but not the same files");
 }

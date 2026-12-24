@@ -7,10 +7,10 @@ use proptest::sample::Index;
 use proptest::test_runner::{Config, TestRunner};
 
 use super::*;
-use crate::protocol::{Effect, GDS_FILE_PATTERN, MAX_EXACT, NAME_PATTERN, PATTERNS, Tools, check};
+use crate::protocol::{Effect, GDS_FILE_PATTERN, MAX_EXACT, NAME_PATTERN, NETLIST_FILE_PATTERN, PATTERNS, Tools, check};
 use crate::tools::args::READER;
 
-const READING: [&str; 16] = [
+const READING: [&str; 25] = [
     "project.inspect",
     "library.list",
     "library.list_cells",
@@ -25,11 +25,22 @@ const READING: [&str; 16] = [
     "technology.list_layers",
     "technology.list_rules",
     "history.audit_log",
+    "schematic.list_objects",
+    "schematic.list_nets",
+    "schematic.inspect_symbol",
+    "schematic.get_netlist",
+    "technology.list_devices",
     "verification.run_drc",
     "verification.get_coverage",
+    "verification.run_erc",
+    "verification.extract_nets",
+    "verification.run_lvs",
+    "verification.get_status",
 ];
 
-const EDITING: [&str; 24] = [
+const EXPORTING: [&str; 2] = ["export.write_gds", "export.write_netlist"];
+
+const EDITING: [&str; 36] = [
     "library.create",
     "library.create_cell",
     "cell.add_view",
@@ -46,6 +57,18 @@ const EDITING: [&str; 24] = [
     "net.assign_shape",
     "port.create",
     "port.remove",
+    "schematic.create",
+    "schematic.commit_edits",
+    "schematic.place_device",
+    "schematic.place_cell",
+    "schematic.move_instance",
+    "schematic.set_parameters",
+    "schematic.draw_wire",
+    "schematic.add_label",
+    "schematic.add_junction",
+    "schematic.add_port",
+    "schematic.remove_objects",
+    "schematic.generate_symbol",
     "transaction.commit",
     "transaction.preview",
     "layout.align_shapes",
@@ -69,8 +92,8 @@ fn names(tools: &[Value]) -> Vec<&str> {
 #[test]
 fn each_permission_lists_the_tools_that_work() {
     let (scratch, _, editor) = sample_client(Permission::Edit);
-    assert_eq!(names(&listed(&editor)), [&READING[..], &["export.write_gds"], &EDITING].concat());
-    assert_eq!(names(&listed(&scratch.serve(Permission::ReadOnly))), [&READING[..], &["export.write_gds"]].concat());
+    assert_eq!(names(&listed(&editor)), [&READING[..], &EXPORTING, &EDITING].concat());
+    assert_eq!(names(&listed(&scratch.serve(Permission::ReadOnly))), [&READING[..], &EXPORTING].concat());
     let session = Session::open(&scratch.0.join("project")).unwrap();
     assert_eq!(names(&listed(&Client::new(Project::new(session, Permission::ReadOnly, None).unwrap()))), READING);
 }
@@ -97,6 +120,7 @@ fn the_hints_say_which_tools_change_something() {
     let adding: Vec<_> = all().filter(|tool| tool.effect == Effect::Adds).map(|tool| tool.name).collect();
     let expected = [
         "export.write_gds",
+        "export.write_netlist",
         "library.create",
         "library.create_cell",
         "cell.add_view",
@@ -105,6 +129,13 @@ fn the_hints_say_which_tools_change_something() {
         "cell.place_array",
         "net.create",
         "port.create",
+        "schematic.create",
+        "schematic.place_device",
+        "schematic.place_cell",
+        "schematic.draw_wire",
+        "schematic.add_label",
+        "schematic.add_junction",
+        "schematic.add_port",
         "layout.combine_layers",
     ];
     assert_eq!(adding, expected);
@@ -149,7 +180,7 @@ fn every_schema_is_closed_and_uses_only_checked_keywords() {
             Some("string") => {
                 let pattern = schema["pattern"].as_str();
                 assert!(pattern.is_none_or(|pattern| PATTERNS.iter().any(|(known, _)| *known == pattern)), "{place}");
-                if pattern != Some(GDS_FILE_PATTERN) {
+                if pattern.is_none_or(|pattern| pattern == NAME_PATTERN) {
                     limits("minLength", "maxLength");
                 }
             }
@@ -178,7 +209,7 @@ fn every_schema_is_closed_and_uses_only_checked_keywords() {
     let unique: BTreeSet<_> = all().map(|tool| tool.name).collect();
     assert_eq!(unique.len(), all().count());
     let bytes: usize = all().map(|tool| tool.definition().to_string().len()).sum();
-    assert!(bytes < 54 * 1024, "the tool list has {bytes} bytes");
+    assert!(bytes < 80 * 1024, "the tool list has {bytes} bytes");
 }
 
 /// What JSON Schema says about the keywords above, written apart from the server's own check.
@@ -200,12 +231,13 @@ fn model(schema: &Value, value: &Value) -> bool {
         ("string", Value::String(text)) => {
             let fits = match schema["pattern"].as_str() {
                 Some(NAME_PATTERN) => !text.starts_with(char::is_whitespace) && !text.ends_with(char::is_whitespace) && !text.is_empty(),
-                Some(GDS_FILE_PATTERN) => {
+                Some(pattern @ (GDS_FILE_PATTERN | NETLIST_FILE_PATTERN)) => {
+                    let extension = if pattern == GDS_FILE_PATTERN { ".gds" } else { ".cir" };
                     let plain = text
                         .chars()
                         .enumerate()
                         .all(|(i, c)| matches!(c, '0'..='9' | 'A'..='Z' | 'a'..='z' | '_') || (i > 0 && matches!(c, '.' | '-')));
-                    plain && text.ends_with(".gds") && (5..=100).contains(&text.len())
+                    plain && text.ends_with(extension) && (5..=100).contains(&text.len())
                 }
                 _ => true,
             };
@@ -243,6 +275,7 @@ fn matching(schema: &Value) -> BoxedStrategy<Value> {
         }
         "string" => match schema["pattern"].as_str() {
             Some(GDS_FILE_PATTERN) => "[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,20}\\.gds".prop_map(Value::from).boxed(),
+            Some(NETLIST_FILE_PATTERN) => "[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,20}\\.cir".prop_map(Value::from).boxed(),
             Some(_) => "[a-zé\"\\\\]([ -~\n]{0,8}[a-z])?".prop_map(Value::from).boxed(),
             None => proptest::collection::vec(any::<char>(), number("minLength")..=number("maxLength").min(12))
                 .prop_map(|text| json!(text.into_iter().collect::<String>()))
@@ -342,7 +375,7 @@ fn schemas_and_handlers_agree() {
     let (_scratch, _, client) = sample_client(Permission::Edit);
     for tool in all() {
         let schema = tool.definition()["inputSchema"].clone();
-        let edits = matches!(tool.run, Run::Edit(_) | Run::Command(_));
+        let edits = tool.run.is_edit();
         let breakage = (any::<Index>(), 0..4_u8, proptest::sample::select(replacements.to_vec()));
         let mut runner = TestRunner::new(Config { cases: 48, failure_persistence: None, ..Config::default() });
         let result = runner.run(&(matching(&schema), breakage), |(mut arguments, (place, change, replacement))| {

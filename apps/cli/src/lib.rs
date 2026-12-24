@@ -30,6 +30,9 @@ pub use lvs::LvsArgs;
 pub use schematic::{NamedAnchor, SchematicAction, SchematicCommand, SchematicRequest};
 pub use simulate::{AskedMeasurement, SimulateCommand, SimulateRequest};
 
+/// The name and version, for a report about the program.
+const VERSION: &str = concat!("siliconcraft-cli ", env!("CARGO_PKG_VERSION"));
+
 const HELP: &str = "\
 Usage
   siliconcraft-cli new <dir> [--name <name>] [--pdk <dir>] [--json]
@@ -54,9 +57,11 @@ Usage
   siliconcraft-cli schematic --help
   siliconcraft-cli simulate --help
   siliconcraft-cli --help
+  siliconcraft-cli --version
 
 The directory name is used as the project name unless --name is supplied.
-Use new --pdk to bind an installed package and info --pdk to verify its lock.
+The commands with --pdk need a project that new --pdk made with an installed PDK package. A package
+cannot be added to a project later. info --pdk verifies that a package is the one of the project.
 GDSII import requires an existing destination library and a mapping for every GDSII pair in use.
 GDSII export requires a new output file and a mapping for every native layer in use.
 A label's text type takes the place of the datatype in a mapping.
@@ -127,6 +132,7 @@ pub enum CliCommand {
         json: bool,
     },
     Help,
+    Version,
     ImportGds {
         dir: PathBuf,
         file: PathBuf,
@@ -229,6 +235,7 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
         Some(name @ ("import-lef" | "export-lef")) => return lef::parse(name, args),
         Some("schematic") => return schematic::parse(args).map(CliCommand::Schematic),
         Some("help" | "--help" | "-h") => return Ok(CliCommand::Help),
+        Some("--version") => return Ok(CliCommand::Version),
         Some("simulate") => return simulate::parse(args).map(CliCommand::Simulate),
         Some("tools") => {
             return Err(Refusal::unsupported(WHAT, format!("{command:?} is planned")));
@@ -267,6 +274,7 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
         match option {
             Some("--") => positional_only = true,
             Some("--help" | "-h") => return Ok(CliCommand::Help),
+            Some("--version") => return Ok(CliCommand::Version),
             Some("--json") => json = true,
             Some("--name") if subcommand == Subcommand::New && name.is_none() => name = Some(text_option(&mut args, "--name")?.to_owned()),
             Some("--pdk") if takes_pdk && pdk.is_none() => {
@@ -353,19 +361,19 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
         Subcommand::Drc => {
             let cell = name.ok_or_else(|| Refusal::invalid(WHAT, "a cell name is required. Use --help for usage."))?;
             let library = library.ok_or_else(|| Refusal::invalid(WHAT, "--library is required to select a cell's library"))?;
-            let pdk = pdk.ok_or_else(|| Refusal::invalid(WHAT, "--pdk is required to load the project's design rules"))?;
+            let pdk = pdk.ok_or_else(|| pdk_required(WHAT, "to load the project's design rules"))?;
             Ok(CliCommand::Drc { dir, cell, library, pdk, json })
         }
         Subcommand::Nets => {
             let cell = name.ok_or_else(|| Refusal::invalid(WHAT, "a cell name is required. Use --help for usage."))?;
             let library = library.ok_or_else(|| Refusal::invalid(WHAT, "--library is required to select a cell's library"))?;
-            let pdk = pdk.ok_or_else(|| Refusal::invalid(WHAT, "--pdk is required to load the project's layers and vias"))?;
+            let pdk = pdk.ok_or_else(|| pdk_required(WHAT, "to load the project's layers and vias"))?;
             Ok(CliCommand::Nets { dir, cell, library, pdk, json })
         }
         Subcommand::Lvs => {
             let cell = name.ok_or_else(|| Refusal::invalid(WHAT, "a cell name is required. Use --help for usage."))?;
             let library = library.ok_or_else(|| Refusal::invalid(WHAT, "--library is required to select a cell's library"))?;
-            let pdk = pdk.ok_or_else(|| Refusal::invalid(WHAT, "--pdk is required to load the project's devices"))?;
+            let pdk = pdk.ok_or_else(|| pdk_required(WHAT, "to load the project's devices"))?;
             let netlist = netlist.ok_or_else(|| Refusal::invalid(WHAT, "--netlist is required to select the netlist file"))?;
             let top = top.ok_or_else(|| Refusal::invalid(WHAT, "--top is required to select a subcircuit of the netlist"))?;
             Ok(CliCommand::Lvs(LvsArgs { dir, cell, library, pdk, netlist, top, merge: merge.unwrap_or_default(), json }))
@@ -376,13 +384,22 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
             if subcommand == Subcommand::Shapes {
                 return Ok(CliCommand::Shapes { dir, cell, library, layer, json });
             }
-            let pdk = pdk.ok_or_else(|| Refusal::invalid(WHAT, "--pdk is required to load the project's manufacturing grid"))?;
+            let pdk = pdk.ok_or_else(|| pdk_required(WHAT, "to load the project's manufacturing grid"))?;
             Ok(match subcommand {
                 Subcommand::OffGrid => CliCommand::OffGrid { dir, cell, library, pdk, json },
                 _ => CliCommand::Snap { dir, cell, library, pdk, selected, json },
             })
         }
     }
+}
+
+/// A command without the package that it needs, and why it needs that. The project is not open yet, so this cannot
+/// say which package it is, or whether there is one.
+fn pdk_required(what: &'static str, why: &str) -> Refusal {
+    let advice = "Give the folder of the PDK package that the project was made with, which siliconcraft-cli info <dir> names. If the project \
+                  was made without one, one cannot be added later: make a new project with siliconcraft-cli new <new folder> --pdk <package \
+                  folder>";
+    Refusal::invalid(what, format!("--pdk is required {why}. {advice}"))
 }
 
 fn option_value<'a>(args: &mut impl Iterator<Item = &'a OsStr>, option: &str) -> Result<&'a OsStr> {
@@ -436,7 +453,7 @@ fn summary_json(summary: &ProjectSummary) -> String {
 fn summary_text(summary: &ProjectSummary) -> String {
     let technology = match &summary.technology {
         Some(lock) => format!("{} {} (SHA-256 {})", lock.name, lock.version, lock.sha256),
-        None => "none".to_owned(),
+        None => "none: the project was made without a PDK package, and one cannot be added later".to_owned(),
     };
     let libraries = if summary.libraries.is_empty() { "none".to_owned() } else { summary.libraries.join(", ") };
     format!("Project {}\nRevision {}\nTechnology {technology}\nLibraries {libraries}", summary.name, summary.revision.0)
@@ -670,6 +687,7 @@ pub fn execute(command: &CliCommand) -> Result<ExitCode> {
             report
         }
         CliCommand::Help => HELP.trim_end().to_owned(),
+        CliCommand::Version => VERSION.to_owned(),
         _ => return Err(Refusal::unsupported("cli::execute", "this workflow is planned")),
     };
     writeln!(io::stdout().lock(), "{output}").map_err(|error| Refusal::io("cli::execute", format!("standard output: {error}")))?;

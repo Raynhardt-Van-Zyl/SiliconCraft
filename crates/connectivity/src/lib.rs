@@ -228,11 +228,35 @@ pub struct NameCoverage {
     pub repeated: usize,
 }
 
+/// Everything besides shorts and opens that makes the [`Status`] of a result [`Status::Found`], in the view
+/// and in the cells placed under it.
+///
+/// A report that takes this apart without `..` no longer compiles when a kind is added, so it cannot leave
+/// one out unseen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LooseEnds<'a> {
+    /// [`Connectivity::unattached_labels`].
+    pub unattached_labels: &'a [UnattachedLabel],
+    /// [`Connectivity::dangling_cuts`].
+    pub dangling_cuts: &'a [DanglingCut],
+    /// [`Connectivity::without_area`].
+    pub without_area: &'a [PlacedShape],
+    /// [`Connectivity::uncovered_pins`].
+    pub uncovered_pins: &'a [UncoveredPin],
+}
+
+impl LooseEnds<'_> {
+    /// How many there are of all kinds together.
+    pub fn count(&self) -> usize {
+        let Self { unattached_labels, dangling_cuts, without_area, uncovered_pins } = self;
+        unattached_labels.len() + dangling_cuts.len() + without_area.len() + uncovered_pins.len()
+    }
+}
+
 /// What an extraction shows about the view (DESIGN_SPEC.md §16.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
-    /// There is a short, an open or a loose end. A loose end is a label on no net, a dangling cut, a
-    /// rectangle without area or an [`UncoveredPin`], in the view or in a cell placed under it.
+    /// There is a short, an open or one of the [`LooseEnds`].
     Found,
     /// Nothing was found, but the labels of the view name a net in fewer than two places. Neither a
     /// short nor an open could have shown.
@@ -302,6 +326,16 @@ impl Connectivity {
     /// While it is empty, drawing every such shape on its conductor's layer too would change no net.
     pub fn uncovered_pins(&self) -> &[UncoveredPin] {
         &self.uncovered_pins
+    }
+
+    /// The lists of loose ends together.
+    pub fn loose_ends(&self) -> LooseEnds<'_> {
+        LooseEnds {
+            unattached_labels: &self.unattached_labels,
+            dangling_cuts: &self.dangling_cuts,
+            without_area: &self.without_area,
+            uncovered_pins: &self.uncovered_pins,
+        }
     }
 
     /// The separations this was extracted with, sorted, each once. Empty for [`extract`], so the two
@@ -426,8 +460,7 @@ impl Connectivity {
         let shorted = on_each.iter().any(|&names| names > 1);
         // A name on several nets counts once for each of them.
         let open = on_each.iter().sum::<usize>() > names;
-        let loose_ends = [self.unattached_labels.len(), self.dangling_cuts.len(), self.without_area.len(), self.uncovered_pins.len()];
-        if shorted || open || loose_ends != [0; 4] {
+        if shorted || open || self.loose_ends().count() > 0 {
             Status::Found
         } else if names < 2 && repeated == 0 {
             Status::NotChecked
