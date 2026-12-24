@@ -13,8 +13,8 @@ const PAGE: &str = include_str!("../../../../README.md");
 const CLI: &str = "cargo run -p siliconcraft-cli -- ";
 const SERVER: &str = "cargo run -p siliconcraft-mcp -- ";
 
-/// Commands of the page that the tests do not run, and why.
-const NOT_RUN: [(&str, &str); 5] = [
+/// Commands of the page that the tests do not run, and why. The last ones are in its text and not in a block.
+const NOT_RUN: [(&str, &str); 11] = [
     ("git clone https://github.com/Raynhardt-Van-Zyl/SiliconCraft", "needs a network"),
     ("cd SiliconCraft", "is for the shell of the reader"),
     ("cargo build --release", "Cargo has built the programs under test"),
@@ -23,10 +23,17 @@ const NOT_RUN: [(&str, &str); 5] = [
         "cargo run --release -p siliconcraft-desktop -- ./amplifier --cell Amp --picture amp.png --size 1600x1000 --area \"-500,-600,1100,1300\"",
         "needs a program that Cargo does not build for these tests; apps/desktop/tests writes pictures",
     ),
+    ("cargo test --workspace", "runs these tests"),
+    ("cargo run", "is only the start of the commands"),
+    ("siliconcraft-cli nets", "is on the page with its arguments too"),
+    ("siliconcraft --help", "needs the desktop program"),
+    ("cargo add siliconcraft-netlist --git https://github.com/Raynhardt-Van-Zyl/SiliconCraft", "needs a network"),
+    ("cargo build --release -p siliconcraft-mcp", "Cargo has built the programs under test"),
 ];
 
-/// Commands of the page that find something in its example, and so end with 2.
-const FINDS: [&str; 2] = ["nets ", "off-grid "];
+/// Commands of the page that find something in its example and so end with 2, and what tells the reader so.
+const FINDS: [(&str, &str); 2] =
+    [("nets ", "So the example has one, and the command ends with 2."), ("off-grid ", "is off the grid, so `off-grid` ends with 2.")];
 
 /// What the page has for a reader who follows it.
 #[derive(Debug, PartialEq)]
@@ -58,6 +65,13 @@ fn named<'a>(prose: &'a str, words: &str) -> Vec<&'a str> {
     parts.as_chunks().0.iter().filter(|[before, _]| follows(before)).map(|[_, name]| *name).collect()
 }
 
+/// The commands in backquotes in a text, each on one line. A name without arguments is not one.
+fn commands(prose: &str) -> impl Iterator<Item = String> {
+    let programs = ["cargo", "git", "siliconcraft", "siliconcraft-cli", "siliconcraft-mcp"];
+    let spans = prose.split('`').skip(1).step_by(2).map(|span| span.split_whitespace().collect::<Vec<_>>());
+    spans.filter(move |words| words.len() > 1 && programs.contains(&words[0])).map(|words| words.join(" "))
+}
+
 /// Whether Bash, PowerShell 7 and Windows PowerShell 5.1 read a line as the same words. A backslash at its end, an
 /// apostrophe, a dollar sign or a comma outside of quotes are some that they do not. PowerShell also splits `-a.b` and
 /// `"a"b` in two, version 5.1 drops `""`, and Git Bash puts its own folder before a path that starts with a slash.
@@ -82,8 +96,9 @@ fn steps(page: &str) -> Result<Vec<Step<'_>>, String> {
     }
     for (index, part) in parts.iter().enumerate() {
         if index % 2 == 0 {
-            if part.contains("cargo run -") {
-                return Err(format!("a command outside of a block of commands: {part}"));
+            let unknown = commands(part).find(|command| NOT_RUN.iter().all(|(listed, _)| listed != command));
+            if let Some(command) = unknown.or_else(|| part.contains("cargo run -").then(|| (*part).to_owned())) {
+                return Err(format!("a command outside of a block of commands: {command}"));
             }
             steps.extend(named(part, "in the folder").into_iter().map(Step::Package));
             steps.extend(named(part, "LEF abstracts](docs/lef-abstracts.md) as").into_iter().map(Step::Abstracts));
@@ -131,7 +146,7 @@ pub(super) fn follow(lab: &Lab, cli: impl Fn() -> Command) -> Vec<(&'static str,
     for step in steps(PAGE).unwrap() {
         match step {
             Step::Cli(command) => {
-                let code = if FINDS.iter().any(|name| command.starts_with(name)) { 2 } else { 0 };
+                let code = if FINDS.iter().any(|(name, _)| command.starts_with(name)) { 2 } else { 0 };
                 reports.push((command, lab.run(&mut cli(), command, code)));
             }
             Step::Messages { file, args } => serve(lab, file, args),
@@ -140,8 +155,9 @@ pub(super) fn follow(lab: &Lab, cli: impl Fn() -> Command) -> Vec<(&'static str,
                 write_documented_package(&lab.0);
             }
             Step::Abstracts(file) => {
-                let page = include_str!("../../../../docs/lef-abstracts.md");
-                save(file, page.split("```lef\n").nth(1).unwrap().split("```").next().unwrap());
+                let page: Vec<_> = include_str!("../../../../docs/lef-abstracts.md").split("```lef\n").collect();
+                assert_eq!(page.len(), 2, "that page has one example");
+                save(file, page[1].split("```").next().unwrap());
             }
             Step::Save { file, text } => save(file, text),
             Step::Holds { file, text } => assert!(lab.read(file).contains(text), "{file} holds {}", lab.read(file)),
@@ -242,17 +258,20 @@ fn the_page_works_from_start_to_finish() {
         assert_eq!((device.model.as_deref(), &device.parameters), (Some(model), &sizes(w)));
     }
 
-    // The stand-in for ngspice gives other values than those of the page, for the same measurements.
+    // The stand-in for ngspice gives other values than those of the page, for the same measurements in the same units.
     let simulations = all("simulate ");
-    let measured = |text: &'static str| text.lines().filter_map(|line| line.split_once(" = ")).map(|(name, _)| name.trim());
-    let mut shown = measured(shown_values());
+    let mut shown = shown_values().lines();
     assert_eq!(simulations.len(), 2);
     for ((command, report), (corner, section)) in simulations.iter().zip([("typical", "tt"), ("slow", "ss")]) {
         assert!(report.contains(&format!("Corner \"{corner}\": section \"{section}\"")), "{report}");
         assert!(lab.read(&format!("inverter_{corner}.csv")).starts_with("v(v-sweep),v(in),v(out),i(vdd)\n0.0,0.0,1.8,"));
         assert!(report.contains("ERC passed the checked rules"), "{report}");
-        for name in shown.by_ref().take(command.matches("--measure").count()) {
-            assert!(command.contains(&format!("--measure \"{name}\"")) && report.contains(&format!("\n  {name} = ")), "{name}: {report}");
+        assert_eq!(shown.next(), Some(corner));
+        for line in shown.by_ref().take(command.matches("--measure").count()) {
+            let ((name, _), (_, unit)) = (line.split_once(" = ").unwrap(), line.rsplit_once(' ').unwrap());
+            assert!(command.contains(&format!("--measure \"{}\"", name.trim())), "{line}: {command}");
+            let same = |found: &str| found.starts_with(&format!("{name} = ")) && found.ends_with(&format!(" {unit}"));
+            assert!(report.lines().any(same), "{line}: {report}");
         }
     }
     assert_eq!(shown.next(), None);
@@ -261,11 +280,15 @@ fn the_page_works_from_start_to_finish() {
 #[test]
 fn the_other_blocks_and_the_list_of_this_test_are_up_to_date() {
     for (command, reason) in NOT_RUN {
-        assert!(PAGE.lines().any(|line| line == command), "the page has no command {command}, which {reason}");
+        let in_text = PAGE.split("```").step_by(2).flat_map(commands).any(|found| found == command);
+        assert!(in_text || PAGE.lines().any(|line| line == command), "the page has no command {command}, which {reason}");
+        assert!(is_the_same_in_every_shell(&command.replace("https://", "")), "shells read this command in different ways: {command}");
     }
     let steps = steps(PAGE).unwrap();
-    for name in FINDS {
+    let text = PAGE.split_whitespace().collect::<Vec<_>>().join(" ");
+    for (name, notice) in FINDS {
         assert!(steps.iter().any(|step| matches!(step, Step::Cli(command) if command.starts_with(name))), "{name}");
+        assert!(text.contains(notice), "the page does not say that `{name}` ends with 2");
     }
     let settings = steps.iter().find_map(|step| if let Step::Settings(text) = step { Some(*text) } else { None });
     let settings: Value = serde_json::from_str(settings.unwrap()).unwrap();
@@ -312,6 +335,9 @@ fn a_page_with_something_that_the_test_does_not_do_is_an_error() {
         (format!("Text.\n\n```sh\n{new}\n"), "without an end"),
         (format!("Type `{new}`."), "outside of a block"),
         ("Type `cargo run --release -p siliconcraft-cli -- new ./chip`.".into(), "outside of a block"),
+        (format!("Type this:\n\n    {new}\n"), "outside of a block"),
+        ("Type `siliconcraft-cli\nnew ./chip`.".into(), "a block of commands: siliconcraft-cli new ./chip"),
+        ("The program `siliconcraft-cli` is new. Type `cargo clean`.".into(), "a block of commands: cargo clean"),
         ("Text.\n\n```text\nPassed\n```\n".into(), "does not know"),
         ("Text.\n\n```spice\n.end\n```\n".into(), "does not know"),
     ] {

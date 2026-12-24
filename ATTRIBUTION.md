@@ -74,7 +74,7 @@ that covers this code and its MIT licence text.
 ## Crates from crates.io
 
 These are the direct dependencies, used unchanged. `Cargo.lock` has the exact version and checksum of each, and
-of the crates that they bring. `cargo deny` checks the licences of all of them.
+of the crates that they bring.
 
 | Crate | Licence | Used for |
 | --- | --- | --- |

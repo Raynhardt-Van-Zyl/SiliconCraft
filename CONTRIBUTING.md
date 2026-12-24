@@ -57,7 +57,8 @@ Every PR:
 - updates [CAPABILITIES.md](CAPABILITIES.md) when it adds or changes a capability;
 - names its known limitations.
 
-CI runs these commands. The last one needs `cargo install --locked cargo-deny` once.
+CI runs these commands, and checks that everything also compiles with Rust 1.95. The last command needs
+`cargo install --locked cargo-deny` once.
 
 ```sh
 cargo fmt --all --check

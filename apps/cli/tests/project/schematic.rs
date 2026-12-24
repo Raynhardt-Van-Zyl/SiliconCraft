@@ -7,15 +7,15 @@ use super::*;
 
 pub(super) const PDK: &str = "pdks/example/1.0.0";
 
-/// The file blocks of the page that describes a package, in the folder that the README uses.
+/// Every block of the page that describes a package, as the file that its first line names, in the folder that the
+/// README uses.
 pub(super) fn write_documented_package(sandbox: &Sandbox) {
     let package = sandbox.0.join(PDK);
-    fs::create_dir_all(package.join("models")).unwrap();
-    for (fence, comment) in [("```toml\n", "# "), ("```spice\n", "* ")] {
-        for block in include_str!("../../../../docs/pdk-package-format.md").split(fence).skip(1) {
-            let text = block.split("```").next().unwrap();
-            fs::write(package.join(text.lines().next().unwrap().strip_prefix(comment).unwrap()), text).unwrap();
-        }
+    for block in include_str!("../../../../docs/pdk-package-format.md").split("```").skip(1).step_by(2) {
+        let text = block.split_once('\n').unwrap().1;
+        let file = package.join(text.lines().next().unwrap().strip_prefix(['#', '*']).unwrap().strip_prefix(' ').unwrap());
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
     }
 }
 

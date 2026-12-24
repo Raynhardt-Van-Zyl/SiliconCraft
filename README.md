@@ -531,9 +531,9 @@ blocks and code models stay refused, because they can run programs.
 
 ## Connecting an AI agent
 
-`siliconcraft-mcp` serves one project to an MCP client over standard input and output. Build it with
-`cargo build --release -p siliconcraft-mcp` and add it to your client's list of servers. Many clients read
-this form:
+`siliconcraft-mcp` serves one project to an MCP client over standard input and output. It has been tested with
+a scripted client, but not with an AI client yet. Build it with `cargo build --release -p siliconcraft-mcp` and
+add it to your client's list of servers. Many clients read this form:
 
 ```json
 {
