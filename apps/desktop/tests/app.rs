@@ -202,9 +202,9 @@ fn a_picture_shows_the_layout_and_leaves_the_project_alone() {
 
 /// What the program says about labels in a picture is what the picture has.
 #[test]
-fn a_label_is_one_pixel_and_only_beside_the_shapes_of_its_layer() {
+fn a_label_is_one_pixel_that_does_not_show_inside_the_shapes_of_its_layer() {
     let sandbox = Sandbox::new();
-    let picture = |name: &str, labels: &[(i64, i64)]| {
+    let picture = |name: &str, (size, area): (&str, &str), labels: &[(i64, i64)]| {
         sandbox.project(name, |design| {
             let library = design.create_library("lib").unwrap();
             let cell = design.create_cell(library, "top").unwrap();
@@ -215,17 +215,29 @@ fn a_label_is_one_pixel_and_only_beside_the_shapes_of_its_layer() {
             }
         });
         let file = format!("{name}.png");
-        let output = sandbox.run(&[name, "--picture", &file, "--size", "400x300", "--area", "0,0,1000,750"]);
-        let sentence = "A label is one pixel in a picture, in the colour of its layer, and cannot be seen on a shape of that layer. \
+        let output = sandbox.run(&[name, "--picture", &file, "--size", size, "--area", area]);
+        let sentence = "A label is one pixel in a picture, in the colour of its layer, and cannot be seen inside a shape of that layer. \
                         The window shows the texts.\n";
         assert_eq!(answer(&output, 0).contains(sentence), !labels.is_empty(), "{}", text(&output.stdout));
         from_png_bytes(&fs::read(sandbox.0.join(file)).unwrap()).unwrap().rgba
     };
-    let bare = picture("bare", &[]);
-    assert_eq!(picture("covered", &[(500, 100), (0, 0), (1000, 200)]), bare);
-    let beside = picture("beside", &[(500, 100), (500, 400)]);
-    let changed: Vec<usize> = (0..400 * 300).filter(|pixel| bare[4 * pixel..][..4] != beside[4 * pixel..][..4]).collect();
+    let changes = |before: &[u8], after: &[u8]| -> Vec<usize> {
+        before.chunks(4).zip(after.chunks(4)).enumerate().filter(|(_, (before, after))| before != after).map(|(pixel, _)| pixel).collect()
+    };
+    let view = ("400x300", "0,0,1000,750");
+    let bare = picture("bare", view, &[]);
+    assert_eq!(picture("covered", view, &[(500, 100), (0, 0), (1000, 200)]), bare);
+    let beside = picture("beside", view, &[(500, 100), (500, 400)]);
+    let changed = changes(&bare, &beside);
     assert_eq!(changed.len(), 1);
+    // At one nanometre for a pixel, the edges on the right and at the bottom belong to the pixels next to the shape. So
+    // a label there can be seen, and the sentence must not say more than "inside".
+    let exact = ("1024x300", "0,0,1000,200");
+    let plain = picture("plain", exact, &[]);
+    let edges = picture("edges", exact, &[(1000, 100), (500, 0)]);
+    let on_the_canvas = changes(&plain, &edges).into_iter().filter(|pixel| plain[4 * pixel..][..4] == plain[..4]);
+    assert_eq!(on_the_canvas.count(), 2);
+    assert_eq!(picture("within", exact, &[(999, 100), (500, 1), (0, 200)]), plain);
     let colour = &beside[4 * changed[0]..][..4];
     assert!(bare.chunks(4).any(|pixel| pixel == colour), "the shape has the colour of the label");
 }

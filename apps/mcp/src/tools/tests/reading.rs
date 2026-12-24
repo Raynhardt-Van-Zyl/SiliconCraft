@@ -313,9 +313,9 @@ fn tools_that_need_the_pdk_say_so() {
     let export = json!({"cell_id": sample.top.0, "file_name": "top.gds"});
     // Every tool gives the reason of the engine, and who can do something about it. An export has another way,
     // which the client can take.
-    let check = |client: &Client, reason: &str| {
+    let check = |client: &Client, reason: &str, how: &str| {
         let reason = format!("engine::Session::technology does not support this: {reason}");
-        let whole = format!("{reason}. Only the person who runs this server can start it with another project or with --pdk");
+        let whole = format!("{reason}. Only the person who runs this server can start it {how}");
         for (tool, arguments) in calls.clone() {
             assert_eq!(client.refused(tool, arguments), ("unsupported".to_owned(), whole.clone()), "{tool}");
         }
@@ -323,9 +323,13 @@ fn tools_that_need_the_pdk_say_so() {
         let expected = format!("mcp::write_gds refused invalid input: `layers` is needed without the project's PDK: {reason}");
         assert_eq!(client.refused("export.write_gds", export.clone()), ("invalid".to_owned(), expected));
     };
-    check(&client, "the technology of the project is not loaded: open the project with its installed PDK package, --pdk <folder> of \"example 1\"");
+    check(
+        &client,
+        "the technology of the project is not loaded: open the project with its installed PDK package, --pdk <folder> of \"example 1\"",
+        "with --pdk",
+    );
 
-    // A project that was made without a package has none to load.
+    // A project that was made without a package has none to load, and the server would refuse --pdk for it.
     let bare = scratch.0.join("bare");
     drop(Session::create(&bare, "Bare", None).unwrap());
     storage::save(&bare, &sample.database).unwrap();
@@ -335,6 +339,7 @@ fn tools_that_need_the_pdk_say_so() {
         &client,
         "the project was made without a PDK package, and one cannot be added later. To work with a package, make a new project with it: \
          siliconcraft-cli new <new folder> --pdk <package folder>",
+        "with another project",
     );
     // Any other refusal is not about a package.
     assert!(!client.refused("cell.inspect", json!({"cell_id": 999})).1.contains("--pdk"));

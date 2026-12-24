@@ -63,11 +63,17 @@ fn a_project_without_a_package_gets_one_message_from_every_command() {
 #[test]
 fn a_command_without_the_package_of_its_project_asks_for_that_one() {
     let sandbox = project();
+    run(&sandbox, "new bare", 0);
     for command in NEED_A_PACKAGE {
-        let refused = run(&sandbox, &command.replace("{}", "chip"), 1);
-        assert!(refused.contains("--pdk is required "), "{command}: {refused}");
-        let advice = ". Give the folder of the PDK package that the project was made with. siliconcraft-cli info <dir> names it\n";
-        assert!(refused.ends_with(advice), "{command}: {refused}");
+        // The command line is refused before the project is opened, so the answer has to be right for both kinds of project.
+        for project in ["chip", "bare"] {
+            let refused = run(&sandbox, &command.replace("{}", project), 1);
+            assert!(refused.contains("--pdk is required "), "{command}: {refused}");
+            let advice = ". Give the folder of the PDK package that the project was made with, which siliconcraft-cli info <dir> names. If the project \
+                          was made without one, one cannot be added later: make a new project with siliconcraft-cli new <new folder> --pdk <package \
+                          folder>\n";
+            assert!(refused.ends_with(advice), "{command}: {refused}");
+        }
     }
     assert!(run(&sandbox, "info chip", 0).contains("\nTechnology example 1.0.0 (SHA-256 "));
     // Whether this one needs the package depends on the project, so it can say which it is.

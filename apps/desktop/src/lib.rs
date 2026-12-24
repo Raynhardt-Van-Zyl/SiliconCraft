@@ -118,7 +118,7 @@ fn write_picture(viewer: &mut Viewer, options: &PictureOptions) -> Result<ExitCo
     // Not a larger mark: that would keep its size in pixels at every zoom, and in a picture of a large cell the
     // marks would cover the layout.
     let texts =
-        "A label is one pixel in a picture, in the colour of its layer, and cannot be seen on a shape of that layer. The window shows the texts.";
+        "A label is one pixel in a picture, in the colour of its layer, and cannot be seen inside a shape of that layer. The window shows the texts.";
     let texts = has_labels.then(|| texts.to_owned());
     for text in viewer.message().into_iter().chain(viewer.sentences()).chain(texts).chain(viewer.pdk_note()) {
         print(&text);

@@ -393,9 +393,11 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
 }
 
 /// A command without the package that it needs, and why it needs that. The project is not open yet, so this cannot
-/// say which package it is.
+/// say which package it is, or whether there is one.
 fn pdk_required(what: &'static str, why: &str) -> Refusal {
-    let advice = "Give the folder of the PDK package that the project was made with. siliconcraft-cli info <dir> names it";
+    let advice = "Give the folder of the PDK package that the project was made with, which siliconcraft-cli info <dir> names. If the project \
+                  was made without one, one cannot be added later: make a new project with siliconcraft-cli new <new folder> --pdk <package \
+                  folder>";
     Refusal::invalid(what, format!("--pdk is required {why}. {advice}"))
 }
 

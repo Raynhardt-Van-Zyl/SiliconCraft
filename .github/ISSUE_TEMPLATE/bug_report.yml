@@ -34,7 +34,8 @@ body:
     attributes:
       label: Version or commit
       description: |
-        The version, such as 0.1.0. Every program prints its own with `--version`, for example `siliconcraft-cli --version`.
+        The version, such as 0.1.0. Every program prints its own with `--version`, for example `siliconcraft-cli --version`,
+        or `cargo run -p siliconcraft-cli -- --version` in the source.
         If you built from source that is not a release, give the commit hash, which `git rev-parse HEAD` prints.
     validations:
       required: true
