@@ -7,9 +7,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use siliconcraft_adapters::{Analysis, ModelFile, NgspiceJob, Refusal, Result, RunOptions, Tool, detect, run_ngspice};
+use proptest::prelude::*;
+use proptest::sample::select;
+use proptest::strategy::ValueTree;
+use proptest::test_runner::TestRunner;
+use siliconcraft_adapters::{Analysis, ModelFile, NgspiceJob, Refusal, Result, RunOptions, Tool, check_ngspice, detect, run_ngspice};
 use siliconcraft_netlist::{Dialect, Netlist, parse};
 use siliconcraft_waveform::{Values, WaveformSet};
+
+/// The cards that the adapter accepts, which its unit tests use too.
+#[path = "../src/cards/nets/forms.rs"]
+mod forms;
 
 /// Simulate the main circuit `netlist` with the given testbench and models.
 fn simulate_with(netlist: &str, testbench: &str, models: &[ModelFile], analysis: &Analysis) -> Result<WaveformSet> {
@@ -184,4 +192,219 @@ fn a_small_circuit_cannot_take_all_the_memory() {
     let testbench = format!(".func f(x) {{x*x}}\nB1 a 0 I={}v(a){}", "f(".repeat(22), ")".repeat(22));
     let refused = simulate_within(&options, "R1 a 0 1k", &testbench, &[], &Analysis::OperatingPoint);
     assert!(matches!(&refused, Err(Refusal::Tool { reason, .. }) if reason.contains("bytes of memory")), "{refused:?}");
+}
+
+/// Whether two voltages are the same but for the rounding of a sum in ngspice.
+fn is_close(found: Option<f64>, expected: f64) -> bool {
+    found.is_some_and(|found| (found - expected).abs() < 1e-9)
+}
+
+fn voltage(point: &WaveformSet, name: &str) -> Option<f64> {
+    point.signals.iter().any(|signal| signal.name == name).then(|| real(point, name)[0])
+}
+
+/// What is wrong with the first point of a circuit that is all in the testbench.
+fn difference(circuit: &str, analysis: &Analysis, expected: &[(&str, f64)]) -> Option<String> {
+    let point = match simulate("R9 idle 0 1k", circuit, analysis) {
+        Ok(point) => point,
+        Err(refusal) => return Some(refusal.to_string()),
+    };
+    let wrong = expected.iter().find(|(name, expected)| !is_close(voltage(&point, name), *expected));
+    wrong.map(|(name, expected)| format!("{name} is {:?} and not {expected}", voltage(&point, name)))
+}
+
+/// A current of 1 A into 1 kohm on each net, so that one with nothing else on it has 1000 V.
+fn loads(nets: &[&str]) -> String {
+    nets.iter().map(|net| format!("I{net} 0 {net} 1\nR{net} {net} 0 1k\n")).collect()
+}
+
+/// Every card that the unit tests call harmless means to ngspice what it says.
+#[test]
+#[ignore = "needs an installed ngspice"]
+fn accepted_cards_are_read_as_they_are_written() {
+    let op = Analysis::OperatingPoint;
+    // A parameter `w` that is not read has another value.
+    let default = |card: &str| if card.to_ascii_lowercase().contains('w') { 99 } else { 2 };
+    let sources = "V1 a 0 1\nV2 b 0 2\nV3 zw 0 {w}\n.ends\n";
+    let mut wrong = Vec::new();
+    let mut check = |form: &str, difference: Option<String>| wrong.extend(difference.map(|difference| format!("{form:?}: {difference}")));
+    for form in forms::SUBCIRCUITS {
+        let circuit = format!("{}.param w={}\nX1 p q s\n.subckt {form}\n{sources}", loads(&["p", "q"]), default(form));
+        check(form, difference(&circuit, &op, &[("v(p)", 1.0), ("v(q)", 2.0), ("v(x1.zw)", 2.0)]));
+    }
+    for form in forms::INSTANCES {
+        let circuit = format!("{}{form}\n.subckt s a b w={} k=1\n{sources}", loads(&["p", "q"]), default(form));
+        let inner = if form.starts_with("X(") { "v(x(3).zw)" } else { "v(x1.zw)" };
+        check(form, difference(&circuit, &op, &[("v(p)", 1.0), ("v(q)", 2.0), (inner, 2.0)]));
+    }
+    for form in forms::GLOBALS {
+        let circuit = format!("{}X1 s\n.subckt s\nV1 a 0 1\nV2 b 0 2\n.ends\n.global {form}", loads(&["a", "b"]));
+        check(form, difference(&circuit, &op, &[("v(a)", 1.0), ("v(b)", 2.0)]));
+    }
+    for form in forms::VOLTAGES {
+        let circuit = format!("C1 a 0 1\nR1 a 0 1meg\nC2 b 0 1\nR2 b 0 1meg\n.ic {form}");
+        check(form, difference(&circuit, &transient("1u", "2u", None), &[("v(a)", 2.0), ("v(b)", 3.0)]));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+#[ignore = "needs an installed ngspice"]
+fn a_file_of_models_with_every_harmless_form_is_simulated() -> Result<()> {
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("foundry {}.lib", std::process::id()));
+    fs::write(&path, forms::FOUNDRY).expect("a file of models");
+    let run = |section: &str| {
+        let models = [ModelFile { path: path.clone(), sha256: None, section: Some(section.into()) }];
+        let circuit = "X1 p 0 0 rpoly w=1u\nX2 d d 0 0 nch_1 w=2u nf=2\nX3 low 0 tie\nX4 dummy\nR1 p low 1g\nR2 d 0 1k";
+        simulate_with(circuit, "I1 0 p 1m", &models, &Analysis::OperatingPoint)
+    };
+    let results = [run("tt"), run("ss")];
+    let _ = fs::remove_file(&path);
+    for (result, expected) in results.into_iter().zip([0.492, 0.592]) {
+        let point = result?;
+        assert!((real(&point, "v(p)")[0] - expected).abs() < 1e-5, "{}", real(&point, "v(p)")[0]);
+    }
+    Ok(())
+}
+
+/// The reasons to refuse are what ngspice does with these circuits. Without the checks they would run and give this.
+#[test]
+#[ignore = "needs an installed ngspice"]
+fn refused_circuits_are_refused_before_ngspice_starts() {
+    let cell = |ports: &str| format!("V1 a 0 10\nR1 a y 1k\nR2 vss 0 1k\nX1 y vss s\n.subckt s {ports}\nR1 p gnd 1k\n.ends");
+    for (circuit, reason) in [
+        (cell("p,gnd"), "\".subckt s p,gnd\": \"p,gnd\": ngspice 42 does not split this card at a comma"),
+        (cell("p w=1 gnd"), "\".subckt s p w=1 gnd\": \"gnd\" behind the parameter \"w\""),
+        (cell("p gnd"), "\"X1 y vss s\" connects \"vss\" to the port \"gnd\" of \"s\""),
+        (cell("p"), "the number of nets is 2, but the number of ports of \"s\" is 1"),
+    ] {
+        let refused = simulate("R9 idle 0 1k", &circuit, &Analysis::OperatingPoint).expect_err(&circuit);
+        assert!(matches!(refused, Refusal::Unsupported { .. }) && refused.to_string().contains(reason), "{refused}");
+    }
+}
+
+/// One of `spellings`, and most of the time the first.
+fn mostly(spellings: &[&str]) -> impl Strategy<Value = String> + Clone + use<> {
+    let spellings: Vec<String> = spellings.iter().map(|&spelling| spelling.to_owned()).collect();
+    prop_oneof![12 => Just(spellings[0].clone()), 1 => select(spellings)]
+}
+
+/// The cards of a cell with the ports `a`, `b` and `c`, a parameter `w` of 2 and a parameter `k` of 3, on the nets `p`, `q` and
+/// `r`. There is a `#` where the number of the cell belongs. Many of these spellings are odd, but somebody who reads one sees
+/// that circuit.
+fn spelling() -> impl Strategy<Value = String> {
+    let gap = || {
+        mostly(&[
+            " ",
+            "  ",
+            "\t",
+            ", ",
+            " ,",
+            " , ",
+            "\n+ ",
+            "\n+",
+            ",",
+            ",,",
+            " ; x\n+ ",
+            " $ x=1\n+ ",
+            "\n* x\n+ ",
+            " params: ",
+            " ( ",
+            " (",
+            ") ",
+            " ) ",
+            ") (",
+            "),(",
+            ")",
+            "\" \"",
+            "\"",
+            " x=1 ",
+        ])
+    };
+    let names = move |names: [&str; 3]| {
+        let name = |name: &str| {
+            mostly(&["N", "(N)", "( N )", "\"N\"", "'N'", "{N}", "((N))"].map(|odd| odd.replace('N', name)).each_ref().map(String::as_str))
+        };
+        // Some lists have brackets around all or a part of them.
+        let start = mostly(&["", "(", "(", "( ", ",", "\""]);
+        let end = mostly(&["", ")", ")", " )", ",", "\""]);
+        (0..5, start, name(names[0]), gap(), name(names[1]), gap(), name(names[2]), end).prop_map(|(wrap, start, a, first, b, second, c, end)| {
+            let (open, close) = if wrap == 0 { ("(", ")") } else { ("", "") };
+            (format!("{open}{start}{a}{first}{b}"), format!("{second}{c}{end}{close}"))
+        })
+    };
+    let parameters = move || {
+        let start = mostly(&[" ", " params: ", " params:", "params: ", " PARAMS: ", "\n+ ", ", ", " ,", ",", "", " params ", " param: "]);
+        let equal = || mostly(&["=", " = ", "= ", " =", "\n+ = ", "=="]);
+        let w = mostly(&["2", "{2}", "'2'", "{1 + 1}", "1 + 1", "\"2\"", "(1+1)", "max(1,2)", "1+1", "{1}*2", "\"1 + 1\""]);
+        let k = mostly(&["3", "{3}", "'3'", "'1 + 2'", "1 + 2", "\"3\"", "1+2", "(1 + 2)", "'1'+2", "max(1, 3)"]);
+        (start, equal(), w, gap(), equal(), k)
+            .prop_map(|(start, first, w, gap, second, k)| (format!("{start}w{first}{w}{gap}"), format!("k{second}{k}")))
+    };
+    let end = || mostly(&["", " ; x=1 y", " $ x", " // x", ";x", " * x", ",", " params:", " /"]);
+    // One time in ten, the last port stands behind the first parameter.
+    let card = (names(["a", "b", "c"]), parameters(), end(), 0..10).prop_map(|((ab, c), (w, k), end, late)| {
+        if late == 0 { format!("{ab}{w}{} {k}{end}", c.trim_start()) } else { format!("{ab}{c}{w}{k}{end}") }
+    });
+    let cell = "V1 a 0 1\nV2 b 0 2\nV3 c 0 3\nV4 zw 0 {w}\nV5 zk 0 {k}\n.ends\n";
+    let nets = (mostly(&[" ", ",", "\t", ""]), names(["p#", "q#", "r#"]), mostly(&[" ", " / ", ", ", ",", ""]))
+        .prop_map(|(start, (pq, r), place)| format!("X#{start}{pq}{r}{place}s#"));
+    let of_subcircuit = (card, nets.clone(), end()).prop_map(move |(card, nets, end)| format!("{nets}{end}\n.subckt s# {card}\n{cell}"));
+    let of_instance =
+        (nets, parameters(), end()).prop_map(move |(nets, (w, k), end)| format!("{nets}{w}{k}{end}\n.subckt s# a b c w=9 k=9 x=0\n{cell}"));
+    prop_oneof![of_subcircuit, of_instance]
+}
+
+/// Simulate all circuits together and compare each with what is written. Returns how many of them stop ngspice.
+fn compare(circuits: &[(usize, String)]) -> usize {
+    if circuits.is_empty() {
+        return 0;
+    }
+    let text: String = circuits
+        .iter()
+        .map(|(at, circuit)| loads(&["p", "q", "r"].map(|net| format!("{net}{at}")).each_ref().map(|net| net.as_str())) + circuit)
+        .collect();
+    match simulate("R9 idle 0 1k", &text, &Analysis::OperatingPoint) {
+        Ok(point) => {
+            for (at, circuit) in circuits {
+                let names = [format!("v(p{at})"), format!("v(q{at})"), format!("v(r{at})"), format!("v(x{at}.zw)"), format!("v(x{at}.zk)")];
+                let found = names.map(|name| voltage(&point, &name));
+                let is_right = found.iter().zip([1.0, 2.0, 3.0, 2.0, 3.0]).all(|(found, expected)| is_close(*found, expected));
+                assert!(is_right, "ngspice reads something else here, {found:?}:\n{circuit}");
+            }
+            0
+        }
+        Err(Refusal::Tool { .. }) if circuits.len() == 1 => {
+            println!("ngspice stops at {}", circuits[0].1.split("\nV1").next().unwrap_or_default().replace('\n', "\\n"));
+            1
+        }
+        Err(Refusal::Tool { .. }) => {
+            let (first, second) = circuits.split_at(circuits.len() / 2);
+            compare(first) + compare(second)
+        }
+        Err(refusal) => panic!("the circuits were accepted one by one, but not together: {refusal}"),
+    }
+}
+
+/// However a circuit is spelled, it is refused, or ngspice stops, or it is simulated as it is written.
+#[test]
+#[ignore = "needs an installed ngspice"]
+fn random_spellings_are_refused_or_simulated_as_written() {
+    const RUNS: usize = 10;
+    const EACH: usize = 200;
+    let netlist = parse("title\nR9 idle 0 1k\n", Dialect::Ngspice).expect("a netlist");
+    let is_accepted =
+        |testbench: &str| check_ngspice(&NgspiceJob { netlist: &netlist, testbench, models: &[], analysis: &Analysis::OperatingPoint }).is_ok();
+    let mut runner = TestRunner::default();
+    let spelling = spelling();
+    let (mut accepted, mut stopped) = (0, 0);
+    for _ in 0..RUNS {
+        let circuits = (0..EACH).map(|at| (at, spelling.new_tree(&mut runner).expect("a spelling").current().replace('#', &at.to_string())));
+        let circuits: Vec<_> = circuits.filter(|(_, circuit)| is_accepted(circuit)).collect();
+        accepted += circuits.len();
+        stopped += compare(&circuits);
+    }
+    println!("{accepted} of {} accepted, of which {stopped} stopped ngspice", RUNS * EACH);
+    // Otherwise this would say little.
+    assert!((accepted - stopped) * 10 > RUNS * EACH && stopped * 10 < accepted, "{accepted} accepted, {stopped} stopped");
 }

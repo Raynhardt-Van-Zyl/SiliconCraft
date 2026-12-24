@@ -75,6 +75,9 @@ fn parameters_keep_their_text() {
     refused("M1 d g s b nch w=1 off", ngspice, "\"off\" comes after a parameter");
     refused("M1 d g s b nch w=1 W=2", ngspice, "\"W\" is given twice");
     refused("M1 d g s b nch 2=1", ngspice, "does not start with a letter");
+    for line in [".subckt s a b params:w=1", "X1 a b s params:w=2", "X1 a b s param:w=2", ".subckt s a b w=1 params:k=2"] {
+        refused(line, ngspice, "has a colon");
+    }
     refused("M1 d g s b nch w={a", ngspice, "not closed");
     refused("M1 d g s b nch w='a", ngspice, "not closed");
     refused("M1 d g s b nch w={'a'}", ngspice, "inside an expression");

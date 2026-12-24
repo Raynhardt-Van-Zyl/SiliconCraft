@@ -11,12 +11,13 @@
 
 use std::collections::BTreeSet;
 
-pub(crate) use ports::{Text, refuse_ground_ports};
+pub(crate) use ports::{Text, refuse_misconnected};
 
 use crate::log::quoted;
 use crate::ngspice::WHAT;
 use crate::{Refusal, Result};
 
+mod nets;
 mod ports;
 
 /// Where a text stands in the input of ngspice.
@@ -104,8 +105,10 @@ pub(crate) fn check(text: &[u8], role: Role, place: &str) -> Result<Vec<String>>
         names.extend(check_card(card, role)?);
         Ok(())
     })?;
-    // In a comment, as in `.param w=3 ; gnd = 0`, it is no parameter.
-    each_card_of(text, place, without_comment, refuse_parameter_gnd)?;
+    each_card_of(text, place, without_comment, |card| {
+        refuse_parameter_gnd(card)?;
+        nets::refuse_misread(card)
+    })?;
     Ok(names)
 }
 
@@ -117,6 +120,7 @@ pub(crate) fn check_written(text: &str, place: &str) -> Result<Vec<String>> {
         names.extend(check_card(card, Role::Circuit).map_err(|reason| format!("{}: {reason}", quoted(card)))?);
         Ok(())
     })?;
+    each_card_of(text.as_bytes(), place, without_comment, nets::refuse_misread)?;
     Ok(names)
 }
 
@@ -254,6 +258,7 @@ fn possible_nets<'a>(head: &str, rest: &'a str) -> impl Iterator<Item = &'a str>
         _ => rest,
     };
     nets.split(move |c: char| c.is_ascii_whitespace() || c == ',' || is_expression && "=(){}'\"*/+-?:<>&|!^".contains(c))
+        .map(|word| word.trim_matches(['(', ')', '"']))
 }
 
 /// Collect the definitions of a text that [`check`] has accepted: those of one of its `.lib` sections, or
@@ -265,14 +270,16 @@ pub(crate) fn definitions(text: &[u8], section: Option<&str>, nets: &BTreeSet<St
     // The parameters of the subcircuit that is being read, and whether it places another one.
     let mut parameters = Vec::new();
     let mut places = false;
-    each_card(text, "the text", |card| {
+    each_card_of(text, "the text", without_comment, |card| {
         let card = card.to_ascii_lowercase();
-        let (head, rest) = card.split_once([' ', '\t']).unwrap_or((&card, ""));
+        let (head, rest) = nets::split_head(&card);
         let first = || rest.split_ascii_whitespace().next().unwrap_or_default();
         match head {
             ".lib" => inside = section.is_some_and(|section| first().eq_ignore_ascii_case(section)),
             ".endl" => inside = section.is_none(),
             _ if !inside => {}
+            // Inside a subcircuit too, it is about all of them.
+            ".global" => found.globals.extend(nets::globals(rest).map(str::to_owned)),
             ".subckt" => {
                 let (name, rest) = rest.trim_start().split_once([' ', '\t']).unwrap_or((rest.trim_start(), ""));
                 if depth == 0 {
@@ -312,7 +319,6 @@ pub(crate) fn definitions(text: &[u8], section: Option<&str>, nets: &BTreeSet<St
             ".temp" => {
                 found.names.insert((Kind::Option, "temp".to_owned()));
             }
-            ".global" => found.globals.extend(rest.split_ascii_whitespace().map(str::to_owned)),
             _ => {}
         }
         Ok(())
@@ -377,6 +383,10 @@ fn check_card(card: &str, role: Role) -> std::result::Result<Vec<String>, String
             if !MODEL_TYPES.contains(&kind) {
                 return Err(format!("the model type {} is not one that this adapter passes on", quoted(kind)));
             }
+            if matches!(kind, "r" | "res" | "c" | "l") && name.trim_start_matches(['+', '-']).starts_with(|c: char| c == '.' || c.is_ascii_digit()) {
+                let name = quoted(name);
+                return Err(format!("ngspice 42 takes the model name {name} on an element for a number, which is its value; start it with a letter"));
+            }
         }
         (".option" | ".options", _) => drop(check_options(&card[head.len()..])?),
         (".save", Role::Circuit) => {
@@ -417,7 +427,8 @@ fn refuse_replaced<'a>(kind: &str, names: impl IntoIterator<Item = &'a str>) -> 
     }
 }
 
-/// Refuse a parameter with the name `gnd`, on a card without its comments.
+/// Refuse a parameter with the name `gnd`, on a card without its comments. In a comment, as in `.param w=3 ; gnd = 0`, it is
+/// no parameter.
 fn refuse_parameter_gnd(card: &str) -> std::result::Result<(), String> {
     match card.split_once([' ', '\t']) {
         Some((head, rest)) if [".param", ".subckt"].iter().any(|name| head.eq_ignore_ascii_case(name)) => {

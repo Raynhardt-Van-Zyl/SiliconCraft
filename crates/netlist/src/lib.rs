@@ -75,6 +75,9 @@
 //! not start with `*` or `$`, does not end with `$`, `\` or `:`, and is not a lone `/`. Some tool gives
 //! each of these a meaning of its own.
 //!
+//! Only blanks separate the names on a card, and all of them stand before its first parameter. ngspice 42 would leave out the
+//! port `b` of `.subckt s a w=1 b` without a word, so that is refused. So is `params:`, by itself or attached to a parameter.
+//!
 //! # Ground
 //!
 //! `0` and `gnd` are one net, the ground, in any case of the letters and in every circuit, port or not. [`is_ground`] says

@@ -164,6 +164,29 @@ pub fn check_ngspice(job: &NgspiceJob) -> Result<()> {
 /// library cell with the ports `VDD` and `GND` cannot be placed on a supply `vss`. Refused as well are a model, a
 /// subcircuit, a parameter and a function with the name `gnd`.
 ///
+/// # What ngspice reads in another way than it is written
+///
+/// ngspice 42 splits the cards that name nets by rules of its own and says nothing about what it leaves out. To it
+/// `.subckt s a,b` has one port, and `.subckt s a w=1 b` has no port `b`. What it was measured to take for another circuit is
+/// refused, with the card, the word and how to write it:
+/// - on `.subckt`, a comma without a blank beside it, a port behind the first parameter or attached to it, a port that
+///   stands twice, more than one pair of brackets, and `*` or `/` as a word;
+/// - on an instance, a bracket attached to its name, as in `X1(a b) s`, brackets inside brackets, and one inside the list with
+///   a blank after it;
+/// - on both, `params:` among the names, a name in single quotes or braces, a value such as `1 + 1` that is not in braces, and
+///   any other word behind a parameter that belongs to none;
+/// - an instance with another number of nets than its subcircuit has ports;
+/// - an instance that connects another net to a port with the name of a net on a `.global` card;
+/// - on `.global`, a comma or bracket attached to a name, on `.ic` and `.nodeset`, a voltage without a value, and a model of a
+///   resistor, capacitor or inductor with a name that reads as a value, such as `1m`.
+///
+/// Tabs, commas with a blank, one pair of brackets, continued lines, comments, `params:` in front of the parameters and `.ends`
+/// with any name are read as they are written, and pass.
+///
+/// Two things are not noticed. ngspice ignores a parameter on an instance that the subcircuit does not have. And it uses the
+/// first of two subcircuits with one name, even one in a branch of an `.if` that does not count. If one file has both, only
+/// a line in [`ToolRun::warnings`] says so.
+///
 /// This is not a sandbox. ngspice itself, the start-up file of its installation, `tool` and
 /// [`RunOptions::environment`] are trusted, and so is the caller's choice of `models`.
 /// If that start-up file sets `no_auto_gnd`, ngspice takes `gnd` for an ordinary net, and nothing here finds that out.
@@ -301,7 +324,7 @@ fn circuit(job: &NgspiceJob, models: &[Text<'_>], includes: &str, analysis: &str
     saved.extend(cards::check(job.testbench.as_bytes(), Role::Circuit, "the testbench")?);
     let own = [(netlist.as_bytes(), "the netlist"), (job.testbench.as_bytes(), "the testbench")];
     let own = own.map(|(bytes, place)| Text { bytes, section: None, place });
-    cards::refuse_ground_ports(&[&own[..], models].concat())?;
+    cards::refuse_misconnected(&[&own[..], models].concat())?;
     let no_nets = BTreeSet::new();
     let mut defined = cards::definitions(netlist.as_bytes(), None, &no_nets)?;
     let testbench = cards::definitions(job.testbench.as_bytes(), None, &no_nets)?;
