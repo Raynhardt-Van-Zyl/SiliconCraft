@@ -132,8 +132,9 @@ fn complex_signals_are_calculated_with_both_parts() {
         assert!(values.iter().zip(expected).all(|(value, expected)| near(*value, expected)), "{text}: {values:?}");
     }
     // The negative real axis has one phase, whatever the sign of the zero.
-    let axis = response(&[1.0, 2.0], &[("v(a)", &[z(-1.0, 0.0), z(-1.0, -0.0)])]);
-    assert_eq!(reals(&axis, "phase_deg(v(a))"), [180.0, 180.0]);
+    let axis = response(&[1.0, 2.0, 3.0], &[("v(a)", &[z(-1.0, 0.0), z(-1.0, -0.0), z(-1.0, -1e-20)])]);
+    assert_eq!(reals(&axis, "phase_deg(v(a))"), [180.0; 3], "-180 is not in the range, for a number just below the axis too");
+    assert_eq!(reals(&axis, "unwrapped_phase_deg(v(a))"), [180.0; 3]);
 }
 
 /// The unit of a result, or `?` if it is not known.
@@ -249,6 +250,31 @@ fn sums_and_decibels_of_the_wrong_units_are_refused() {
     }
 }
 
+/// Half of `v*i` is the first thing to write for the power of two amplitudes, and it is as wrong as `v*i`.
+#[test]
+fn a_factor_does_not_hide_the_product_of_a_complex_voltage_and_current() {
+    let set = response(&[1.0, 10.0], &[("v(out)", &[z(1.0, 1.0); 2]), ("v(in)", &[z(2.0, 0.0); 2]), ("i(v1)", &[z(0.0, 1.0); 2])]);
+    for text in [
+        "0.5*v(out)*i(v1)",
+        "re(-v(out)/2*i(v1))",
+        "v(out)/sqrt(2)*(i(v1)/sqrt(2))",
+        "(1+1)*v(out)*i(v1)",
+        "max(1,2)^2*i(v1)*v(out)",
+        "(2*v(out)-1)*i(v1)",
+        "integ(2*v(out))*deriv(i(v1))",
+        "v(out)/(1/i(v1))",
+        "v(out)*v(out)/(v(out)/i(v1))",
+    ] {
+        assert!(reason(&set, text).contains("the product of a complex voltage and a complex current is not their power"), "{text}");
+    }
+    // The power as the refusal writes it, products that are none, and a power times a gain.
+    assert_eq!(reals(&set, "(re(v(out))*re(i(v1)) + im(v(out))*im(i(v1)))/2"), [0.5; 2]);
+    assert_eq!(complexes(&set, "0.5*v(out)*v(in)"), [z(1.0, 1.0); 2]);
+    assert_eq!(complexes(&set, "50*i(v1)+v(out)"), [z(1.0, 51.0); 2]);
+    assert_eq!(complexes(&set, "50*i(v1)*(v(out)/v(in))"), [z(-25.0, 25.0); 2]);
+    assert_eq!(complexes(&set, "re(v(in))*i(v1)*(v(out)/v(in))"), [z(-1.0, 1.0); 2]);
+}
+
 /// The jump of a phase must not turn into a slope, a product or a crossing.
 #[test]
 fn a_wrapped_phase_is_not_taken_for_a_line() {
@@ -263,6 +289,10 @@ fn a_wrapped_phase_is_not_taken_for_a_line() {
         "deriv(phase_deg(v(out))+180)",
         "integ(-phase_deg(v(out)))",
         "exp(phase_deg(v(out)))",
+        // These would leave a jump of less than 180 degrees, which looks like a line.
+        "min(phase_deg(v(out)), 0)",
+        "max(0, phase_deg(v(out)))",
+        "abs(phase_deg(v(out))-20)",
     ] {
         assert!(reason(&set, text).contains("phase_deg jumps by 360 where it passes 180"), "{text}");
     }
@@ -384,6 +414,10 @@ fn a_calculation_that_is_the_name_of_a_signal_is_refused() {
     assert_eq!((reals(&set, "2*'out-1'"), reals(&set, "2*out - 1.0")), (vec![10.0; 3], vec![9.0; 3]));
     assert!(reason(&set, "v(a)+1").contains("a signal with the name \"1\""));
     assert!(reason(&set, "v(a)/v(b)").contains("put blanks between its parts"));
+    // With no signal for one of its parts, the quotes are still what helps.
+    let mut set = transient();
+    set.signals.push(signal("net-1", Quantity::Voltage, Values::Real(vec![5.0; 3])));
+    assert!(reason(&set, "2*net-1").contains("the result has a signal with the name \"net-1\". Write it in single quotes"));
     assert_eq!(reals(&set, "v(a) / v(b)")[0], -0.5);
 }
 
@@ -856,7 +890,7 @@ proptest! {
         let (wrapped, unwrapped) = (reals(&set, "phase_deg(v(a))"), reals(&set, "unwrapped_phase_deg(v(a))"));
         for ((phase, wrapped), unwrapped) in phases.iter().zip(wrapped).zip(unwrapped) {
             prop_assert!((unwrapped - phase).abs() < 1e-9, "{} is not {}", unwrapped, phase);
-            prop_assert!(wrapped > -180.0 - 1e-9 && wrapped <= 180.0 && ((wrapped - phase) / 360.0 - ((wrapped - phase) / 360.0).round()).abs() < 1e-9);
+            prop_assert!(wrapped > -180.0 && wrapped <= 180.0 && ((wrapped - phase) / 360.0 - ((wrapped - phase) / 360.0).round()).abs() < 1e-9);
         }
     }
 }

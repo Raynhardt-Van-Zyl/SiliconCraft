@@ -99,6 +99,8 @@ fn phase_deg(value: Complex) -> f64 {
     if value.re == 0.0 && value.im == 0.0 {
         return f64::NAN;
     }
-    // Adding zero turns -0 into 0, so that every negative number has the phase 180 and none has -180.
-    (value.im + 0.0).atan2(value.re).to_degrees()
+    // Adding zero turns -0 into 0, which has the phase 0 and not -0. What is just below the negative axis rounds to -180,
+    // which is 180.
+    let degrees = (value.im + 0.0).atan2(value.re).to_degrees();
+    if degrees <= -180.0 { 180.0 } else { degrees }
 }

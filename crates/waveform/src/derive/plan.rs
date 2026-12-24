@@ -46,6 +46,8 @@ struct Operand {
     start: usize,
     complex: bool,
     quantity: Quantity,
+    /// The same if the numbers in the expression had no unit: `0.5*v(out)` can be anything, but it looks like a voltage.
+    apparent: Quantity,
     /// Its value, if it is a number in the expression.
     number: Option<f64>,
 }
@@ -61,8 +63,9 @@ impl<'a> Plan<'a> {
         if points == 0 {
             return Err(Refusal::invalid(WHAT, "the sweep has no points"));
         }
-        let signals = expression.names().iter().map(|name| find(set, name, points)).collect::<Result<Vec<_>>>()?;
+        // First, because `out-1` can be a signal of a result that has no `out`.
         check_names(expression, set)?;
+        let signals = expression.names().iter().map(|name| find(set, name, points)).collect::<Result<Vec<_>>>()?;
         let mut planner = Planner { expression, sweep: set.sweep.as_ref(), actions: Vec::new(), operands: Vec::new(), stages: Vec::new() };
         for placed in expression.steps() {
             planner.add(placed.step, placed.at, &signals)?;
@@ -242,6 +245,16 @@ fn check_names(expression: &Expression, set: &WaveformSet) -> Result<()> {
     Ok(())
 }
 
+/// The apparent quantity of a sum that has `quantity`. As in [`Quantity::plus`], what has no unit takes that of the other.
+fn apparent_sum(quantity: &Quantity, left: &Operand, right: &Operand) -> Quantity {
+    match (&left.apparent, &right.apparent) {
+        _ if !quantity.is_unknown() => quantity.clone(),
+        (Quantity::Ratio, other) | (other, Quantity::Ratio) => other.clone(),
+        (left, right) if left == right => left.clone(),
+        _ => Quantity::unknown(),
+    }
+}
+
 /// Puts a plan together, one step of the expression after the other.
 struct Planner<'a> {
     expression: &'a Expression,
@@ -255,7 +268,10 @@ impl<'a> Planner<'a> {
     fn add(&mut self, step: Step, at: usize, signals: &[Named<'a>]) -> Result<()> {
         let start = self.actions.len();
         let (action, operand) = match step {
-            Step::Number(value) => (Action::Number(value), Operand { start, complex: false, quantity: Quantity::unknown(), number: Some(value) }),
+            Step::Number(value) => {
+                let (quantity, apparent) = (Quantity::unknown(), Quantity::Ratio);
+                (Action::Number(value), Operand { start, complex: false, quantity, apparent, number: Some(value) })
+            }
             Step::Name(index) => {
                 let (action, complex, quantity) = match signals[index] {
                     Named::Sweep(sweep) => (Action::Real(&sweep.values), false, &sweep.quantity),
@@ -264,7 +280,8 @@ impl<'a> Planner<'a> {
                         Values::Complex(values) => (Action::Complex(values), true, &signal.quantity),
                     },
                 };
-                (action, Operand { start, complex, quantity: quantity.settled(), number: None })
+                let quantity = quantity.settled();
+                (action, Operand { start, complex, apparent: quantity.clone(), quantity, number: None })
             }
             Step::Negate => {
                 let operand = self.operand()?;
@@ -274,13 +291,14 @@ impl<'a> Planner<'a> {
                 let right = self.operand()?;
                 let left = self.operand()?;
                 let complex = left.complex || right.complex;
-                let quantity = self.binary(operator, at, &left, &right)?;
-                (Action::Binary(operator, complex), Operand { start: left.start, complex, quantity, number: None })
+                let (quantity, apparent) = self.binary(operator, at, &left, &right)?;
+                (Action::Binary(operator, complex), Operand { start: left.start, complex, quantity, apparent, number: None })
             }
             Step::Call(function) => {
                 let second = if function.arguments() == 2 { Some(self.operand()?) } else { None };
                 let first = self.operand()?;
                 let (complex, quantity) = self.function(function, at, &first, second.as_ref())?;
+                let apparent = self.apparent(function, &first, second.as_ref(), &quantity);
                 let start = first.start;
                 if function.needs_all_samples() {
                     let mut actions = self.actions.split_off(start);
@@ -288,9 +306,9 @@ impl<'a> Planner<'a> {
                         actions.push((Action::Call(Function::PhaseDeg), at));
                     }
                     self.stages.push(Stage { actions, complex, then: Some((function, at)) });
-                    (Action::Stage(self.stages.len() - 1), Operand { start, complex, quantity, number: None })
+                    (Action::Stage(self.stages.len() - 1), Operand { start, complex, quantity, apparent, number: None })
                 } else {
-                    (Action::Call(function), Operand { start, complex, quantity, number: None })
+                    (Action::Call(function), Operand { start, complex, quantity, apparent, number: None })
                 }
             }
         };
@@ -304,30 +322,47 @@ impl<'a> Planner<'a> {
         self.operands.pop().ok_or_else(|| Refusal::invalid(WHAT, "an operator has no operand"))
     }
 
-    /// The quantity of a calculation with two operands.
-    fn binary(&self, operator: Operator, at: usize, left: &Operand, right: &Operand) -> Result<Quantity> {
-        let refuse = |reason: String| Err(self.expression.refuse(at, reason));
-        let both_complex = left.complex && right.complex;
+    /// The quantity of a calculation with two operands, and the apparent one.
+    fn binary(&self, operator: Operator, at: usize, left: &Operand, right: &Operand) -> Result<(Quantity, Quantity)> {
+        let refuse = |reason: &str| Err(self.expression.refuse(at, reason));
         if !matches!(operator, Operator::Add | Operator::Subtract) {
             self.check_wrapped(at, left)?;
             self.check_wrapped(at, right)?;
         }
-        match operator {
-            Operator::Add | Operator::Subtract => self.sum(at, left, right),
-            Operator::Multiply => {
-                let quantity = left.quantity.times(&right.quantity, 1);
-                if both_complex && quantity == Quantity::Product(WATT) {
-                    let reason = "the product of a complex voltage and a complex current is not their power. For v and i that is \
-                                  re(v)*re(i) + im(v)*im(i), or half of it if they are amplitudes";
-                    return refuse(reason.to_owned());
-                }
-                Ok(quantity)
+        let power = match operator {
+            Operator::Add | Operator::Subtract => {
+                let quantity = self.sum(at, left, right)?;
+                let apparent = apparent_sum(&quantity, left, right);
+                return Ok((quantity, apparent));
             }
-            Operator::Divide => Ok(left.quantity.times(&right.quantity, -1)),
             Operator::Power if left.complex || right.complex => {
-                refuse("a power needs real numbers. Write abs(x)^2 for the square of a magnitude, and x*x for that of a complex number".to_owned())
+                return refuse("a power needs real numbers. Write abs(x)^2 for the square of a magnitude, and x*x for that of a complex number");
             }
-            Operator::Power => Ok(left.quantity.power(right.number)),
+            Operator::Power => return Ok((left.quantity.power(right.number), left.apparent.power(right.number))),
+            Operator::Multiply => 1,
+            Operator::Divide => -1,
+        };
+        let apparent = left.apparent.times(&right.apparent, power);
+        // A power that is there already can have a complex factor.
+        let becomes_a_power = apparent == Quantity::Product(WATT) && ![left, right].iter().any(|operand| operand.apparent == apparent);
+        if left.complex && right.complex && becomes_a_power {
+            return refuse(
+                "the product of a complex voltage and a complex current is not their power. For v and i that is re(v)*re(i) + im(v)*im(i), \
+                 or half of it if they are amplitudes",
+            );
+        }
+        Ok((left.quantity.times(&right.quantity, power), apparent))
+    }
+
+    /// The apparent quantity of the result of a function that has `quantity`.
+    fn apparent(&self, function: Function, first: &Operand, second: Option<&Operand>, quantity: &Quantity) -> Quantity {
+        match (function, second, self.sweep) {
+            (Function::Min | Function::Max, Some(second), _) => apparent_sum(quantity, first, second),
+            (Function::Abs | Function::Re | Function::Im, ..) => first.apparent.clone(),
+            (Function::Sqrt, ..) => first.apparent.square_root(),
+            (Function::Deriv, _, Some(sweep)) => first.apparent.times(&sweep.quantity, -1),
+            (Function::Integ, _, Some(sweep)) => first.apparent.times(&sweep.quantity, 1),
+            _ => quantity.clone(),
         }
     }
 
@@ -354,8 +389,10 @@ impl<'a> Planner<'a> {
             }
             _ => {}
         }
-        if !matches!(function, Function::Abs | Function::Min | Function::Max) {
-            self.check_wrapped(at, first)?;
+        // For `abs`, `min` and `max` too: they can make the jump so small that it looks like a line.
+        self.check_wrapped(at, first)?;
+        if let Some(second) = second {
+            self.check_wrapped(at, second)?;
         }
         Ok(match (function, second) {
             (Function::Min | Function::Max, Some(second)) => (false, self.sum(at, first, second)?),

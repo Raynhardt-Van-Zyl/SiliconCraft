@@ -282,10 +282,11 @@ fn find_crossing(set: &WaveformSet, sweep: &[f64], crossing: &Crossing, after: f
     let (measured, values) = real_signal(set, signal, sweep)?;
     let found = first_crossing(sweep, values, *level, *edge, after);
     // Where a phase goes around, a level beyond both samples may have been crossed on the way, and one between them was not.
+    // One that is the second sample was reached from the other side than the first sample is on.
     let last = found.map_or(sweep.len().saturating_sub(1), |(index, _)| index);
     for index in (0..last).filter(|index| sweep[index + 1] >= after) {
         let ends = [index, index + 1].map(|index| values[index]);
-        if *level < ends[0].min(ends[1]) || *level > ends[0].max(ends[1]) {
+        if *level < ends[0].min(ends[1]) || *level > ends[0].max(ends[1]) || *level == ends[1] {
             check_line(measured, &sweep[index..], &ends)?;
         }
     }

@@ -52,7 +52,7 @@
 //! | --- | --- |
 //! | `abs(x)` | The magnitude of a real or complex number. It overflows only if the result does. |
 //! | `re(z)`, `im(z)` | The two parts of a complex number. |
-//! | `phase_deg(z)` | The phase in degrees, above -180 and up to 180. It jumps by 360 where it passes 180, so it can only be added to, subtracted, negated, compared by `min` and `max`, and given to `abs`. |
+//! | `phase_deg(z)` | The phase in degrees, above -180 and up to 180. It jumps by 360 where it passes 180, so it can only be added to, subtracted and negated. |
 //! | `unwrapped_phase_deg(z)` * | The phase without these jumps. It starts as `phase_deg` does, and each value is within 180 degrees of the one before. If the phase turns further than that between two samples, as after a long delay in a coarse sweep, whole turns are missing. |
 //! | `db20(x)` | `20*log10(abs(x))`, for voltages, currents and their ratios. |
 //! | `db10(x)` | `10*log10(x)`, for powers. |
@@ -72,12 +72,15 @@
 //! `i(vdd)*1.8` it can be a voltage or a factor. So a product or a quotient with a number has the [`Quantity`] of
 //! ngspice's `notype`, and no unit is shown. None is shown either for what is no product of whole powers, such as
 //! `sqrt(v(out))`, which is [`Quantity::Untracked`]. `exp`, `ln` and `log10` take the number in the SI unit and give a
-//! number. In an AC analysis the product of a voltage and a current is refused, because it is not their power.
+//! number. In an AC analysis the product of a voltage and a current is refused, with a number as a factor too, because it is
+//! not their power. That cannot be seen if one of the two is an earlier derived signal without a known unit.
 //!
 //! **Between the samples** a derived signal is a straight line like any other, and that is not the calculation on the lines
 //! of its operands. In the middle of a step the line of a product `a*b` is off by a quarter of the step of `a` times the step of
-//! `b`. The line of a quotient `q = a/b` is off by at most a quarter of the step of `q` times the relative step of `b`. A smaller
-//! step of the sweep makes both smaller with its square. A minimum or a maximum is that of the samples.
+//! `b`. The line of a quotient `q = a/b` is off by at most a quarter of the step of `q` times the step of `b`, divided by the
+//! smaller of the two values of `b`. A smaller step of the sweep makes both smaller with its square. This is not so where `b`
+//! passes zero between two samples: the quotient goes to infinity there, and the line crosses levels that it never has. A
+//! minimum or a maximum is that of the samples.
 //!
 //! **Limits.** An expression has at most 4096 bytes and 64 parentheses in each other.
 #![allow(unused_variables)] // Parameters of remaining stubs.
