@@ -1,11 +1,62 @@
-//! What the points of a GDSII `BOUNDARY` or a LEF `POLYGON` enclose, without changing the enclosed area.
+//! What the points of a GDSII `BOUNDARY` or of an OASIS or LEF `POLYGON` enclose, without changing the enclosed area.
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
-use siliconcraft_geometry::{Point, Rect};
+use siliconcraft_database::Geometry;
+use siliconcraft_geometry::{Point, Polygon, Rect, decompose_contour};
 
 use crate::{Refusal, Result};
+
+/// How the shapes of a boundary differ from what the file says, with the same area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Change {
+    /// It lost repeated points or zero-width spikes.
+    Cleaned,
+    /// It is parallel to the axes, touches itself and became rectangles.
+    Split,
+    /// It has sloped edges, touches itself and became simple polygons.
+    SplitSloped,
+}
+
+/// The shapes that cover what a boundary encloses: one counter-clockwise polygon that starts at the same point, or
+/// several shapes if the boundary touches itself. `name` is what the format calls the boundary, `invalid` makes a
+/// refusal of a reason, and `note` hears what was changed.
+pub(crate) fn shapes(
+    what: &'static str,
+    name: &str,
+    points: &[Point],
+    invalid: impl Fn(String) -> Refusal,
+    mut note: impl FnMut(Change),
+) -> Result<Vec<Geometry>> {
+    let ring = cleaned(what, points)?;
+    if ring.len() != points.len() {
+        note(Change::Cleaned);
+    }
+    let degenerate = || invalid(format!("{name} is a degenerate or non-simple polygon"));
+    let mut polygon = Polygon { points: ring };
+    if polygon.is_simple()? {
+        if polygon.signed_area2()? < 0 {
+            polygon.points[1..].reverse();
+        }
+        return Ok(vec![Geometry::Polygon(polygon)]);
+    }
+    let (change, pieces): (_, Vec<_>) = if is_manhattan(&polygon.points) {
+        let rectangles = rectangles(&polygon.points).ok_or_else(degenerate)?;
+        (Change::Split, rectangles.into_iter().map(Geometry::Rect).collect())
+    } else {
+        let polygons = decompose_contour(&polygon.points).map_err(|refusal| match refusal {
+            Refusal::Invalid { reason, .. } => invalid(format!("{name} with sloped edges: {reason}, in nanometres")),
+            other => other,
+        })?;
+        (Change::SplitSloped, polygons.into_iter().map(Geometry::Polygon).collect())
+    };
+    if pieces.is_empty() {
+        return Err(degenerate());
+    }
+    note(change);
+    Ok(pieces)
+}
 
 /// The ring without repeated points and zero-width spikes. Neither bounds any area, so the same
 /// region stays enclosed. Points along a straight edge are kept, and so is the first point unless

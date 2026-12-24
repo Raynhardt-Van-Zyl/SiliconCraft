@@ -18,9 +18,16 @@ use siliconcraft_database::{CellId, Database, LibraryId};
 use siliconcraft_pdk::{GdsLayer, LayerId};
 pub use siliconcraft_refusal::{Refusal, Result};
 
+mod export;
+mod findings;
 mod gds;
+mod layers;
 mod lef;
 mod outline;
+#[cfg(test)]
+mod random_layouts;
+mod references;
+mod scale;
 
 pub use gds::{encode_gds, read_gds, write_gds};
 pub use lef::{LefLayer, LefLibrary, LefOptions, encode_lef, read_lef, write_lef};

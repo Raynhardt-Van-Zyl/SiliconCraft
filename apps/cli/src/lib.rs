@@ -9,7 +9,7 @@
 //! to. Import and export layouts as GDSII and cell abstracts as LEF.
 
 use siliconcraft_engine::{
-    Command, DrcReport, DrcStatus, GdsImport, GdsLayer, GdsLimits, LayerId, Origin, ProjectSummary, Session, Transaction, UnsupportedRecord,
+    Command, DrcReport, DrcStatus, GdsLayer, GdsLimits, LayerId, LayoutImport, Origin, ProjectSummary, Session, Transaction, UnsupportedRecord,
 };
 pub use siliconcraft_refusal::{Refusal, Result};
 use std::collections::BTreeMap;
@@ -606,7 +606,7 @@ fn drc_text(library: &str, cell: &str, report: &DrcReport) -> String {
 }
 
 /// The import result, with a member for what was not kept and one for warnings when there are any.
-fn import_json(library: &str, file: &Path, cells: &[(u64, String)], revision: u64, import: &GdsImport) -> String {
+fn import_json(library: &str, file: &Path, cells: &[(u64, String)], revision: u64, import: &LayoutImport) -> String {
     let cells: Vec<_> = cells.iter().map(|(id, name)| serde_json::json!({ "id": id, "name": name })).collect();
     let mut output = serde_json::json!({ "library": library, "cells": cells, "file": file.to_str(), "revision": revision });
     add_remarks(&mut output, &import.not_kept, &import.warnings);
@@ -635,11 +635,30 @@ fn remark_lines(records: &str, not_kept: &[UnsupportedRecord], warnings: &[Strin
     lines
 }
 
-fn import_text(library: &str, file: &Path, cells: &[(u64, String)], revision: u64, import: &GdsImport) -> String {
+fn import_text(library: &str, file: &Path, cells: &[(u64, String)], revision: u64, import: &LayoutImport) -> String {
     let cells = cells.iter().map(|(id, name)| format!("{name:?} (ID {id})")).collect::<Vec<_>>().join(", ");
     let mut lines = vec![format!("Imported {cells} into library {library:?} at revision {revision} from {}", file.display())];
     lines.extend(remark_lines("records", &import.not_kept, &import.warnings));
     lines.join("\n")
+}
+
+/// Add the layouts of a file to a project with `read`, save it and describe the result.
+fn import_layouts(
+    what: &'static str,
+    dir: &Path,
+    library: &str,
+    file: &Path,
+    json: bool,
+    read: impl FnOnce(&mut Session, BufReader<File>, Origin) -> Result<LayoutImport>,
+) -> Result<String> {
+    let mut session = Session::open(dir)?;
+    let source = File::open(file).map_err(|error| Refusal::io(what, format!("{}: {error}", file.display())))?;
+    let import = read(&mut session, BufReader::new(source), Origin::Script { name: "siliconcraft-cli".to_owned() })?;
+    let database = session.database()?;
+    let cells = import.changes.cells.iter().map(|&id| database.cell(id).map(|cell| (cell.id.0, cell.name.clone()))).collect::<Result<Vec<_>>>()?;
+    let revision = session.save()?;
+    let render = if json { import_json } else { import_text };
+    Ok(render(library, file, &cells, revision.0, &import))
 }
 
 /// Run a command and write its result to standard output. The exit code is a failure when a check
@@ -677,17 +696,10 @@ pub fn execute(command: &CliCommand) -> Result<ExitCode> {
             if *json { summary_json(&session.summary()?) } else { format!("Added library {name:?} at revision {}", revision.0) }
         }
         CliCommand::ImportGds { dir, file, library, layer_map, json } => {
-            let mut session = Session::open(dir)?;
-            let base = session.database()?.revision()?;
-            let source = File::open(file).map_err(|error| Refusal::io("cli::import_gds", format!("{}: {error}", file.display())))?;
-            let origin = Origin::Script { name: "siliconcraft-cli".to_owned() };
-            let import = session.import_gds(library, BufReader::new(source), layer_map, base, origin)?;
-            let database = session.database()?;
-            let cells =
-                import.changes.cells.iter().map(|&id| database.cell(id).map(|cell| (cell.id.0, cell.name.clone()))).collect::<Result<Vec<_>>>()?;
-            let revision = session.save()?;
-            let render = if *json { import_json } else { import_text };
-            render(library, file, &cells, revision.0, &import)
+            import_layouts("cli::import_gds", dir, library, file, *json, |session, source, origin| {
+                let base = session.database()?.revision()?;
+                session.import_gds(library, source, layer_map, base, origin)
+            })?
         }
         CliCommand::ExportGds { dir, cell, file, library, gds_library, layer_map, limits, json } => {
             let session = Session::open(dir)?;

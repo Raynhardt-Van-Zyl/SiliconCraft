@@ -4,21 +4,30 @@ use std::io::Read;
 use std::ops::RangeInclusive;
 
 use siliconcraft_database::{ArraySpec, CellId, Database, Geometry, LibraryId, ViewId, ViewKind};
-use siliconcraft_geometry::{Path, PathEnd, Point, Polygon, Rect, Rotation, Transform, decompose_contour};
+use siliconcraft_geometry::{Path, PathEnd, Point, Rect, Rotation, Transform};
 use siliconcraft_pdk::{GdsLayer, LayerId};
 
 use super::*;
-use crate::{ImportReport, Refusal, Result, outline};
+use crate::findings::{Finding, Findings, shown};
+use crate::layers::Layers;
+use crate::outline::{self, Change};
+use crate::scale::Scale;
+use crate::{ImportReport, Refusal, Result, references};
 
-mod findings;
 mod record;
 mod units;
 
-use findings::{Finding, Findings};
 use record::{Record, Stream, record_name};
-use units::{Scale, Units, read_units};
+use units::{Units, read_units};
 
 const WHAT: &str = "formats::read_gds";
+
+/// What the report says about elements that the design holds in another way.
+const CLEANED: Finding = Finding::Changed("BOUNDARY elements that lost repeated points or zero-width spikes, with the same area");
+const SPLIT: Finding = Finding::Changed("BOUNDARY elements that touch themselves and became rectangles, with the same area");
+const SPLIT_SLOPED: Finding =
+    Finding::Changed("BOUNDARY elements with sloped edges that touch themselves and became simple polygons, with the same area");
+const BOX_AS_RECTANGLE: Finding = Finding::Changed("BOX elements that became rectangles, which an export writes as BOUNDARY elements");
 
 /// A record that may appear at some point, with its payload size when that is fixed.
 type Optional = (u16, Option<usize>);
@@ -71,9 +80,9 @@ const TEXT_APPEARANCE: &[Optional] =
 /// refused. Any refusal leaves the destination database intact.
 pub fn read_gds<R: Read>(input: R, database: &mut Database, library: LibraryId, layer_map: &BTreeMap<GdsLayer, LayerId>) -> Result<ImportReport> {
     let mut stream = Stream::new(input);
-    let mut findings = Findings::default();
+    let mut findings = Findings::new("GDSII");
     let units = read_library_header(&mut stream, &mut findings)?;
-    let mut reader = Elements { stream, findings, scale: units.scale, layer_map, used_layers: BTreeMap::new(), structure: String::new() };
+    let mut reader = Elements { stream, findings, scale: units.scale, layers: Layers::new("GDSII", layer_map), structure: String::new() };
     let mut staged = database.clone();
     let mut structures = BTreeMap::new();
     let mut cells = Vec::new();
@@ -96,7 +105,7 @@ pub fn read_gds<R: Read>(input: R, database: &mut Database, library: LibraryId, 
         let cell = staged.create_cell(library, &cell_name).map_err(|error| with_offset(source_name.offset, error))?;
         let view = staged.add_view(cell, ViewKind::Layout)?;
         cells.push(cell);
-        reader.structure.clone_from(&cell_name);
+        reader.structure = format!("structure {}", shown(&cell_name));
         structures.insert(cell_name, cell);
         reader.read_structure(&mut staged, view, &mut references)?;
     }
@@ -127,12 +136,8 @@ fn place(database: &mut Database, structures: &BTreeMap<String, CellId>, referen
             .get(&reference.master)
             .copied()
             .ok_or_else(|| Refusal::invalid(WHAT, format!("at byte {}, unknown referenced structure {:?}", reference.offset, reference.master)))?;
-        let name = format!("reference_{}", reference.index);
-        let placed = match reference.array {
-            Some(array) => database.place_array_instance(reference.parent, master, &name, reference.transform, array),
-            None => database.place_instance(reference.parent, master, &name, reference.transform),
-        };
-        placed.map_err(|error| with_offset(reference.offset, error))?;
+        references::place(database, reference.parent, reference.index, master, reference.transform, reference.array)
+            .map_err(|error| with_offset(reference.offset, error))?;
     }
     Ok(())
 }
@@ -185,9 +190,8 @@ struct Elements<'a, R> {
     stream: Stream<R>,
     findings: Findings,
     scale: Scale,
-    layer_map: &'a BTreeMap<GdsLayer, LayerId>,
-    used_layers: BTreeMap<LayerId, GdsLayer>,
-    /// The name of the structure being read, for the report.
+    layers: Layers<'a>,
+    /// Which structure is being read, for the report.
     structure: String,
 }
 
@@ -238,18 +242,7 @@ impl<R: Read> Elements<'_, R> {
         // the sign bit cannot mean anything else, and an export writes the same bits.
         let layer = u16::from_be_bytes(layer.expect(LAYER)?.fixed::<2>()?);
         let datatype = u16::from_be_bytes(self.stream.expect(kind)?.fixed::<2>()?);
-        let pair = GdsLayer { layer, datatype };
-        let layer = self
-            .layer_map
-            .get(&pair)
-            .copied()
-            .ok_or_else(|| element.invalid(format_args!("unmapped GDSII pair {pair:?} on {}", record_name(element.code))))?;
-        if let Some(previous) = self.used_layers.insert(layer, pair)
-            && previous != pair
-        {
-            return Err(element.invalid(format_args!("GDSII pairs {previous:?} and {pair:?} both map to {layer:?}")));
-        }
-        Ok(layer)
+        self.layers.native(GdsLayer { layer, datatype }, record_name(element.code)).map_err(|reason| element.invalid(reason))
     }
 
     fn read_boundary(&mut self, element: &Record) -> Result<Vec<Geometry>> {
@@ -259,34 +252,21 @@ impl<R: Read> Elements<'_, R> {
             return Err(xy.invalid("BOUNDARY is missing its closing coordinate"));
         }
         points.truncate(points.len() - 1);
-        let ring = outline::cleaned(WHAT, &points)?;
-        if ring.len() != points.len() {
-            self.note(Finding::Cleaned, element.offset);
-        }
-        let degenerate = || xy.invalid("BOUNDARY is a degenerate or non-simple polygon");
-        let mut polygon = Polygon { points: ring };
-        if polygon.is_simple()? {
-            // In the range of the format, twice the area is below 2^126.
-            if polygon.signed_area2()? < 0 {
-                polygon.points[1..].reverse();
-            }
-            return Ok(vec![Geometry::Polygon(polygon)]);
-        }
-        let (finding, pieces): (_, Vec<_>) = if outline::is_manhattan(&polygon.points) {
-            let rectangles = outline::rectangles(&polygon.points).ok_or_else(degenerate)?;
-            (Finding::Split, rectangles.into_iter().map(Geometry::Rect).collect())
-        } else {
-            let polygons = decompose_contour(&polygon.points).map_err(|refusal| match refusal {
-                Refusal::Invalid { reason, .. } => xy.invalid(format_args!("BOUNDARY with sloped edges: {reason}, in nanometres")),
-                other => other,
-            })?;
-            (Finding::SplitSloped, polygons.into_iter().map(Geometry::Polygon).collect())
-        };
-        if pieces.is_empty() {
-            return Err(degenerate());
-        }
-        self.note(finding, element.offset);
-        Ok(pieces)
+        // In the range of the format, twice the area is below 2^126.
+        outline::shapes(
+            WHAT,
+            "BOUNDARY",
+            &points,
+            |reason| xy.invalid(reason),
+            |change| {
+                let finding = match change {
+                    Change::Cleaned => CLEANED,
+                    Change::Split => SPLIT,
+                    Change::SplitSloped => SPLIT_SLOPED,
+                };
+                self.note(finding, element.offset);
+            },
+        )
     }
 
     fn read_path(&mut self, element: &Record) -> Result<Geometry> {
@@ -353,7 +333,7 @@ impl<R: Read> Elements<'_, R> {
             _ => None,
         };
         let rect = rect.ok_or_else(|| xy.unsupported("a BOX that is not a closed rectangle parallel to the axes"))?;
-        self.note(Finding::BoxAsRectangle, element.offset);
+        self.note(BOX_AS_RECTANGLE, element.offset);
         Ok(Geometry::Rect(rect))
     }
 
@@ -449,7 +429,8 @@ impl<R: Read> Elements<'_, R> {
 
     /// A length in nanometres, refused when it falls between two of them.
     fn length(&self, record: &Record, what: impl Display, value: i32) -> Result<i64> {
-        self.scale.nanometres(value).ok_or_else(|| {
+        // Every number of the format fits in 64 bits as nanometres, so it can only fall between two of them.
+        self.scale.nanometres(value.into()).map_err(|_| {
             record.unsupported(format_args!("{what} is {value} database units of {}, which is not a whole number of nanometres", self.scale))
         })
     }
