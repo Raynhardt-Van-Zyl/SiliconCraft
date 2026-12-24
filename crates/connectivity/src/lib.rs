@@ -45,12 +45,27 @@
 //!   [`UncoveredPin`]: the technology may mean it as metal, and then a net is missing a piece.
 //! - No link is guessed. A label on another layer that does not conduct names nothing, and is
 //!   reported with that reason.
+//!
+//! # Names
+//!
+//! - Two labels give one name if [`net_key`] gives one key for both: names that differ only in the
+//!   case of ASCII letters are one name, and so are `gnd` and `0`, the ground. Netlists and
+//!   `siliconcraft-lvs` compare the names of nets by the same key. A rule of its own here would list
+//!   a net as a short that is none in LVS, and pass over an open that LVS finds.
+//! - [`Connectivity::shorts`], [`Connectivity::opens`], [`Connectivity::coverage`],
+//!   [`Connectivity::status`] and [`ExtractedNet::linked_names`] all go by it.
+//! - Results hold every name as its label writes it. A net with the labels `gnd` and `0` lists both,
+//!   and that is no short.
+//! - A name never joins anything. Two nets with one name stay two nets, and are an [`Open`].
+//! - Any text is a name here. LVS reports one that a netlist cannot hold, such as `a b`, and does
+//!   not count it among the names of a net.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use siliconcraft_database::{Database, PathStep, Provenance, ShapeId, ViewId, ViewKind};
 use siliconcraft_geometry::{Point, Rect};
+use siliconcraft_netlist::net_key;
 use siliconcraft_pdk::{LayerId, Technology};
 pub use siliconcraft_refusal::{Refusal, Result};
 
@@ -125,8 +140,8 @@ pub struct UncoveredPin {
 /// A net found from geometry. Kept apart from the intended (schematic) nets until LVS (§6.2).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ExtractedNet {
-    /// The different names given by labels of the extracted view itself, sorted. More than one
-    /// name is a [`Short`]. The text of a label is its exact name.
+    /// The different texts of the labels of the extracted view itself, sorted. They are more than one
+    /// name, and then a [`Short`], unless [`net_key`] is equal for all of them.
     pub names: Vec<String>,
     /// Every label on the net's conductors, also from a layer that belongs to them, in path and
     /// shape order. A label inside a placed cell is listed here and gives no name. It is local to
@@ -172,9 +187,11 @@ pub struct DanglingCut {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Short {
     pub net: usize,
-    /// Every name on the net, sorted.
+    /// Every name on the net as it is written, sorted. Some of them can be one name, such as `0` and
+    /// `gnd` on a net that is also called `out`.
     pub names: Vec<String>,
-    /// The names at the two ends of `path`: the first of `names`, and the nearest other name.
+    /// The labels at the two ends of `path`: one with the first of `names`, which can be written in
+    /// another way there, and the nearest one with another name.
     pub between: [String; 2],
     /// A chain of connected shapes from a label with the first name to one with the second. No
     /// chain from the first name to any other name has fewer shapes. Cuts count as shapes. Ties
@@ -185,6 +202,8 @@ pub struct Short {
 /// One name on several nets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Open {
+    /// The name as it is written, or the first way in byte order if the labels write it in several.
+    /// [`ExtractedNet::labels_named`] finds the labels on each net, however they write it.
     pub name: String,
     /// The nets with this name, in ascending order. Each one is an island.
     pub nets: Vec<usize>,
@@ -198,7 +217,7 @@ impl Open {
 }
 
 /// The names given by the labels of the extracted view itself. They are all that shorts and opens
-/// can be found from.
+/// can be found from. A name that is written in several ways counts once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NameCoverage {
     /// How many different names are on a net. Only two different names can show a short.
@@ -209,11 +228,35 @@ pub struct NameCoverage {
     pub repeated: usize,
 }
 
+/// Everything besides shorts and opens that makes the [`Status`] of a result [`Status::Found`], in the view
+/// and in the cells placed under it.
+///
+/// A report that takes this apart without `..` no longer compiles when a kind is added, so it cannot leave
+/// one out unseen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LooseEnds<'a> {
+    /// [`Connectivity::unattached_labels`].
+    pub unattached_labels: &'a [UnattachedLabel],
+    /// [`Connectivity::dangling_cuts`].
+    pub dangling_cuts: &'a [DanglingCut],
+    /// [`Connectivity::without_area`].
+    pub without_area: &'a [PlacedShape],
+    /// [`Connectivity::uncovered_pins`].
+    pub uncovered_pins: &'a [UncoveredPin],
+}
+
+impl LooseEnds<'_> {
+    /// How many there are of all kinds together.
+    pub fn count(&self) -> usize {
+        let Self { unattached_labels, dangling_cuts, without_area, uncovered_pins } = self;
+        unattached_labels.len() + dangling_cuts.len() + without_area.len() + uncovered_pins.len()
+    }
+}
+
 /// What an extraction shows about the view (DESIGN_SPEC.md §16.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
-    /// There is a short, an open or a loose end. A loose end is a label on no net, a dangling cut, a
-    /// rectangle without area or an [`UncoveredPin`], in the view or in a cell placed under it.
+    /// There is a short, an open or one of the [`LooseEnds`].
     Found,
     /// Nothing was found, but the labels of the view name a net in fewer than two places. Neither a
     /// short nor an open could have shown.
@@ -285,6 +328,16 @@ impl Connectivity {
         &self.uncovered_pins
     }
 
+    /// The lists of loose ends together.
+    pub fn loose_ends(&self) -> LooseEnds<'_> {
+        LooseEnds {
+            unattached_labels: &self.unattached_labels,
+            dangling_cuts: &self.dangling_cuts,
+            without_area: &self.without_area,
+            uncovered_pins: &self.uncovered_pins,
+        }
+    }
+
     /// The separations this was extracted with, sorted, each once. Empty for [`extract`], so the two
     /// kinds of result can be told apart.
     pub fn separations(&self) -> &[Separation] {
@@ -310,16 +363,26 @@ impl Connectivity {
     /// a cut's net is found through the conductors it joins.
     pub fn net_at(&self, layer: LayerId, at: Point) -> Result<Option<usize>> {
         const WHAT: &str = "connectivity::Connectivity::net_at";
-        if !self.graph.conducts(layer) {
-            return Err(Refusal::invalid(WHAT, format!("the technology declares no conducting layer {}", layer.0)));
-        }
-        match self.graph.nets_at(&self.members.net_of, (layer, at))[..] {
+        match self.nets_on_point(WHAT, layer, at)?[..] {
             [] => Ok(None),
             [net] => Ok(Some(net)),
             [first, second, ..] => {
                 Err(Refusal::unsupported(WHAT, format!("nets {first} and {second} meet at {at:?} on layer {} without connecting", layer.0)))
             }
         }
+    }
+
+    /// Every net with a conductor on `layer` that covers the point, boundary included, in ascending order: at most two.
+    /// Unlike [`Self::net_at`], this answers where two nets meet at the point. A layer that does not conduct is refused.
+    pub fn nets_at(&self, layer: LayerId, at: Point) -> Result<Vec<usize>> {
+        self.nets_on_point("connectivity::Connectivity::nets_at", layer, at)
+    }
+
+    fn nets_on_point(&self, what: &'static str, layer: LayerId, at: Point) -> Result<Vec<usize>> {
+        if !self.graph.conducts(layer) {
+            return Err(Refusal::invalid(what, format!("the technology declares no conducting layer {}", layer.0)));
+        }
+        Ok(self.graph.nets_at(&self.members.net_of, (layer, at)))
     }
 
     /// The net whose conductor on `layer` covers the unit square with its lower left corner at
@@ -336,45 +399,56 @@ impl Connectivity {
         Ok(self.graph.net_on_square(&self.members.net_of, (layer, corner)))
     }
 
-    /// Nets with several names, in net order. Names compare exactly.
+    /// Nets with several names, in net order. [`net_key`] says which labels give one name.
     pub fn shorts(&self) -> Result<Vec<Short>> {
         const WHAT: &str = "connectivity::Connectivity::shorts";
         let mut shorts = Vec::new();
-        if self.nets.iter().all(|net| net.names.len() < 2) {
-            return Ok(shorts);
-        }
-        let mut search = ChainSearch::new(&self.graph);
+        let mut search = None;
         for (number, net) in self.nets.iter().enumerate() {
             let [first, _, ..] = &net.names[..] else {
                 continue;
             };
-            // Naming labels are in shape order, so equal names stay in that order.
-            let mut others: Vec<_> = net.naming_labels().collect();
-            others.sort_by(|a, b| a.text.cmp(&b.text));
-            let ends = others.split_off(others.partition_point(|label| *label.text == **first));
+            let key = net_key(first);
+            let first: BTreeSet<&str> = net.names.iter().map(String::as_str).filter(|name| net_key(name) == key).collect();
+            if first.len() == net.names.len() {
+                continue;
+            }
+            // Naming labels are in shape order, so equal texts stay in that order.
+            let mut labels: Vec<_> = net.naming_labels().collect();
+            labels.sort_by(|a, b| a.text.cmp(&b.text));
+            let (starts, ends): (Vec<_>, Vec<_>) = labels.into_iter().partition(|label| first.contains(&*label.text));
             let anchors = |labels: &[&PlacedLabel]| labels.iter().map(|label| (label.target, label.at)).collect::<Vec<_>>();
-            let Some((chain, end)) = search.shortest(&anchors(&others), &anchors(&ends)) else {
+            let search = search.get_or_insert_with(|| ChainSearch::new(&self.graph));
+            let Some((chain, [start, end])) = search.shortest(&anchors(&starts), &anchors(&ends)) else {
                 return Err(Refusal::invalid(WHAT, format!("no chain of shapes joins the names on net {number}")));
             };
             shorts.push(Short {
                 net: number,
                 names: net.names.clone(),
-                between: [first.clone(), ends[end].text.to_string()],
+                between: [starts[start].text.to_string(), ends[end].text.to_string()],
                 path: chain.into_iter().map(|node| self.placed(node).clone()).collect(),
             });
         }
         Ok(shorts)
     }
 
-    /// Names on several nets, sorted by name. Names compare exactly.
+    /// Names on several nets, sorted by name. [`net_key`] says which labels give one name.
     pub fn opens(&self) -> Result<Vec<Open>> {
-        let mut nets: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        let mut names: BTreeMap<String, (&str, Vec<usize>)> = BTreeMap::new();
         for (number, net) in self.nets.iter().enumerate() {
             for name in &net.names {
-                nets.entry(name).or_default().push(number);
+                let (first, nets) = names.entry(net_key(name)).or_insert_with(|| (name, Vec::new()));
+                *first = (*first).min(name);
+                // A net that writes the name in several ways is one piece.
+                if nets.last() != Some(&number) {
+                    nets.push(number);
+                }
             }
         }
-        Ok(nets.into_iter().filter(|(_, nets)| nets.len() > 1).map(|(name, nets)| Open { name: name.to_owned(), nets }).collect())
+        let several = names.into_values().filter(|(_, nets)| nets.len() > 1);
+        let mut opens: Vec<_> = several.map(|(name, nets)| Open { name: name.to_owned(), nets }).collect();
+        opens.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        Ok(opens)
     }
 
     /// The names that shorts and opens were found from.
@@ -383,7 +457,7 @@ impl Connectivity {
         let mut names = BTreeMap::new();
         for label in self.nets.iter().flat_map(ExtractedNet::naming_labels) {
             let place = (label.target, label.at);
-            let (first, repeated) = names.entry(&*label.text).or_insert((place, false));
+            let (first, repeated) = names.entry(net_key(&label.text)).or_insert((place, false));
             *repeated |= *first != place;
         }
         NameCoverage { names: names.len(), repeated: names.values().filter(|(_, repeated)| *repeated).count() }
@@ -392,11 +466,11 @@ impl Connectivity {
     /// Whether anything was found, and whether there was anything to find it from.
     pub fn status(&self) -> Status {
         let NameCoverage { names, repeated } = self.coverage();
-        let shorted = self.nets.iter().any(|net| net.names.len() > 1);
+        let on_each: Vec<usize> = self.nets.iter().map(ExtractedNet::name_count).collect();
+        let shorted = on_each.iter().any(|&names| names > 1);
         // A name on several nets counts once for each of them.
-        let open = self.nets.iter().map(|net| net.names.len()).sum::<usize>() > names;
-        let loose_ends = [self.unattached_labels.len(), self.dangling_cuts.len(), self.without_area.len(), self.uncovered_pins.len()];
-        if shorted || open || loose_ends != [0; 4] {
+        let open = on_each.iter().sum::<usize>() > names;
+        if shorted || open || self.loose_ends().count() > 0 {
             Status::Found
         } else if names < 2 && repeated == 0 {
             Status::NotChecked
@@ -407,13 +481,29 @@ impl Connectivity {
 }
 
 impl ExtractedNet {
-    /// The labels that name the net: those of the extracted view itself.
+    /// The labels that name the net: those of the extracted view itself. They come first in `labels`, so
+    /// the labels of placed cells, which can be very many, are not looked at.
     pub fn naming_labels(&self) -> impl Iterator<Item = &PlacedLabel> {
-        self.labels.iter().filter(|label| label.placed.path.is_empty())
+        let naming = self.labels.partition_point(|label| label.placed.path.is_empty());
+        self.labels.iter().take(naming)
     }
 
-    /// The names that no label on a conductor's own layer gives this net, each with the layers of its
-    /// labels. The net would lose exactly these without the labels on layers that belong to a conductor.
+    /// The labels that give the net this name, however they write it. [`net_key`] says which do.
+    ///
+    /// This looks at every label that names the net.
+    pub fn labels_named(&self, name: &str) -> impl Iterator<Item = &PlacedLabel> {
+        let key = net_key(name);
+        self.naming_labels().filter(move |label| net_key(&label.text) == key)
+    }
+
+    /// How many different names the net has. A name that is written in several ways counts once.
+    fn name_count(&self) -> usize {
+        if self.names.len() < 2 { self.names.len() } else { self.names.iter().map(|name| net_key(name)).collect::<BTreeSet<_>>().len() }
+    }
+
+    /// The names that no label on a conductor's own layer gives this net, however it writes them, each
+    /// as it is written with the layers of its labels. The net would lose exactly these without the
+    /// labels on layers that belong to a conductor.
     pub fn linked_names(&self) -> BTreeMap<&str, BTreeSet<LayerId>> {
         let mut names: BTreeMap<&str, BTreeSet<LayerId>> = BTreeMap::new();
         let mut own = BTreeSet::new();
@@ -424,7 +514,10 @@ impl ExtractedNet {
                 own.insert(&*label.text);
             }
         }
-        names.retain(|name, _| !own.contains(name));
+        if !names.is_empty() {
+            let own: BTreeSet<String> = own.into_iter().map(net_key).collect();
+            names.retain(|name, _| !own.contains(&net_key(name)));
+        }
         names
     }
 }

@@ -349,6 +349,10 @@ fn the_ground_is_one_net_by_either_name() {
     fs::write(sandbox.0.join("inv.cir"), circuit).unwrap();
     let text = lvs(&sandbox, &[], 2);
     assert!(text.contains("\"0\", \"gnd\" are all names of the ground, but the nets with them do not connect: "), "{text}");
+    // The nets command finds the same open.
+    let report = nets::nets_json(&sandbox, "INV", 2);
+    let opens: Vec<_> = report["opens"].as_array().unwrap().iter().map(|open| (&open["name"], open["pieces"].as_array().unwrap().len())).collect();
+    assert_eq!(opens, [(&json!("0"), 2)]);
 }
 
 #[test]

@@ -1,6 +1,6 @@
 //! The comparison of two netlists.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use siliconcraft_database::Provenance;
 use siliconcraft_netlist::net_key;
@@ -9,23 +9,23 @@ use crate::align::{Pairing, align};
 use crate::circuit::{Circuit, Globals, Kinds, Rules, Value, name_at_end, parameter_differences};
 use crate::explain::{differences, size};
 use crate::flat::{ground_ports, with_transistors};
-use crate::partition::Partition;
+use crate::partition::{Partition, Refined};
 use crate::problem::{Level, Problem};
 use crate::reduce::reduce_side;
 use crate::search::{Guide, Loose, Outcome, search};
 use crate::verify::is_isomorphism;
-use crate::{CompareOptions, LvsReport, Mapping, Mismatch, Pair, Refusal, Result, Side, Source, TextParameter, Verdict};
+use crate::{CompareOptions, LvsReport, Mapping, Merge, Mismatch, Pair, Refusal, Result, Side, Source, TextParameter, Verdict};
 
 pub(crate) const WHAT: &str = "lvs::compare";
 
 /// How many connections a search may follow where refinement leaves a choice.
 #[derive(Debug, Clone, Copy)]
-struct Effort {
-    fixed: u64,
+pub(crate) struct Effort {
+    pub(crate) fixed: u64,
     /// More for each terminal in the circuits.
-    per_terminal: u64,
+    pub(crate) per_terminal: u64,
 }
-const EFFORT: Effort = Effort { fixed: 1 << 26, per_terminal: 64 };
+pub(crate) const EFFORT: Effort = Effort { fixed: 1 << 26, per_terminal: 64 };
 /// The most entries in one report.
 const MAX_MISMATCHES: usize = 100;
 
@@ -75,26 +75,42 @@ pub fn compare(layout: Source<'_>, schematic: Source<'_>, options: &CompareOptio
     compare_within(layout, schematic, options, None, EFFORT)
 }
 
-/// As [`compare`], for a layout whose labels are its ports. They do not say whether the ground is one, so it is if it is a
-/// port of the schematic. `has_ground` says whether a net of the layout is labelled as the ground: a net `0` without a
-/// device is not in its netlist.
-pub(crate) fn compare_labelled(layout: Source<'_>, schematic: Source<'_>, options: &CompareOptions, has_ground: bool) -> Result<LvsReport> {
-    compare_within(layout, schematic, options, Some(has_ground), EFFORT)
+fn compare_within(layout: Source<'_>, schematic: Source<'_>, options: &CompareOptions, labelled: Option<bool>, effort: Effort) -> Result<LvsReport> {
+    compare_and(layout, schematic, options, labelled, effort, |_| ()).map(|(report, ())| report)
 }
 
-/// Compare two circuits. `labelled` is that of [`compare_labelled`], or nothing if the layout knows whether the ground is
-/// one of its ports.
-fn compare_within(layout: Source<'_>, schematic: Source<'_>, options: &CompareOptions, labelled: Option<bool>, effort: Effort) -> Result<LvsReport> {
+/// A finished comparison, while the circuits it was made from are still there.
+pub(crate) struct Compared<'c, 'a> {
+    pub(crate) problem: &'c Problem<'a>,
+    pub(crate) decision: &'c Decision,
+    /// What was merged on each side.
+    pub(crate) merges: [&'c [Merge]; 2],
+    pub(crate) effort: Effort,
+}
+
+/// Compare two circuits, and let `read` take what else it needs from the comparison.
+///
+/// `labelled` is for a layout whose labels are its ports. They do not say whether the ground is one, so it is if it is a
+/// port of the schematic. The value says whether a net of the layout is labelled as the ground: a net `0` without a
+/// device is not in its netlist. It is nothing for a layout that knows whether the ground is one of its ports.
+pub(crate) fn compare_and<T>(
+    layout: Source<'_>,
+    schematic: Source<'_>,
+    options: &CompareOptions,
+    labelled: Option<bool>,
+    effort: Effort,
+    read: impl FnOnce(&Compared<'_, '_>) -> T,
+) -> Result<(LvsReport, T)> {
     let rules = Rules::new(&options.parameters, WHAT)?;
     let (layout_defaults, schematic_defaults) = (defaults(layout), defaults(schematic));
     let globals = Globals::new([layout.netlist, schematic.netlist]);
-    let read = |source: Source<'_>, side: Side| {
+    let prepared = |source: Source<'_>, side: Side| {
         let place = format!("{side}: ");
         let netlist = with_transistors(source.netlist, &options.device_subcircuits, WHAT, &place)?;
         reduce_side(Source { netlist: &netlist, ..source }, &options.reduction, &rules, &globals, WHAT, &place)
     };
     let sources = [(layout, Side::Layout), (schematic, Side::Schematic)];
-    let (layout, schematic) = (read(layout, Side::Layout)?, read(schematic, Side::Schematic)?);
+    let (layout, schematic) = (prepared(layout, Side::Layout)?, prepared(schematic, Side::Schematic)?);
     let ground_ports = sources.into_iter().flat_map(|(source, side)| ground_ports(source, side)).collect();
     if layout.circuit.devices.is_empty() && schematic.circuit.devices.is_empty() {
         return Err(Refusal::invalid(WHAT, "neither circuit has a device, so there is nothing to compare"));
@@ -115,7 +131,8 @@ fn compare_within(layout: Source<'_>, schematic: Source<'_>, options: &CompareOp
         }
     }
     let problem = Problem::new(circuits, kinds, rules);
-    let verdict = decide(&problem, effort);
+    let decision = decide(&problem, effort);
+    let more = read(&Compared { problem: &problem, decision: &decision, merges: [&layout.merges, &schematic.merges], effort });
     let text_parameters = text_parameters(&problem);
     let provenance = options.design.as_ref().map(|design| Provenance {
         revision: design.revision,
@@ -123,9 +140,9 @@ fn compare_within(layout: Source<'_>, schematic: Source<'_>, options: &CompareOp
         tool: "SiliconCraft native LVS".to_owned(),
         tool_version: env!("CARGO_PKG_VERSION").to_owned(),
     });
-    Ok(LvsReport {
+    let report = LvsReport {
         tops: Pair { layout: layout.circuit.name.clone(), schematic: schematic.circuit.name.clone() },
-        verdict,
+        verdict: decision.verdict,
         layout_defaults,
         schematic_defaults,
         options: options.clone(),
@@ -135,7 +152,8 @@ fn compare_within(layout: Source<'_>, schematic: Source<'_>, options: &CompareOp
         schematic_merges: schematic.merges,
         provenance,
         layout: None,
-    })
+    };
+    Ok((report, more))
 }
 
 /// The parameters that the top declares, as they are written.
@@ -144,20 +162,32 @@ fn defaults(source: Source<'_>) -> Vec<(String, String)> {
     top.map(|top| top.parameters.clone()).unwrap_or_default()
 }
 
-fn decide(problem: &Problem<'_>, effort: Effort) -> Verdict {
-    let undecided = |reason: &str| Verdict::Undecided { reason: reason.to_owned() };
+/// A verdict, and what the search for it says about which parts can belong together.
+pub(crate) struct Decision {
+    pub(crate) verdict: Verdict,
+    /// The cells of [`Outcome::Found`], if the circuits match or differ in nothing but the names of ports.
+    pub(crate) cells: Option<[Vec<u32>; 2]>,
+    /// The [`net_key`] of each layout port that is connected as another schematic net is.
+    pub(crate) misplaced: BTreeSet<String>,
+}
+
+fn decide(problem: &Problem<'_>, effort: Effort) -> Decision {
+    let without_cells = |verdict: Verdict| Decision { verdict, cells: None, misplaced: BTreeSet::new() };
+    let undecided = |reason: &str| without_cells(Verdict::Undecided { reason: reason.to_owned() });
     let outcome = correspondence(problem, Level::Exact, true, effort);
     // Circuits with different ports differ, whatever the search says about their insides.
     let same_ports = problem.have_same_ports();
     match outcome {
-        Outcome::Found { image, guessed } => {
+        Outcome::Found { image, guessed, cells } => {
             let (devices, nets) = by_kind(problem, &image);
             if is_isomorphism(problem, &devices, &nets) {
-                Verdict::Matched(mapping(problem, &devices, &nets))
+                Decision { cells: Some(cells), ..without_cells(Verdict::Matched(mapping(problem, &devices, &nets))) }
             } else if same_ports && guessed {
                 undecided(if problem.loose { LOOSE } else { DEFECT })
             } else {
-                mismatched(differences(problem, &Pairing::complete(&devices, &nets)))
+                let found = differences(problem, &Pairing::complete(&devices, &nets));
+                let only_ports = !found.is_empty() && found.iter().all(|mismatch| matches!(mismatch, Mismatch::Ports { .. }));
+                Decision { cells: only_ports.then_some(cells), ..mismatched(found) }
             }
         }
         Outcome::Impossible { guessed: true } if same_ports && problem.loose => undecided(LOOSE),
@@ -174,14 +204,36 @@ const LOOSE_LIMIT: &str = "the search for a mapping reached its limit, because a
                            other and the circuits have much symmetry; a smaller tolerance reduces the search";
 const DEFECT: &str = "the search ended without a mapping that passes the check and without a difference to show; please report this as a defect";
 
-fn mismatched(mut mismatches: Vec<Mismatch>) -> Verdict {
+fn mismatched(mut mismatches: Vec<Mismatch>) -> Decision {
     if mismatches.is_empty() {
         // No claim without something to show for it.
-        return Verdict::Undecided { reason: DEFECT.to_owned() };
+        return Decision { verdict: Verdict::Undecided { reason: DEFECT.to_owned() }, cells: None, misplaced: BTreeSet::new() };
     }
+    let misplaced = mismatches.iter().filter_map(|mismatch| if let Mismatch::MisplacedPorts { ports } = mismatch { Some(ports) } else { None });
+    let misplaced = misplaced.flatten().filter(|port| port.counterpart.is_some()).map(|port| net_key(&port.net)).collect();
     let omitted = mismatches.len().saturating_sub(MAX_MISMATCHES);
     mismatches.truncate(MAX_MISMATCHES);
-    Verdict::Mismatched { mismatches, omitted }
+    Decision { verdict: Verdict::Mismatched { mismatches, omitted }, cells: None, misplaced }
+}
+
+/// The cells of [`Outcome::Found`] if the names of some layout nets had not been used. Every pairing that uses them
+/// stays within these larger cells.
+pub(crate) fn cells_without(problem: &Problem<'_>, level: Level, is_left_out: impl Fn(u32) -> bool) -> Option<[Vec<u32>; 2]> {
+    let graphs = problem.graphs(level == Level::Exact);
+    let mut partition = Partition::new(&graphs, &problem.colours_where(level, |net| !is_left_out(net)))?;
+    (partition.refine() == Refined::Stable).then(|| partition.cells())
+}
+
+/// The cells of [`Outcome::Found`] when values and models do not count, if all connections agree then.
+pub(crate) fn connected_alike(problem: &Problem<'_>, effort: Effort) -> Option<[Vec<u32>; 2]> {
+    let Outcome::Found { image, cells, .. } = correspondence(problem, Level::Element, true, effort) else {
+        return None;
+    };
+    let (devices, nets) = by_kind(problem, &image);
+    let is_about_connections =
+        |mismatch: &Mismatch| matches!(mismatch, Mismatch::Connection { .. } | Mismatch::Devices { .. } | Mismatch::MisplacedPorts { .. });
+    let found = differences(problem, &Pairing::complete(&devices, &nets));
+    (!found.iter().any(is_about_connections)).then_some(cells)
 }
 
 /// Look for a pairing in which connections agree, and devices agree as far as `level` asks. Without

@@ -32,6 +32,17 @@ impl Sandbox {
         Command::new(env!("CARGO_BIN_EXE_siliconcraft")).current_dir(&self.0).args(args).output().unwrap()
     }
 
+    /// A PDK package with one layer.
+    fn package(&self, name: &str, version: &str) -> PathBuf {
+        let folder = self.0.join(name);
+        fs::create_dir(&folder).unwrap();
+        let manifest = format!("schema = 1\nname = 'kit'\nversion = '{version}'\nprocess = 'Test process'\ngrid_nm = 5\n");
+        fs::write(folder.join("pdk.toml"), manifest).unwrap();
+        let layer = "[[layers]]\nid = 4\nname = 'metal1'\ngds_layer = 5\ngds_datatype = 0\npurpose = 'drawing'\nconducting = true\n";
+        fs::write(folder.join("layers.toml"), layer).unwrap();
+        folder
+    }
+
     fn project(&self, name: &str, fill: impl FnOnce(&mut Database)) -> PathBuf {
         let folder = self.0.join(name);
         Session::create(&folder, name, None).unwrap();
@@ -113,18 +124,35 @@ fn help_needs_no_project() {
 }
 
 #[test]
+fn the_version_needs_no_project_and_writes_nothing() {
+    let sandbox = Sandbox::new();
+    for args in [&["--version"][..], &["nowhere", "--picture", "a.png", "--version"]] {
+        assert_eq!(answer(&sandbox.run(args), 0), concat!("siliconcraft ", env!("CARGO_PKG_VERSION"), "\n"));
+    }
+    assert!(fs::read_dir(&sandbox.0).unwrap().next().is_none());
+}
+
+#[test]
 fn nothing_opens_when_the_request_is_wrong() {
     let sandbox = Sandbox::new();
     sandbox.chip();
     sandbox.project("none", |_| {});
     fs::create_dir(sandbox.0.join("folder")).unwrap();
+    Session::create(&sandbox.0.join("bound"), "Bound", Some(&sandbox.package("kit", "1.0"))).unwrap();
+    sandbox.package("newer", "1.1");
+    let without = "engine::Session::open_with_pdk does not support this: the project has no PDK package. Add one with siliconcraft-cli \
+                   add-package <project folder> --pdk <package folder>\n";
     for (args, reason) in [
         (&["chip", "--zoom", "2"][..], "unknown option \"--zoom\""),
         (&["nowhere"], "nowhere"),
         (&["folder"], "folder"),
         (&["chip", "--cell", "bottom"], "no layout of a cell \"bottom\""),
         (&["chip", "--library", "other"], "no library \"other\""),
-        (&["chip", "--pdk", "folder"], "pdk.toml"),
+        (&["chip", "--pdk", "kit"], without),
+        (&["chip", "--pdk", "folder"], without),
+        (&["bound", "--pdk", "folder"], "folder has no pdk.toml"),
+        (&["bound", "--pdk", "newer"], "the project has the PDK package \"kit\" version \"1.0\" (SHA-256 "),
+        (&["bound", "--pdk", "newer"], "and newer holds another one, \"kit\" version \"1.1\" (SHA-256 "),
         (&["chip"], "no-such-font.ttf"),
         (&["none", "--picture", "none.png"], "This project has no layout."),
         (&["chip", "--picture", "nowhere/a.png"], "a.png"),
@@ -145,7 +173,7 @@ fn a_picture_shows_the_layout_and_leaves_the_project_alone() {
     let output = sandbox.run(&["chip", "--picture", "chip.png", "--size", "100x80", "--area", "0,0,400,320"]);
     let said = answer(&output, 0);
     assert!(said.contains("chip.png") && said.contains("library \"lib\", cell \"top\"") && said.contains("100 x 80 pixels"), "{said}");
-    assert!(said.contains("no PDK"), "{said}");
+    assert!(said.contains("no PDK") && said.contains("siliconcraft-cli add-package"), "{said}");
     assert_eq!(files(&project), before);
 
     let bytes = fs::read(sandbox.0.join("chip.png")).unwrap();
@@ -172,6 +200,48 @@ fn a_picture_shows_the_layout_and_leaves_the_project_alone() {
     assert_ne!(&light.rgba[..3], ground);
 }
 
+/// What the program says about labels in a picture is what the picture has.
+#[test]
+fn a_label_is_one_pixel_that_does_not_show_inside_the_shapes_of_its_layer() {
+    let sandbox = Sandbox::new();
+    let picture = |name: &str, (size, area): (&str, &str), labels: &[(i64, i64)]| {
+        sandbox.project(name, |design| {
+            let library = design.create_library("lib").unwrap();
+            let cell = design.create_cell(library, "top").unwrap();
+            let view = design.add_view(cell, ViewKind::Layout).unwrap();
+            design.insert_shape(view, LayerId(4), rect(0, 0, 1000, 200)).unwrap();
+            for &(x, y) in labels {
+                design.insert_shape(view, LayerId(4), Geometry::Label { at: Point { x, y }, text: "A".into() }).unwrap();
+            }
+        });
+        let file = format!("{name}.png");
+        let output = sandbox.run(&[name, "--picture", &file, "--size", size, "--area", area]);
+        let sentence = "A label is one pixel in a picture, in the colour of its layer, and cannot be seen inside a shape of that layer. \
+                        The window shows the texts.\n";
+        assert_eq!(answer(&output, 0).contains(sentence), !labels.is_empty(), "{}", text(&output.stdout));
+        from_png_bytes(&fs::read(sandbox.0.join(file)).unwrap()).unwrap().rgba
+    };
+    let changes = |before: &[u8], after: &[u8]| -> Vec<usize> {
+        before.chunks(4).zip(after.chunks(4)).enumerate().filter(|(_, (before, after))| before != after).map(|(pixel, _)| pixel).collect()
+    };
+    let view = ("400x300", "0,0,1000,750");
+    let bare = picture("bare", view, &[]);
+    assert_eq!(picture("covered", view, &[(500, 100), (0, 0), (1000, 200)]), bare);
+    let beside = picture("beside", view, &[(500, 100), (500, 400)]);
+    let changed = changes(&bare, &beside);
+    assert_eq!(changed.len(), 1);
+    // At one nanometre for a pixel, the edges on the right and at the bottom belong to the pixels next to the shape. So
+    // a label there can be seen, and the sentence must not say more than "inside".
+    let exact = ("1024x300", "0,0,1000,200");
+    let plain = picture("plain", exact, &[]);
+    let edges = picture("edges", exact, &[(1000, 100), (500, 0)]);
+    let on_the_canvas = changes(&plain, &edges).into_iter().filter(|pixel| plain[4 * pixel..][..4] == plain[..4]);
+    assert_eq!(on_the_canvas.count(), 2);
+    assert_eq!(picture("within", exact, &[(999, 100), (500, 1), (0, 200)]), plain);
+    let colour = &beside[4 * changed[0]..][..4];
+    assert!(bare.chunks(4).any(|pixel| pixel == colour), "the shape has the colour of the label");
+}
+
 #[test]
 fn the_exit_code_tells_what_is_missing_from_what_is_approximate() {
     let sandbox = Sandbox::new();
@@ -185,7 +255,7 @@ fn the_exit_code_tells_what_is_missing_from_what_is_approximate() {
     });
     let output = sandbox.run(&["sloped", "--picture", "sloped.png"]);
     let said = answer(&output, 0);
-    assert!(said.contains("1 shape is drawn approximately, with dashed outlines.") && said.contains("Labels are dots"), "{said}");
+    assert!(said.contains("1 shape is drawn approximately, with dashed outlines.") && said.contains("A label is one pixel"), "{said}");
 
     sandbox.project("partial", |design| {
         let library = design.create_library("lib").unwrap();

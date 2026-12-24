@@ -56,7 +56,7 @@ fn nets_follow_unsaved_edits_and_name_their_revision_and_pdk() -> TestResult {
     let unverified = Session::open(&session.dir)?;
     assert!(matches!(unverified.extract_nets(view), Err(Refusal::Unsupported { reason, .. }) if reason.contains("installed PDK")));
     let unbound = Session::create(&scratch.0.join("unbound"), "Unbound", None)?;
-    assert!(matches!(unbound.extract_nets(view), Err(Refusal::Unsupported { reason, .. }) if reason.contains("no technology lock")));
+    assert!(matches!(unbound.extract_nets(view), Err(Refusal::Unsupported { reason, .. }) if reason.contains("has no PDK package")));
     Ok(())
 }
 

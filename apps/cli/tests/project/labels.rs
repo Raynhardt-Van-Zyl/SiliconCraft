@@ -16,7 +16,7 @@ const NO_CONDUCTOR: &str = "name nothing, because the PDK gives no conductor for
                             If one belongs to a single conductor, set conductor for it in layers.toml";
 
 /// The inverter with metal on its gate and every label on the label layer of the metal.
-fn inverter_on_the_label_layer() -> (Shapes, Labels) {
+pub(super) fn inverter_on_the_label_layer() -> (Shapes, Labels) {
     let (mut shapes, _) = inverter();
     shapes.extend([(CONTACT, [140, 400, 160, 420]), (METAL1, [125, 385, 175, 435])]);
     let labels = [([300, -150], "VSS"), ([300, 1030], "VDD"), ([270, 450], "OUT"), ([150, 410], "IN")];

@@ -124,12 +124,18 @@ impl<'a> Problem<'a> {
 
     /// A colour for every vertex. With `anchored`, nets of one name have a colour to themselves.
     pub(crate) fn colours(&self, level: Level, anchored: bool) -> [Vec<u32>; 2] {
+        self.colours_where(level, |_| anchored)
+    }
+
+    /// A colour for every vertex. Of the nets with one name, those have a colour to themselves for which `anchored`
+    /// holds, given the layout net.
+    pub(crate) fn colours_where(&self, level: Level, anchored: impl Fn(u32) -> bool) -> [Vec<u32>; 2] {
         let mut colours = self.device_classes(level);
         let plain = colours.iter().flatten().max().map_or(0, |&class| class + 1);
         for (side, colours) in colours.iter_mut().enumerate() {
             let devices = colours.len();
             colours.resize(devices + self.circuits[side].nets.len(), plain);
-            for (index, pair) in self.common.iter().enumerate().filter(|_| anchored) {
+            for (index, pair) in self.common.iter().enumerate().filter(|(_, pair)| anchored(pair.0)) {
                 colours[devices + [pair.0, pair.1][side] as usize] = plain + 1 + index as u32;
             }
         }

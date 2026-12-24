@@ -12,8 +12,8 @@ use siliconcraft_adapters::{RunOptions, TemporaryFolder, Tool, ToolVersion, dete
 use siliconcraft_engine::{Refusal, Result, Session, SimulationJob};
 
 use crate::nets::{listing, quoted};
-use crate::option_value;
 use crate::schematic::report::bounded_refusal;
+use crate::{VERSION, option_value, pdk_required};
 
 mod measurement;
 mod report;
@@ -73,6 +73,7 @@ same and says which. It exits with 1 when there is no result.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SimulateCommand {
     Help,
+    Version,
     Run(Box<SimulateRequest>),
 }
 
@@ -138,6 +139,7 @@ pub(crate) fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<Sim
         match text {
             Some("--") => positional_only = true,
             Some("--help" | "-h") => return Ok(SimulateCommand::Help),
+            Some("--version") => return Ok(SimulateCommand::Version),
             Some("--json") => json = true,
             Some(text) if text.starts_with("--library=") => {
                 options.entry("--library").or_default().push(OsStr::new(&text["--library=".len()..]));
@@ -174,7 +176,7 @@ pub(crate) fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<Sim
         dir: PathBuf::from(dir),
         cell: text_of(cell, "the cell name")?,
         library: text("--library")?.ok_or_else(|| required("--library", "to select the cell's library"))?,
-        pdk: one("--pdk").map(PathBuf::from).ok_or_else(|| required("--pdk", "for the devices and models of the project's PDK"))?,
+        pdk: one("--pdk").map(PathBuf::from).ok_or_else(|| pdk_required(WHAT, "for the devices and models of the project's PDK"))?,
         testbench: one("--testbench").map(PathBuf::from).ok_or_else(|| required("--testbench", "for the sources and the analysis"))?,
         corner: text("--corner")?,
         measurements: measurements.collect::<Result<_>>()?,
@@ -190,6 +192,7 @@ pub(crate) fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<Sim
 pub(crate) fn run(command: &SimulateCommand) -> Result<(String, bool)> {
     match command {
         SimulateCommand::Help => Ok((format!("{USAGE}{}{USAGE_END}", measurement::FORMS).trim_end().to_owned(), true)),
+        SimulateCommand::Version => Ok((VERSION.to_owned(), true)),
         SimulateCommand::Run(request) => simulate(request),
     }
 }

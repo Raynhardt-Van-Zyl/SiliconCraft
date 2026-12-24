@@ -12,21 +12,29 @@
 //! It imports and exports layouts as GDSII and the abstracts of cells as LEF.
 //!
 //! It draws schematics too: devices of the PDK, wires, labels, ports and symbols, each edit as one undoable
-//! transaction that connects only what was asked for. It checks the electrical rules of a schematic
-//! hierarchy and writes its netlist for ngspice.
+//! transaction that connects only what was asked for. A `SchematicDraft` makes several edits one step. It checks
+//! the electrical rules of a schematic hierarchy and writes its netlist for ngspice.
+//!
+//! [`Session::cross_probe`] leads from an instance or net of a schematic to its place in a layout, and from a point or
+//! a shape of the layout back. The links come from one comparison and are stored nowhere. [`CrossProbe`] says when
+//! they are out of date.
 //!
 //! `Session::simulate` runs a drawn cell in a testbench with an installed ngspice and a corner of the verified PDK.
 //! It is not part of a build for the browser, which cannot start another program.
+//!
+//! A project that was made without a PDK package can get one later, if its design fits: `package.rs` says what is
+//! compared.
 
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use siliconcraft_commands::{AuditEntry, ChangeSet, History, LayoutDefinition, LayoutPlacement, Preview};
 pub use siliconcraft_commands::{Command, Origin, Transaction, UndoReach};
 pub use siliconcraft_connectivity::{
-    Connectivity, DanglingCut, ExtractedNet, NameCoverage, Open, PlacedLabel, PlacedShape, Short, Status as NetStatus, UnattachedLabel,
+    Connectivity, DanglingCut, ExtractedNet, LooseEnds, NameCoverage, Open, PlacedLabel, PlacedShape, Short, Status as NetStatus, UnattachedLabel,
     UnattachedReason, UncoveredPin,
 };
 pub use siliconcraft_database::{
@@ -40,13 +48,14 @@ use siliconcraft_formats::{GdsOptions, ImportReport, encode_gds, read_gds};
 pub use siliconcraft_geometry::{Point, Rotation, Transform};
 use siliconcraft_layout::boolean_layers;
 pub use siliconcraft_layout::{AlignEdge, BooleanOp, HierarchySpatialIndex, PlacedShapeBounds, ViewSpatialIndex};
-pub use siliconcraft_lvs::{CompareOptions, Extraction, LvsReport, Source as LvsSource};
-pub use siliconcraft_netlist::{is_ground, parse_spice_number};
+pub use siliconcraft_lvs::{Basis, CompareOptions, Extraction, LvsReport, NetPlace, Source as LvsSource};
+pub use siliconcraft_netlist::{is_ground, net_key, parse_spice_number};
 use siliconcraft_pdk::{self as pdk, PdkLock, Technology};
 pub use siliconcraft_pdk::{GdsLayer, LayerId};
 pub use siliconcraft_refusal::{Refusal, Result};
 pub use siliconcraft_schematic::{
-    Anchor, Device, ErcHierarchy, ErcObject, ErcReport, ErcStatus, ErcViolation, Item, Loose, NetName, Nets, PinRef, PlacedPin, SchematicNet, Symbol,
+    Anchor, Device, ErcHierarchy, ErcObject, ErcReport, ErcRule, ErcStatus, ErcViolation, Item, Loose, NetName, Nets, PinRef, PlacedPin,
+    SchematicNet, SchematicNetPlace, Symbol, SymbolPin,
 };
 use siliconcraft_storage::{self as storage, ProjectIdentity, ProjectManifest, SavedDesign};
 pub use siliconcraft_waveform::{Crossing, Edge, Measurement, Quantity, Signal, Sweep, Values, WaveformSet, measure};
@@ -55,9 +64,17 @@ pub use siliconcraft_waveform::{Crossing, Edge, Measurement, Quantity, Signal, S
 /// there, as a command, so this is far below the limit on the rectangles of a region.
 const MAX_BOOLEAN_SHAPES: usize = 1 << 20;
 
+/// What to tell someone who needs the technology of a project that has none. All programs show this. It names the
+/// command line because no other program adds one. From Rust, [`Session::add_package`] does.
+const NO_PACKAGE: &str = "the project has no PDK package. Add one with siliconcraft-cli add-package <project folder> --pdk <package folder>";
+
+const OPEN_WITH_PDK: &str = "engine::Session::open_with_pdk";
+
+mod cross_probe;
 mod lef;
 mod lvs;
 mod nets;
+mod package;
 mod schematics;
 mod shapes;
 #[cfg(not(target_family = "wasm"))]
@@ -65,8 +82,13 @@ mod simulation;
 #[cfg(test)]
 mod tests;
 
+pub use cross_probe::{
+    CrossProbe, DeviceLink, DrawnDevice, InstanceAnswer, MAX_LISTED, MAX_PROBE_HITS, NetCounterpart, NetLink, NoLink, PlaceAnswer, PlacedDevice,
+    PlacedNet,
+};
 pub use lef::{LefExport, LefImport};
-pub use schematics::{PinTouch, Placement, SchematicErc, SchematicNetlist, SchematicObject};
+pub use package::{CellName, OffGridLayout, PackageFit, UncheckedLayout, UsedLayer};
+pub use schematics::{PinTouch, Placement, SchematicDraft, SchematicErc, SchematicNetlist, SchematicObject};
 #[cfg(not(target_family = "wasm"))]
 pub use simulation::{PreparedSimulation, Simulation, SimulationJob};
 
@@ -78,6 +100,11 @@ pub enum Event {
     /// save that fails after its commit also sends this, because its design is saved all the same.
     Saved {
         revision: Revision,
+    },
+    /// The project has this package from now on, and the session has its technology loaded. The design is the same, so
+    /// results that need no package stay right.
+    PackageAdded {
+        lock: PdkLock,
     },
     /// Cells directly touched by a change. Consumers can also use the revision in [`Event::Changed`]
     /// to invalidate results that depend on other cells in the design.
@@ -120,7 +147,6 @@ pub struct LayerBooleanEdit {
 pub struct Session {
     dir: PathBuf,
     project: ProjectIdentity,
-    technology_lock: Option<PdkLock>,
     technology: Option<Technology>,
     /// The folder of the package that `technology` was loaded from.
     #[cfg_attr(target_family = "wasm", allow(dead_code))]
@@ -130,6 +156,8 @@ pub struct Session {
     saved: SavedDesign,
     history: History,
     subscribers: Vec<Sender<Event>>,
+    /// Tells this session from every other one, for results that only hold in it.
+    identity: Arc<()>,
 }
 
 impl Session {
@@ -159,41 +187,40 @@ impl Session {
         Self::open_project(absolute_dir("engine::Session::open", dir)?)
     }
 
-    /// Open the project and load the supplied package if it matches the recorded lock.
+    /// Open the project and load the supplied package if it matches the recorded lock. A project that has no package is
+    /// refused before this one is read: [`Self::add_package`] adds one.
     pub fn open_with_pdk(dir: &Path, package: &Path) -> Result<Session> {
-        Self::open(dir)?.with_technology(pdk::load(package)?, package)
+        let session = Self::open(dir)?;
+        session.recorded_lock()?;
+        session.with_technology(pdk::load(package)?, package)
     }
 
     fn with_technology(mut self, technology: Technology, package: &Path) -> Result<Self> {
-        const WHAT: &str = "engine::Session::with_technology";
-        let expected = self.technology_lock.as_ref().ok_or_else(|| Refusal::unsupported(WHAT, "the project has no technology lock"))?;
-        let actual = &technology.lock;
-        if expected.name != actual.name || expected.version != actual.version || !expected.sha256.eq_ignore_ascii_case(&actual.sha256) {
-            return Err(Refusal::conflict(
-                WHAT,
-                format!(
-                    "expected locked PDK {}/{} (SHA-256 {}), found {}/{} (SHA-256 {})",
-                    expected.name, expected.version, expected.sha256, actual.name, actual.version, actual.sha256
-                ),
-            ));
+        if let Some(difference) = package::other_package(self.recorded_lock()?, &technology.lock, package) {
+            let reason = format!("{difference}. Open the project with its own package, unchanged. It cannot change to another one");
+            return Err(Refusal::invalid(OPEN_WITH_PDK, reason));
         }
-        self.package = Some(absolute_dir(WHAT, package)?);
+        self.package = Some(absolute_dir(OPEN_WITH_PDK, package)?);
         self.technology = Some(technology);
         Ok(self)
     }
 
+    fn recorded_lock(&self) -> Result<&PdkLock> {
+        self.project.technology().ok_or_else(|| Refusal::unsupported(OPEN_WITH_PDK, NO_PACKAGE))
+    }
+
     fn open_project(dir: PathBuf) -> Result<Session> {
-        let (project, database, technology_lock) = storage::load_with_technology(&dir)?;
+        let (project, database, _) = storage::load_with_technology(&dir)?;
         Ok(Self {
             dir,
             project,
-            technology_lock,
             technology: None,
             package: None,
             saved: SavedDesign::new(database.clone()),
             database,
             history: History::default(),
             subscribers: Vec::new(),
+            identity: Arc::new(()),
         })
     }
 
@@ -310,14 +337,18 @@ impl Session {
 
     /// The loaded and verified technology. Lock metadata is available in [`Self::summary`].
     pub fn technology(&self) -> Result<&Technology> {
-        self.technology.as_ref().ok_or_else(|| {
-            let reason = if self.technology_lock.is_some() {
-                "open the project with its installed PDK to load the technology"
-            } else {
-                "the project has no technology lock"
-            };
-            Refusal::unsupported("engine::Session::technology", reason)
-        })
+        self.technology.as_ref().ok_or_else(|| Refusal::unsupported("engine::Session::technology", self.why_no_technology()))
+    }
+
+    /// Why a session has no technology, and what to do about it.
+    fn why_no_technology(&self) -> String {
+        match self.project.technology() {
+            Some(lock) => {
+                let name = package_name(lock);
+                format!("the technology of the project is not loaded: open the project with its installed PDK package, --pdk <folder> of {name}")
+            }
+            None => NO_PACKAGE.to_owned(),
+        }
     }
 
     /// The layout view of an exact cell in the named library.
@@ -347,7 +378,7 @@ impl Session {
         Ok(ProjectSummary {
             name: self.project.manifest().name.clone(),
             revision: self.database.revision()?,
-            technology: self.technology_lock.clone(),
+            technology: self.project.technology().cloned(),
             libraries: self.database.libraries().map(|library| library.name.clone()).collect(),
         })
     }
@@ -504,6 +535,20 @@ fn decode_layouts<R: Read>(input: R, layer_map: &BTreeMap<GdsLayer, LayerId>) ->
         })
         .collect::<Result<Vec<_>>>()?;
     Ok((layouts, report))
+}
+
+/// The name and the version of a package, each in quotes, because both can have spaces. A lock is a file of the project,
+/// so they can hold anything.
+fn package_name(lock: &PdkLock) -> String {
+    format!("{:?} version {:?}", lock.name, lock.version)
+}
+
+/// Text from a design, a package or a testbench, cut if it is long.
+fn quoted(text: &str) -> String {
+    match text.char_indices().nth(60) {
+        Some((end, _)) => format!("{:?}...", &text[..end]),
+        None => format!("{text:?}"),
+    }
 }
 
 fn absolute_dir(what: &'static str, dir: &Path) -> Result<PathBuf> {

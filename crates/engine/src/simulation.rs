@@ -18,7 +18,7 @@ use siliconcraft_pdk::{self as pdk, Corner};
 use siliconcraft_storage as storage;
 use siliconcraft_waveform::{WaveformSet, write_csv};
 
-use crate::{Refusal, Result, SchematicErc, Session, ViewId};
+use crate::{Refusal, Result, SchematicErc, Session, ViewId, quoted};
 
 const WHAT: &str = "engine::Session::simulate";
 /// The longest testbench that is read, in bytes. Its cards take many times that in memory.
@@ -77,14 +77,6 @@ fn unsupported(reason: impl Into<String>) -> Refusal {
 
 fn folded(name: &str) -> String {
     name.to_ascii_lowercase()
-}
-
-/// Text from a design or a testbench, cut if it is long.
-fn quoted(text: &str) -> String {
-    match text.char_indices().nth(60) {
-        Some((end, _)) => format!("{:?}...", &text[..end]),
-        None => format!("{text:?}"),
-    }
 }
 
 fn listing<'a>(names: impl ExactSizeIterator<Item = &'a str>) -> String {

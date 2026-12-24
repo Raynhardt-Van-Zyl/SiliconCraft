@@ -1,7 +1,5 @@
 //! The `schematic` commands on real project folders, with the package of docs/pdk-package-format.md.
 
-use std::collections::BTreeMap;
-
 use siliconcraft_database::{PortDirection, ViewId};
 use siliconcraft_netlist::{Dialect, Netlist, flatten, parse};
 
@@ -9,15 +7,15 @@ use super::*;
 
 pub(super) const PDK: &str = "pdks/example/1.0.0";
 
-/// The file blocks of the page that describes a package, in the folder that the README uses.
+/// Every block of the page that describes a package, as the file that its first line names, in the folder that the
+/// README uses.
 pub(super) fn write_documented_package(sandbox: &Sandbox) {
     let package = sandbox.0.join(PDK);
-    fs::create_dir_all(package.join("models")).unwrap();
-    for (fence, comment) in [("```toml\n", "# "), ("```spice\n", "* ")] {
-        for block in include_str!("../../../../docs/pdk-package-format.md").split(fence).skip(1) {
-            let text = block.split("```").next().unwrap();
-            fs::write(package.join(text.lines().next().unwrap().strip_prefix(comment).unwrap()), text).unwrap();
-        }
+    for block in include_str!("../../../../docs/pdk-package-format.md").split("```").skip(1).step_by(2) {
+        let text = block.split_once('\n').unwrap().1;
+        let file = package.join(text.lines().next().unwrap().strip_prefix(['#', '*']).unwrap().strip_prefix(' ').unwrap());
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
     }
 }
 
@@ -40,8 +38,8 @@ fn act_json(sandbox: &Sandbox, action: &str, cell: &str, rest: &str, code: i32) 
     serde_json::from_str(&act(sandbox, action, cell, &format!("{rest} --json"), code)).unwrap()
 }
 
-const WORK: &str = "--library work";
-const WORK_PDK: &str = "--library work --pdk pdks/example/1.0.0";
+pub(super) const WORK: &str = "--library work";
+pub(super) const WORK_PDK: &str = "--library work --pdk pdks/example/1.0.0";
 
 /// The project `chip` with the empty library `work`.
 pub(super) fn project() -> Sandbox {
@@ -52,7 +50,7 @@ pub(super) fn project() -> Sandbox {
     sandbox
 }
 
-fn load(sandbox: &Sandbox) -> Database {
+pub(super) fn load(sandbox: &Sandbox) -> Database {
     siliconcraft_storage::load(&sandbox.0.join("chip")).unwrap().1
 }
 
@@ -79,45 +77,8 @@ fn read_netlist(sandbox: &Sandbox, file: &str) -> Netlist {
     parse(&fs::read_to_string(sandbox.0.join(file)).unwrap(), Dialect::Ngspice).unwrap()
 }
 
-#[test]
-fn the_commands_of_the_readme_make_an_inverter() {
-    let readme = include_str!("../../../../README.md");
-    let section = readme.split("## Drawing a schematic and writing its netlist\n").nth(1).unwrap().split("\n## ").next().unwrap();
-    let block = |fence: &str| section.split(fence).nth(1).unwrap().split("```").next().unwrap();
-    let commands: Vec<_> = block("```sh\n").lines().map(|line| line.strip_prefix("cargo run -p siliconcraft-cli -- ").unwrap()).collect();
-    assert_eq!(commands.len(), 18);
-
-    let sandbox = Sandbox::new();
-    write_documented_package(&sandbox);
-    let reports: Vec<_> = commands.iter().map(|command| run(&sandbox, command, 0)).collect();
-    assert!(reports[16].contains("ERC passed the checked rules in 1 schematic(s)"), "{}", reports[16]);
-
-    // The page shows what is in the file, after the title.
-    let text = fs::read_to_string(sandbox.0.join("inverter.cir")).unwrap();
-    let cards = block("```spice\n");
-    assert!(text.contains(cards), "{text}");
-    let netlist = read_netlist(&sandbox, "inverter.cir");
-    let expected = parse(&format!("{}\n{cards}", netlist.title), Dialect::Ngspice).unwrap();
-    assert_eq!(netlist, expected);
-    let lock = &siliconcraft_engine::Session::open(&sandbox.0.join("inverter")).unwrap().summary().unwrap().technology.unwrap();
-    assert!(netlist.title.starts_with("* INV, revision ") && netlist.title.ends_with(&format!("PDK example 1.0.0 (SHA-256 {})", lock.sha256)));
-
-    // Flattened, it is the two transistors of an inverter and nothing else.
-    let flat = flatten(&netlist, "INV").unwrap();
-    assert_eq!(flat.ports, ["A", "Y", "VDD", "VSS"]);
-    let found: BTreeMap<_, _> = flat.devices.iter().map(|device| (device.name.as_str(), device)).collect();
-    let words = |text: &str| text.split(' ').map(str::to_owned).collect::<Vec<_>>();
-    let sizes = |w: &str| vec![("w".to_owned(), w.to_owned()), ("l".to_owned(), "130n".to_owned())];
-    for (name, terminals, model, w) in [("MN", "Y A VSS VSS", "nmos_core_model", "1u"), ("MP", "Y A VDD VDD", "pmos_core_model", "2u")] {
-        let device = found[name];
-        assert_eq!((device.element, &device.terminals, device.model.as_deref()), ('M', &words(terminals), Some(model)));
-        assert_eq!(device.parameters, sizes(w));
-    }
-    assert_eq!((flat.devices.len(), found.len(), flat.instances.len()), (2, 2, 0));
-}
-
-#[test]
-fn a_drawn_schematic_matches_the_layout_of_its_cell_until_one_changes() {
+/// The cell INV of `chip` with the schematic of the inverter in [`lvs::inverter`], and without a layout.
+pub(super) fn schematic_of_the_drawn_inverter() -> Sandbox {
     let sandbox = project();
     act(&sandbox, "create", "INV", WORK_PDK, 0);
     act(&sandbox, "device", "INV", &format!("MN nmos_core --at 0,0 --set w=240n --set l=100n {WORK_PDK}"), 0);
@@ -129,15 +90,29 @@ fn a_drawn_schematic_matches_the_layout_of_its_cell_until_one_changes() {
     for port in ["IN input MN.g", "OUT output MN.d", "VDD supply MP.s", "VSS ground MN.s"] {
         act(&sandbox, "port", "INV", &format!("{port} {WORK}"), 0);
     }
-    let mut database = load(&sandbox);
-    let cell = database.view(view_of(&database, "INV")).unwrap().cell;
+    sandbox
+}
+
+/// Add the layout of a cell of `chip` that has a schematic, with other cells placed in it by name.
+pub(super) fn add_layout(sandbox: &Sandbox, cell: &str, (shapes, labels): (lvs::Shapes, lvs::Labels), placed: &[(&str, &str, Transform)]) {
+    let mut database = load(sandbox);
+    let cell = database.view(view_of(&database, cell)).unwrap().cell;
     let layout = database.add_view(cell, ViewKind::Layout).unwrap();
-    let (shapes, labels) = lvs::inverter();
     lvs::draw(&mut database, layout, &shapes);
     for (layer, [x, y], text) in labels {
         database.insert_shape(layout, LayerId(layer), Geometry::Label { at: Point { x, y }, text: text.into() }).unwrap();
     }
+    for &(name, master, transform) in placed {
+        let master = database.view(view_of(&database, master)).unwrap().cell;
+        database.place_instance(layout, master, name, transform).unwrap();
+    }
     siliconcraft_storage::save(&sandbox.0.join("chip"), &database).unwrap();
+}
+
+#[test]
+fn a_drawn_schematic_matches_the_layout_of_its_cell_until_one_changes() {
+    let sandbox = schematic_of_the_drawn_inverter();
+    add_layout(&sandbox, "INV", lvs::inverter(), &[]);
 
     let compare = |file: &str, code: i32| {
         act(&sandbox, "netlist", "INV", &format!("{file} {WORK_PDK}"), 0);

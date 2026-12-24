@@ -7,7 +7,11 @@ use crate::partition::{Partition, Refined};
 pub(crate) enum Outcome {
     /// The schematic vertex for each layout vertex. The caller checks it. Unless `guessed`, no other image is
     /// possible.
-    Found { image: Vec<u32>, guessed: bool },
+    ///
+    /// `cells` has the cell of every vertex of each side as refinement alone left them, before any pair was
+    /// chosen. Every correspondence keeps each vertex in its cell, so what it says holds for all of them and not
+    /// only for `image`.
+    Found { image: Vec<u32>, guessed: bool, cells: [Vec<u32>; 2] },
     /// Nothing corresponds. `guessed` is whether that took more than refinement.
     Impossible { guessed: bool },
     /// The work limit was reached first.
@@ -65,10 +69,11 @@ pub(crate) fn search(mut partition: Partition<'_>, guide: &Guide<'_>, limit: u64
     if partition.refine() == Refined::Unbalanced || !settled_pairs_fit(&mut partition, guide) {
         return Outcome::Impossible { guessed: false };
     }
+    let cells = partition.cells();
     partition.limit = partition.work.saturating_add(limit);
     let mark = partition.mark();
     match take_first_candidates(&mut partition, guide) {
-        Refined::Stable => return found(&partition, partition.mark() > mark),
+        Refined::Stable => return found(&partition, partition.mark() > mark, cells),
         Refined::Stopped => return Outcome::Stopped,
         Refined::Unbalanced => partition.undo(mark),
     }
@@ -98,13 +103,13 @@ pub(crate) fn search(mut partition: Partition<'_>, guide: &Guide<'_>, limit: u64
             Refined::Stopped => return Outcome::Stopped,
         }
     }
-    found(&partition, guessed)
+    found(&partition, guessed, cells)
 }
 
 /// Read the image of each layout vertex off a partition into pairs.
-fn found(partition: &Partition<'_>, guessed: bool) -> Outcome {
+fn found(partition: &Partition<'_>, guessed: bool, cells: [Vec<u32>; 2]) -> Outcome {
     let image = (0..partition.vertices() as u32).map(|vertex| partition.members(1, partition.cell_of(0, vertex))[0]);
-    Outcome::Found { image: image.collect(), guessed }
+    Outcome::Found { image: image.collect(), guessed, cells }
 }
 
 /// Pair vertices until every cell is a pair, without looking back.

@@ -6,9 +6,10 @@ use siliconcraft_database::{CellId, CellView, Database, Instance, InstanceId, Vi
 use siliconcraft_netlist::{DeviceInstance, Dialect, Netlist, Subcircuit, SubcircuitInstance, is_ground, parse_spice_number, write};
 
 use crate::item::check_name;
+use crate::naming::{NamedCell, NetlistNames};
 use crate::nets::{Source, Sources, trace};
 use crate::read::{Masters, Sheet};
-use crate::{ErcObject, MAX_CONNECTIONS, MAX_PINS_PER_VIEW, NetName, Nets, Refusal, Result, Symbol, folded, locate, place};
+use crate::{ErcObject, MAX_CONNECTIONS, MAX_PINS_PER_VIEW, Nets, Refusal, Result, Symbol, folded, locate, place};
 
 const WHAT: &str = "schematic::to_netlist";
 
@@ -131,19 +132,29 @@ impl Device {
 ///   becomes an instance of a subcircuit, because ngspice 42 reads it as milli there.
 /// - More than [`MAX_PINS_PER_VIEW`] pins in one view or [`MAX_CONNECTIONS`] in all.
 pub fn to_netlist(database: &Database, top: CellId, devices: &[Device]) -> Result<Netlist> {
+    to_netlist_with_names(database, top, devices).map(|(netlist, _)| netlist)
+}
+
+/// The netlist of [`to_netlist`], and which drawn object each name in it stands for after flattening. The refusals are
+/// the same.
+pub fn to_netlist_with_names(database: &Database, top: CellId, devices: &[Device]) -> Result<(Netlist, NetlistNames)> {
     to_netlist_within(database, top, devices, MAX_CONNECTIONS)
 }
 
-fn to_netlist_within(database: &Database, top: CellId, devices: &[Device], limit: usize) -> Result<Netlist> {
+fn to_netlist_within(database: &Database, top: CellId, devices: &[Device], limit: usize) -> Result<(Netlist, NetlistNames)> {
     let cells = Cells::read(database, top, devices, limit)?;
     let mut masters = cells.masters;
     let mut subcircuits = Vec::with_capacity(cells.circuits.len());
+    let mut named = Vec::with_capacity(cells.circuits.len());
+    let numbers: HashMap<CellId, usize> = cells.circuits.iter().zip(0..).map(|((_, view), number)| (view.cell, number)).collect();
     for &(name, view) in &cells.circuits {
         let circuit = Sheet::read(database, view.id, &mut masters, MAX_PINS_PER_VIEW, WHAT).and_then(|sheet| {
             let nets = trace(&sheet, database.revision()?);
-            subcircuit(name, &sheet, &nets, &cells.kinds)
+            subcircuit(name, &sheet, &nets, &cells.kinds, &numbers)
         });
-        subcircuits.push(circuit.map_err(|refusal| locate(refusal, format_args!("cell {name:?}")))?);
+        let (circuit, names) = circuit.map_err(|refusal| locate(refusal, format_args!("cell {name:?}")))?;
+        subcircuits.push(circuit);
+        named.push(names);
     }
     let netlist = Netlist { title: database.cell(top)?.name.clone(), subcircuits, ..Netlist::default() };
     for dialect in [Dialect::Spice3, Dialect::Ngspice] {
@@ -153,7 +164,7 @@ fn to_netlist_within(database: &Database, top: CellId, devices: &[Device], limit
             other => other,
         })?;
     }
-    Ok(netlist)
+    Ok((netlist, NetlistNames::new(named)))
 }
 
 /// What a placed cell becomes.
@@ -301,7 +312,14 @@ fn check_pins(cell: &str, symbol: &Symbol, kind: &Kind<'_>) -> Result<()> {
     Err(Refusal::invalid(WHAT, reason))
 }
 
-fn subcircuit(name: &str, sheet: &Sheet<'_>, nets: &Nets, kinds: &HashMap<CellId, Kind<'_>>) -> Result<Subcircuit> {
+/// The subcircuit of a cell, with the names in it. `numbers` has the position of each cell with a schematic.
+fn subcircuit(
+    name: &str,
+    sheet: &Sheet<'_>,
+    nets: &Nets,
+    kinds: &HashMap<CellId, Kind<'_>>,
+    numbers: &HashMap<CellId, usize>,
+) -> Result<(Subcircuit, NamedCell)> {
     let net_of_pin = name_pins(sheet, nets)?;
     let net_of = |instance: &Instance, pin: &str| -> Result<String> {
         let net = net_of_pin.get(&(instance.id, pin)).copied().map(str::to_owned);
@@ -309,6 +327,7 @@ fn subcircuit(name: &str, sheet: &Sheet<'_>, nets: &Nets, kinds: &HashMap<CellId
     };
     let mut circuit =
         Subcircuit { name: name.to_owned(), ports: sheet.view.ports.values().map(|port| port.name.clone()).collect(), ..Subcircuit::default() };
+    let mut names = NamedCell::new(circuit.ports.iter().cloned(), nets.nets.iter().filter_map(|net| net.name.single().map(str::to_owned)));
     let mut elements: HashMap<String, (&str, String)> = HashMap::new();
     for instance in sheet.view.instances.values() {
         let Some(kind) = kinds.get(&instance.master) else {
@@ -328,7 +347,10 @@ fn subcircuit(name: &str, sheet: &Sheet<'_>, nets: &Nets, kinds: &HashMap<CellId
                     let reason = format!("instance {:?} sets parameter {parameter:?}, and cell {subcircuit:?} declares none", instance.name);
                     return Err(Refusal::invalid(WHAT, reason));
                 }
-                let connections = ports.iter().map(|port| net_of(instance, port)).collect::<Result<_>>()?;
+                let connections = ports.iter().map(|port| net_of(instance, port)).collect::<Result<Vec<_>>>()?;
+                let number = numbers.get(&instance.master).copied();
+                let number = number.ok_or_else(|| Refusal::invalid(WHAT, format!("cell {subcircuit:?} does not come before {name:?}")))?;
+                names.add_circuit(instance.id, element.clone(), number, connections.clone());
                 circuit.instances.push(SubcircuitInstance {
                     name: element,
                     subcircuit: (*subcircuit).to_owned(),
@@ -341,23 +363,27 @@ fn subcircuit(name: &str, sheet: &Sheet<'_>, nets: &Nets, kinds: &HashMap<CellId
                 let (value, parameters) =
                     device_parameters(device, instance).map_err(|refusal| locate(refusal, format_args!("instance {:?}", instance.name)))?;
                 match &device.line {
-                    DeviceLine::Element { model, .. } => circuit.devices.push(DeviceInstance {
-                        name: element,
-                        element: letter,
-                        terminals: nets,
-                        value,
-                        model: model.clone(),
-                        parameters,
-                        stimulus: None,
-                    }),
+                    DeviceLine::Element { model, .. } => {
+                        names.add_element(instance.id, element.clone(), letter);
+                        circuit.devices.push(DeviceInstance {
+                            name: element,
+                            element: letter,
+                            terminals: nets,
+                            value,
+                            model: model.clone(),
+                            parameters,
+                            stimulus: None,
+                        });
+                    }
                     DeviceLine::Subcircuit { name } => {
+                        names.add_library(instance.id, element.clone());
                         circuit.instances.push(SubcircuitInstance { name: element, subcircuit: name.clone(), connections: nets, parameters });
                     }
                 }
             }
         }
     }
-    Ok(circuit)
+    Ok((circuit, names))
 }
 
 /// The net name of every pin, after refusing whatever leaves one uncertain.
@@ -370,12 +396,9 @@ fn name_pins<'n>(sheet: &Sheet<'_>, nets: &'n Nets) -> Result<HashMap<(InstanceI
     let mut pins = HashMap::with_capacity(sheet.pins.len());
     for net in &nets.nets {
         let origins: Vec<(&str, String)> = sources.names(net).into_iter().map(|source| (source.name, origin(&source))).collect();
-        let name = match &net.name {
-            NetName::Named(name) | NetName::Generated(name) => name.as_str(),
-            NetName::Conflict(_) => {
-                let names: Vec<_> = origins.iter().map(|(name, origin)| format!("{name:?} from {origin}")).collect();
-                return Err(Refusal::invalid(WHAT, format!("one net has {} names: {}", names.len(), names.join(", "))));
-            }
+        let Some(name) = net.name.single() else {
+            let names: Vec<_> = origins.iter().map(|(name, origin)| format!("{name:?} from {origin}")).collect();
+            return Err(Refusal::invalid(WHAT, format!("one net has {} names: {}", names.len(), names.join(", "))));
         };
         for (name, origin) in origins {
             if is_ground(name) {

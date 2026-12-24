@@ -140,6 +140,20 @@ amplifier/
   together. A session checks the opened manifest's file identity and contents and compares the design that
   it last read or saved with the current files under the same lock as publication. With a matching manifest, a
   save also succeeds when the requested design is already on disk.
+- **A technology lock can be added later.** Amended on 2026-12-24: a project that was made without a PDK package can
+  get one, once. The engine compares the design with the package and refuses one that the design can't be used with.
+  Then storage adds `technology.lock` and changes no other file. The format stays the same and so does the schema, so
+  version 0.1.0 opens the project with its package.
+  - It is added under the lock on `project.toml`, after an interrupted save is finished, and only if the folder holds
+    the design that was compared. The contents are flushed in `technology.lock.siliconcraft-tmp`, which is then
+    renamed, and on Unix the folder is flushed. After a crash or a power loss at any moment the project has the whole
+    lock or none.
+  - A session that opened the project before can't save any more, because a checked save compares the lock. It has to
+    add the same package itself or open the project again.
+  - A file error says that nothing was added, that the project has the package all the same, or that this is not
+    known. Adding the same package again is no error, so doing that settles it.
+  - No command replaces or removes a lock. Another version of a package can change what a layer or a device is, and
+    a design would first have to be compared with that as well.
 - **Other files are left alone.** Only `design.json` and the numbered files in the four design
   folders belong to SiliconCraft; a README, notes or scripts in the folder survive every save.
 

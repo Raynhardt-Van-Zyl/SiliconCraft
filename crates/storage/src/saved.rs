@@ -65,9 +65,15 @@ impl SavedDesign {
         !self.is_doubtful
     }
 
-    /// The designs that are this session's own work if they are in the folder.
-    pub(crate) fn known(&self) -> impl Iterator<Item = &Database> {
+    /// The designs that are this session's own work if they are in the folder: the one of [`Self::revision`] and, after
+    /// a save that failed, what can be there instead.
+    pub fn known(&self) -> impl Iterator<Item = &Database> {
         [&self.design].into_iter().chain(&self.other)
+    }
+
+    /// The first of [`Self::known`].
+    pub(crate) fn design(&self) -> &Database {
+        &self.design
     }
 
     /// Whether the last save left nothing to be done.

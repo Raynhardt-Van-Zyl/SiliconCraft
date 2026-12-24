@@ -8,7 +8,7 @@ use siliconcraft_database::{CellId, CellView, Database, Instance, InstanceId, Li
 use siliconcraft_engine::{Geometry, Origin, Refusal, Result, Shape, ShapeId};
 use siliconcraft_geometry::Rect;
 use siliconcraft_layout::measure_squared;
-use siliconcraft_pdk::{self as pdk, DesignRule, LayerPurpose, Rule};
+use siliconcraft_pdk::{self as pdk, DesignRule, Rule};
 
 use super::args::{Args, MAX_POINTS, id, layer, name, paged_by_id, paged_by_position, point, rect as rect_schema};
 use super::reply::{MAX_LISTED_POINTS, MAX_REPLY_BYTES, Reply, bounds_within, outline, point as point_value, put_text, rect, shape, whole};
@@ -176,7 +176,8 @@ fn entry_too_long() -> Refusal {
     Refusal::unsupported("mcp::list", format!("one entry of the list is longer than an answer of {MAX_REPLY_BYTES} bytes"))
 }
 
-fn after<T>(args: Args, id: impl Fn(u64) -> T) -> Result<(Bound<T>, Bound<T>)> {
+/// The IDs on a page, which starts after the one that `args` continues from.
+pub(super) fn after<T>(args: Args, id: impl Fn(u64) -> T) -> Result<(Bound<T>, Bound<T>)> {
     Ok((args.after()?.map_or(Bound::Unbounded, |last| Bound::Excluded(id(last))), Bound::Unbounded))
 }
 
@@ -437,18 +438,10 @@ fn list_layers(project: &mut Project, args: Args) -> Result<Reply> {
     let layers = &project.session.technology()?.layers;
     reply.set("layer_count", json!(layers.len()));
     list_by_position(&mut reply, args, "layers", layers.iter(), |layer| {
-        let purpose = match layer.purpose {
-            LayerPurpose::Drawing => "drawing",
-            LayerPurpose::Pin => "pin",
-            LayerPurpose::Label => "label",
-            LayerPurpose::Blockage => "blockage",
-            LayerPurpose::Fill => "fill",
-            LayerPurpose::Marker => "marker",
-        };
         let mut entry = Map::new();
         entry.insert("layer_id".into(), json!(layer.id.0));
         put_text(&mut entry, "name", &layer.name);
-        entry.insert("purpose".into(), json!(purpose));
+        entry.insert("purpose".into(), json!(layer.purpose.name()));
         entry.insert("conducting".into(), json!(layer.conducting));
         entry.insert("gds_layer".into(), json!(layer.gds.layer));
         entry.insert("gds_datatype".into(), json!(layer.gds.datatype));

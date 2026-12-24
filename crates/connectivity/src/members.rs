@@ -70,9 +70,7 @@ impl Connectivity {
     /// the net numbers. [`Self::net_on_square`] tells its parts apart.
     pub fn net_of(&self, shape: &PlacedShape) -> Result<Option<usize>> {
         const WHAT: &str = "connectivity::Connectivity::net_of";
-        let mut nets: Vec<_> = self.find(WHAT, shape)?.filter_map(|node| self.members.net_of[node]).collect();
-        nets.sort_unstable();
-        nets.dedup();
+        let nets = self.nets_with_parts(WHAT, shape)?;
         match nets[..] {
             [] => Ok(None),
             [net] => Ok(Some(net)),
@@ -85,6 +83,20 @@ impl Connectivity {
                 Err(Refusal::unsupported(WHAT, reason))
             }
         }
+    }
+
+    /// Every net with a part of the placed conductor or cut, in ascending order. Unlike [`Self::net_of`], this
+    /// answers for a shape that a separation cut: diffusion under a gate is on the nets of its source and its drain.
+    /// Empty where [`Self::net_of`] gives `None`. The other refusals are the same.
+    pub fn nets_of(&self, shape: &PlacedShape) -> Result<Vec<usize>> {
+        self.nets_with_parts("connectivity::Connectivity::nets_of", shape)
+    }
+
+    fn nets_with_parts(&self, what: &'static str, shape: &PlacedShape) -> Result<Vec<usize>> {
+        let mut nets: Vec<_> = self.find(what, shape)?.filter_map(|node| self.members.net_of[node]).collect();
+        nets.sort_unstable();
+        nets.dedup();
+        Ok(nets)
     }
 
     /// The rectangles that a placed conductor or cut divides into, in the extracted view's

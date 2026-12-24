@@ -50,7 +50,8 @@ pub(crate) fn number_16_bit() -> Value {
 }
 
 pub(crate) fn text(min: usize, max: usize, description: &str) -> Value {
-    json!({"type": "string", "minLength": min, "maxLength": max, "description": description})
+    let schema = json!({"type": "string", "minLength": min, "maxLength": max});
+    if description.is_empty() { schema } else { with(schema, json!({"description": description})) }
 }
 
 /// A name for the design database: no spaces around it.
@@ -100,11 +101,18 @@ pub(crate) fn geometry() -> Value {
 
 /// Where a cell is placed. A new placement may leave out the rotation and the mirror.
 pub(crate) fn placement() -> Value {
+    with(json!({"offset_nm": point("Where the cell's origin goes, [x, y]")}), orientation())
+}
+
+pub(crate) fn orientation() -> Value {
     json!({
-        "offset_nm": point("Where the cell's origin goes, [x, y]"),
         "rotation_deg": {"type": "integer", "enum": [0, 90, 180, 270], "description": "Counter-clockwise, after mirroring"},
-        "mirror_x": {"type": "boolean", "description": "Mirror about the x axis first"},
+        "mirror_x": flag("Mirror about the x axis first"),
     })
+}
+
+pub(crate) fn flag(description: &str) -> Value {
+    json!({"type": "boolean", "description": description})
 }
 
 pub(crate) fn shape_ids() -> Value {
@@ -123,6 +131,11 @@ pub(crate) fn paged_by_id(properties: Value) -> Value {
 /// A list that continues at a position.
 pub(crate) fn paged_by_position(properties: Value) -> Value {
     with(properties, json!({"first": id("Continue here: the `next_first` of the page before"), "limit": page_limit()}))
+}
+
+/// A text that continues at a character.
+pub(crate) fn paged_text(properties: Value) -> Value {
+    with(properties, json!({"first": id("Continue here: the `next_first` of the page before")}))
 }
 
 /// Arguments that match the schema of the tool they are for.
@@ -183,6 +196,10 @@ impl<'a> Args<'a> {
         self.read(key, as_point)
     }
 
+    pub fn point_if_given(self, key: &str) -> Result<Option<Point>> {
+        self.read_if_given(key, as_point)
+    }
+
     fn points(self, key: &str) -> Result<Vec<Point>> {
         self.read(key, |value| value.as_array()?.iter().map(as_point).collect())
     }
@@ -223,12 +240,31 @@ impl<'a> Args<'a> {
     }
 
     pub fn transform(self) -> Result<Transform> {
+        self.turned(Transform { offset: self.point("offset_nm")?, ..Transform::default() })
+    }
+
+    /// `start` with the rotation and the mirroring that are given.
+    pub fn turned(self, start: Transform) -> Result<Transform> {
         let quarter_turns = self.read_if_given("rotation_deg", |value| u8::try_from(exact_integer(value)? / 90).ok())?;
         Ok(Transform {
-            mirror_x: self.read_if_given("mirror_x", Value::as_bool)?.unwrap_or_default(),
-            rotation: Rotation::from_quarter_turns(quarter_turns.unwrap_or_default()),
-            offset: self.point("offset_nm")?,
+            mirror_x: self.flag("mirror_x")?.unwrap_or(start.mirror_x),
+            rotation: quarter_turns.map_or(start.rotation, Rotation::from_quarter_turns),
+            offset: start.offset,
         })
+    }
+
+    pub fn flag(self, key: &str) -> Result<Option<bool>> {
+        self.read_if_given(key, Value::as_bool)
+    }
+
+    pub fn id_if_given(self, key: &str) -> Result<Option<u64>> {
+        self.read_if_given(key, unsigned)
+    }
+
+    /// The strings of a list that may be left out.
+    pub fn texts(self, key: &str) -> Result<Vec<&'a str>> {
+        let texts = self.read_if_given(key, |value| value.as_array()?.iter().map(Value::as_str).collect())?;
+        Ok(texts.unwrap_or_default())
     }
 
     pub fn limit(self) -> Result<usize> {

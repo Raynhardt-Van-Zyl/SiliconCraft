@@ -129,6 +129,9 @@ pub enum Verdict {
 }
 
 /// Which device and which net of the schematic each one of the layout is.
+///
+/// This is one of the possible pairings. Where the circuit is symmetric, it holds arbitrary choices.
+/// [`correspond`](crate::correspond) says which pairs are the only possible ones.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mapping {
     /// Every device once, in layout order.

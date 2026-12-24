@@ -19,6 +19,9 @@ thread_local! {
 /// `changes`, `journal`, `prepared` and `checked`. Then the save is committed, and `renamed`, `committed`,
 /// `published` (once for each of these files), `durable`, `retirement-renamed`, `retirement-synced` and
 /// `completed` follow. A save that first finishes an interrupted one begins with the steps from `published` on.
+///
+/// The addition of a package can finish an interrupted save too. Its own steps are `package-checked`, before it writes
+/// anything, and `package-added`.
 pub fn during_saves<R>(at_step: impl Fn(&str) -> Result<()> + Send + Sync + 'static, work: impl FnOnce() -> R) -> R {
     struct Restore(Option<AtStep>);
     impl Drop for Restore {

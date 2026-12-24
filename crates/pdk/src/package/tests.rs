@@ -160,6 +160,30 @@ fn lock_binds_relative_names_metadata_and_model_bytes() -> std::result::Result<(
 }
 
 #[test]
+fn a_lock_is_the_same_package_with_its_digest_in_any_case_and_nothing_else_different() {
+    let lock = PdkLock { name: "example".into(), version: "1a".into(), sha256: "ab".repeat(32) };
+    assert!(lock.is_same_package(&lock) && lock.is_same_package(&PdkLock { sha256: "Ab".repeat(32), ..lock.clone() }));
+    for other in [
+        PdkLock { name: "Example".into(), ..lock.clone() },
+        PdkLock { version: "1A".into(), ..lock.clone() },
+        PdkLock { sha256: "ac".repeat(32), ..lock.clone() },
+        PdkLock { sha256: "ab".repeat(31), ..lock.clone() },
+    ] {
+        assert!(!lock.is_same_package(&other) && !other.is_same_package(&lock), "{other:?}");
+    }
+}
+
+#[test]
+fn a_purpose_has_the_name_that_the_layer_file_uses() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use LayerPurpose::{Blockage, Drawing, Fill, Label, Marker, Pin};
+    for purpose in [Drawing, Pin, Label, Blockage, Fill, Marker] {
+        let read: std::collections::BTreeMap<String, LayerPurpose> = toml::from_str(&format!("purpose = {:?}", purpose.name()))?;
+        assert_eq!(read["purpose"], purpose);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_file_is_identified_only_while_the_package_matches_its_lock() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let scratch = Scratch::new()?;
     write_release(&scratch.0, "example", "1")?;

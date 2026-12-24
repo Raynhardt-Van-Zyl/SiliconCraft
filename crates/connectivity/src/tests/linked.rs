@@ -125,12 +125,15 @@ fn a_name_is_linked_only_if_the_net_would_lose_it() -> Result<()> {
         }
         assert_eq!(linked_names(&design.extract(view)?.nets()[0]), expected, "{layers:?}");
     }
-    // Each name for itself, and names compare exactly.
+    // Each name for itself, however it is written.
     let (mut design, view, _) = flat([(METAL1, rect(0, 0, 10, 10))])?;
-    for (layer, text) in [(METAL1, "a"), (METAL1_TEXT, "a"), (METAL1_TEXT, "A"), (METAL1_PIN, "b")] {
+    for (layer, text) in [(METAL1, "a"), (METAL1_TEXT, "A"), (METAL1_TEXT, "b"), (METAL1_PIN, "B"), (METAL1_TEXT, "gnd")] {
         design.label(view, layer, p(1, 1), text)?;
     }
-    assert_eq!(linked_names(&design.extract(view)?.nets()[0]), linked([("A", &[METAL1_TEXT]), ("b", &[METAL1_PIN])]));
+    let expected = linked([("B", &[METAL1_PIN]), ("b", &[METAL1_TEXT]), ("gnd", &[METAL1_TEXT])]);
+    assert_eq!(linked_names(&design.extract(view)?.nets()[0]), expected);
+    design.label(view, METAL1, p(1, 1), "0")?;
+    assert_eq!(linked_names(&design.extract(view)?.nets()[0]), linked([("B", &[METAL1_PIN]), ("b", &[METAL1_TEXT])]), "the net keeps the ground");
     Ok(())
 }
 

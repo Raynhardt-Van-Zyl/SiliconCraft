@@ -3,9 +3,10 @@
 //! - Design: DESIGN_SPEC.md §19
 //! - Milestone: M0
 //!
-//! Create, inspect, edit or check a native project folder using the shared engine. Draw a schematic, check it
-//! and write its netlist, one edit for each command, and simulate it with ngspice. Import and export layouts as
-//! GDSII and cell abstracts as LEF.
+//! Create, inspect, edit or check a native project folder using the shared engine, and add a PDK package to one that
+//! was made without. Draw a schematic, check it and write its netlist, one edit for each command, and simulate it with
+//! ngspice. Ask where an instance or a net of the schematic is in the layout, and what a point of the layout belongs
+//! to. Import and export layouts as GDSII and cell abstracts as LEF.
 
 use siliconcraft_engine::{
     Command, DrcReport, DrcStatus, GdsImport, GdsLayer, GdsLimits, LayerId, Origin, ProjectSummary, Session, Transaction, UnsupportedRecord,
@@ -21,19 +22,26 @@ use std::process::ExitCode;
 mod lef;
 mod lvs;
 mod nets;
+mod package;
+mod probe;
 mod schematic;
 mod shapes;
 mod simulate;
 
 pub use lef::LefCommand;
 pub use lvs::LvsArgs;
+pub use probe::{ProbeArgs, ProbeTarget};
 pub use schematic::{NamedAnchor, SchematicAction, SchematicCommand, SchematicRequest};
 pub use simulate::{AskedMeasurement, SimulateCommand, SimulateRequest};
+
+/// The name and version, for a report about the program.
+const VERSION: &str = concat!("siliconcraft-cli ", env!("CARGO_PKG_VERSION"));
 
 const HELP: &str = "\
 Usage
   siliconcraft-cli new <dir> [--name <name>] [--pdk <dir>] [--json]
   siliconcraft-cli info <dir> [--pdk <dir>] [--json]
+  siliconcraft-cli add-package <dir> --pdk <dir> [--dry-run] [--json]
   siliconcraft-cli add-library <dir> <name> [--json]
   siliconcraft-cli import-gds <dir> <file> --library <name>
       [--layer-map <native-id>=<layer>/<datatype>]... [--json]
@@ -48,15 +56,25 @@ Usage
   siliconcraft-cli nets <dir> <cell> --library <name> --pdk <dir> [--json]
   siliconcraft-cli lvs <dir> <cell> --library <name> --pdk <dir> --netlist <file> --top <name>
       [--merge <multipliers|widths>] [--json]
+  siliconcraft-cli probe <dir> <cell> --library <name> --pdk <dir>
+      (--instance <A/B/M1> | --net <A/B/net> | --at <x>,<y>) [--merge <multipliers|widths>] [--json]
   siliconcraft-cli shapes <dir> <cell> --library <name> [--layer <native-id>] [--json]
   siliconcraft-cli off-grid <dir> <cell> --library <name> --pdk <dir> [--json]
   siliconcraft-cli snap <dir> <cell> --library <name> --pdk <dir> [--shape <id>]... [--json]
   siliconcraft-cli schematic --help
   siliconcraft-cli simulate --help
   siliconcraft-cli --help
+  siliconcraft-cli --version
 
 The directory name is used as the project name unless --name is supplied.
-Use new --pdk to bind an installed package and info --pdk to verify its lock.
+The commands with --pdk need a project with an installed PDK package. new --pdk makes one, and
+add-package adds a package to a project that was made without. info --pdk verifies that a package is
+the one of the project.
+add-package first compares the design with the package. It refuses a package that does not have every
+layer that the design uses, or with devices whose names the design has for other cells. Otherwise it
+lists the layers with the names that the package gives them, and the layouts with shapes off its grid.
+Check the names: a layer with the same number and another meaning looks the same to it. --dry-run
+lists all this and adds nothing. A package cannot be taken away again or replaced by another version.
 GDSII import requires an existing destination library and a mapping for every GDSII pair in use.
 GDSII export requires a new output file and a mapping for every native layer in use.
 A label's text type takes the place of the datatype in a mapping.
@@ -79,7 +97,8 @@ and 1 when the check could not run.
 nets finds which drawn conductors connect, in the cell and the cells placed in it, and lists shorts,
 opens and loose ends: labels on no net, cuts that join nothing or leave a conductor apart, shapes
 without area, and pins that are not wholly on their conductor. Only the cell's own labels name nets,
-on the conductor's layer or on a pin or label layer that the PDK gives that conductor. This is not LVS:
+on the conductor's layer or on a pin or label layer that the PDK gives that conductor. Names that differ
+only in the case of the letters A to Z are one name, and so are gnd and 0, the ground. This is not LVS:
 diffusion stays connected under a gate, so a chain of shapes through a transistor counts as a short.
 nets prints up to 20 entries of each kind. --json lists every net and finding, up to 64 MiB, and
 counts what it left out.
@@ -93,6 +112,14 @@ sides, by adding their multipliers if they are equal or by adding their widths.
 lvs exits with 0 only for a match, 2 when the two differ, when it cannot decide, or when a part of the
 layout is not understood, such as a bent gate or a well without a tap, and 1 when it could not run.
 The report lists what the verdict depends on and what the layout does not say. It is not a sign-off result.
+probe compares the schematic of a cell with its layout and leads from one to the other. --instance A/M1 and
+--net A/n take the names of the instances from the cell's schematic down, and --at a point of its layout in nm.
+It lists the transistors and nets on both sides, with the box of each channel and the shapes that form it. Where
+the comparison cannot tell several apart, it lists all of them and picks none. A layout that is not finished
+has answers where its labels support them. Each answer says what it rests on.
+probe exits with 0 when the answer is certain: the layout matches, and only one counterpart is possible. It exits
+with 2 for every other answer, also when nothing is there, and with 1 when it could not run or the cell has
+no layout, instance or net of that name.
 shapes, off-grid and snap cover the cell's own shapes, not the cells placed in it.
 off-grid exits with 0 when no shape is off the manufacturing grid, 2 when one is, and 1 when the
 check could not run. It does not check labels.
@@ -120,12 +147,20 @@ pub enum CliCommand {
         pdk: PathBuf,
         json: bool,
     },
+    /// Add a PDK package to a project that has none, or with `dry_run` only say whether it fits the design.
+    AddPackage {
+        dir: PathBuf,
+        pdk: PathBuf,
+        dry_run: bool,
+        json: bool,
+    },
     AddLibrary {
         dir: PathBuf,
         name: String,
         json: bool,
     },
     Help,
+    Version,
     ImportGds {
         dir: PathBuf,
         file: PathBuf,
@@ -183,6 +218,7 @@ pub enum CliCommand {
     Lef(LefCommand),
     Schematic(SchematicCommand),
     Lvs(LvsArgs),
+    Probe(ProbeArgs),
     Simulate(SimulateCommand),
     Tools,
 }
@@ -191,12 +227,14 @@ pub enum CliCommand {
 enum Subcommand {
     New,
     Info,
+    AddPackage,
     AddLibrary,
     ImportGds,
     ExportGds,
     Drc,
     Nets,
     Lvs,
+    Probe,
     Shapes,
     OffGrid,
     Snap,
@@ -216,18 +254,21 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
     let subcommand = match command.to_str() {
         Some("new") => Subcommand::New,
         Some("info") => Subcommand::Info,
+        Some("add-package") => Subcommand::AddPackage,
         Some("add-library") => Subcommand::AddLibrary,
         Some("import-gds") => Subcommand::ImportGds,
         Some("export-gds") => Subcommand::ExportGds,
         Some("drc") => Subcommand::Drc,
         Some("nets") => Subcommand::Nets,
         Some("lvs") => Subcommand::Lvs,
+        Some("probe") => Subcommand::Probe,
         Some("shapes") => Subcommand::Shapes,
         Some("off-grid") => Subcommand::OffGrid,
         Some("snap") => Subcommand::Snap,
         Some(name @ ("import-lef" | "export-lef")) => return lef::parse(name, args),
         Some("schematic") => return schematic::parse(args).map(CliCommand::Schematic),
         Some("help" | "--help" | "-h") => return Ok(CliCommand::Help),
+        Some("--version") => return Ok(CliCommand::Version),
         Some("simulate") => return simulate::parse(args).map(CliCommand::Simulate),
         Some("tools") => {
             return Err(Refusal::unsupported(WHAT, format!("{command:?} is planned")));
@@ -238,11 +279,26 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
     let is_gds = matches!(subcommand, Subcommand::ImportGds | Subcommand::ExportGds);
     let takes_pdk = matches!(
         subcommand,
-        Subcommand::New | Subcommand::Info | Subcommand::Drc | Subcommand::Nets | Subcommand::Lvs | Subcommand::OffGrid | Subcommand::Snap
+        Subcommand::New
+            | Subcommand::Info
+            | Subcommand::AddPackage
+            | Subcommand::Drc
+            | Subcommand::Nets
+            | Subcommand::Lvs
+            | Subcommand::Probe
+            | Subcommand::OffGrid
+            | Subcommand::Snap
     );
     let takes_cell = matches!(
         subcommand,
-        Subcommand::ExportGds | Subcommand::Drc | Subcommand::Nets | Subcommand::Lvs | Subcommand::Shapes | Subcommand::OffGrid | Subcommand::Snap
+        Subcommand::ExportGds
+            | Subcommand::Drc
+            | Subcommand::Nets
+            | Subcommand::Lvs
+            | Subcommand::Probe
+            | Subcommand::Shapes
+            | Subcommand::OffGrid
+            | Subcommand::Snap
     );
     let takes_library = takes_cell || subcommand == Subcommand::ImportGds;
     let mut dir = None;
@@ -256,8 +312,10 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
     let mut netlist = None;
     let mut top = None;
     let mut merge = None;
+    let mut target = None;
     let mut layer = None;
     let mut selected = Vec::new();
+    let mut dry_run = false;
     let mut json = false;
     let mut positional_only = false;
 
@@ -266,7 +324,9 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
         match option {
             Some("--") => positional_only = true,
             Some("--help" | "-h") => return Ok(CliCommand::Help),
+            Some("--version") => return Ok(CliCommand::Version),
             Some("--json") => json = true,
+            Some("--dry-run") if subcommand == Subcommand::AddPackage => dry_run = true,
             Some("--name") if subcommand == Subcommand::New && name.is_none() => name = Some(text_option(&mut args, "--name")?.to_owned()),
             Some("--pdk") if takes_pdk && pdk.is_none() => {
                 pdk = Some(PathBuf::from(option_value(&mut args, "--pdk")?));
@@ -293,8 +353,14 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
                 netlist = Some(PathBuf::from(option_value(&mut args, "--netlist")?));
             }
             Some("--top") if subcommand == Subcommand::Lvs && top.is_none() => top = Some(text_option(&mut args, "--top")?.to_owned()),
-            Some("--merge") if subcommand == Subcommand::Lvs && merge.is_none() => {
+            Some("--merge") if matches!(subcommand, Subcommand::Lvs | Subcommand::Probe) && merge.is_none() => {
                 merge = Some(lvs::parse_merge(text_option(&mut args, "--merge")?)?);
+            }
+            Some(option @ ("--instance" | "--net" | "--at")) if subcommand == Subcommand::Probe => {
+                let value = probe::parse_target(option, text_option(&mut args, option)?)?;
+                if target.replace(value).is_some() {
+                    return Err(Refusal::invalid(WHAT, "only one of --instance, --net and --at can be given, and only once"));
+                }
             }
             Some("--layer") if subcommand == Subcommand::Shapes && layer.is_none() => {
                 layer = Some(shapes::parse_layer(text_option(&mut args, "--layer")?)?);
@@ -328,6 +394,10 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
             Some(pdk) => Ok(CliCommand::InfoWithPdk { dir, pdk, json }),
             None => Ok(CliCommand::Info { dir, json }),
         },
+        Subcommand::AddPackage => {
+            let pdk = pdk.ok_or_else(|| Refusal::invalid(WHAT, "--pdk is required to select the PDK package to add"))?;
+            Ok(CliCommand::AddPackage { dir, pdk, dry_run, json })
+        }
         Subcommand::AddLibrary => {
             let name = name.ok_or_else(|| Refusal::invalid(WHAT, "a library name is required. Use --help for usage."))?;
             Ok(CliCommand::AddLibrary { dir, name, json })
@@ -352,22 +422,29 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
         Subcommand::Drc => {
             let cell = name.ok_or_else(|| Refusal::invalid(WHAT, "a cell name is required. Use --help for usage."))?;
             let library = library.ok_or_else(|| Refusal::invalid(WHAT, "--library is required to select a cell's library"))?;
-            let pdk = pdk.ok_or_else(|| Refusal::invalid(WHAT, "--pdk is required to load the project's design rules"))?;
+            let pdk = pdk.ok_or_else(|| pdk_required(WHAT, "to load the project's design rules"))?;
             Ok(CliCommand::Drc { dir, cell, library, pdk, json })
         }
         Subcommand::Nets => {
             let cell = name.ok_or_else(|| Refusal::invalid(WHAT, "a cell name is required. Use --help for usage."))?;
             let library = library.ok_or_else(|| Refusal::invalid(WHAT, "--library is required to select a cell's library"))?;
-            let pdk = pdk.ok_or_else(|| Refusal::invalid(WHAT, "--pdk is required to load the project's layers and vias"))?;
+            let pdk = pdk.ok_or_else(|| pdk_required(WHAT, "to load the project's layers and vias"))?;
             Ok(CliCommand::Nets { dir, cell, library, pdk, json })
         }
         Subcommand::Lvs => {
             let cell = name.ok_or_else(|| Refusal::invalid(WHAT, "a cell name is required. Use --help for usage."))?;
             let library = library.ok_or_else(|| Refusal::invalid(WHAT, "--library is required to select a cell's library"))?;
-            let pdk = pdk.ok_or_else(|| Refusal::invalid(WHAT, "--pdk is required to load the project's devices"))?;
+            let pdk = pdk.ok_or_else(|| pdk_required(WHAT, "to load the project's devices"))?;
             let netlist = netlist.ok_or_else(|| Refusal::invalid(WHAT, "--netlist is required to select the netlist file"))?;
             let top = top.ok_or_else(|| Refusal::invalid(WHAT, "--top is required to select a subcircuit of the netlist"))?;
             Ok(CliCommand::Lvs(LvsArgs { dir, cell, library, pdk, netlist, top, merge: merge.unwrap_or_default(), json }))
+        }
+        Subcommand::Probe => {
+            let cell = name.ok_or_else(|| Refusal::invalid(WHAT, "a cell name is required. Use --help for usage."))?;
+            let library = library.ok_or_else(|| Refusal::invalid(WHAT, "--library is required to select a cell's library"))?;
+            let pdk = pdk.ok_or_else(|| Refusal::invalid(WHAT, "--pdk is required to load the project's devices"))?;
+            let target = target.ok_or_else(|| Refusal::invalid(WHAT, "one of --instance, --net and --at is required to say what to look for"))?;
+            Ok(CliCommand::Probe(ProbeArgs { dir, cell, library, pdk, target, merge: merge.unwrap_or_default(), json }))
         }
         Subcommand::Shapes | Subcommand::OffGrid | Subcommand::Snap => {
             let cell = name.ok_or_else(|| Refusal::invalid(WHAT, "a cell name is required. Use --help for usage."))?;
@@ -375,13 +452,21 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
             if subcommand == Subcommand::Shapes {
                 return Ok(CliCommand::Shapes { dir, cell, library, layer, json });
             }
-            let pdk = pdk.ok_or_else(|| Refusal::invalid(WHAT, "--pdk is required to load the project's manufacturing grid"))?;
+            let pdk = pdk.ok_or_else(|| pdk_required(WHAT, "to load the project's manufacturing grid"))?;
             Ok(match subcommand {
                 Subcommand::OffGrid => CliCommand::OffGrid { dir, cell, library, pdk, json },
                 _ => CliCommand::Snap { dir, cell, library, pdk, selected, json },
             })
         }
     }
+}
+
+/// A command without the package that it needs, and why it needs that. The project is not open yet, so this cannot
+/// say which package it is, or whether there is one.
+fn pdk_required(what: &'static str, why: &str) -> Refusal {
+    let advice = "Give the folder of the project's PDK package, which siliconcraft-cli info <dir> names. If the project has none, first add one \
+                  with siliconcraft-cli add-package <dir> --pdk <package folder>";
+    Refusal::invalid(what, format!("--pdk is required {why}. {advice}"))
 }
 
 fn option_value<'a>(args: &mut impl Iterator<Item = &'a OsStr>, option: &str) -> Result<&'a OsStr> {
@@ -435,7 +520,7 @@ fn summary_json(summary: &ProjectSummary) -> String {
 fn summary_text(summary: &ProjectSummary) -> String {
     let technology = match &summary.technology {
         Some(lock) => format!("{} {} (SHA-256 {})", lock.name, lock.version, lock.sha256),
-        None => "none".to_owned(),
+        None => "none. Add a PDK package with siliconcraft-cli add-package <dir> --pdk <package folder>".to_owned(),
     };
     let libraries = if summary.libraries.is_empty() { "none".to_owned() } else { summary.libraries.join(", ") };
     format!("Project {}\nRevision {}\nTechnology {technology}\nLibraries {libraries}", summary.name, summary.revision.0)
@@ -578,6 +663,7 @@ pub fn execute(command: &CliCommand) -> Result<ExitCode> {
             let summary = Session::open_with_pdk(dir, pdk)?.summary()?;
             if *json { summary_json(&summary) } else { summary_text(&summary) }
         }
+        CliCommand::AddPackage { dir, pdk, dry_run, json } => package::add(dir, pdk, *dry_run, *json)?,
         CliCommand::AddLibrary { dir, name, json } => {
             let mut session = Session::open(dir)?;
             let base = session.database()?.revision()?;
@@ -644,6 +730,13 @@ pub fn execute(command: &CliCommand) -> Result<ExitCode> {
             }
             report
         }
+        CliCommand::Probe(args) => {
+            let (report, is_certain) = probe::run(args)?;
+            if !is_certain {
+                exit = ExitCode::from(2);
+            }
+            report
+        }
         CliCommand::Shapes { dir, cell, library, layer, json } => shapes::list(dir, library, cell, *layer, *json)?,
         CliCommand::OffGrid { dir, cell, library, pdk, json } => {
             let (report, any_off_grid) = shapes::off_grid(dir, library, cell, pdk, *json)?;
@@ -669,6 +762,7 @@ pub fn execute(command: &CliCommand) -> Result<ExitCode> {
             report
         }
         CliCommand::Help => HELP.trim_end().to_owned(),
+        CliCommand::Version => VERSION.to_owned(),
         _ => return Err(Refusal::unsupported("cli::execute", "this workflow is planned")),
     };
     writeln!(io::stdout().lock(), "{output}").map_err(|error| Refusal::io("cli::execute", format!("standard output: {error}")))?;

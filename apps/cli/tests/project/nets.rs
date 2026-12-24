@@ -259,7 +259,8 @@ fn opens_and_loose_ends_are_listed_with_their_reasons() {
     assert!(text.contains("A cell that places this one could still connect the pieces of an open"), "{text}");
 
     let report = nets_json(&sandbox, "TOP", 2);
-    assert_eq!(report["opens"], json!([{"name": "VDD", "pieces": [{"net": 1, "label_at_nm": [0, 0]}, {"net": 2, "label_at_nm": [20, 0]}]}]));
+    let piece = |net: u64, x: i64| json!({"net": net, "label_at_nm": [x, 0], "names": ["VDD"]});
+    assert_eq!(report["opens"], json!([{"name": "VDD", "pieces": [piece(1, 0), piece(2, 20)]}]));
     let reasons = report["labels_on_no_net"].as_array().unwrap().iter().map(|label| (&label["id"], &label["reason"], &label["at_nm"]));
     assert_eq!(
         reasons.collect::<Vec<_>>(),
@@ -311,7 +312,7 @@ fn a_clean_exit_needs_names_that_could_have_shown_a_problem() {
     let (_, clean) = design.cell("CLEAN");
     design.add(clean, METAL1, [0, 0, 10, 10]);
     design.add(clean, METAL1, [20, 0, 30, 10]);
-    for (x, name) in [(0, "VDD"), (10, "VDD"), (20, "vdd")] {
+    for (x, name) in [(0, "VDD"), (10, "VDD"), (20, "VSS")] {
         design.label(clean, METAL1, (x, 0), name);
     }
     design.cell("EMPTY");
@@ -364,6 +365,83 @@ fn the_verdict_names_only_what_the_labels_could_show() {
         assert_eq!(text.lines().nth(1), Some(verdict));
         assert!(text.lines().any(|line| line == unchecked), "{text}");
     }
+}
+
+/// LVS and the netlists take `gnd` and `0` for one net, and so does this command.
+#[test]
+fn the_ground_is_one_name_however_its_labels_write_it() {
+    let sandbox = Sandbox::new();
+    let mut design = Design::new();
+    // Labels by their place, on wires at 0 to 10, 20 to 30 and 40 to 50.
+    type Labels = &'static [(i64, &'static str)];
+    let cases: [(&str, Labels); 7] = [
+        ("JOINED", &[(0, "gnd"), (10, "0")]),
+        ("APART", &[(0, "gnd"), (20, "0"), (25, "GND"), (40, "Gnd")]),
+        ("SUPPLY", &[(0, "vdd"), (20, "VDD"), (21, "vdd")]),
+        ("SHORT", &[(0, "0"), (2, "gnd"), (5, "out"), (7, "OUT")]),
+        ("ONE POINT", &[(0, "0"), (0, "gnd")]),
+        ("ONE WAY", &[(0, "gnd"), (20, "gnd"), (40, "vdd")]),
+        ("ACCENT", &[(0, "\u{e9}"), (2, "\u{c9}"), (20, "vdd"), (22, "VDD")]),
+    ];
+    for (cell, labels) in cases {
+        let (_, view) = design.cell(cell);
+        for x in [0, 20, 40] {
+            design.add(view, METAL1, [x, 0, x + 10, 10]);
+        }
+        for &(x, name) in labels {
+            design.label(view, METAL1, (x, 0), name);
+        }
+    }
+    design.save(&sandbox);
+    let note = "Names that differ only in the case of the letters A to Z are one name, and so are 0 and gnd, the ground.";
+    let has_note = |text: &str| text.lines().any(|line| line == note);
+
+    // One net with both is no short, and its two labels are one name in two places.
+    let text = nets(&sandbox, "JOINED", &[], 0);
+    assert_eq!(text.lines().nth(1), Some("Found no open in the names of this cell, and no loose ends"));
+    assert!(text.contains("the labels of this cell give 1\nOpens checked for 1 name(s) with labels in more than one place\n"), "{text}");
+    assert_eq!((section(&text, "Shorts").len(), section(&text, "Named nets")), (0, vec!["  net 0 \"0\", \"gnd\": 1 shape(s)"]));
+    assert!(has_note(&text), "{text}");
+    let report = nets_json(&sandbox, "JOINED", 0);
+    assert_eq!((&report["status"], &report["coverage"]), (&json!("nothing_found"), &json!({"names": 1, "names_in_several_places": 1})));
+    assert_eq!((&report["shorts"], &report["opens"], &report["named_nets"][0]["names"]), (&json!([]), &json!([]), &json!(["0", "gnd"])));
+
+    // On metal that does not connect they are an open.
+    let text = nets(&sandbox, "APART", &[], 2);
+    let line = "  \"0\", \"GND\", \"Gnd\", \"gnd\" are names of one net, the ground, which is in 3 pieces: net 0 at (0, 0) nm (\"gnd\"), \
+                net 1 at (20, 0) nm (\"0\", \"GND\"), net 2 at (40, 0) nm (\"Gnd\")";
+    assert_eq!((section(&text, "Opens"), section(&text, "Shorts").len()), (vec![line], 0));
+    assert!(text.contains("Found 0 short(s), 1 open(s) and 0 loose end(s)") && has_note(&text), "{text}");
+    let report = nets_json(&sandbox, "APART", 2);
+    let piece = |net: u64, x: i64, names: &[&str]| json!({"net": net, "label_at_nm": [x, 0], "names": names});
+    assert_eq!(report["opens"], json!([{"name": "0", "pieces": [piece(0, 0, &["gnd"]), piece(1, 20, &["0", "GND"]), piece(2, 40, &["Gnd"])]}]));
+    assert_eq!((&report["counts"]["shorts"], &report["coverage"]["names"]), (&json!(0), &json!(1)));
+
+    // Other names differ in letter case only.
+    let text = nets(&sandbox, "SUPPLY", &[], 2);
+    let line = "  \"VDD\", \"vdd\" are names of one net, which is in 2 pieces: net 0 at (0, 0) nm (\"vdd\"), net 1 at (20, 0) nm (\"VDD\", \"vdd\")";
+    assert_eq!((section(&text, "Opens"), has_note(&text)), (vec![line], true));
+
+    // A short with another net is told once, by the labels at the ends of its chain.
+    let text = nets(&sandbox, "SHORT", &[], 2);
+    assert_eq!(section(&text, "Shorts")[0], "  net 0 has the names \"0\", \"OUT\", \"gnd\", \"out\". 1 shape(s) from \"0\" to \"OUT\":");
+    assert!(text.contains("Shorts checked between 2 names") && has_note(&text), "{text}");
+    assert_eq!(nets_json(&sandbox, "SHORT", 2)["counts"]["shorts"], 1);
+
+    // Two ways to write one name at one point could not have shown anything.
+    let text = nets(&sandbox, "ONE POINT", &[], 2);
+    assert!(text.contains("Not checked: the labels of this cell name a net in fewer than two places"), "{text}");
+    assert_eq!(nets_json(&sandbox, "ONE POINT", 2)["coverage"], json!({"names": 1, "names_in_several_places": 0}));
+
+    // Nothing is explained if every name is written in one way.
+    let text = nets(&sandbox, "ONE WAY", &[], 2);
+    assert_eq!(section(&text, "Opens"), ["  \"gnd\" is in 2 pieces: net 0 at (0, 0) nm, net 1 at (20, 0) nm"]);
+    assert!(!text.contains("are one name"), "{text}");
+
+    // Letters beyond A to Z keep their case, as in LVS, so the note must not say that these two are one name.
+    let text = nets(&sandbox, "ACCENT", &[], 2);
+    assert_eq!(section(&text, "Shorts")[0], "  net 0 has the names \"\u{c9}\", \"\u{e9}\". 1 shape(s) from \"\u{c9}\" to \"\u{e9}\":");
+    assert!(has_note(&text), "{text}");
 }
 
 #[test]
@@ -537,12 +615,12 @@ fn nets_that_cannot_be_extracted_are_an_error_and_not_a_report() {
     failure(sandbox.cli().args(["nets", "amplifier", "--library", "analog"]).args(PDK).output().unwrap(), "a cell name is required");
     failure(on_cell(&sandbox, "nets", "TOP", &[&PDK[..], &["--layer", "11"]].concat()), "unexpected option \"--layer\"");
 
-    // A project that was made without a package has no layers or vias to go by.
+    // A project without a package has no layers or vias to go by.
     stdout(&sandbox.cli().args(["new", "unbound"]).output().unwrap());
     siliconcraft_storage::save(&sandbox.0.join("unbound"), &design.database).unwrap();
     let unbound = sandbox.cli().args(["nets", "unbound", "TOP", "--library", "analog"]).args(PDK).output().unwrap();
-    failure(unbound, "the project has no technology lock");
+    failure(unbound, "the project has no PDK package");
 
     fs::write(sandbox.0.join("process/vias.toml"), "vias = []").unwrap();
-    failure(on_cell(&sandbox, "nets", "TOP", &PDK), "expected locked PDK example/1.0");
+    failure(on_cell(&sandbox, "nets", "TOP", &PDK), "the same name and version, but not the same files");
 }

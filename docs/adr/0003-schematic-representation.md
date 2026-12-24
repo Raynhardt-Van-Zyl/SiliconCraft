@@ -83,7 +83,9 @@ a schematic cannot get the name of a device, or of a subcircuit that a device us
 in any case, because both would be in the netlist. The model library itself is not read, so another name
 in it is not noticed.
 
-No command changes a technology lock. If one is changed by hand, the device cells stay as they are and the
+No command changes a technology lock. Amended on 2026-12-24: a project without one can get one later. The names of
+its cells are then compared with the devices first, so that the rules above hold as in a project that had the package
+from the start. A cell that already fits a device stands for it. If a lock is changed by hand, the device cells stay as they are and the
 model, the terminal order and the parameters come from the new package. A device that the new package does
 not have, or that has other terminal names, is refused when it is netlisted or placed. A device that keeps
 its name and terminals but changes its kind keeps its old symbol, and nothing reports that.
@@ -146,4 +148,5 @@ cannot read, and removing it is always possible.
   bounding boxes of such a view are refused.
 - A PDK package gives no unit for a parameter, so values are written as they are given.
 - Still to be decided: buses and arrays, a marker for pins that are open on purpose, waivers for ERC
-  violations, global nets, sources for testbenches, and a link from schematic instances to layout shapes.
+  violations, global nets and sources for testbenches. What links a schematic instance to its place in the
+  layout is in [ADR 0007](0007-cross-probing.md).

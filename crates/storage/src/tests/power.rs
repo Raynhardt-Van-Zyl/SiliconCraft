@@ -387,6 +387,67 @@ fn a_power_loss_after_a_crash_leaves_the_old_or_the_new_design() -> Result<()> {
     Ok(())
 }
 
+/// The lock is one file, but the addition can also finish an interrupted save. What is left has the design as it was or as
+/// that save makes it, and the whole lock or none. The program can stop at the same moments, so whatever is left takes the
+/// package after all, and then holds what it holds without the loss.
+#[test]
+fn a_power_loss_while_a_package_is_added_leaves_the_project_with_or_without_it() -> Result<()> {
+    let (old, new) = versions()?;
+    for rules in [Rules::Unordered, Rules::Ordered] {
+        for interrupted in [false, true] {
+            let dir = technology::unbound(&old)?;
+            let mut program = technology::Program::open(dir.path())?;
+            if interrupted {
+                assert!(program.cut_off(dir.path(), &new).is_err());
+            }
+            let before = tree(dir.path());
+            let done = operations(|| program.add_through(dir.path(), &mut one_thread()).unwrap());
+            let after = snapshot(dir.path());
+            let mut disk = Disk::new(dir.path(), &before, rules);
+            let (mut with, mut without) = (0, 0);
+            for moment in 0..=done.len() {
+                for left in disk.after_any_power_loss() {
+                    let context = format!("{rules:?} {interrupted}, power lost after {:?}, which leaves {:?}", &done[..moment], left.keys());
+                    let scratch = Scratch::new();
+                    write_tree(scratch.path(), &left);
+                    let (_, design, lock) = load_with_technology(scratch.path()).unwrap_or_else(|refusal| panic!("{refusal}\n{context}"));
+                    assert_eq!(design, if interrupted { new.clone() } else { old.clone() }, "{context}");
+                    assert!(lock.is_none() || lock == Some(super::technology()), "{context}");
+                    // Where folders can be flushed, a finished addition is there to stay.
+                    assert!(moment < done.len() || rules == Rules::Ordered || lock.is_some(), "a lost lock\n{context}");
+                    *if lock.is_some() { &mut with } else { &mut without } += 1;
+                    technology::Program::open(scratch.path())?.add_through(scratch.path(), &mut one_thread())?;
+                    let mut found = snapshot(scratch.path());
+                    // The retired journal of the interrupted save can stay until a save changes something.
+                    found.retain(|(path, _)| !path.starts_with(RETIRED_PREFIX));
+                    assert!(found == after, "{context}");
+                }
+                if let Some(operation) = done.get(moment) {
+                    disk.apply(operation);
+                }
+            }
+            assert!(with >= 1 && without >= 4, "{with} and {without}");
+        }
+    }
+    Ok(())
+}
+
+/// The program that added the package stopped before it flushed the folder. The next one that adds it does that.
+#[test]
+fn a_package_that_is_there_already_is_there_to_stay() -> Result<()> {
+    let dir = technology::unbound(&versions()?.0)?;
+    let before = tree(dir.path());
+    let mut done = operations(|| technology::Program::open(dir.path()).unwrap().add_through(dir.path(), &mut one_thread()).unwrap());
+    assert_eq!(done.pop(), Some(Operation::SyncFolder(dir.path().into())));
+    done.extend(operations(|| technology::Program::open(dir.path()).unwrap().add_through(dir.path(), &mut one_thread()).unwrap()));
+    let mut disk = Disk::new(dir.path(), &before, Rules::Unordered);
+    done.iter().for_each(|operation| disk.apply(operation));
+    for left in disk.after_any_power_loss() {
+        assert!(left.contains_key(TECHNOLOGY_LOCK), "{:?}", left.keys());
+    }
+    Ok(())
+}
+
 /// A save must stay possible to finish when the disk is full, so nothing after its commit takes space.
 #[test]
 fn a_save_needs_no_space_after_its_commit_and_flushes_each_document_once() -> Result<()> {
