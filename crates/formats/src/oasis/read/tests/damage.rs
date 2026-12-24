@@ -55,9 +55,59 @@ fn small_files_cannot_take_much_memory() -> Result<()> {
     // A square with 200 spikes that are removed again at each use, so that the design keeps only four points of it.
     let spikes = [&[21, 0b0010_0011, 5, 0, 2][..], &number(403), &[4, 6].repeat(200), &[16, 17, 18], &[21, 0].repeat(1000)].concat();
     refused(&cell(&spikes), "404 more points: the import would")?;
-    // A long text, copied many times.
-    let long = [&[5][..], &number(1000), &[b'x'; 1000], &[14, 1, b'A', 19, 0b0110_0111, 0, 5, 7, 2], &number(19_998), &[1]].concat();
-    refused(&file(&long), "20000000 more characters in labels")?;
+    Ok(())
+}
+
+#[test]
+fn every_kind_of_thing_counts_against_the_memory_of_an_import() -> Result<()> {
+    // Compressed, so that the size of the file allows next to nothing.
+    let many = |record: &[u8], count: usize| deflated(&record.repeat(count));
+    let two = |records: &[u8]| file(&[&[14, 1, b'B', 14, 1, b'A'][..], records].concat());
+    refused(
+        &two(&[&[17, 0b1000_0000, 1, b'B'][..], &many(&[17, 0], 40_000)].concat()),
+        "in cell \"A\", PLACEMENT: 1 more placements: the import would",
+    )?;
+    let row = [&[17, 0b1000_1000, 1, b'B', 2, 0, 1][..], &many(&[17, 0b0000_1000, 0], 40_000)].concat();
+    refused(&two(&row), "in cell \"A\", PLACEMENT: 1 more placements: the import would")?;
+    // The same name again and again says nothing new, but each record takes time.
+    refused(&file(&many(&[4, 1, b'A', 0], 150_000)), "CELLNAME: 1 more names: the import would")?;
+    // The characters of names have their bytes, so they only add to what else is there: 65,400 rectangles.
+    let row = [&[20, 0b0110_0111, 5, 0, 1, 1, 2][..], &number(65_398), &[1]].concat();
+    let long = [&[6][..], &number(10_000), &[b'x'; 10_000], &[0]].concat();
+    refused(&cell(&[row, many(&long, 100)].concat()), "TEXTSTRING: 10000 more characters: the import would")?;
+    // A cell cannot be in a CBLOCK. Two bytes for each allow half of what it takes.
+    refused(&file(&[13, 0].repeat(40_000)), "CELL: 1 more cells: the import would")?;
+    Ok(())
+}
+
+#[test]
+fn copies_of_a_long_text_count_as_often_as_an_import_holds_them() -> Result<()> {
+    let texts = |count: u64| [&[19, 0b0110_0111, 0, 5, 7, 2][..], &number(count - 2), &[1]].concat();
+    let copies = |count| file(&[&[5][..], &number(1000), &[b'x'; 1000], &[14, 1, b'B'], &texts(2), &[14, 1, b'A'], &texts(count)].concat());
+    assert_eq!(import(&copies(4000))?.1.cells.len(), 2);
+    // A session has every label twice for a while. The cell with the labels is the one to look at.
+    let place = 34 + 3 + 1000 + 3 + texts(2).len();
+    refused(&copies(8000), &format!("at byte {place} in cell \"A\", CELL: 8000000 more characters in labels: the import would"))?;
+    refused(&copies(20_000), "in cell \"A\", CELL: 20000000 more characters in labels")?;
+    Ok(())
+}
+
+#[test]
+fn a_refusal_shows_only_the_start_of_a_long_name() -> Result<()> {
+    let name = |first: u8| [&number(10_000)[..], &[first; 10_000]].concat();
+    let short = |bytes: &[u8], expected: &str| -> Result<()> {
+        let Refusal::Invalid { reason, .. } = refused(bytes, expected)? else { panic!("another kind of refusal") };
+        assert!(reason.len() < 1000, "{} bytes", reason.len());
+        Ok(())
+    };
+    let start = |first: char| format!("\"{}\"...", first.to_string().repeat(200));
+    short(
+        &file(&[&[4][..], &name(b'M'), &[7, 4], &name(b'N'), &[7]].concat()),
+        &format!("the number 7 stands for {} and {}", start('M'), start('N')),
+    )?;
+    short(&file(&[&[4][..], &name(b'N'), &[7, 4], &name(b'N'), &[8]].concat()), &format!("{} has the numbers 7 and 8", start('N')))?;
+    let twice = [&[14][..], &name(b'N')].concat().repeat(2);
+    short(&file(&twice), &format!("CELL: a cell named {} already exists in this library", start('N')))?;
     Ok(())
 }
 
@@ -66,15 +116,13 @@ fn compressed_data_cannot_take_much_memory() -> Result<()> {
     // The claim is checked against the best that DEFLATE can do and against the size of the file.
     refused(&cell(&[&[34, 0][..], &number(6 * 1032 + 1), &[5, 1, 0, 0, 0xff, 0xff]].concat()), "CBLOCK: 5 compressed bytes cannot expand to 6193")?;
     let claim = |bytes: u64| cell(&[&[34, 0][..], &number(bytes), &number(1 << 15), &[0xff; 1 << 15]].concat());
-    refused(
-        &claim(20 << 20),
-        "20971520 more bytes from a CBLOCK; together they may have 16 MiB plus 64 bytes for each byte of the file read so far",
-    )?;
-    refused(&claim(17 << 20), "are not DEFLATE data")?;
+    refused(&claim(4 << 20), "4194304 more bytes from a CBLOCK; together they may have 1 MiB plus 64 bytes for each byte of the file read so far")?;
+    refused(&claim(2 << 20), "are not DEFLATE data")?;
     // Many small ones count together. Each expands to an XELEMENT with 1 MiB.
     let block = deflated(&[&[32, 0][..], &number(1 << 20), &vec![0; 1 << 20]].concat());
     assert!(block.len() < 2000);
-    refused(&cell(&block.repeat(20)), "more bytes from a CBLOCK")?;
+    assert!(shapes(&cell(&block)).is_ok());
+    refused(&cell(&block.repeat(2)), "more bytes from a CBLOCK")?;
     Ok(())
 }
 

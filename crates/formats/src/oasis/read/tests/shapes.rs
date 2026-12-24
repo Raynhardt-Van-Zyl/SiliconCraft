@@ -185,11 +185,24 @@ fn a_path_with_a_circle_at_each_end_has_round_ends() -> Result<()> {
     ] {
         refused(&cell(circles), stray)?;
     }
-    // The path has to be flush and drawn once.
-    let ends = [22, 0b1110_0011, 5, 0, 5, 0b1010, 4, 1, 160, 1];
-    refused(&cell(&[&ends[..], &at_start, &at_end].concat()), stray)?;
+    // Two circles in the right places and order, but not what an export writes: of another radius, on another layer, and
+    // each drawn twice.
+    for circles in [
+        [&[27, 0b0010_0000, 6][..], &at_end].concat(),
+        [&[27, 0b0010_0010, 7, 5][..], &at_end].concat(),
+        [&[27, 0b0010_0100, 5, 2, 0, 1][..], &[27, 0b0001_0100, 22, 0]].concat(),
+    ] {
+        refused(&cell(&[&path[..], &circles].concat()), stray)?;
+    }
+    // The path has to be flush and drawn once. This one goes from (0, 0) to (10, 0).
+    let with_ends = |scheme: &[u8]| [&[22, 0b1110_0011, 5, 0, 5][..], scheme, &[4, 1, 160, 1]].concat();
+    let circles = [27, 0b0010_0000, 5, 27, 0b0001_0000, 20];
+    assert_eq!(drawn(&[&with_ends(&[0b0101]), &circles])?, [wire(&[(0, 0), (10, 0)], 10, PathEnd::Round)]);
+    for scheme in [&[0b1010][..], &[0b0110], &[0b1111, 2, 2]] {
+        refused(&cell(&[&with_ends(scheme)[..], &circles].concat()), stray)?;
+    }
     let repeated = [22, 0b1110_0111, 5, 0, 5, 0b0101, 4, 1, 160, 1, 2, 0, 50];
-    refused(&cell(&[&repeated[..], &at_start, &at_end].concat()), stray)?;
+    refused(&cell(&[&repeated[..], &circles].concat()), stray)?;
     // The first of two circles is the one that has no place, wherever that is noticed.
     refused(&cell(&[&path[..], &at_start].concat()), "at byte 49 in cell \"A\", CIRCLE")?;
     refused(&file(&[&[14, 1, b'A'][..], &path, &at_start, &[14, 1, b'B']].concat()), "at byte 49 in cell \"A\", CIRCLE")?;
@@ -309,6 +322,21 @@ fn a_repetition_of_a_shape_becomes_copies() -> Result<()> {
     let widest = [0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1];
     let ends = [&[19, 0b0101_0111, 1, b'a', 5, 7][..], &lowest, &[2, 0], &widest].concat();
     assert_eq!(drawn(&[&ends])?, [label(-i64::MAX, 0, "a"), label(i64::MAX, 0, "a")]);
+    Ok(())
+}
+
+#[test]
+fn a_repetition_that_becomes_copies_is_reported() -> Result<()> {
+    let copies = |place| {
+        let reason = "because the design has arrays only for evenly spaced placements";
+        format!("records with a repetition that became copies, {reason}: 1, first at byte {place} in cell \"A\"")
+    };
+    assert_eq!(shapes(&cell(&[20, 0b0110_0111, 5, 0, 10, 20, 2, 0, 30]))?.1.warnings, [copies(37)]);
+    let placed = |repetition: &[u8]| -> Result<Vec<String>> {
+        Ok(import(&file(&[&[14, 1, b'B', 14, 1, b'A', 17, 0b1000_1000, 1, b'B'][..], repetition].concat()))?.1.warnings)
+    };
+    assert_eq!(placed(&[4, 1, 10, 15])?, [copies(40)]);
+    assert!(placed(&[4, 1, 10, 10])?.is_empty());
     Ok(())
 }
 

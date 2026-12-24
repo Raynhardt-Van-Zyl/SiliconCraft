@@ -8,8 +8,9 @@
 //! and arrays. Import divides boundaries that touch themselves, such as a ring with a cut line to its hole,
 //! and accepts files padded with null bytes. LEF import and export are implemented for the abstracts of cells:
 //! outline, class, sites, pins with their ports, and obstructions. The technology part of a LEF file is counted
-//! and not read. OASIS import and export are implemented for the same layouts as GDSII. The import reads every record of
-//! the format, and refuses or reports what a design cannot hold. Reading and writing DEF is planned.
+//! and not read. OASIS import and export are implemented for the same layouts as GDSII, from the public draft of the
+//! standard (SEMI Draft Document 3626 of 2003-04-23). The import reads every record of the draft, and refuses or reports
+//! what a design cannot hold. Reading and writing DEF is planned.
 #![allow(unused_variables)] // Stub parameters. Remove once this crate's functions are implemented.
 
 use std::collections::BTreeMap;

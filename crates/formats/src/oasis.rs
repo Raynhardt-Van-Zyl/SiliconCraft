@@ -133,7 +133,8 @@ pub fn write_oasis<W: Write>(database: &Database, options: &OasisOptions, mut ou
 /// ports and instance parameters, which the format has no place for. Cell names need printable ASCII characters without
 /// spaces, and labels can also have spaces. There is no limit on the length of a name or on the number of points, and
 /// coordinates can have the full 64 bits. Only a polygon is refused if it is so large that twice its area does not fit in
-/// 128 bits.
+/// 128 bits. [`read_oasis`] has a limit on its memory, and refuses the file of a design in which labels repeat long texts
+/// to more than about 500 million characters.
 ///
 /// The grid is 1 nm. If a wire has an odd width, it is half a nanometre for the whole file, because the format
 /// has half the width of a path. Round ends, which the format does not have, are written as a
@@ -255,7 +256,7 @@ struct Allowance {
 /// compressed can need more than the second number allows. Tests have a smaller first number, to stay small.
 const HELD: Allowance = Allowance { base: if cfg!(test) { 1 << 24 } else { 1 << 30 }, per_byte: 256 };
 /// What the `CBLOCK` records of a file may expand to.
-const EXPANDED: Allowance = Allowance { base: if cfg!(test) { 1 << 24 } else { 1 << 28 }, per_byte: 64 };
+const EXPANDED: Allowance = Allowance { base: if cfg!(test) { 1 << 20 } else { 1 << 28 }, per_byte: 64 };
 
 impl Allowance {
     fn has(&self, sum: u128, read: u64) -> bool {
@@ -271,6 +272,8 @@ fn shape_bytes(points: usize) -> u64 {
 /// The same for a point, with the check that an outline does not cross itself. The points of an outline that loses some
 /// are counted once more. A list can be used again in two bytes, and what is removed each time takes time but no memory.
 const POINT_BYTES: u64 = 96;
+/// The same for a character of a label. A session has an imported layout twice for a while.
+const LABEL_CHARACTER_BYTES: u64 = 2;
 /// The same for a placement, a cell and a name, the last two without their characters.
 const PLACEMENT_BYTES: u64 = 512;
 const CELL_BYTES: u64 = 1024;

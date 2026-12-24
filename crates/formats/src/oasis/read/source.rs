@@ -248,7 +248,7 @@ impl<R: Read> Source<R> {
     pub(super) fn text(&mut self, what: &str, is_allowed: impl Fn(&[u8]) -> bool, needs: &str) -> Result<String> {
         let length = self.count()?;
         let bytes = self.bytes(length)?;
-        self.hold(length, 1, what)?;
+        self.hold(length, 1, "characters")?;
         if !is_allowed(&bytes) {
             return Err(self.invalid(format_args!("{what} must have {needs}")));
         }

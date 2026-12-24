@@ -321,7 +321,7 @@ impl<'a, 'b> CellWriter<'a, 'b> {
 
     fn write_text(&mut self, layer: GdsLayer, at: Point, text: &'b str) {
         // The first use of a text also takes a name.
-        self.hold(shape_bytes(0) + NAME_BYTES + 2 * text.len() as u64);
+        self.hold(shape_bytes(0) + NAME_BYTES + (1 + LABEL_CHARACTER_BYTES) * text.len() as u64);
         let number = self.texts.number(text);
         let text_bit = bit(0x40, &mut self.last.text, number);
         let layer_bits = bit(0x01, &mut self.last.text_layer, layer.layer) | bit(0x02, &mut self.last.text_type, layer.datatype);

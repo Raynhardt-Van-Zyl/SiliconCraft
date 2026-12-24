@@ -18,7 +18,7 @@ mod names;
 mod source;
 
 use elements::{Drawn, Modal, Placement, RoundEnds};
-use names::{Name, Table};
+use names::{Masters, Name, Table};
 use source::{Real, Source};
 
 const WHAT: &str = "formats::read_oasis";
@@ -49,7 +49,8 @@ const VERSION_BYTES: u64 = 40;
 ///
 /// These are refused, because the design cannot hold them exactly: any other `CIRCLE`, `XGEOMETRY`, a magnification other
 /// than 1, an angle other than a quarter turn, a shape without area, an empty label, a coordinate
-/// that is not a whole number of nanometres, and the placement of a cell that the file does not have.
+/// that is not a whole number of nanometres, a layer or datatype above 65535, and the placement of a cell that the file
+/// does not have, which the format allows.
 ///
 /// [`ImportReport::unsupported`] counts what was read and not kept: properties and their names, `LAYERNAME`,
 /// `XNAME`, `XELEMENT`, and names without use. Of these, only the form is checked. [`ImportReport::warnings`] has what
@@ -59,8 +60,9 @@ const VERSION_BYTES: u64 = 40;
 /// The offsets of the name tables are not used, because the file is read from start to end.
 ///
 /// A small file can describe a huge layout, so an import may hold about 1 GiB plus 256 bytes for each byte of
-/// the file, and `CBLOCK` records may expand to 256 MiB plus 64 times the size of the file. Beyond that it is
-/// refused before the memory is taken. Any refusal leaves the destination database intact.
+/// the file, and `CBLOCK` records may expand to 256 MiB plus 64 times the size of the file. So a small file can repeat a
+/// rectangle about 4 million times. Beyond that it is refused before the memory is taken. Any refusal leaves the
+/// destination database intact.
 pub fn read_oasis<R: Read>(input: R, database: &mut Database, library: LibraryId, layer_map: &BTreeMap<GdsLayer, LayerId>) -> Result<ImportReport> {
     let mut source = Source::new(input);
     let start = read_start(&mut source)?;
@@ -385,20 +387,23 @@ impl<R: Read> Reader<'_, R> {
         if self.cells.is_empty() {
             return Err(self.source.unsupported("a file without a cell"));
         }
-        // Copies of a label share one string so far, and each gets its own now.
-        let labels = self.cells.iter().flat_map(|cell| &cell.shapes);
-        let length = |drawn: &Drawn| if let Drawn::Label { text, .. } = drawn { self.strings.get(text).map_or(0, |text| text.len()) } else { 0 };
-        let characters = labels.fold(0u64, |sum, (_, drawn)| sum.saturating_add(length(drawn) as u64));
-        self.source.hold(characters, 1, "characters in labels")?;
         let mut cells = Vec::new();
         let mut by_name = BTreeMap::new();
         let mut views = Vec::new();
         for draft in std::mem::take(&mut self.cells) {
             self.source.move_to(draft.place, "CELL", None);
             let name = self.cell_names.get(&draft.name).ok_or_else(|| self.source.invalid("no CELLNAME has its number"))?;
-            let cell = database.create_cell(library, &name).map_err(|refusal| self.source.locate(refusal))?;
+            let cell = database.create_cell(library, &name).map_err(|refusal| match database.find_cell(library, &name) {
+                // The database would show the whole name.
+                Ok(_) => self.source.invalid(format_args!("a cell named {} already exists in this library", shown(&name))),
+                Err(_) => self.source.locate(refusal),
+            })?;
             let view = database.add_view(cell, ViewKind::Layout)?;
             self.source.move_to(draft.place, "CELL", Some(described(&name)));
+            // Copies of a label share one string so far, and each gets its own now.
+            let length = |drawn: &Drawn| if let Drawn::Label { text, .. } = drawn { self.strings.get(text).map_or(0, |text| text.len()) } else { 0 };
+            let characters = draft.shapes.iter().fold(0u64, |sum, (_, drawn)| sum.saturating_add(length(drawn) as u64));
+            self.source.hold(characters, LABEL_CHARACTER_BYTES, "characters in labels")?;
             for (layer, drawn) in draft.shapes {
                 let geometry = match drawn {
                     Drawn::Shape(geometry) => geometry,
@@ -410,14 +415,16 @@ impl<R: Read> Reader<'_, R> {
             by_name.insert(name.clone(), cell);
             views.push((view, name, draft.placements));
         }
+        let mut masters = Masters::default();
         for (parent, name, placements) in views {
             self.source.cell = Some(described(&name));
             for (index, placement) in placements.into_iter().enumerate() {
                 (self.source.place, self.source.record) = (placement.place, "PLACEMENT");
-                let master = self.cell_names.get(&placement.master).ok_or_else(|| self.source.invalid("no CELLNAME has the number of its cell"))?;
-                let &master = by_name
-                    .get(&master)
-                    .ok_or_else(|| self.source.unsupported(format_args!("the cell {}, which is not in the file", shown(&master))))?;
+                let master = masters.find(&placement.master, || {
+                    let name = self.cell_names.get(&placement.master).ok_or_else(|| self.source.invalid("no CELLNAME has the number of its cell"))?;
+                    let missing = || self.source.unsupported(format_args!("the cell {}, which is not in the file", shown(&name)));
+                    by_name.get(&name).copied().ok_or_else(missing)
+                })?;
                 references::place(database, parent, index + 1, master, placement.transform, placement.array)
                     .map_err(|refusal| self.source.locate(refusal))?;
             }

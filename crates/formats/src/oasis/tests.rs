@@ -214,6 +214,54 @@ fn a_cell_is_compressed_only_if_that_helps_and_an_import_takes_it() -> Result<()
 }
 
 #[test]
+fn an_import_takes_whatever_very_regular_cells_are_made_of() -> Result<()> {
+    // Each needs a few bytes and more memory than those bytes allow, once they are compressed.
+    let (mut database, mut options, _) = design("A")?;
+    let library = database.create_library("other")?;
+    let top = database.create_cell(library, "B")?;
+    let top_view = database.add_view(top, ViewKind::Layout)?;
+    let count = i64::try_from(HELD.base / PLACEMENT_BYTES).unwrap() + 5000;
+    for index in 0..count {
+        let transform = Transform { offset: Point { x: 20 * index, y: 0 }, ..Transform::default() };
+        database.place_instance(top_view, options.top_cells[0], &index.to_string(), transform)?;
+    }
+    options.top_cells = vec![top];
+    assert!(check_round_trip(&database, &options).unwrap().len() as i64 > 3 * count, "placements");
+
+    let (mut labels, only, only_view) = design("A")?;
+    let count = i64::try_from(HELD.base / shape_bytes(0)).unwrap() + 5000;
+    for index in 0..count {
+        labels.insert_shape(only_view, PIN, Geometry::Label { at: Point { x: 20 * index, y: 0 }, text: "x".into() })?;
+    }
+    assert!(check_round_trip(&labels, &only).unwrap().len() as i64 > 3 * count, "labels");
+
+    // Three cells that each would be fine on their own. Two of the first kind take too much memory for their shapes. Of the
+    // second kind, with fewer shapes and longer numbers, only all three take too much for the bytes of their records.
+    for (count, far) in [(40_000, 20), (20_000, 1 << 40)] {
+        let mut database = Database::new()?;
+        let library = database.create_library("work")?;
+        let mut below = None;
+        for name in ["A", "B", "C"] {
+            let cell = database.create_cell(library, name)?;
+            let view = database.add_view(cell, ViewKind::Layout)?;
+            for index in 0..count {
+                // A size that changes, so that each record has it.
+                let (at, size) = (far * index, far / 2 + index % 2 * (far >> 20));
+                database.insert_shape(view, METAL, rect(at, -at, at + size, 2 * size - at))?;
+            }
+            if let Some(below) = below.replace(cell) {
+                database.place_instance(view, below, "one", Transform::default())?;
+            }
+            options.top_cells = vec![cell];
+        }
+        let bytes = check_round_trip(&database, &options).unwrap().len();
+        let one = if far == 20 { 4 * count as usize } else { 26 * count as usize };
+        assert!((one..one * 3 / 2).contains(&bytes), "all but one of the cells are compressed: {bytes} and {one}");
+    }
+    Ok(())
+}
+
+#[test]
 fn an_import_takes_a_file_with_many_copies_of_a_long_outline() -> Result<()> {
     let sides = 200i64;
     // A staircase, whose points take more memory than the bytes of a record without them allow.
