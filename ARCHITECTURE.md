@@ -46,7 +46,7 @@ Stubs: functions that still return `Refusal::NotImplemented`. The first command 
 | `units` | §7.1 | M0 | done | | Integer-nanometre lengths and SI quantities (ported from PCBCraft) |
 | `geometry` | §7 | M0-M1 | done | | Exact polygons, paths and what they cover, transforms, Manhattan region booleans and sizing, trapezoid decomposition, triangulation, and splitting of contours that touch themselves |
 | `spatial` | §7.3 | M1 | done | geometry | Balanced incremental bounds index with exact range and nearest queries |
-| `pdk` | §8 | M2 | 1 | geometry, units | Installed package locks, layer maps with the conductor that a pin or label layer belongs to, and native rule, via, device and corner declarations, with the parameters a device needs. Installation is planned. |
+| `pdk` | §8 | M2 | done | geometry, units | Installed package locks, layer maps with the conductor that a pin or label layer belongs to, and native rule, via, device and corner declarations, with the parameters a device needs. Builds a package for IHP SG13G2 from a downloaded copy of the public PDK. |
 | `database` | §6 | M0 | done | geometry, pdk | Libraries, cells, views, instances, shapes, nets, ports, abstracts of cells, revisions, with indexes that keep edits fast in large designs, and copies that share what was not changed |
 | `commands` | §14.2 | M0 | done | database, geometry, pdk | Commands that create, change and remove design objects, transactions, undo, redo, audit, and drafts of transactions that refer to their own new objects |
 | `storage` | §12.3 | M0 | 4 | database, pdk | Project folders, deterministic saves that can be repeated after a failure, recovery, technology locks that can be added later, archives |
@@ -71,12 +71,12 @@ Stubs: functions that still return `Refusal::NotImplemented`. The first command 
 | `routing` | §11.1 | M2-M6 | 4 | geometry, pdk, database, synthesis, placement, floorplan | Analog routes, global and detailed routing |
 | `timing` | §11.1 | M6 | 3 | synthesis, pex | Static timing analysis |
 | `plugins` | §14.2 | M7 | 3 | | Plugin manifests and permissions |
-| `apps/cli` | §19 | M0-M1 | done | engine, geometry, storage, formats, drc, lvs, netlist, adapters | Project creation, adding a PDK package to a project that has none, library creation, inspection, shape listing, grid checks and snapping, hierarchical GDSII import and export, LEF abstracts, native DRC, nets with shorts and opens, comparison of a layout with a netlist, probing between schematic and layout, and drawing, checking, netlisting and simulating schematics. |
+| `apps/cli` | §19 | M0-M1 | done | engine, geometry, storage, formats, drc, lvs, netlist, pdk, adapters | Project creation, adding a PDK package to a project that has none, library creation, inspection, shape listing, grid checks and snapping, hierarchical GDSII import and export, LEF abstracts, native DRC, nets with shorts and opens, comparison of a layout with a netlist, probing between schematic and layout, drawing, checking, netlisting and simulating schematics, and building a package from a public PDK. |
 | `apps/mcp` | §14 | M2 | done | engine, commands, database, geometry, layout, lvs, netlist, pdk | `siliconcraft-mcp`: one project's inspection, layout and schematic edits, native DRC, ERC, nets and LVS, and GDSII and netlist export as tools for AI agents over stdio |
 | `apps/desktop` | §13 | M1 | done | engine, geometry, rendering | `siliconcraft`: a window that shows layouts, and pictures of them without a window ([ADR 0004](docs/adr/0004-desktop-interface.md)). The other workspaces are planned. |
 | `apps/web` | §13.3 | M1 | 1 | engine, rendering | Browser build |
 
-58 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
+57 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
 dependency graph above is declared before code uses it; set it back to `warn` once the crates are
 implemented.
 

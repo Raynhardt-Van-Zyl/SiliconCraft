@@ -34,6 +34,7 @@ siliconcraft-formats = { workspace = true }
 siliconcraft-drc = { workspace = true }
 siliconcraft-lvs = { workspace = true }
 siliconcraft-netlist = { workspace = true }
+siliconcraft-pdk = { workspace = true }
 siliconcraft-geometry = { workspace = true }
 siliconcraft-adapters = { workspace = true }
 
@@ -41,4 +42,3 @@ siliconcraft-adapters = { workspace = true }
 siliconcraft-storage = { workspace = true, features = ["fault-injection"] }
 siliconcraft-database = { workspace = true }
 siliconcraft-mcp = { path = "../mcp" }
-siliconcraft-pdk = { workspace = true }

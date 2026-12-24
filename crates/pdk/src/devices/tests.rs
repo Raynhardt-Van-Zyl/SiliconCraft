@@ -135,6 +135,7 @@ fn reads_devices_in_authored_order_with_every_field() -> Result<()> {
         terminals: strings(&["d", "g", "s", "b"]),
         parameters: Vec::new(),
         optional_parameters: Vec::new(),
+        finger_count: None,
         layout: Some(MosLayout {
             active: LayerId(1),
             gate: LayerId(2),
@@ -156,6 +157,7 @@ fn reads_devices_in_authored_order_with_every_field() -> Result<()> {
         terminals: strings(&["D", "gate", "s", "bulk"]),
         parameters: strings(&["w", "l", "nf", "m"]),
         optional_parameters: Vec::new(),
+        finger_count: None,
         layout: Some(MosLayout {
             active: LayerId(1),
             gate: LayerId(2),
@@ -164,7 +166,7 @@ fn reads_devices_in_authored_order_with_every_field() -> Result<()> {
             markers: vec![LayerId(7), LayerId(6)],
             source_drain_via: "active_contact".into(),
             gate_via: "gate_contact".into(),
-            bulk_tap: Some(BulkTap { active: LayerId(1), implant: Some(LayerId(4)), via: "active_contact".into() }),
+            bulk_tap: Some(BulkTap { active: LayerId(1), implant: Some(LayerId(4)), via: "active_contact".into(), abutted_min: None }),
             width: SizeLimits { min: 200, max: Some(10_000) },
             length: SizeLimits { min: 100, max: Some(5000) },
         }),
@@ -202,6 +204,34 @@ fn a_device_requires_every_parameter_that_the_package_does_not_call_optional() -
         ("\"nf\"", "optional_parameters"),
     ] {
         assert_invalid(&with(&format!("optional_parameters = {optional}")), &["nmos_thick", reason]);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_mos_device_can_say_which_parameter_counts_its_fingers() -> Result<()> {
+    const LIST: &str = "parameters = [\"w\", \"l\", \"nf\", \"m\"]\n";
+    let with = |parameters: &str, count: &str| NMOS.replace(LIST, &format!("parameters = {parameters}\nfinger_count = {count}\n"));
+    assert_eq!(parse(NMOS)?[0].finger_count, None);
+    assert_eq!(parse(&with("[\"w\", \"l\", \"nf\"]", "\"nf\""))?[0].finger_count.as_deref(), Some("nf"));
+    for (parameters, count, reason) in [
+        ("[\"w\", \"l\"]", "\"nf\"", "has the finger_count \"nf\", which is not in its parameters"),
+        ("[\"w\", \"l\", \"NF\"]", "\"nf\"", "has the finger_count \"nf\", which is not in its parameters"),
+        ("[\"w\", \"l\"]", "\"w\"", "has the finger_count \"w\", which has another meaning"),
+        ("[\"w\", \"l\", \"M\"]", "\"M\"", "has the finger_count \"M\", which has another meaning"),
+        ("[\"l\", \"nf\"]", "\"nf\"", "has the finger_count \"nf\" and no parameter w"),
+        ("[\"w\", \"l\", \"nf\"]", "[\"nf\"]", "finger_count"),
+    ] {
+        assert_invalid(&with(parameters, count), &["nmos_thick", reason]);
+    }
+    let resistor = plain("r", "resistor", r#"["1", "2"]"#).replace("parameters = []", "parameters = [\"w\", \"nf\"]\nfinger_count = \"nf\"");
+    assert_unsupported(&resistor, &["\"r\" has a finger_count, but only MOS devices have fingers"]);
+    // Devices with one model read its parameters alike.
+    let second = |count: &str| with("[\"w\", \"l\", \"nf\", \"NG\"]", count).replace("name = \"nmos_thick\"", "name = \"second\"");
+    let first = with("[\"w\", \"l\", \"nf\"]", "\"nf\"");
+    assert_eq!(parse(&format!("{first}{}", second("\"nf\"")))?.len(), 2);
+    for other in [second("\"NG\""), second("\"nf\"").replace("finger_count = \"nf\"\n", "")] {
+        assert_invalid(&format!("{first}{other}"), &["\"second\" shares spice_model", "\"nmos_thick\", which has another finger_count"]);
     }
     Ok(())
 }
@@ -459,6 +489,37 @@ fn layouts_without_a_defined_meaning_are_unsupported() {
     assert_unsupported(&pmos, &["pmos_core", "no well", "p-type substrates"]);
     let resistor = format!("{}[devices.layout]\nbody = 2\n", plain("res_a", "resistor", r#"["1", "2"]"#));
     assert_unsupported(&resistor, &["res_a", "only MOS layouts"]);
+}
+
+#[test]
+fn a_tap_can_give_the_smallest_size_at_which_it_abuts_a_source() -> Result<()> {
+    const TAP: &str = "implant = 4\n";
+    let with = |line: &str| NMOS.replace(TAP, &format!("{TAP}{line}\n"));
+    let size = |text: &str| -> Result<Option<Coord>> { Ok(parse(text)?[0].mos_layout()?.bulk_tap.as_ref().unwrap().abutted_min) };
+    assert_eq!((size(NMOS)?, size(&with("abutted_min_nm = 5"))?, size(&with("abutted_min_nm = 300"))?), (None, Some(5), Some(300)));
+    for value in ["0", "-5", "7"] {
+        let text = with(&format!("abutted_min_nm = {value}"));
+        assert_invalid(&text, &["nmos_thick", "bulk_tap.abutted_min_nm must be a positive multiple of the 5 nm"]);
+    }
+    assert_invalid(&with("abutted_min_nm = 2.5"), &["abutted_min_nm"]);
+    // Only a tap on the active layer of the device can abut its source.
+    let of = |active: u32, via: &str| format!("active = {active}\nimplant = 4\nabutted_min_nm = 300\nvia = {via:?}");
+    let own = with("abutted_min_nm = 300").replace(&of(1, "active_contact"), &of(10, "tap_contact"));
+    assert_invalid(&own, &["nmos_thick", "bulk_tap.abutted_min_nm needs a tap on the active layer of the device"]);
+
+    // Two taps with the same layers look the same, so they have one size. Another well makes another tap.
+    let second = |edit: &dyn Fn(String) -> String, line: &str| {
+        let text = with(line).replace("nmos_thick", "nmos_second");
+        parse(&format!("{}{}", with("abutted_min_nm = 300"), edit(text)))
+    };
+    let same = |text: String| text;
+    assert_eq!(second(&same, "abutted_min_nm = 300")?.len(), 2);
+    for other in ["abutted_min_nm = 305", ""] {
+        let refusal = second(&same, other).unwrap_err().to_string();
+        assert!(refusal.contains("device \"nmos_second\"") && refusal.contains("device \"nmos_thick\" and another abutted_min_nm"), "{refusal}");
+    }
+    assert_eq!(second(&|text| text.replace("well = 15\n", ""), "")?.len(), 2);
+    Ok(())
 }
 
 #[test]

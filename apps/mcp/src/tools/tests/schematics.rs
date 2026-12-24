@@ -883,6 +883,17 @@ fn no_parameter_or_device_that_a_comparison_leaves_out_is_dropped() {
     assert_eq!(not["models_shared_by_devices"], json!([{"model": "nmos_core_model", "devices": sharing}]));
 }
 
+/// Whether `w` is the width of one finger or of all of them is not in the names of the parameters.
+#[test]
+fn a_device_says_which_parameter_counts_the_fingers_in_its_width() {
+    let counting = [("parameters = [\"w\", \"l\", \"m\"]", "parameters = [\"w\", \"l\", \"ng\", \"m\"]\nfinger_count = \"ng\"")];
+    let (scratch, _) = Scratch::documented_with(&counting);
+    let answer = scratch.serve(Permission::ReadOnly).call("technology.list_devices", json!({}));
+    let devices = answer["devices"].as_array().unwrap();
+    let counts: Vec<_> = devices.iter().map(|device| (device["device"].as_str().unwrap(), device.get("finger_count_parameter"))).collect();
+    assert_eq!(counts, [("nmos_core", Some(&json!("ng"))), ("pmos_low_vt", None), ("pmos_core", None), ("gate_resistor", None)]);
+}
+
 /// A cell with a schematic of its own is no device, whatever its name is, so it needs no parameters.
 #[test]
 fn only_devices_are_said_to_need_parameters() {

@@ -19,6 +19,7 @@ fn def(kind: DeviceKind, spice_definition: SpiceDefinition, terminals: &[&str], 
         terminals: strings(terminals),
         parameters: strings(parameters),
         optional_parameters: Vec::new(),
+        finger_count: None,
         layout: None,
     }
 }

@@ -6,6 +6,7 @@ use super::*;
 use crate::cross_probe::{COMPARISONS, Limits, OUTLINES};
 use kit::*;
 
+mod fingers;
 mod ground;
 mod kit;
 mod random;
@@ -55,7 +56,7 @@ fn an_inverter_from_an_empty_project_leads_both_ways() -> TestResult {
     for (path, device, name, channel, inside) in expected {
         let answer = session.probe_instance(&probe, path)?;
         let placed = PlacedDevice { name: name.into(), device: device.into(), active: ACTIVE, gate: GATE, channel };
-        let drawn = DrawnDevice { path: path.clone(), device: device.into() };
+        let drawn = DrawnDevice { path: path.clone(), device: device.into(), channels: Some(1) };
         let link = DeviceLink {
             basis: Basis::Match,
             findings: 0,
@@ -208,7 +209,7 @@ fn a_layout_that_is_only_begun_leads_to_what_is_there() -> TestResult {
     assert_eq!(chip.members(&probe, link), [["M_100_0"], ["MN"]]);
     assert_eq!((answer.bounds, answer.complete, answer.is_certain()), (Some(rect(100, 0, 200, 240)), true, false));
     let missing = |probe: &CrossProbe| -> Result<_> { Ok(chip.session.probe_instance(probe, &mp)?.unlinked) };
-    let device = DrawnDevice { path: mp.clone(), device: "pmos_low_vt".into() };
+    let device = DrawnDevice { path: mp.clone(), device: "pmos_low_vt".into(), channels: Some(1) };
     assert_eq!(missing(&probe)?, [(device.clone(), NoLink::NoneOfModel)]);
     let whole = chip.session.probe_instance(&probe, &[])?;
     assert_eq!((whole.links.len(), whole.unlinked.len(), whole.bounds, whole.complete), (1, 1, answer.bounds, false));
@@ -318,7 +319,7 @@ fn what_is_missing_extra_or_not_recognised_is_told_apart() -> TestResult {
     let layout = chip.layout("CELL", shapes, &[])?;
     let probe = chip.probe(layout, schematic)?;
     let answer = chip.session.probe_instance(&probe, &chip.path(schematic, "R1"))?;
-    let resistor = DrawnDevice { path: chip.path(schematic, "R1"), device: "gate_resistor".into() };
+    let resistor = DrawnDevice { path: chip.path(schematic, "R1"), device: "gate_resistor".into(), channels: None };
     assert_eq!(answer, InstanceAnswer { links: vec![], unlinked: vec![(resistor, NoLink::NotExtracted)], bounds: None, complete: false });
     let answer = chip.session.probe_instance(&probe, &chip.path(schematic, "M1"))?;
     assert_eq!((answer.links[0].basis, answer.complete, answer.is_certain()), (Basis::NamedNets, true, false));

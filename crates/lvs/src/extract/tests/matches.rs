@@ -143,9 +143,13 @@ fn an_inverter_and_a_gate_match_their_schematics() -> Result<()> {
         (net.map(NetPlace::Conductors), Some(rect(100, 600, 250, 900)))
     });
     names_lead_back(&extraction, &report);
-    // A library transistor on an M line is another device, and the refusal says so.
-    let text = refusal(compared(&extraction, &inverter_netlist('M'), &CompareOptions::default()));
-    assert!(text.contains("\"MP\" in \"inv\" uses \"pmos_low_vt\" as a model, but it is a subcircuit and needs an X line"), "{text}");
+    // A library transistor on an M line is the same device, and the report counts it: ngspice needs an X line.
+    assert_eq!(report.model_lines, 0);
+    let on_m = compared(&extraction, &inverter_netlist('M'), &CompareOptions::default())?;
+    assert_eq!((on_m.matched(), on_m.model_lines), (true, 1));
+    let with_card = inverter_netlist('M').replacen(".subckt", ".model pmos_low_vt pmos level=1\n.subckt", 1);
+    let text = refusal(compared(&extraction, &with_card, &CompareOptions::default()));
+    assert!(text.contains("\"MP\" in \"inv\" uses the model \"pmos_low_vt\", for which the netlist has a .model card"), "{text}");
 
     let extraction = nand2().extract()?;
     assert_eq!((extraction.findings(), extraction.devices().len()), (&[][..], 4));
@@ -607,6 +611,23 @@ fn four_fingers_are_a_multiplier_or_a_width_only_when_asked() -> Result<()> {
             assert_eq!((&report.options.parameters, report.options.reduction), (&rules, reduction));
             assert_eq!(report.layout_merges.is_empty(), parallel_transistors == Keep);
         }
+    }
+    Ok(())
+}
+
+/// The caller names no parameter for that, because the technology does.
+#[test]
+fn a_technology_says_which_parameter_counts_the_fingers_in_a_width() -> Result<()> {
+    let mut technology = documented();
+    technology.devices[0].parameters.push("nf".into());
+    technology.devices[0].finger_count = Some("nf".into());
+    let (bench, view) = drawn(technology, &NMOS, &NMOS_LABELS)?;
+    let extraction = bench.extract(view)?;
+    assert_eq!(extraction.scope().not_given, [("nmos_core".to_owned(), vec!["m".to_owned()])]);
+    for (device, matching) in [("w=240n l=100n nf=1", true), ("w=240n l=100n nf=2", false), ("w=480n l=100n nf=2", false)] {
+        let report =
+            compared(&extraction, &format!("t\n.subckt s D G S B\nM1 D G S B nmos_core_model {device}\n.ends\n"), &CompareOptions::default())?;
+        assert_eq!((report.matched(), report.fingers.len()), (matching, usize::from(!matching)), "{device}: {:?}", report.verdict);
     }
     Ok(())
 }

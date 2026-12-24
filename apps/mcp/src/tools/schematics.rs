@@ -69,8 +69,9 @@ pub(super) static TOOLS: [Tool; 5] = [
     Tool {
         name: "technology.list_devices",
         description: "The transistors and other devices of the PDK, with their parameters and the pins of their symbols. Place one with \
-                      schematic.place_device. Only those with `recognised_in_layout` can be found by verification.run_lvs. Needs a project that was \
-                      opened with its PDK.",
+                      schematic.place_device. Only those with `recognised_in_layout` can be found by verification.run_lvs. If one has a \
+                      `finger_count_parameter`, its `w` is the width of that many gate fingers together. Needs a project that was opened with \
+                      its PDK.",
         effect: Effect::ReadOnly,
         arguments: || paged_by_position(json!({})),
         required: &[],
@@ -426,6 +427,9 @@ fn show_device(session: &Session, device: &DeviceDef) -> Value {
         shown.insert("required".into(), json!(device.requires(parameter)));
         Value::Object(shown)
     });
+    if let Some(parameter) = &device.finger_count {
+        put_text(&mut entry, "finger_count_parameter", parameter);
+    }
     match session.device_pins(&device.name) {
         Ok(pins) => put_list(&mut entry, "pins", PART, pins.iter(), |pin| show_symbol_pin(pin)),
         Err(refusal) => put_text(&mut entry, "cannot_be_placed", &refusal.to_string()),

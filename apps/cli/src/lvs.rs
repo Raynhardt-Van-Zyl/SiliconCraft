@@ -8,8 +8,11 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 use siliconcraft_engine::{CompareOptions, Extraction, LayerId, LvsReport, LvsSource, Session};
 use siliconcraft_geometry::Rect;
-use siliconcraft_lvs::{Check, Finding, GroundPort, LinkedNames, Merge, Mismatch, ParallelTransistors, Place, PortSource, Reduction, Side, Verdict};
+use siliconcraft_lvs::{
+    Check, Finding, GroundPort, LinkedNames, Merge, Mismatch, ParallelTransistors, ParameterRule, Place, PortSource, Reduction, Side, Verdict,
+};
 use siliconcraft_netlist::{Dialect, Netlist, parse};
+use siliconcraft_pdk::{DeviceDef, Technology};
 
 use crate::nets::{
     JSON_LISTS, LISTED, Lists, labels_in_placed_cells, layers_json, layers_without_conductor, listing, no_conductor_text, object, quoted, section,
@@ -39,6 +42,8 @@ pub struct LvsArgs {
     pub top: String,
     /// Which parallel transistors to merge on both sides first.
     pub merge: ParallelTransistors,
+    /// Parameters of MOS transistors that are not compared. One of a source or drain covers the same one of the other.
+    pub ignore: Vec<String>,
     pub json: bool,
 }
 
@@ -51,12 +56,63 @@ pub(crate) fn parse_merge(value: &str) -> Result<ParallelTransistors> {
     }
 }
 
+/// Read the value of `--ignore`, given the ones before it.
+pub(crate) fn parse_ignored(value: &str, before: &[String]) -> Result<String> {
+    let invalid = |reason: &str| Err(Refusal::invalid("cli::parse_args", format!("--ignore {value:?} {reason}")));
+    if !siliconcraft_netlist::is_name(value) {
+        return invalid("must be the name of a parameter");
+    }
+    if ["w", "l", "m"].iter().any(|name| name.eq_ignore_ascii_case(value)) {
+        return invalid("would leave out the size or the number of transistors, which is what lvs compares");
+    }
+    if before.iter().any(|name| name.eq_ignore_ascii_case(value)) {
+        return invalid("is given more than once");
+    }
+    Ok(value.to_owned())
+}
+
+/// The rules that leave the parameters of `--ignore` out of the comparison. A number of gate fingers has to count.
+pub(crate) fn ignore_rules(what: &'static str, parameters: &[String], technology: &Technology) -> Result<Vec<ParameterRule>> {
+    let rule = |parameter: &String| {
+        let counts = |device: &&DeviceDef| device.finger_count.as_ref().is_some_and(|name| name.eq_ignore_ascii_case(parameter));
+        if let Some(device) = technology.devices.iter().find(counts) {
+            let reason = format!("--ignore {parameter:?} would leave out the number of gate fingers of {}", quoted(&device.name));
+            return Err(Refusal::invalid(what, reason));
+        }
+        Ok(ParameterRule { element: 'M', parameter: parameter.clone(), check: Check::Ignored })
+    };
+    parameters.iter().map(rule).collect()
+}
+
+/// The parameters that were left out, each with the one that is the same for the other end of a transistor.
+pub(crate) fn ignored_text(rules: &[ParameterRule]) -> String {
+    let ignored = rules.iter().filter(|rule| rule.check == Check::Ignored).map(|rule| {
+        let other = rule.other_end().map_or_else(String::new, |other| format!(" and {other}"));
+        format!("{} {}{other}", rule.element, rule.parameter)
+    });
+    format!("Ignored parameters: {}", or_none(listing(ignored.collect::<Vec<_>>().into_iter())))
+}
+
+/// What a comparison leaves out or allows, as a member of a JSON report.
+pub(crate) fn rules_json(rules: &[ParameterRule]) -> Value {
+    let rules = rules.iter().map(|rule| {
+        let ppm = if let Check::Within { ppm } = rule.check { Some(ppm) } else { None };
+        let (element, ignored) = (rule.element.to_string(), rule.check == Check::Ignored);
+        json!({ "element": element, "parameter": rule.parameter, "other_end": rule.other_end(), "ignored": ignored, "tolerance_ppm": ppm })
+    });
+    rules.collect()
+}
+
 /// A report of the comparison, and whether the layout matches the netlist.
 pub(crate) fn check(args: &LvsArgs) -> Result<(String, bool)> {
     let session = Session::open_with_pdk(&args.dir, &args.pdk)?;
     let view = session.find_layout(&args.library, &args.cell)?;
     let netlist = parse(&read_netlist(&args.netlist, NETLIST_BYTES)?, Dialect::Ngspice)?;
-    let options = CompareOptions { reduction: Reduction { parallel_transistors: args.merge, ..Reduction::default() }, ..CompareOptions::default() };
+    let options = CompareOptions {
+        parameters: ignore_rules("cli::lvs", &args.ignore, session.technology()?)?,
+        reduction: Reduction { parallel_transistors: args.merge, ..Reduction::default() },
+        ..CompareOptions::default()
+    };
     let (layout, report) = session.run_lvs(view, LvsSource { netlist: &netlist, top: &args.top }, &options)?;
     let layers = session.technology()?.layers.iter().map(|layer| (layer.id, layer.name.as_str())).collect();
     let own = layout.connectivity().unattached_labels().iter().filter(|label| label.label.placed.path.is_empty());
@@ -217,9 +273,22 @@ impl Printer<'_> {
         if report.ground_ports.len() > LISTED {
             item(format!("{} more ports are named gnd and on another net. Use --json to list them", report.ground_ports.len() - LISTED));
         }
+        let several = report.fingers.iter().map(|fingers| format!("{} with {}", quoted(&fingers.device), fingers.count));
+        if !report.fingers.is_empty() {
+            let how = match report.options.reduction.parallel_transistors {
+                ParallelTransistors::AddWidths => "by that width and not by the number of fingers",
+                ParallelTransistors::Keep | ParallelTransistors::AddMultipliers => "finger by finger",
+            };
+            item(format!("Netlist transistors whose w is that of several fingers, compared {how}: {}", listing(several)));
+        }
+        if report.model_lines > 0 {
+            item(format!(
+                "{} M line(s) name a transistor that the PDK declares as a subcircuit, and were read as that transistor. ngspice needs an X line",
+                report.model_lines
+            ));
+        }
         let rules = &report.options.parameters;
-        let ignored = rules.iter().filter(|rule| rule.check == Check::Ignored).map(|rule| format!("{} {}", rule.element, rule.parameter));
-        item(format!("Ignored parameters: {}", or_none(listing(ignored.collect::<Vec<_>>().into_iter()))));
+        item(ignored_text(rules));
         let tolerances = rules.iter().filter_map(|rule| match rule.check {
             Check::Within { ppm } => Some(format!("{} {} within {ppm} ppm", rule.element, rule.parameter)),
             Check::Ignored => None,
@@ -251,6 +320,7 @@ impl Printer<'_> {
         item(format!("Models that cannot tell devices apart: {}", or_none(listing(shared))));
         item(format!("Layers with shapes that took no part: {}", or_none(listing(scope.unread_layers.iter().map(|&layer| self.layer(layer))))));
         item(format!("Pieces of diffusion that nothing connects to: {}", scope.idle_diffusion));
+        item(format!("Junctions that a tap beside them shorts: {}", scope.shorted_junctions));
         item(format!("Wells with no transistor and no connected tap: {}", scope.idle_wells));
         item(format!("Labels on layers that do not conduct: {}", scope.labels_not_read));
         if !self.without_conductor.is_empty() {
@@ -317,15 +387,17 @@ impl Printer<'_> {
             ),
             ("layout_merges", merges(&mut lists, "layout_merges", &report.layout_merges)?),
             ("netlist_merges", merges(&mut lists, "netlist_merges", &report.schematic_merges)?),
+            (
+                "netlist_fingers",
+                lists.array("netlist_fingers", &report.fingers, |_, fingers| {
+                    Ok(json!({ "netlist_name": fingers.device, "fingers": fingers.count }).to_string())
+                })?,
+            ),
         ];
         let (scope, provenance) = (layout.scope(), layout.provenance());
         arrays.extend(linked_names_json(&mut lists, &scope.linked_names, &self.layers)?);
         let [layout_ports, netlist_ports] = self.port_counts();
         let undecided = if let Verdict::Undecided { reason } = self.found() { Some(reason) } else { None };
-        let rules = report.options.parameters.iter().map(|rule| {
-            let ppm = if let Check::Within { ppm } = rule.check { Some(ppm) } else { None };
-            json!({ "element": rule.element.to_string(), "parameter": rule.parameter, "ignored": rule.check == Check::Ignored, "tolerance_ppm": ppm })
-        });
         let mut members = json!({
             "library": args.library,
             "cell": args.cell,
@@ -354,12 +426,13 @@ impl Printer<'_> {
                 PortSource::Labels => "labels",
             },
             "merge": merge_name(report.options.reduction.parallel_transistors),
-            "parameter_rules": rules.collect::<Vec<_>>(),
+            "parameter_rules": rules_json(&report.options.parameters),
             "default_parameters": { "layout": report.layout_defaults, "netlist": report.schematic_defaults },
             "ports_named_gnd_on_other_nets": report.ground_ports.iter().map(|GroundPort { side, subcircuit, port, instances }| {
                 let side = if *side == Side::Layout { "layout" } else { "netlist" };
                 json!({ "side": side, "subcircuit": subcircuit, "port": port, "instances": instances })
             }).collect::<Vec<_>>(),
+            "m_lines_for_subcircuits": report.model_lines,
             "parameters_compared_as_text": report.text_parameters.iter().map(|text| {
                 json!({ "element": text.element.to_string(), "parameter": text.parameter, "devices": text.devices })
             }).collect::<Vec<_>>(),
@@ -377,6 +450,7 @@ impl Printer<'_> {
                     json!({ "layer": layer.0, "layer_name": self.layers.get(layer) })
                 }).collect::<Vec<_>>(),
                 "idle_diffusion": scope.idle_diffusion,
+                "shorted_junctions": scope.shorted_junctions,
                 "idle_wells": scope.idle_wells,
                 "labels_on_other_layers": scope.labels_not_read,
                 "labels_in_placed_cells": labels_in_placed_cells(layout.connectivity()),
@@ -532,6 +606,7 @@ mod tests {
             netlist: path,
             top: "FET".into(),
             merge: ParallelTransistors::Keep,
+            ignore: vec![],
             json: false,
         };
         let undecided = Verdict::Undecided { reason: "the search reached its limit".into() };

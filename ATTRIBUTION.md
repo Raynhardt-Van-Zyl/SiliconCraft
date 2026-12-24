@@ -71,6 +71,18 @@ that covers this code and its MIT licence text.
   contents by length and SHA-256, and uses the project manifest for its advisory lock. The code is
   SiliconCraft's own.
 
+## Process design kits
+
+No file, layer number, design rule limit or rule text of a PDK is in this repository. `siliconcraft-cli build-pdk` reads them from
+the user's own copy, and the package that it writes carries the licence of that PDK.
+
+| PDK | Repository | Licence | Revision read | How SiliconCraft uses it |
+| --- | --- | --- | --- | --- |
+| IHP Open PDK, SG13G2 | <https://github.com/IHP-GmbH/IHP-Open-PDK> | Apache-2.0 | `e73adb4045731ddec21634146d536380057f6a26` | `crates/pdk/src/build/ihp_sg13g2.rs` names its layers, rules, settings and transistors, and says in our own words which kind of rule each is. Hashes of the rule texts show whether a text has changed |
+
+The mapping was written from the rule tables and the layout rules document of the PDK. No script of its rule decks was read, only
+the JSON file with their limits. IHP does not make or endorse SiliconCraft.
+
 ## Crates from crates.io
 
 These are the direct dependencies, used unchanged. `Cargo.lock` has the exact version and checksum of each, and
