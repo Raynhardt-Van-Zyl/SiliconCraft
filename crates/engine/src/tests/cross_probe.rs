@@ -394,7 +394,7 @@ fn a_block_with_too_few_of_a_device_is_not_certain() -> TestResult {
     Ok(())
 }
 
-/// All eight ways to place a cell, and an array that runs to the left.
+/// All eight ways to place a cell, and an array whose columns and rows are not at right angles.
 #[test]
 fn boxes_are_where_the_placements_put_them() -> TestResult {
     use Rotation::{R0, R90, R180, R270};
@@ -432,13 +432,13 @@ fn boxes_are_where_the_placements_put_them() -> TestResult {
         assert!(shapes.len() == 2 && shapes.iter().all(|shape| shape.path.len() == 1));
     }
 
-    let array = ArraySpec { columns: 3, rows: 2, column_pitch: p(4_000, 0), row_pitch: p(0, -3_000) };
+    let array = ArraySpec { columns: 3, rows: 2, column_pitch: p(4_000, 70), row_pitch: p(500, -3_000) };
     let mirrored = Transform { mirror_x: true, rotation: R0, offset };
     let layout = chip.layout("ARRAY", vec![], &[("LEAF", "bank", mirrored, Some(array))])?;
     let probe = chip.probe(layout, schematic)?;
     assert_eq!(probe.extraction().devices().len(), 6);
     for (column, row) in (0..3).flat_map(|column| (0..2).map(move |row| (column, row))) {
-        let (x, y) = (10_000 + 4_000 * i64::from(column), 4_400 - 3_000 * i64::from(row));
+        let (x, y) = (10_000 + 4_000 * i64::from(column) + 500 * i64::from(row), 4_400 + 70 * i64::from(column) - 3_000 * i64::from(row));
         let there = chip.session.probe_point(&probe, p(x + 75, y + 1))?;
         assert_eq!((there.here[0].channel, there.here[0].name.clone()), (rect(x, y, x + 150, y + 600), format!("M_{x}_{y}")));
         let shapes = chip.session.channel_shapes(&probe, &there.here[0].name)?;
@@ -677,13 +677,24 @@ fn what_is_not_in_the_schematic_is_refused_with_the_step() -> TestResult {
     assert!(missing(&[x1[0], InstanceId(99_999)]).contains("step 2 of the path"));
     assert!(reason(chip.session.probe_net(&probe, &net(&x1, "mid"))).contains("there is no net \"mid\""));
     let find = |names: &[&str]| chip.session.find_schematic_path(top, names);
-    assert_eq!((find(&[])?, find(&["X1"])?), (vec![], x1));
+    assert_eq!((find(&[])?, find(&["X1"])?), (vec![], x1.clone()));
     for (names, expected) in [
         (&["x1"][..], "there is no instance \"x1\" in the schematic"),
         (&["X1", "M7"], "there is no instance \"M7\" in \"X1\""),
         (&["X1", "MN", "d"], "\"X1/MN\" has no schematic, so \"d\" is not in it"),
     ] {
         let reason = reason(find(names));
+        assert!(reason.contains(expected), "{reason}");
+    }
+    let find = |names: &[&str], name: &str| chip.session.find_schematic_net(top, names, name);
+    assert_eq!((find(&[], "OUT")?, find(&["X1"], "OUT")?), (net(&[], "OUT"), net(&x1, "OUT")));
+    for (names, name, expected) in [
+        (&[][..], "out", "there is no net \"out\" in the schematic"),
+        (&["X1"], "mid", "there is no net \"mid\" in \"X1\""),
+        (&["X1", "MN"], "d", "\"X1/MN\" has no schematic, so \"d\" is not in it"),
+        (&["X2"], "OUT", "there is no instance \"X2\" in the schematic"),
+    ] {
+        let reason = reason(find(names, name));
         assert!(reason.contains(expected), "{reason}");
     }
     // Each side has to be what it is asked as, and the PDK has to be there.

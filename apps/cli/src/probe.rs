@@ -11,7 +11,7 @@ use siliconcraft_engine::{
 use siliconcraft_geometry::Rect;
 use siliconcraft_lvs::{ParallelTransistors, Reduction};
 
-use crate::lvs::{cut, linked_names_text, merge_name, status, verdict_text};
+use crate::lvs::{cut, linked_names_json, linked_names_text, merge_name, status, verdict_text};
 use crate::nets::{JSON_LISTS, LISTED, Lists, Names, listing, object, quoted, section};
 use crate::{Refusal, Result};
 
@@ -66,6 +66,13 @@ pub(crate) fn parse_target(option: &str, value: &str) -> Result<ProbeTarget> {
     Ok(ProbeTarget::Net(steps, net))
 }
 
+/// What was asked, as objects of the schematic instead of names.
+enum Question {
+    Instance(Vec<InstanceId>),
+    Net(SchematicNetPlace),
+    At(Point),
+}
+
 enum Answer {
     Instance(InstanceAnswer),
     Net(SchematicNetPlace, NetCounterpart),
@@ -90,26 +97,30 @@ pub(crate) fn run(args: &ProbeArgs) -> Result<(String, bool)> {
     let layout = database.find_view(database.view(schematic)?.cell, ViewKind::Layout)?;
     let layout = layout.ok_or_else(|| Refusal::invalid("cli::probe", format!("nothing is drawn yet: cell {:?} has no layout", args.cell)))?;
     // A name that is not there is told before the comparison, which can take long.
-    let find = |names: &[String]| session.find_schematic_path(schematic, &names.iter().map(String::as_str).collect::<Vec<_>>());
-    let path = match &args.target {
-        ProbeTarget::Instance(names) | ProbeTarget::Net(names, _) => find(names)?,
-        ProbeTarget::At(_) => Vec::new(),
+    let question = match &args.target {
+        ProbeTarget::Instance(names) => Question::Instance(session.find_schematic_path(schematic, &borrowed(names))?),
+        ProbeTarget::Net(names, net) => Question::Net(session.find_schematic_net(schematic, &borrowed(names), net)?),
+        ProbeTarget::At(at) => Question::At(*at),
     };
     let options = CompareOptions { reduction: Reduction { parallel_transistors: args.merge, ..Reduction::default() }, ..CompareOptions::default() };
     let probe = session.cross_probe(layout, schematic, &options)?;
-    let answer = match &args.target {
-        ProbeTarget::Instance(_) => Answer::Instance(session.probe_instance(&probe, &path)?),
-        ProbeTarget::Net(_, net) => {
-            let (outermost, counterpart) = session.probe_net(&probe, &SchematicNetPlace { path, net: net.clone() })?;
+    let answer = match question {
+        Question::Instance(path) => Answer::Instance(session.probe_instance(&probe, &path)?),
+        Question::Net(net) => {
+            let (outermost, counterpart) = session.probe_net(&probe, &net)?;
             Answer::Net(outermost, counterpart)
         }
-        ProbeTarget::At(at) => Answer::Place(session.probe_point(&probe, *at)?),
+        Question::At(at) => Answer::Place(session.probe_point(&probe, at)?),
     };
     let layers = session.technology()?.layers.iter().map(|layer| (layer.id, layer.name.as_str())).collect();
     let names = Names { session: &session, view: layout, layers, library: &args.library, cell: &args.cell };
     let printer = Printer { args, session: &session, schematic, probe: &probe, names, answer: &answer };
     let output = if args.json { printer.json(JSON_LISTS)? } else { printer.text()? };
     Ok((output, answer.is_certain()))
+}
+
+fn borrowed(names: &[String]) -> Vec<&str> {
+    names.iter().map(String::as_str).collect()
 }
 
 struct Printer<'a> {
@@ -299,9 +310,7 @@ impl Printer<'_> {
                 "Merged: parallel transistors by their widths, so nothing is said about the width of one of them".to_owned()
             }
         });
-        for names in self.probe.extraction().scope().linked_names.iter().take(LISTED) {
-            item(linked_names_text(names, |layer| self.names.layer(layer)));
-        }
+        linked_names_text(&self.probe.extraction().scope().linked_names, |layer| self.names.layer(layer)).for_each(&mut item);
         let provenance = self.probe.provenance();
         lines.push(SCOPE.to_owned());
         lines.push(format!("Technology {} {} (SHA-256 {})", provenance.pdk.name, provenance.pdk.version, provenance.pdk.sha256));
@@ -432,8 +441,16 @@ impl Printer<'_> {
     }
 
     fn placed_net_json(&self, net: &PlacedNet) -> Value {
-        let number = if let Some(NetPlace::Conductors(number)) = net.place { Some(number) } else { None };
-        json!({ "name": net.name, "net": number, "bounds_nm": net.bounds.as_ref().map(box_json) })
+        let (number, no_place) = match net.place {
+            Some(NetPlace::Conductors(number)) => (Some(number), None),
+            Some(NetPlace::Body(_)) => (None, Some("undecided_bulk")),
+            None => (None, Some("port_without_net")),
+        };
+        let mut members = json!({ "name": net.name, "net": number, "bounds_nm": net.bounds.as_ref().map(box_json) });
+        if let Some(reason) = no_place {
+            members["no_place"] = json!(reason);
+        }
+        members
     }
 
     fn net_place_json(&self, SchematicNetPlace { path, net }: &SchematicNetPlace) -> Result<Value> {
@@ -495,6 +512,7 @@ impl Printer<'_> {
             }
             _ => {}
         }
+        arrays.extend(linked_names_json(&mut lists, &self.probe.extraction().scope().linked_names, &self.names.layers)?);
         let provenance = self.probe.provenance();
         let members = json!({
             "library": self.args.library,

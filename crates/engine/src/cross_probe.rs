@@ -14,8 +14,8 @@ use siliconcraft_schematic::{self as schematic, MAX_PATH_STEPS, NetlistNames};
 use siliconcraft_spatial::{Entry, RTree};
 
 use crate::{
-    Basis, CompareOptions, Extraction, Geometry, InstanceId, LayerId, LvsReport, LvsSource, NetPlace, PathStep, PlacedShape, Point, Refusal, Result,
-    SchematicNetPlace, Session, Transform, ViewId, ViewKind,
+    Basis, CompareOptions, Extraction, Geometry, InstanceId, LayerId, LvsReport, LvsSource, NetName, NetPlace, PathStep, PlacedShape, Point, Refusal,
+    Result, SchematicNetPlace, Session, Transform, ViewId, ViewKind,
 };
 
 /// The most devices and nets of both sides together in one answer. Every device under an asked instance counts too.
@@ -611,19 +611,42 @@ impl Session {
     /// A name that is not placed there is refused with the names before it, and so is a step into a device.
     /// [`Self::instances_on_path`] leads back, with column and row 0 in each step.
     pub fn find_schematic_path(&self, schematic: ViewId, names: &[&str]) -> Result<Vec<InstanceId>> {
-        const WHAT: &str = "engine::Session::find_schematic_path";
-        self.check_schematic(WHAT, schematic)?;
+        self.follow_names("engine::Session::find_schematic_path", schematic, names).map(|(path, _)| path)
+    }
+
+    /// The place of a net, given the names of the instances down to its cell and its own name. Names are exact.
+    ///
+    /// The refusals are those of [`Self::find_schematic_path`], and a net that is not in that cell, with the names
+    /// before it. This needs no [`CrossProbe`], so a wrong name can be told before the comparison is made.
+    pub fn find_schematic_net(&self, schematic: ViewId, names: &[&str], net: &str) -> Result<SchematicNetPlace> {
+        const WHAT: &str = "engine::Session::find_schematic_net";
+        let (path, view) = self.follow_names(WHAT, schematic, names)?;
+        let nets = self.schematic_nets(inside(WHAT, view, names, net)?)?.nets;
+        // The names of a conflict are drawn too. What is wrong with them is for the netlist to say.
+        let is_there = nets.iter().any(|found| match &found.name {
+            NetName::Conflict(names) => names.iter().any(|name| name == net),
+            NetName::Named(name) | NetName::Generated(name) => name == net,
+        });
+        if !is_there {
+            return Err(Refusal::invalid(WHAT, format!("there is no net {net:?} in {}", place_of(names))));
+        }
+        Ok(SchematicNetPlace { path, net: net.to_owned() })
+    }
+
+    /// The instances with these names from the schematic down, and the schematic of the last one if it has one.
+    fn follow_names(&self, what: &'static str, schematic: ViewId, names: &[&str]) -> Result<(Vec<InstanceId>, Option<ViewId>)> {
+        self.check_schematic(what, schematic)?;
         let mut view = Some(schematic);
         let mut path = Vec::with_capacity(names.len());
         for (at, name) in names.iter().enumerate() {
-            let place = || if at == 0 { "the schematic".to_owned() } else { format!("{:?}", names[..at].join("/")) };
-            let here = view.ok_or_else(|| Refusal::invalid(WHAT, format!("{} has no schematic, so {name:?} is not in it", place())))?;
+            let here = inside(what, view, &names[..at], name)?;
             let instance = self.database.view(here)?.instances.values().find(|instance| instance.name == **name);
-            let instance = instance.ok_or_else(|| Refusal::invalid(WHAT, format!("there is no instance {name:?} in {}", place())))?;
+            let missing = || Refusal::invalid(what, format!("there is no instance {name:?} in {}", place_of(&names[..at])));
+            let instance = instance.ok_or_else(missing)?;
             path.push(instance.id);
             view = self.database.find_view(instance.master, ViewKind::Schematic)?;
         }
-        Ok(path)
+        Ok((path, view))
     }
 
     /// The PDK device at the end of a path of the schematic, whose cell has its name.
@@ -649,6 +672,16 @@ impl Session {
         let found = found.ok_or_else(|| Refusal::invalid(what, format!("there is no shape {} at the path {path:?}", shape.0)))?;
         Ok((found, to_top))
     }
+}
+
+/// What the names of instances from the schematic down lead to.
+fn place_of(names: &[&str]) -> String {
+    if names.is_empty() { "the schematic".to_owned() } else { format!("{:?}", names.join("/")) }
+}
+
+/// The schematic that these names lead to, in which `name` is looked for.
+fn inside(what: &'static str, view: Option<ViewId>, names: &[&str], name: &str) -> Result<ViewId> {
+    view.ok_or_else(|| Refusal::invalid(what, format!("{} has no schematic, so {name:?} is not in it", place_of(names))))
 }
 
 /// How one element of an instance is placed in the cell around it.

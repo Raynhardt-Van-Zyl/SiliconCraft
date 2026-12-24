@@ -210,6 +210,12 @@ fn a_name_on_several_nets_points_to_none_of_them() -> Result<()> {
     let found = links(&wrong, &schematic(""))?;
     assert_eq!((found.basis(), found.findings(), device(&found, "M2").0), (Basis::ExceptPorts, 1, both.to_vec()));
     assert_eq!(net(&found, "out").0.len(), 2);
+    // The length still tells them apart, because nothing speaks against it.
+    let mut longer = pair("OUT", "OUT");
+    longer.shapes[5].1.max.x += 20;
+    let found = links(&longer, &schematic("").replacen("l=100n", "l=120n", 1))?;
+    assert_eq!((found.basis(), found.findings()), (Basis::ExceptPorts, 1));
+    assert_eq!((device(&found, "M1").0, device(&found, "M2").0), (vec![both[1]], vec![both[0]]));
     // The same with circuits that differ, where only names are left.
     let found = links(&wrong, &schematic("M3 b in in b nmos_core_model w=240n l=100n\n"))?;
     assert_eq!((found.basis(), found.findings(), device(&found, "M2")), (Basis::NamedNets, 1, (both.to_vec(), vec!["M2"], false)));

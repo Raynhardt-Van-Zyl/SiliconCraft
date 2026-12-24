@@ -182,6 +182,8 @@ pub struct Extraction {
     /// All nets, by name without regard to case.
     net_order: Vec<usize>,
     bodies: Vec<Body>,
+    /// All bodies, by the name of their net without regard to case. A layout can have a net for each of very many wells.
+    body_order: Vec<usize>,
     connectivity: Connectivity,
     scope: LayoutScope,
     device_subcircuits: Vec<String>,
@@ -268,7 +270,10 @@ impl Extraction {
         let find = |name: &str| self.net_order.binary_search_by(|&net| compare_folded(&self.net_names[net], name)).ok();
         let found = if is_ground(name) { find("0").or_else(|| find("gnd")) } else { find(name) };
         let conductors = found.map(|at| NetPlace::Conductors(self.net_order[at]));
-        conductors.or_else(|| self.bodies.iter().position(|body| body.net.eq_ignore_ascii_case(name)).map(NetPlace::Body))
+        conductors.or_else(|| {
+            let found = self.body_order.binary_search_by(|&body| compare_folded(&self.bodies[body].net, name)).ok();
+            found.map(|at| NetPlace::Body(self.body_order[at]))
+        })
     }
 
     /// The substrate, then every well: by layer, then by its first rectangle from below.
@@ -434,6 +439,8 @@ fn extract_within(database: &Database, view: ViewId, technology: &Technology, li
     };
     let mut net_order: Vec<usize> = (0..names.nets.len()).collect();
     net_order.sort_unstable_by(|&a, &b| compare_folded(&names.nets[a], &names.nets[b]));
+    let mut body_order: Vec<usize> = (0..bodies.len()).collect();
+    body_order.sort_unstable_by(|&a, &b| compare_folded(&bodies[a].net, &bodies[b].net));
     Ok(Extraction {
         netlist: Netlist { title: top_name.clone(), subcircuits: vec![circuit], ..Netlist::default() },
         top: top_name,
@@ -444,6 +451,7 @@ fn extract_within(database: &Database, view: ViewId, technology: &Technology, li
         net_names: names.nets,
         net_order,
         bodies,
+        body_order,
         connectivity,
         scope,
         device_subcircuits: device_subcircuits.into_iter().collect(),

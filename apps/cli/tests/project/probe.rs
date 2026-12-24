@@ -2,6 +2,7 @@
 
 use siliconcraft_database::PortDirection;
 
+use super::labels::inverter_on_the_label_layer;
 use super::lvs::{Labels, Shapes, has_lines, inverter};
 use super::schematic::{WORK, WORK_PDK, act, add_layout, load, project, run, schematic_of_the_drawn_inverter};
 use super::*;
@@ -369,8 +370,83 @@ fn a_layout_port_without_a_net_is_shown_as_one() {
     let text = probe(&sandbox, "INV", "--net EN", 2);
     has_lines(&text, &["In the schematic it is EN", "  layout: \"EN\", a port of the layout that is on no net of its own"]);
     let report = probe_json(&sandbox, "INV", "--net EN", 2);
-    assert_eq!(report["link"]["layout"], json!([{ "name": "EN", "net": null, "bounds_nm": null }]));
+    assert_eq!(report["link"]["layout"], json!([{ "name": "EN", "net": null, "bounds_nm": null, "no_place": "port_without_net" }]));
     assert_eq!((&report["basis"], &report["certain"], &report["findings"]), (&json!("match"), &json!(false), &json!(1)));
+}
+
+/// The bulk of the NMOS has a net of its own in the schematic, and the substrate has no tap.
+#[test]
+fn a_bulk_that_no_tap_decides_is_told_from_a_port_without_a_net() {
+    let sandbox = project();
+    act(&sandbox, "create", "INV", WORK_PDK, 0);
+    act(&sandbox, "device", "INV", &format!("MN nmos_core --at 0,0 --set w=240n --set l=100n {WORK_PDK}"), 0);
+    act(&sandbox, "device", "INV", &format!("MP pmos_low_vt --at 900,0 --set w=300n --set l=150n {WORK_PDK}"), 0);
+    for port in ["IN input MN.g", "OUT output MN.d", "VDD supply MP.s", "VSS ground MN.s"] {
+        act(&sandbox, "port", "INV", &format!("{port} {WORK}"), 0);
+    }
+    for label in ["BULK MN.b", "OUT MP.d", "IN MP.g", "VDD MP.b"] {
+        act(&sandbox, "label", "INV", &format!("{label} {WORK}"), 0);
+    }
+    add_layout(&sandbox, "INV", inverter_without(&[[470, 20, 630, 180]]), &[]);
+    let text = probe(&sandbox, "INV", "--net BULK", 2);
+    let line = "  layout: \"_substrate\", a well or the substrate whose taps do not say which net it is on";
+    has_lines(&text, &["In the schematic it is BULK", line]);
+    let report = probe_json(&sandbox, "INV", "--net BULK", 2);
+    let substrate = json!([{ "name": "_substrate", "net": null, "bounds_nm": null, "no_place": "undecided_bulk" }]);
+    assert_eq!((&report["link"]["layout"], &report["findings"]), (&substrate, &json!(1)));
+}
+
+/// Links can rest on such names, so the answer says where they come from.
+#[test]
+fn an_answer_says_which_names_come_from_another_layer() {
+    let sandbox = schematic_of_the_drawn_inverter();
+    add_layout(&sandbox, "INV", inverter_on_the_label_layer(), &[]);
+    let names = "  Net names from labels on metal1_label for metal1: \"IN\", \"OUT\", \"VDD\", \"VSS\"";
+    has_lines(&probe(&sandbox, "INV", "--instance MN", 0), &[names]);
+    let report = probe_json(&sandbox, "INV", "--instance MN", 0);
+    let layer = json!({
+        "layer": 15, "layer_name": "metal1_label", "conductor": 11, "conductor_name": "metal1", "names": ["IN", "OUT", "VDD", "VSS"],
+    });
+    assert_eq!(report["names_from_other_layers"], json!([layer]));
+    assert_eq!(probe_json(&matched(), "INV", "--instance MN", 0).get("names_from_other_layers"), None);
+}
+
+/// A comparison can take long, and its own refusal would hide the wrong name.
+#[test]
+fn a_net_that_is_not_there_is_refused_before_the_comparison_and_with_its_place() {
+    let sandbox = matched();
+    act(&sandbox, "symbol", "INV", WORK, 0);
+    act(&sandbox, "create", "TOP", WORK_PDK, 0);
+    act(&sandbox, "place", "TOP", &format!("X1 INV --at 0,0 {WORK}"), 0);
+    add_layout(&sandbox, "TOP", (vec![], vec![]), &[]);
+    // A device without a length stops the netlist, and so every comparison.
+    act(&sandbox, "device", "TOP", &format!("M1 nmos_core --at 3000,0 --set w=1u {WORK_PDK}"), 0);
+    for (net, expected) in [
+        ("NONE", "there is no net \"NONE\" in the schematic"),
+        ("gnd", "there is no net \"gnd\" in the schematic"),
+        ("X1/out", "there is no net \"out\" in \"X1\""),
+        ("X1/MN/d", "\"X1/MN\" has no schematic, so \"d\" is not in it"),
+    ] {
+        let refusal = probe(&sandbox, "TOP", &format!("--net {net}"), 1);
+        assert!(refusal.contains(expected) && !refusal.contains("InstanceId"), "{net}: {refusal}");
+    }
+    let refusal = probe(&sandbox, "TOP", "--net X1/OUT", 1);
+    assert!(refusal.contains("\"M1\"") && refusal.contains("\"l\""), "{refusal}");
+
+    // No command gives a net two names, but a project can have them. Each is there, and what is wrong is told.
+    let mut database = load(&sandbox);
+    let views: Vec<_> = database.cells().flat_map(|cell| database.find_view(cell.id, ViewKind::Schematic).unwrap()).collect();
+    let labels = views.iter().flat_map(|&view| database.view(view).unwrap().shapes.values().map(move |shape| (view, shape.clone())));
+    let (view, layer, at) = labels
+        .filter_map(|(view, shape)| if let Geometry::Label { at, text } = shape.geometry { Some((view, shape.layer, at, text)) } else { None })
+        .find_map(|(view, layer, at, text)| (&*text == "OUT").then_some((view, layer, at)))
+        .unwrap();
+    database.insert_shape(view, layer, Geometry::Label { at, text: "ONE".into() }).unwrap();
+    siliconcraft_storage::save(&sandbox.0.join("chip"), &database).unwrap();
+    for name in ["ONE", "OUT"] {
+        let refusal = probe(&sandbox, "INV", &format!("--net {name}"), 1);
+        assert!(refusal.contains("one net has 2 names"), "{refusal}");
+    }
 }
 
 #[test]

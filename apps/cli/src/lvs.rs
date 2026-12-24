@@ -194,13 +194,7 @@ impl Printer<'_> {
             PortSource::ViewPorts => format!("Ports: the {here} of the layout view, and {there} in the netlist"),
             PortSource::Labels => format!("Ports: the layout view has none, so its {here} labelled net(s) are taken. The netlist has {there}"),
         });
-        let linked = &layout.scope().linked_names;
-        for names in linked.iter().take(LISTED) {
-            item(linked_names_text(names, |layer| self.layer(layer)));
-        }
-        if linked.len() > LISTED {
-            item(format!("{} more layers give net names. Use --json to list them", linked.len() - LISTED));
-        }
+        linked_names_text(&layout.scope().linked_names, |layer| self.layer(layer)).for_each(&mut item);
         if here == 0 && there == 0 {
             item("Neither side has ports, so only the connections decide which net is which".to_owned());
         }
@@ -325,15 +319,7 @@ impl Printer<'_> {
             ("netlist_merges", merges(&mut lists, "netlist_merges", &report.schematic_merges)?),
         ];
         let (scope, provenance) = (layout.scope(), layout.provenance());
-        if !scope.linked_names.is_empty() {
-            let layers = scope.linked_names.iter().map(|LinkedNames { layer, conductor, names }| {
-                let name = |layer| self.layers.get(layer);
-                let members = json!({ "layer": layer.0, "layer_name": name(layer), "conductor": conductor.0, "conductor_name": name(conductor) });
-                let names = lists.array("names_from_other_layers", names, |_, name| Ok(json!(name).to_string()))?;
-                Ok(object(&members, &[("names", names)]))
-            });
-            arrays.push(("names_from_other_layers", format!("[{}]", layers.collect::<Result<Vec<_>>>()?.join(","))));
-        }
+        arrays.extend(linked_names_json(&mut lists, &scope.linked_names, &self.layers)?);
         let [layout_ports, netlist_ports] = self.port_counts();
         let undecided = if let Verdict::Undecided { reason } = self.found() { Some(reason) } else { None };
         let rules = report.options.parameters.iter().map(|rule| {
@@ -448,8 +434,29 @@ pub(crate) fn merge_name(by: ParallelTransistors) -> &'static str {
     }
 }
 
-pub(crate) fn linked_names_text(LinkedNames { layer, conductor, names }: &LinkedNames, name: impl Fn(LayerId) -> String) -> String {
-    format!("Net names from labels on {} for {}: {}", name(*layer), name(*conductor), listing(names.iter().map(|name| quoted(name))))
+/// The layers whose labels name nets of another layer, one on a line, and how many are left out.
+pub(crate) fn linked_names_text(linked: &[LinkedNames], name: impl Fn(LayerId) -> String) -> impl Iterator<Item = String> {
+    let line = move |LinkedNames { layer, conductor, names }: &LinkedNames| {
+        format!("Net names from labels on {} for {}: {}", name(*layer), name(*conductor), listing(names.iter().map(|name| quoted(name))))
+    };
+    let more = linked.len().checked_sub(LISTED).filter(|&more| more > 0);
+    linked.iter().take(LISTED).map(line).chain(more.map(|more| format!("{more} more layers give net names. Use --json to list them")))
+}
+
+/// The same with all layers, as a member of a JSON report. There is none if no layer names nets of another one.
+pub(crate) fn linked_names_json(
+    lists: &mut Lists,
+    linked: &[LinkedNames],
+    layers: &BTreeMap<LayerId, &str>,
+) -> Result<Option<(&'static str, String)>> {
+    const KIND: &str = "names_from_other_layers";
+    let layers = linked.iter().map(|LinkedNames { layer, conductor, names }| {
+        let name = |layer| layers.get(layer);
+        let members = json!({ "layer": layer.0, "layer_name": name(layer), "conductor": conductor.0, "conductor_name": name(conductor) });
+        Ok(object(&members, &[("names", lists.array(KIND, names, |_, name| Ok(json!(name).to_string()))?)]))
+    });
+    let layers = layers.collect::<Result<Vec<_>>>()?;
+    Ok((!layers.is_empty()).then(|| (KIND, format!("[{}]", layers.join(",")))))
 }
 
 fn or_none(text: String) -> String {
