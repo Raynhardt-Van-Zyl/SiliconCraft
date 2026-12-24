@@ -8,7 +8,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 use siliconcraft_engine::{
     Connectivity, DanglingCut, ExtractedNet, Instance, LayerId, NameCoverage, NetStatus, Open, PlacedLabel, PlacedShape, Result, Session, Short,
-    UnattachedLabel, UnattachedReason, UncoveredPin,
+    UnattachedLabel, UnattachedReason, UncoveredPin, is_ground, net_key,
 };
 use siliconcraft_geometry::Rect;
 
@@ -25,6 +25,8 @@ const SCOPE: &str = "This is the connectivity of the drawn conductors and the cu
                      Diffusion stays connected under a gate, so a chain of shapes through a transistor counts as a short.";
 const UNCOVERED_PINS: &str = "Pins off their conductor. A pin shape is not read as conductor, so if the process makes metal from it, draw it \
                               on the conductor's layer as well";
+/// Added if a name of the cell is written in several ways.
+const ONE_NAME: &str = "Names that differ only in letter case are one name, and so are 0 and gnd, the ground.";
 const HIGHER_CELLS: &str = "A cell that places this one could still connect the pieces of an open, or complete the via of a cut.";
 
 /// A report of the nets of a cell, and whether the names could be checked and nothing was found.
@@ -34,14 +36,10 @@ pub(crate) fn list(dir: &Path, library: &str, cell: &str, pdk: &Path, json: bool
     let technology = session.technology()?;
     let layers = technology.layers.iter().map(|layer| (layer.id, layer.name.as_str())).collect();
     let checks_pins = technology.layers.iter().any(|layer| layer.conductor.is_some());
-    let mut anchors = BTreeMap::new();
-    for (net, extracted) in found.nets().iter().enumerate() {
-        for label in extracted.naming_labels() {
-            anchors.entry((net, &*label.text)).or_insert([label.at.x, label.at.y]);
-        }
-    }
+    let opens = found.opens()?;
+    let pieces = pieces(&found, &opens);
     let without_conductor = layers_without_conductor(&session, found.unattached_labels().iter())?;
-    let report = Report { session: &session, found: &found, layers, checks_pins, without_conductor, anchors, library, cell };
+    let report = Report { session: &session, found: &found, layers, checks_pins, without_conductor, opens: &opens, pieces, library, cell };
     let output = if json { report.json(JSON_LISTS)? } else { report.text()? };
     Ok((output, found.status() == NetStatus::NothingFound))
 }
@@ -54,16 +52,45 @@ struct Report<'a> {
     checks_pins: bool,
     /// The pin and label layers whose labels name nothing because the technology gives them no conductor.
     without_conductor: Vec<LayerId>,
-    /// Where the first label of the cell gives a net its name.
-    anchors: BTreeMap<(usize, &'a str), [i64; 2]>,
+    opens: &'a [Open],
+    pieces: BTreeMap<String, BTreeMap<usize, Piece<'a>>>,
     library: &'a str,
     cell: &'a str,
 }
 
+/// One net of an open.
+#[derive(Default)]
+struct Piece<'a> {
+    /// The name as the labels of the net write it, each way once and sorted.
+    names: Vec<&'a str>,
+    /// Where the first of these labels is.
+    at: Option<[i64; 2]>,
+}
+
+/// The nets of every open, by the [`net_key`] of its name. A net can be in very many opens, so its labels are read once
+/// for all of them.
+fn pieces<'a>(found: &'a Connectivity, opens: &[Open]) -> BTreeMap<String, BTreeMap<usize, Piece<'a>>> {
+    let mut pieces: BTreeMap<_, BTreeMap<_, Piece<'_>>> = opens.iter().map(|open| (net_key(&open.name), BTreeMap::new())).collect();
+    let nets: BTreeSet<usize> = opens.iter().flat_map(|open| open.nets.iter().copied()).collect();
+    for (number, net) in nets.into_iter().filter_map(|number| Some((number, found.nets().get(number)?))) {
+        for name in &net.names {
+            if let Some(on) = pieces.get_mut(&net_key(name)) {
+                on.entry(number).or_default().names.push(name);
+            }
+        }
+        for label in net.naming_labels() {
+            if let Some(piece) = pieces.get_mut(&net_key(&label.text)).and_then(|on| on.get_mut(&number)) {
+                piece.at.get_or_insert([label.at.x, label.at.y]);
+            }
+        }
+    }
+    pieces
+}
+
 impl Report<'_> {
     fn text(&self) -> Result<String> {
-        let found = self.found;
-        let (shorts, opens) = (found.shorts()?, found.opens()?);
+        let (found, opens) = (self.found, self.opens);
+        let shorts = found.shorts()?;
         let (labels, cuts, lines_without_area) = (found.unattached_labels(), found.dangling_cuts(), found.without_area());
         let pins = found.uncovered_pins();
         let loose = labels.len() + cuts.len() + lines_without_area.len() + pins.len();
@@ -102,12 +129,15 @@ impl Report<'_> {
             Ok(format!("net {number} {}: {} shape(s)", self.names_text(number, &net.names), net.shapes.len()))
         })?;
         section(&mut lines, "Shorts", &shorts, |short| self.short_text(short))?;
-        section(&mut lines, "Opens", &opens, |open| Ok(self.open_text(open)))?;
+        section(&mut lines, "Opens", opens, |open| Ok(self.open_text(open)))?;
         section(&mut lines, "Labels on no net", labels, |label| self.label_text(label))?;
         section(&mut lines, "Cuts that leave a conductor apart or cover none", cuts, |cut| self.cut_text(cut))?;
         section(&mut lines, "Shapes without area, which connect nothing", lines_without_area, |shape| self.shape_text(shape))?;
         section(&mut lines, UNCOVERED_PINS, pins, |pin| self.pin_text(pin))?;
 
+        if found.nets().iter().flat_map(|net| &net.names).collect::<BTreeSet<_>>().len() > names {
+            lines.push(ONE_NAME.to_owned());
+        }
         if !self.without_conductor.is_empty() {
             lines.push(no_conductor_text(self.without_conductor.iter().map(|&layer| self.layer(layer))));
         }
@@ -151,12 +181,28 @@ impl Report<'_> {
         }))
     }
 
+    /// The nets with one name and where they have it. If the labels write it in several ways, each net has its own.
     fn open_text(&self, open: &Open) -> String {
-        let pieces = open.nets.iter().map(|&net| match self.anchors.get(&(net, &open.name)) {
-            Some([x, y]) => format!("net {net} at ({x}, {y}) nm"),
-            None => format!("net {net}"),
+        let written: BTreeSet<&str> = self.pieces_of(open).flat_map(|(_, piece)| &piece.names).copied().collect();
+        let is_one = written.len() < 2;
+        let quoted_all = |names: &mut dyn ExactSizeIterator<Item = &&str>| listing(names.map(|name| quoted(name)));
+        let pieces = self.pieces_of(open).map(|(net, Piece { names, at })| {
+            let at = at.map(|[x, y]| format!(" at ({x}, {y}) nm")).unwrap_or_default();
+            let names = if is_one { String::new() } else { format!(" ({})", quoted_all(&mut names.iter())) };
+            format!("net {net}{at}{names}")
         });
-        format!("{} is in {} pieces: {}", quoted(&open.name), open.islands(), listing(pieces))
+        let what = if is_one {
+            quoted(&open.name)
+        } else {
+            let ground = if is_ground(&open.name) { " the ground," } else { "" };
+            format!("{} are names of one net,{ground} which", quoted_all(&mut written.iter()))
+        };
+        format!("{what} is in {} pieces: {}", open.islands(), listing(pieces))
+    }
+
+    /// The nets of an open in ascending order.
+    fn pieces_of(&self, open: &Open) -> impl ExactSizeIterator<Item = (&usize, &Piece<'_>)> {
+        self.pieces.get(&net_key(&open.name)).map(BTreeMap::iter).unwrap_or_default()
     }
 
     fn label_text(&self, UnattachedLabel { label, reason }: &UnattachedLabel) -> Result<String> {
@@ -249,8 +295,8 @@ impl Report<'_> {
     /// The lists stop once they hold `limit` bytes together. They are filled in order of interest, so
     /// nets without a name are the first to be left out.
     fn json(&self, limit: usize) -> Result<String> {
-        let found = self.found;
-        let (shorts, opens) = (found.shorts()?, found.opens()?);
+        let (found, opens) = (self.found, self.opens);
+        let shorts = found.shorts()?;
         let (labels, cuts, without_area) = (found.unattached_labels(), found.dangling_cuts(), found.without_area());
         let mut lists = Lists { room: limit, left_out: BTreeMap::new() };
         let net = |lists: &mut Lists, (number, net): (usize, &ExtractedNet)| self.net_json(lists, number, net);
@@ -258,7 +304,7 @@ impl Report<'_> {
         let unnamed = found.nets().iter().enumerate().filter(|(_, net)| net.names.is_empty());
         let mut arrays = vec![
             ("named_nets", lists.array("named_nets", named, net)?),
-            ("opens", lists.array("opens", &opens, |_, open| Ok(self.open_json(open)))?),
+            ("opens", lists.array("opens", opens, |_, open| Ok(self.open_json(open)))?),
             ("shorts", lists.array("shorts", &shorts, |lists, short| self.short_json(lists, short))?),
             ("labels_on_no_net", lists.array("labels_on_no_net", labels, |_, label| self.label_json(label))?),
             ("dangling_cuts", lists.array("dangling_cuts", cuts, |_, cut| self.cut_json(cut))?),
@@ -319,7 +365,7 @@ impl Report<'_> {
     }
 
     fn open_json(&self, open: &Open) -> String {
-        let pieces = open.nets.iter().map(|&net| json!({ "net": net, "label_at_nm": self.anchors.get(&(net, &open.name)) }));
+        let pieces = self.pieces_of(open).map(|(net, Piece { names, at })| json!({ "net": net, "label_at_nm": at, "names": names }));
         json!({ "name": open.name, "pieces": pieces.collect::<Vec<_>>() }).to_string()
     }
 

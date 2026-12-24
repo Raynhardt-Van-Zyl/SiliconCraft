@@ -132,7 +132,7 @@ pub struct LinkedNames {
     pub layer: LayerId,
     pub conductor: LayerId,
     /// Each name once, in the order of its lower case. A name that a label on a conductor's own layer gives the same
-    /// net is not here, in whatever letter case.
+    /// net is not here, in whatever letter case, and neither is `0` or `gnd` if such a label has the other one.
     pub names: Vec<String>,
 }
 

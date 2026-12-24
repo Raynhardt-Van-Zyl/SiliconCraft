@@ -65,6 +65,10 @@ fn a_name_from_another_layer_is_listed_once_in_any_spelling() -> Result<()> {
         // The label on the metal is on the other net, so the first one has its name from the text layer.
         (&[(METAL1_TEXT, 1, "a"), (METAL1, 21, "a")], vec![linked(METAL1_TEXT, METAL1, &["a"])]),
         (&[(METAL1_TEXT, 1, "b"), (METAL1_TEXT, 2, "C"), (METAL1_TEXT, 21, "a")], vec![linked(METAL1_TEXT, METAL1, &["a", "b", "C"])]),
+        // The metal calls the first net the ground, and only the text layer the second one.
+        (&[(METAL1, 1, "gnd"), (METAL1_TEXT, 2, "0"), (METAL1_TEXT, 21, "a")], vec![linked(METAL1_TEXT, METAL1, &["a"])]),
+        (&[(METAL1, 1, "0"), (METAL1_TEXT, 2, "GND"), (METAL1, 21, "a")], vec![]),
+        (&[(METAL1_TEXT, 1, "gnd"), (METAL1_TEXT, 2, "0"), (METAL1, 21, "a")], vec![linked(METAL1_TEXT, METAL1, &["0", "gnd"])]),
         // What cannot be a name is a finding, and names no net.
         (&[(METAL1_TEXT, 1, "a b"), (METAL1, 21, "c")], vec![]),
     ] {

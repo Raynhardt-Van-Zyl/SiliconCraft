@@ -1,5 +1,8 @@
 //! Names of nets, ports, devices and the circuit.
 
+use std::collections::{BTreeMap, BTreeSet};
+
+use proptest::prelude::*;
 use siliconcraft_database::PortDirection;
 
 use super::*;
@@ -32,7 +35,7 @@ fn labels_name_nets_without_regard_to_case_and_never_join_them() -> Result<()> {
     assert_eq!(extraction.findings(), []);
     assert_eq!(names(&extraction), ["VDD", "_net1", "out", "_net3", "_net4", "_net5"]);
     assert_eq!(ports(&extraction), ["VDD", "out"]);
-    assert_eq!(extraction.connectivity().shorts()?.len(), 1, "connectivity compares names exactly");
+    assert_eq!(extraction.connectivity().shorts()?, []);
 
     // The same two on two nets are one name on two nets. The lower one keeps it.
     let (bench, view) = wires(&[(0, "Vdd"), (3, "VDD")])?;
@@ -41,7 +44,7 @@ fn labels_name_nets_without_regard_to_case_and_never_join_them() -> Result<()> {
     assert_eq!(extraction.findings(), [expected]);
     assert_eq!(names(&extraction), ["Vdd", "_net1", "_net2", "_net3", "_net4", "_net5"]);
     assert_eq!((ports(&extraction), extraction.net("vDd")), (&["Vdd".to_owned()][..], Some(NetPlace::Conductors(0))));
-    assert_eq!(extraction.connectivity().opens()?, []);
+    assert_eq!(extraction.connectivity().opens()?, [siliconcraft_connectivity::Open { name: "VDD".into(), nets: vec![0, 3] }]);
 
     // Two names on one net.
     let (bench, view) = wires(&[(1, "b"), (1, "A"), (1, "a"), (4, "b")])?;
@@ -232,4 +235,89 @@ fn rectangles_without_area_and_stray_cuts_have_their_place_in_top_coordinates() 
         ]
     );
     Ok(())
+}
+
+/// The one name that these labels give, whichever way they write it.
+fn name_of(text: &str) -> &str {
+    match text {
+        "0" | "gnd" | "GND" => "the ground",
+        "VDD" => "vdd",
+        _ => text,
+    }
+}
+
+/// The squares that connect over their sides, with one number for each piece.
+fn pieces(squares: &BTreeSet<(Coord, Coord)>) -> BTreeMap<(Coord, Coord), usize> {
+    let mut pieces = BTreeMap::new();
+    for (number, &first) in squares.iter().enumerate() {
+        let mut pending = vec![first];
+        while let Some((x, y)) = pending.pop() {
+            if squares.contains(&(x, y)) && !pieces.contains_key(&(x, y)) {
+                pieces.insert((x, y), number);
+                pending.extend([(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)]);
+            }
+        }
+    }
+    pieces
+}
+
+/// The nets with several names, each with those names, and the names on several nets.
+type Judged<'a> = (BTreeMap<usize, BTreeSet<&'a str>>, BTreeMap<&'a str, Vec<usize>>);
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(1000))]
+
+    /// The nets of a layout and its netlist come from two crates. They agree on what a label joins and what it does
+    /// not, and with a model that fills squares and has the names in a table.
+    #[test]
+    fn nets_and_netlist_judge_every_label_alike(
+        metal in prop::collection::vec((0i64..7, 0i64..7, 1i64..5, 1i64..3, any::<bool>()), 1..12),
+        labels in prop::collection::vec((0i64..8, 0i64..8, any::<bool>(), prop::sample::select(vec!["gnd", "GND", "0", "vdd", "VDD", "out"])), 0..12),
+    ) {
+        let metal: Vec<_> = metal.into_iter().map(|(x, y, long, wide, upright)| if upright { (x, y, wide, long) } else { (x, y, long, wide) }).collect();
+        let shapes: Vec<_> = metal.iter().map(|&(x, y, w, h)| (METAL1, rect(10 * x, 10 * y, 10 * (x + w), 10 * (y + h)))).collect();
+        let drawn_labels: Vec<_> =
+            labels.iter().map(|&(x, y, on_metal, text)| (if on_metal { METAL1 } else { METAL1_TEXT }, p(10 * x + 5, 10 * y + 5), text)).collect();
+        let (bench, view) = drawn(documented(), &shapes, &drawn_labels)?;
+        let nets = siliconcraft_connectivity::extract(&bench.database, view, &bench.technology)?;
+        let extraction = bench.extract(view)?;
+
+        let squares = metal.iter().flat_map(|&(x, y, w, h)| (x..x + w).flat_map(move |x| (y..y + h).map(move |y| (x, y)))).collect();
+        let pieces = pieces(&squares);
+        let mut names: BTreeMap<usize, BTreeSet<&str>> = BTreeMap::new();
+        let mut places: BTreeMap<&str, BTreeSet<(Coord, Coord)>> = BTreeMap::new();
+        for &(x, y, _, text) in labels.iter().filter(|(x, y, ..)| pieces.contains_key(&(*x, *y))) {
+            let net = nets.net_on_square(METAL1, p(10 * x, 10 * y))?;
+            names.entry(net.ok_or_else(|| TestCaseError::fail("no net on metal"))?).or_default().insert(name_of(text));
+            places.entry(name_of(text)).or_default().insert((x, y));
+        }
+        let on = |name: &str| names.iter().filter(|(_, names)| names.contains(name)).map(|(net, _)| *net).collect::<Vec<_>>();
+        let opens = places.keys().map(|&name| (name, on(name))).filter(|(_, nets)| nets.len() > 1).collect();
+        let expected: Judged<'_> = (names.iter().filter(|(_, names)| names.len() > 1).map(|(net, names)| (*net, names.clone())).collect(), opens);
+
+        let one = |names: &[String]| names.iter().map(|name| name_of(name).to_owned()).collect::<BTreeSet<_>>();
+        let judged = |(shorts, opens): &Judged<'_>| {
+            let shorts: Vec<_> = shorts.iter().map(|(net, names)| (*net, names.iter().map(|&name| name.to_owned()).collect::<BTreeSet<_>>())).collect();
+            (shorts, opens.iter().map(|(name, nets)| (BTreeSet::from([(*name).to_owned()]), nets.clone())).collect::<BTreeSet<_>>())
+        };
+        let shorts: Vec<_> = nets.shorts()?.iter().map(|short| (short.net, one(&short.names))).collect();
+        let opens: BTreeSet<_> = nets.opens()?.into_iter().map(|open| (one(&[open.name]), open.nets)).collect();
+        prop_assert_eq!((shorts, opens), judged(&expected));
+
+        let (mut shorts, mut opens) = (Vec::new(), BTreeSet::new());
+        for problem in problems(&extraction) {
+            match problem {
+                Problem::Short { net, names } => shorts.push((net, one(&names))),
+                Problem::NameOnSeveralNets { name, nets } => prop_assert!(opens.insert((one(&[name]), nets))),
+                Problem::GroundOnSeveralNets { names, nets } => prop_assert!(opens.insert((one(&names), nets))),
+                Problem::LooseLabel { .. } => {}
+                other => prop_assert!(false, "{:?}", other),
+            }
+        }
+        prop_assert_eq!((shorts, opens), judged(&expected));
+
+        // What could have shown a short or an open counts the same names.
+        let repeated = places.values().filter(|places| places.len() > 1).count();
+        prop_assert_eq!(nets.coverage(), siliconcraft_connectivity::NameCoverage { names: places.len(), repeated });
+    }
 }

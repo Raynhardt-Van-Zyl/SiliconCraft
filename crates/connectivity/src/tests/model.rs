@@ -24,6 +24,15 @@ fn target(placed: &PlacedShape) -> LayerId {
     if LINKED.contains(&placed.layer) { METAL1 } else { placed.layer }
 }
 
+/// The one name that these labels give, whichever way they write it.
+fn name_of(text: &str) -> &str {
+    match text {
+        "0" | "gnd" | "GND" => "the ground",
+        "A" => "a",
+        _ => text,
+    }
+}
+
 /// The unit squares inside a Manhattan boundary: those with an odd number of upright edges to
 /// their left.
 fn squares(geometry: &Geometry) -> BTreeSet<Square> {
@@ -353,32 +362,64 @@ fn check_separated(design: &Design, view: ViewId, separations: &[Separation]) ->
     // Opens and shorts follow from the names. The chain is the shortest, with the lowest shapes
     // from its end back to its start.
     let mut opens = Vec::new();
+    let mut seen = BTreeSet::new();
     for name in names.iter().flatten().collect::<BTreeSet<_>>() {
-        let nets: Vec<_> = (0..names.len()).filter(|&net| names[net].contains(name)).collect();
-        if nets.len() > 1 {
+        let nets: Vec<_> = (0..names.len()).filter(|&net| names[net].iter().any(|other| name_of(other) == name_of(name))).collect();
+        if seen.insert(name_of(name)) && nets.len() > 1 {
             opens.push(Open { name: name.clone(), nets });
         }
     }
-    prop_assert_eq!(extracted.opens()?, opens);
+    prop_assert_eq!(extracted.opens()?, &opens[..]);
+
+    // What could be checked, and the names that need a layer other than the conductor's own.
+    let on_a_net = |net: usize| extracted.nets()[net].labels.iter().filter(|label| label.placed.path.is_empty());
+    let mut places: BTreeMap<&str, BTreeSet<(LayerId, Point)>> = BTreeMap::new();
+    for label in (0..names.len()).flat_map(on_a_net) {
+        places.entry(name_of(&label.text)).or_default().insert((target(&label.placed), label.at));
+    }
+    let repeated = places.values().filter(|places| places.len() > 1).count();
+    prop_assert_eq!(extracted.coverage(), NameCoverage { names: places.len(), repeated });
+    for net in 0..names.len() {
+        let (linked, own): (Vec<_>, Vec<_>) = on_a_net(net).partition(|label| LINKED.contains(&label.placed.layer));
+        let mut expected: BTreeMap<&str, BTreeSet<LayerId>> = BTreeMap::new();
+        for label in linked.iter().filter(|label| own.iter().all(|own| name_of(&own.text) != name_of(&label.text))) {
+            expected.entry(&label.text).or_default().insert(label.placed.layer);
+        }
+        prop_assert_eq!(extracted.nets()[net].linked_names(), expected);
+    }
+
     let mut shorts = Vec::new();
-    for (number, names) in names.iter().enumerate().filter(|(_, names)| names.len() > 1) {
+    let is_shorted = |names: &BTreeSet<String>| names.iter().map(|name| name_of(name)).collect::<BTreeSet<_>>().len() > 1;
+    let loose = extracted.unattached_labels().len() + extracted.dangling_cuts().len() + extracted.without_area().len();
+    let is_found = loose + extracted.uncovered_pins().len() + opens.len() > 0 || names.iter().any(is_shorted);
+    let is_checked = places.len() > 1 || repeated > 0;
+    let status = if is_found {
+        Status::Found
+    } else if is_checked {
+        Status::NothingFound
+    } else {
+        Status::NotChecked
+    };
+    prop_assert_eq!(extracted.status(), status);
+    for (number, names) in names.iter().enumerate().filter(|(_, names)| is_shorted(names)) {
         let on_net = |placed: &PlacedShape| extracted.nets()[number].labels.iter().any(|label| label.placed == *placed);
         let naming: Vec<_> = model.labels.iter().filter(|(placed, ..)| placed.path.is_empty() && on_net(placed)).collect();
         let first = names.first().cloned().unwrap_or_default();
         // The name that a shape carries besides the first one.
         let other = |index: usize| {
             let on = |(placed, at, _): &&&(PlacedShape, Point, String)| target(placed) == model.shapes[index].placed.layer && model.under(index, *at);
-            naming.iter().filter(on).map(|(_, _, text)| text).filter(|text| **text != first).min()
+            naming.iter().filter(on).map(|(_, _, text)| text).filter(|text| name_of(text) != name_of(&first)).min()
         };
-        let starts = |index: &usize| {
-            naming.iter().any(|(placed, at, text)| *text == first && target(placed) == model.shapes[*index].placed.layer && model.under(*index, *at))
+        let start = |index: usize| {
+            let on = |(placed, at, _): &&&(PlacedShape, Point, String)| target(placed) == model.shapes[index].placed.layer && model.under(index, *at);
+            naming.iter().filter(on).map(|(_, _, text)| text).filter(|text| name_of(text) == name_of(&first)).min()
         };
-        let distances = model.distances((0..model.shapes.len()).filter(starts).collect());
+        let distances = model.distances((0..model.shapes.len()).filter(|&index| start(index).is_some()).collect());
         let ends = distances.iter().filter(|&(&index, _)| other(index).is_some());
         let Some((distance, mut index)) = ends.map(|(&index, &distance)| (distance, index)).min() else {
             return Err(TestCaseError::fail("the model finds no chain between two names of a net"));
         };
-        let between = [first.clone(), other(index).cloned().unwrap_or_default()];
+        let end = other(index).cloned().unwrap_or_default();
         let mut path = vec![model.shapes[index].placed.clone()];
         for step in (0..distance).rev() {
             let previous = (0..model.shapes.len()).find(|other| distances.get(other) == Some(&step) && model.touching(*other, index));
@@ -386,6 +427,7 @@ fn check_separated(design: &Design, view: ViewId, separations: &[Separation]) ->
             path.push(model.shapes[index].placed.clone());
         }
         path.reverse();
+        let between = [start(index).cloned().unwrap_or_default(), end];
         shorts.push(Short { net: number, names: names.iter().cloned().collect(), between, path });
     }
     prop_assert_eq!(extracted.shorts()?, shorts);
@@ -409,7 +451,7 @@ pub(super) fn area() -> impl Strategy<Value = (LayerId, Geometry)> {
 
 pub(super) fn label() -> impl Strategy<Value = (LayerId, Geometry)> {
     let layer = prop::sample::select(vec![METAL1, METAL1, METAL1, METAL2, METAL2, POLY, VIA1, TEXT, METAL1_PIN, METAL1_TEXT, METAL1_TEXT]);
-    let text = prop::sample::select(vec!["a", "b", "c"]);
+    let text = prop::sample::select(vec!["a", "a", "A", "b", "b", "0", "gnd", "GND"]);
     (layer, 0i64..8, 0i64..8, text).prop_map(|(layer, x, y, text)| (layer, Geometry::Label { at: p(x, y), text: text.into() }))
 }
 

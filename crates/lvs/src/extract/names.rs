@@ -188,7 +188,8 @@ pub(super) fn loose_labels(connectivity: &Connectivity, findings: &mut Vec<Findi
 }
 
 /// The names that nets would lose without the labels on the pin and label layers of a conductor. As for the nets,
-/// names that differ only in case are one, and the first spelling in byte order stands for it.
+/// names that differ only in case are one, and the first spelling in byte order stands for it. A net does not lose the
+/// ground while a label on the conductor's own layer calls it `0` or `gnd`.
 pub(super) fn linked_names(connectivity: &Connectivity) -> Vec<LinkedNames> {
     let mut layers: BTreeMap<LayerId, (LayerId, BTreeMap<String, &str>)> = BTreeMap::new();
     for net in connectivity.nets() {
@@ -196,12 +197,11 @@ pub(super) fn linked_names(connectivity: &Connectivity) -> Vec<LinkedNames> {
         if linked.is_empty() {
             continue;
         }
-        let own: HashSet<String> = own.into_iter().map(|label| folded(&label.text)).collect();
+        let own: HashSet<String> = own.into_iter().map(|label| net_key(&label.text)).collect();
         for label in linked {
-            let name = folded(&label.text);
-            if !own.contains(&name) {
+            if !own.contains(&net_key(&label.text)) {
                 let (_, names) = layers.entry(label.placed.layer).or_insert_with(|| (label.target, BTreeMap::new()));
-                let spelled = names.entry(name).or_insert(&label.text);
+                let spelled = names.entry(folded(&label.text)).or_insert(&label.text);
                 *spelled = (*spelled).min(&label.text);
             }
         }
