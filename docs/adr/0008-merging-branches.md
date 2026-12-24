@@ -126,8 +126,9 @@ pins that changed places there.
 
 The last two hold also if the design does not open. Files with conflict marks cannot be compared, but a
 `design.json` with them has the revisions of both sides, and the higher one counts. With `--replace` the merge
-goes on all the same, and the report repeats the first thing that is not in the result. The other refusals have
-no such option.
+goes on all the same, and the report repeats what is not in the result: up to 20 things and how many more there
+are. One of them can be a mixture that Git made and the next one somebody's work. The other refusals have no such
+option.
 
 These two rules find what is certain and no more. A person can overlook a conflict, save until the project is at
 the revision of theirs, and put each view back to how a version has it. The command then takes the folder for

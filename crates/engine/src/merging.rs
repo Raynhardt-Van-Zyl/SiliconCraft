@@ -18,9 +18,11 @@ use siliconcraft_database::{Database, DatabaseParts, Refusal, Result};
 use siliconcraft_pdk::PdkLock;
 use siliconcraft_storage::{self as storage, SavedDesign};
 
-use crate::package_name;
+use crate::{package_name, quoted};
 
 const WHAT: &str = "engine::merge_projects";
+/// The most things in the project folder that a message names because no version has them.
+const LISTED: usize = 20;
 
 /// The folders of a merge, and what to take where both sides changed one view.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,7 +57,7 @@ pub enum ProjectMerge {
         merged: Box<Merged>,
         /// The folder in the project that has the project as it was before.
         kept: Option<String>,
-        /// What showed that the project folder had something that is in none of the versions. Only
+        /// What the project folder had that is in none of the versions, or what else showed that it was saved again. Only
         /// [`MergeRequest::replace`] lets it be replaced.
         later_work: Option<String>,
     },
@@ -166,13 +168,18 @@ pub fn merge_projects(request: &MergeRequest) -> Result<ProjectMerge> {
 /// It can't show everything. Somebody can save until the revision of a side is reached and put each view back to how some
 /// version has it. No more rules are needed for that, because what is replaced is kept.
 fn later_work(project: &str, files: &DatabaseParts, versions: Versions<'_>) -> Result<Option<String>> {
-    if let Some(other) = versions.find_other(files)? {
-        let other = match other {
-            Other::Place(place) => describe(&place),
-            Other::View(kind, view) => storage::document_path(DocumentId::View(kind, view)),
-        };
+    let (others, count) = versions.find_others(files, LISTED)?;
+    let describe = |other: &Other| match other {
+        Other::Place(place) => describe(place),
+        Other::View(kind, view) => storage::document_path(DocumentId::View(*kind, *view)),
+    };
+    let others: Vec<_> = others.iter().map(describe).collect();
+    if let Some((first, rest)) = others.split_first() {
+        // The first can be a mixture that Git made, and the next one somebody's work.
+        let more = if count > others.len() { format!(" and {} more", count - others.len()) } else { String::new() };
+        let rest = if rest.is_empty() { String::new() } else { format!(". The same holds for {}{more}", rest.join(", ")) };
         return Ok(Some(format!(
-            "{project} has {other} as in none of the three versions. It was edited after the Git merge, or Git joined two changes of it"
+            "{project} has {first} as in none of the three versions. It was edited after the Git merge, or Git joined two changes of it{rest}"
         )));
     }
     // Git leaves the revision of one side, and every save makes it higher. It is not above that of base if there is no design
@@ -311,9 +318,9 @@ fn lock_name(lock: &Option<PdkLock>) -> String {
 }
 
 fn describe(place: &Place) -> String {
-    let cell = |CellName { library, cell }: &CellName| format!("cell {cell:?} in library {library:?}");
+    let cell = |CellName { library, cell }: &CellName| format!("cell {} in library {}", quoted(cell), quoted(library));
     match place {
-        Place::Library(library) => format!("library {library:?}"),
+        Place::Library(library) => format!("library {}", quoted(library)),
         Place::Cell(name) => cell(name),
         Place::View(name) => format!("the {} of {}", name.kind, cell(&name.cell)),
     }

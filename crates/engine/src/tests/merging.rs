@@ -402,6 +402,39 @@ fn later_work_in_the_project_folder_is_not_replaced() -> TestResult {
     Ok(())
 }
 
+/// The person gives up what the message names, and has to know of all of it.
+#[test]
+fn later_work_is_named_with_all_that_it_changed() -> TestResult {
+    let versions = Versions::new(LABEL_ONE, LABEL_TWO)?;
+    let project = versions.dir("amplifier");
+    versions.merged()?;
+    let mut design = opened(&project)?;
+    design.insert_shape(V3, LayerId(1), rect(0, 3))?;
+    design.insert_shape(V9, LayerId(1), rect(0, 3))?;
+    design.create_library(&"l".repeat(100_000))?;
+    storage::save(&project, &design)?;
+    let reason = versions.refused(&versions.request());
+    let named = |first: &str, more: &str| {
+        format!(
+            "has {first} as in none of the three versions. It was edited after the Git merge, or Git joined two changes of it. The same holds for {more}. "
+        )
+    };
+    let library = format!("library \"{}\"...", "l".repeat(60));
+    let views = "the layout of cell \"ONE\" in library \"analog\", the layout of cell \"TOP\" in library \"analog\"";
+    assert!(reason.contains(&named(&library, views)) && reason.contains("add --replace"), "{reason}");
+
+    // The first 20 are enough to see that the folder is not what Git has left.
+    (0..18).try_for_each(|n| design.create_cell(LibraryId(1), &format!("N{n:02}")).map(drop))?;
+    storage::save(&project, &design)?;
+    let reason = versions.refused(&versions.request());
+    assert!(reason.contains(", the layout of cell \"ONE\" in library \"analog\" and 1 more. "), "{reason}");
+    let ProjectMerge::Saved { later_work: Some(found), .. } = merge_projects(&MergeRequest { replace: true, ..versions.request() })? else {
+        panic!("nothing was replaced")
+    };
+    assert!(reason.starts_with(&format!("{found}. ")), "{found}");
+    Ok(())
+}
+
 /// Both sides make a cell. Git keeps the library of ours and takes TWO from theirs, where cell 12 is INV. Here it is BUF. The
 /// design opens if ours has removed the shape whose identifier the placement has, and TWO places a cell that nobody put there.
 #[test]

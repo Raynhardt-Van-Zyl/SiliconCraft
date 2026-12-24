@@ -209,11 +209,16 @@ fn merged_text(request: &MergeRequest, merged: &Merged, folder: &Folder) -> Resu
     let mut lines = Vec::new();
     if folder.is_new {
         lines.push(format!("Merged both designs into {project} at revision {revision}"));
-        lines.extend(folder.later_work.as_ref().map(|found| format!("Not in the result, because of --replace: {found}")));
+        lines.extend(folder.later_work.as_ref().map(|found| {
+            format!(
+                "Not in the result, because of --replace: {found}. If the three folders are from an earlier merge, the branches are not merged yet"
+            )
+        }));
         lines.extend(kept.map(|kept| {
             format!(
-                "The project as it was is in {kept}, which Git ignores. To go back, remove design.json and the .json files in libraries, layouts, \
-                 schematics and views of {project}, and copy those of that folder to their places. Remove the folder when you no longer need it"
+                "The project as it was is in {kept}, which Git ignores. To go back, remove design.json and the numbered .json files, such as \
+                 layouts/V3.json, in libraries, layouts, schematics and views of {project}, and copy those of that folder to their places. Remove \
+                 the folder when you no longer need it"
             )
         }));
     } else {

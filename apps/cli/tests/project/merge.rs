@@ -90,8 +90,8 @@ fn a_project_that_git_merged_cleanly_opens_after_the_command_of_the_help() {
     let joined = fs::read(merge.project().join("layouts/V6.json")).unwrap();
     let report = merge.run(&command);
     let expected = "Merged both designs into ./amplifier at revision 9\nThe project as it was is in ./amplifier/before-merge-1, which Git \
-                    ignores. To go back, remove design.json and the .json files in libraries, layouts, schematics and views of ./amplifier, and \
-                    copy those of that folder to their places. Remove the folder when you no longer need it\nOurs, since the base\n  changed the layout of cell \"ONE\" in library \
+                    ignores. To go back, remove design.json and the numbered .json files, such as layouts/V3.json, in libraries, layouts, \
+                    schematics and views of ./amplifier, and copy those of that folder to their places. Remove the folder when you no longer need it\nOurs, since the base\n  changed the layout of cell \"ONE\" in library \
                     \"analog\"\nTheirs, since the base\n  changed the layout of cell \"TWO\" in library \"analog\"\nNew identifiers of objects of \
                     theirs. A script, a testbench or a net name such as _n12_Y from theirs needs the new number\n  8 is now 9\nEvery cell is as in \
                     ours or as in theirs, with all that it places. No electrical or design rule was checked.\n";
@@ -113,17 +113,20 @@ fn a_project_that_git_merged_cleanly_opens_after_the_command_of_the_help() {
     assert_eq!(json["replaced"], Value::Null);
 }
 
-/// The person goes back as the report says, and has every file of the design as it was.
+/// The person goes back as the report says, and has every file of the design as it was. A file of their own beside them is in
+/// no copy, so the report may not ask to remove it.
 #[test]
 fn an_edit_after_the_git_merge_is_replaced_only_if_asked_and_can_be_brought_back() {
     let merge = Merge::labels();
     let project = merge.project();
     let mut edited = siliconcraft_storage::load(&merge.sandbox.0.join("merge-ours/amplifier")).unwrap().1;
     edited.create_library("late").unwrap();
+    edited.insert_shape(ViewId(6), LayerId(1), rect(0, 20)).unwrap();
     save(&merge.sandbox.0.join("edited"), &edited);
     for file in ["design.json", "libraries/L9.json", "layouts/V6.json"] {
         fs::copy(merge.sandbox.0.join("edited").join(file), project.join(file)).unwrap();
     }
+    fs::write(project.join("layouts/notes.json"), "{}").unwrap();
     let command = command_of_the_help(&merge.sandbox);
     let refused = merge.run(&command);
     let expected = "the project in ./amplifier has library \"late\" as in none of the three versions. It was edited after the Git merge";
@@ -133,12 +136,18 @@ fn an_edit_after_the_git_merge_is_replaced_only_if_asked_and_can_be_brought_back
     let report = merge.run(&format!("{command} --replace"));
     let line = "\nNot in the result, because of --replace: the project in ./amplifier has library \"late\" as in none of the three versions. ";
     assert!(stdout(&report).contains(line), "{}", stdout(&report));
+    // Whoever reads only the report has to find all that is not in the result.
+    let line = "Git joined two changes of it. The same holds for the layout of cell \"TWO\" in library \"analog\". If the ";
+    assert!(stdout(&report).contains(line) && stderr(&refused).contains(line), "{}", stdout(&report));
     assert_eq!(siliconcraft_storage::load(&project).unwrap().1.libraries().count(), 1);
+    let line = "To go back, remove design.json and the numbered .json files, such as layouts/V3.json, in ";
+    assert!(stdout(&report).contains(line), "{}", stdout(&report));
 
     let folders = ["libraries", "layouts", "schematics", "views"];
     let designs = |project: &Path| {
         let files = folders.iter().filter_map(|folder| fs::read_dir(project.join(folder)).ok()).flatten().map(|entry| entry.unwrap().path());
-        files.chain([project.join("design.json")]).filter(|path| path.extension().is_some_and(|kind| kind == "json")).collect::<Vec<_>>()
+        let is_numbered = |name: &str| name.ends_with(".json") && name.bytes().any(|byte| byte.is_ascii_digit());
+        files.filter(|path| is_numbered(path.file_name().unwrap().to_str().unwrap())).chain([project.join("design.json")]).collect::<Vec<_>>()
     };
     designs(&project).iter().for_each(|file| fs::remove_file(file).unwrap());
     let kept = project.join("before-merge-1");
@@ -146,6 +155,7 @@ fn an_edit_after_the_git_merge_is_replaced_only_if_asked_and_can_be_brought_back
         fs::copy(&file, project.join(file.strip_prefix(&kept).unwrap())).unwrap();
     }
     assert_eq!(siliconcraft_storage::load(&project).unwrap().1, edited);
+    assert_eq!(fs::read_to_string(project.join("layouts/notes.json")).unwrap(), "{}");
 }
 
 #[test]

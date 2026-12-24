@@ -243,15 +243,25 @@ impl<'a> Versions<'a> {
         Ok(())
     }
 
-    /// The first library, cell or view in the files of a project that none of the versions has with the same contents. The files
-    /// need not fit together. A view that a version has with the same identifiers too is known whatever its cell is: Git puts
-    /// the file of one branch beside the libraries of the other one.
-    pub fn find_other(self, files: &DatabaseParts) -> Result<Option<Other>> {
+    /// The libraries, cells and views in the files of a project that none of the versions has with the same contents: the first
+    /// `most` of them, and how many there are. A library or a cell with a new name is one, with all that is in it.
+    ///
+    /// The files need not fit together. A view that a version has with the same identifiers too is known whatever its cell is:
+    /// Git puts the file of one branch beside the libraries of the other one.
+    pub fn find_others(self, files: &DatabaseParts, most: usize) -> Result<(Vec<Other>, usize)> {
+        let (mut others, mut count) = (Vec::new(), 0);
+        // Names can be long, so only those that are asked for are copied.
+        let mut add = |other: &dyn Fn() -> Other| {
+            if count < most {
+                others.push(other());
+            }
+            count += 1;
+        };
         let versions = VERSIONS.map(|version| self.get(version));
         let libraries: BTreeSet<(&str, bool)> =
             versions.iter().flat_map(|there| there.libraries()).map(|library| (library.name.as_str(), library.read_only)).collect();
-        if let Some(library) = files.libraries.iter().find(|library| !libraries.contains(&(library.name.as_str(), library.read_only))) {
-            return Ok(Some(Other::Place(Place::Library(library.name.as_str().into()))));
+        for library in files.libraries.iter().filter(|library| !libraries.contains(&(library.name.as_str(), library.read_only))) {
+            add(&|| Other::Place(Place::Library(library.name.as_str().into())));
         }
 
         // Every cell of the files with its identifier in each version. A library name can be long and have very many cells, so it
@@ -271,13 +281,17 @@ impl<'a> Versions<'a> {
             for ((found, library), ids) in here.in_versions.iter_mut().zip(in_versions).zip(&cell_ids) {
                 *found = library.and_then(|library| ids.get(&(library, here.name)).copied());
             }
-            if here.in_versions == [None; 3] {
-                return Ok(Some(Other::Place(Place::Cell(here.full_name()))));
+            if here.is_new() && in_versions != [None; 3] {
+                add(&|| Other::Place(Place::Cell(here.full_name())));
             }
             cells.entry(cell.id).and_modify(|cell| *cell = None).or_insert(Some(here));
         }
 
         for view in &files.views {
+            let cell = cells.get(&view.cell).copied().flatten();
+            if cell.is_some_and(FileCell::is_new) {
+                continue;
+            }
             let is_same = |there: &Database, version: usize| -> Result<bool> {
                 if there.view(view.id).is_ok_and(|other| other == view) {
                     return Ok(true);
@@ -292,12 +306,11 @@ impl<'a> Versions<'a> {
                 is_known = is_known || is_same(there, version)?;
             }
             if !is_known {
-                let cell = cells.get(&view.cell).copied().flatten();
-                let place = cell.map(|cell| Place::View(ViewName { cell: cell.full_name(), kind: view.kind }));
-                return Ok(Some(place.map_or(Other::View(view.kind, view.id), Other::Place)));
+                let place = || cell.map(|cell| Place::View(ViewName { cell: cell.full_name(), kind: view.kind }));
+                add(&|| place().map_or(Other::View(view.kind, view.id), Other::Place));
             }
         }
-        Ok(None)
+        Ok((others, count))
     }
 }
 
@@ -311,6 +324,11 @@ struct FileCell<'a> {
 }
 
 impl FileCell<'_> {
+    /// Whether no version has a cell with these names.
+    fn is_new(self) -> bool {
+        self.in_versions == [None; 3]
+    }
+
     fn full_name(self) -> CellName {
         CellName { library: self.library.into(), cell: self.name.into() }
     }

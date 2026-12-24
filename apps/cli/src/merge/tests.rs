@@ -100,7 +100,9 @@ fn a_report_says_what_came_from_where_and_what_to_check() -> Result<()> {
     let replaced = folder(true, Some("before-merge-2"), Some("chip has library \"late\""));
     let text = merged_text(&request, &nothing_new, &replaced)?;
     let lines: Vec<_> = text.lines().collect();
-    assert_eq!(lines[1], "Not in the result, because of --replace: chip has library \"late\"");
+    let expected = "Not in the result, because of --replace: chip has library \"late\". If the three folders are from an earlier merge, the branches are \
+                    not merged yet";
+    assert_eq!(lines[1], expected);
     assert!(lines[2].starts_with("The project as it was is in chip/before-merge-2, which Git ignores. To go back, remove design.json and "));
     assert_eq!(lines[3], "Ours, since the base");
     let json: Value = serde_json::from_str(&merged_json(&request, &nothing_new, &replaced, JSON_LISTS)?).unwrap();

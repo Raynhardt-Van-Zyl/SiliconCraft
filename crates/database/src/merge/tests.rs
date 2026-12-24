@@ -689,13 +689,18 @@ fn what_no_version_has_is_found_by_its_names() -> Result<()> {
     let ours = edited(&base, |db| db.set_shape_geometry(V3, ShapeId(4), rect(11)).map(drop))?;
     let theirs = edited(&base, |db| add_cell(db, "BUF", 30).map(drop))?;
     let versions = Versions { base: &base, ours: &ours, theirs: &theirs };
-    let found = |design: &Database| versions.find_other(&design.to_parts());
+    let find = |versions: Versions<'_>, files: &DatabaseParts| -> Result<Option<Other>> {
+        let (others, count) = versions.find_others(files, 9)?;
+        assert!(others.len() == count && count < 2, "{others:?}");
+        Ok(others.into_iter().next())
+    };
+    let found = |design: &Database| find(versions, &design.to_parts());
     for design in [&base, &ours, &theirs, &merged(&base, &ours, &theirs)?.database] {
         assert_eq!(found(design)?, None);
     }
     // Also a view that both sides have changed is known as it is in base.
     let both = edited(&theirs, |db| db.set_shape_geometry(V3, ShapeId(4), rect(12)).map(drop))?;
-    assert_eq!(Versions { theirs: &both, ..versions }.find_other(&base.to_parts())?, None);
+    assert_eq!(find(Versions { theirs: &both, ..versions }, &base.to_parts())?, None);
     // Other identifiers do not count, and neither do the names of a placed cell if they are the same.
     let numbered = edited(&base, |db| {
         let buffer = db.create_library("other").and_then(|_| add_cell(db, "BUF", 30))?;
@@ -721,16 +726,39 @@ fn what_no_version_has_is_found_by_its_names() -> Result<()> {
     // with the identifiers that a version has.
     let mut parts = ours.to_parts();
     parts.cells.push(Cell { id: ONE, ..cell_named(&theirs, "BUF")?.clone() });
-    assert_eq!(versions.find_other(&parts)?, None);
+    assert_eq!(find(versions, &parts)?, None);
     let top = parts.views[2].clone();
     parts.views[2].instances =
         top.instances.values().map(|x| (InstanceId(x.id.0 + 90), Instance { id: InstanceId(x.id.0 + 90), ..x.clone() })).collect();
-    assert_eq!(versions.find_other(&parts)?, Some(Other::Place(Place::View(layout("TOP")))));
+    assert_eq!(find(versions, &parts)?, Some(Other::Place(Place::View(layout("TOP")))));
     parts.cells.pop();
-    assert_eq!(versions.find_other(&parts)?, None, "the same but for identifiers");
+    assert_eq!(find(versions, &parts)?, None, "the same but for identifiers");
     // A view whose cell is in no file.
     parts.views[2].cell = CellId(77);
-    assert_eq!(versions.find_other(&parts)?, Some(Other::View(ViewKind::Layout, V9)));
+    assert_eq!(find(versions, &parts)?, Some(Other::View(ViewKind::Layout, V9)));
+    Ok(())
+}
+
+/// The first one can be a mixture that Git made, and the next one somebody's work.
+#[test]
+fn all_that_no_version_has_is_counted_and_what_is_new_whole_counts_once() -> Result<()> {
+    let base = example()?;
+    let (ours, theirs) = (edited(&base, |db| add_cell(db, "BUF", 30).map(drop))?, edited(&base, |db| add_cell(db, "INV", 30).map(drop))?);
+    let versions = Versions { base: &base, ours: &ours, theirs: &theirs };
+    let files = edited(&ours, |db| {
+        db.set_shape_geometry(V3, ShapeId(4), rect(12))?;
+        db.add_view(TWO, ViewKind::Symbol)?;
+        add_cell(db, "NEW", 7)?;
+        let late = db.create_library("late")?;
+        let cell = db.create_cell(late, "ONE")?;
+        db.add_view(cell, ViewKind::Layout).map(drop)
+    })?
+    .to_parts();
+    let all = [Place::Library("late".into()), Place::Cell(cell("NEW")), Place::View(layout("ONE")), Place::View(view("TWO", ViewKind::Symbol))]
+        .map(Other::Place);
+    for most in 0..6 {
+        assert_eq!(versions.find_others(&files, most)?, (all.iter().take(most).cloned().collect(), 4));
+    }
     Ok(())
 }
 
@@ -744,7 +772,7 @@ fn a_long_library_name_is_not_compared_for_each_cell() -> Result<()> {
     let theirs = edited(&base, |db| db.create_cell(library, "B").map(drop))?;
     let (versions, files) = (Versions { base: &base, ours: &ours, theirs: &theirs }, ours.to_parts());
     let start = std::time::Instant::now();
-    assert_eq!(versions.find_other(&files)?, None);
+    assert_eq!(versions.find_others(&files, 1)?, (vec![], 0));
     // It took about 10 seconds with a comparison for each cell, and takes a few milliseconds without.
     assert!(start.elapsed() < std::time::Duration::from_secs(3), "{:?}", start.elapsed());
     Ok(())
