@@ -1,7 +1,7 @@
 use proptest::collection::vec as list;
 use proptest::prelude::*;
 use proptest::sample::{select, subsequence};
-use siliconcraft_database::{CellId, Refusal};
+use siliconcraft_database::CellId;
 use siliconcraft_geometry::{Rotation, Transform};
 
 use super::*;
@@ -492,7 +492,6 @@ fn violations_are_sorted_and_a_view_is_never_checked_in_part() -> Result<()> {
     };
     top.place(view, bare, "I9", 0, 0)?;
     assert!(refusal(erc(&top.db, view), "schematic::erc").contains("has no symbol"));
-    assert!(matches!(crate::layout_counterparts(&top.db, view, InstanceId(1)), Err(Refusal::NotImplemented { .. })));
     Ok(())
 }
 

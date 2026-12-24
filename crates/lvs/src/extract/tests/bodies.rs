@@ -9,7 +9,7 @@ fn untapped() -> Vec<(LayerId, Rect)> {
     NMOS[..3].to_vec()
 }
 
-fn tap(x: Coord, y: Coord) -> [(LayerId, Rect); 2] {
+pub(super) fn tap(x: Coord, y: Coord) -> [(LayerId, Rect); 2] {
     [(ACTIVE, rect(x, y, x + 100, y + 100)), (PPLUS, rect(x, y, x + 100, y + 100))]
 }
 
@@ -17,7 +17,7 @@ fn on(layer: LayerId, area: Rect) -> Place {
     Place { layer, area }
 }
 
-fn extract_all(technology: Technology, shapes: &[(LayerId, Rect)], labels: &[(LayerId, Point, &str)]) -> Result<Extraction> {
+pub(super) fn extract_all(technology: Technology, shapes: &[(LayerId, Rect)], labels: &[(LayerId, Point, &str)]) -> Result<Extraction> {
     let (bench, view) = drawn(technology, shapes, labels)?;
     bench.extract(view)
 }
@@ -222,7 +222,7 @@ fn wells_of_cells_that_abut_are_one_and_corners_do_not_join_them() -> Result<()>
 }
 
 /// The documented package with a second PMOS device in a deep well, and a second NMOS device in a p-well.
-fn more_wells() -> Technology {
+pub(super) fn more_wells() -> Technology {
     let mut technology = documented();
     declare(&mut technology, DEEP_NWELL, false);
     declare(&mut technology, PWELL, false);

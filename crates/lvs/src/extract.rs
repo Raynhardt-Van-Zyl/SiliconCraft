@@ -248,7 +248,12 @@ impl Extraction {
 
     /// The transistor with this name in the netlist, in any case.
     pub fn device(&self, name: &str) -> Option<&ExtractedDevice> {
-        self.device_names.get(&folded(name)).map(|&at| &self.devices[at])
+        self.device_number(name).map(|at| &self.devices[at])
+    }
+
+    /// The position in [`Self::devices`] of the transistor with this name in the netlist, in any case.
+    pub(crate) fn device_number(&self, name: &str) -> Option<usize> {
+        self.device_names.get(&folded(name)).copied()
     }
 
     /// The name of a net of [`Self::connectivity`] in the netlist.

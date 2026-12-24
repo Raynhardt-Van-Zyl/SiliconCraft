@@ -1,13 +1,13 @@
 //! Comparing an extracted layout with a netlist.
 
-use crate::compare::{compare, compare_labelled};
+use crate::compare::{Compared, EFFORT, Effort, compare_and};
 use crate::{CompareOptions, DesignRevision, Extraction, LvsReport, PortSource, Refusal, Result, Source, Verdict};
 
 const WHAT: &str = "lvs::compare_layout";
 
 /// Decide whether a layout has the transistors of a netlist, connected in the same way.
 ///
-/// This is [`compare`] with the extracted netlist as the layout side, and three additions:
+/// This is [`compare`](crate::compare) with the extracted netlist as the layout side, and three additions:
 ///
 /// - If the extraction has findings, the verdict is [`Verdict::Incomplete`] with the result of the comparison
 ///   inside, so it is never a match. A mismatch is not proven then either: a device that the layout seems to
@@ -20,9 +20,20 @@ const WHAT: &str = "lvs::compare_layout";
 ///   has to have one for the ground exactly if the netlist does.
 ///
 /// The report names the revision and PDK lock of the extraction, and [`LvsReport::layout`] says what the layout
-/// side does not cover. The refusals are those of [`compare`]. Naming another design in
+/// side does not cover. The refusals are those of [`compare`](crate::compare). Naming another design in
 /// [`CompareOptions::design`] is refused as well.
 pub fn compare_layout(layout: &Extraction, schematic: Source<'_>, options: &CompareOptions) -> Result<LvsReport> {
+    compare_extracted(layout, schematic, options, EFFORT, |_| ()).map(|(report, ())| report)
+}
+
+/// [`compare_layout`], and what `read` takes from the comparison of the two netlists.
+pub(crate) fn compare_extracted<T>(
+    layout: &Extraction,
+    schematic: Source<'_>,
+    options: &CompareOptions,
+    effort: Effort,
+    read: impl FnOnce(&Compared<'_, '_>) -> T,
+) -> Result<(LvsReport, T)> {
     let provenance = layout.provenance();
     let design = DesignRevision { revision: provenance.revision, pdk: provenance.pdk.clone() };
     if let Some(given) = options.design.as_ref().filter(|given| **given != design) {
@@ -39,14 +50,15 @@ pub fn compare_layout(layout: &Extraction, schematic: Source<'_>, options: &Comp
         }
     }
     let extracted = Source { netlist: layout.partial_netlist(), top: layout.top() };
-    let mut report = match layout.scope().ports {
-        PortSource::Labels => compare_labelled(extracted, schematic, &options, layout.net("0").is_some())?,
-        PortSource::ViewPorts => compare(extracted, schematic, &options)?,
+    let labelled = match layout.scope().ports {
+        PortSource::Labels => Some(layout.net("0").is_some()),
+        PortSource::ViewPorts => None,
     };
+    let (mut report, more) = compare_and(extracted, schematic, &options, labelled, effort, read)?;
     report.layout = Some(layout.scope().clone());
     if !layout.is_complete() {
         let found = report.verdict;
         report.verdict = Verdict::Incomplete { findings: layout.findings().len(), found: Box::new(found) };
     }
-    Ok(report)
+    Ok((report, more))
 }

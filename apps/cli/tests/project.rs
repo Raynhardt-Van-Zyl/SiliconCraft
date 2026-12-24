@@ -20,6 +20,8 @@ mod lvs;
 mod nets;
 #[path = "project/packages.rs"]
 mod packages;
+#[path = "project/probe.rs"]
+mod probe;
 #[path = "project/readme.rs"]
 mod readme;
 #[path = "project/saves.rs"]

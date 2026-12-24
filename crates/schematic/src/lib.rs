@@ -5,12 +5,14 @@
 //! - Reuse: nothing ported. DESIGN_SPEC.md §5.4 names PCBCraft's schematic modules as a source, but
 //!   this crate stores wires in the design database and connects them with exact integers.
 //!
-//! **Status: partly implemented.** Working, with tests: [`nets`], [`junctions`], [`route_wire`],
+//! **Status: implemented.** Working, with tests: [`nets`], [`junctions`], [`route_wire`],
 //! [`erc`], [`erc_hierarchy`], [`symbol`], [`generate_symbol`] and [`to_netlist`], with [`device_table`] and
 //! [`device_symbol`] for the devices of a PDK package. [`check_edit`] and the functions beside it decide
-//! what an edit may connect, and the engine's session makes the edits. [`layout_counterparts`] returns
-//! [`Refusal::NotImplemented`], because nothing stored links a schematic instance to layout shapes
-//! (CONTRIBUTING.md, "Finding work").
+//! what an edit may connect, and the engine's session makes the edits.
+//!
+//! Nothing stored links a schematic instance to layout shapes. [`to_netlist_with_names`] says which instance and net
+//! every name in the flattened netlist stands for. The engine finds the layout from there, through a comparison
+//! (`docs/adr/0007-cross-probing.md`).
 //!
 //! # What connects
 //!
@@ -39,7 +41,7 @@
 
 use std::fmt;
 
-use siliconcraft_database::{CellId, Database, Geometry, InstanceId, PortDirection, PortId, Revision, ShapeId, ViewId};
+use siliconcraft_database::{CellId, Geometry, InstanceId, PortDirection, PortId, Revision, ShapeId, ViewId};
 use siliconcraft_geometry::{Coord, Point};
 pub use siliconcraft_refusal::{Refusal, Result};
 
@@ -47,6 +49,7 @@ mod device;
 mod edit;
 mod erc;
 mod item;
+mod naming;
 mod netlisting;
 mod nets;
 mod read;
@@ -59,7 +62,8 @@ pub use device::{check_cell_name, check_device_cell, check_placed, device_symbol
 pub use edit::{Anchor, Asked, Loosened, check_edit, check_symbol_edit, loosened, missing_dots, needs_label, wire_routes};
 pub use erc::{ErcHierarchy, ErcObject, ErcReport, ErcRule, ErcStatus, ErcViolation, erc, erc_hierarchy};
 pub use item::{Item, check_instance_name, layers};
-pub use netlisting::{Device, DeviceLine, DeviceParameter, Element, to_netlist};
+pub use naming::{MAX_PATH_STEPS, NetlistNames, SchematicNetPlace};
+pub use netlisting::{Device, DeviceLine, DeviceParameter, Element, to_netlist, to_netlist_with_names};
 pub use nets::nets;
 pub use symbol::{generate_symbol, symbol};
 pub use wire::{junctions, route_wire};
@@ -130,6 +134,16 @@ pub enum NetName {
     Conflict(Vec<String>),
 }
 
+impl NetName {
+    /// The name, unless there are several.
+    pub fn single(&self) -> Option<&str> {
+        match self {
+            Self::Named(name) | Self::Generated(name) => Some(name),
+            Self::Conflict(_) => None,
+        }
+    }
+}
+
 /// A net of a schematic view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchematicNet {
@@ -181,15 +195,6 @@ pub struct Nets {
     pub nets: Vec<SchematicNet>,
     /// In id order.
     pub loose: Vec<Loose>,
-}
-
-/// TODO(M2): Layout shapes that implement a schematic instance, for cross-probing.
-///
-/// This needs a device match from LVS: nothing stored links an instance to layout shapes. The result
-/// also has to change, because a shape id names a shape in a cell and not one placement of it.
-#[allow(unused_variables)] // Stub parameters.
-pub fn layout_counterparts(database: &Database, schematic: ViewId, instance: InstanceId) -> Result<Vec<ShapeId>> {
-    Err(Refusal::not_implemented("schematic::layout_counterparts", "§4.1"))
 }
 
 /// Say which object a refusal is about.

@@ -1,0 +1,380 @@
+//! The `probe` command on schematics and layouts of one project, with the package of docs/pdk-package-format.md.
+
+use super::lvs::{Labels, Shapes, has_lines, inverter};
+use super::schematic::{WORK, WORK_PDK, act, add_layout, load, project, run, schematic_of_the_drawn_inverter};
+use super::*;
+
+const METAL1: u32 = 11;
+const CONTACT: u32 = 10;
+const NEVER_STORED: &str = "The links come from a comparison of the transistors and nets, made for this call. Nothing is stored in the project, so a \
+                            cell that was placed for an instance is not known as such. Boxes are around channels and not around whole devices.";
+
+/// Ask about a cell of `chip` and expect this exit code.
+fn probe(sandbox: &Sandbox, cell: &str, question: &str, code: i32) -> String {
+    run(sandbox, &format!("probe chip {cell} {WORK_PDK} {question}"), code)
+}
+
+fn probe_json(sandbox: &Sandbox, cell: &str, question: &str, code: i32) -> Value {
+    serde_json::from_str(&probe(sandbox, cell, &format!("{question} --json"), code)).unwrap()
+}
+
+/// The inverter in both views, which match.
+fn matched() -> Sandbox {
+    let sandbox = schematic_of_the_drawn_inverter();
+    add_layout(&sandbox, "INV", inverter(), &[]);
+    sandbox
+}
+
+/// The ID of a rectangle in a layout of the project.
+fn id_of(sandbox: &Sandbox, [x0, y0, x1, y1]: [i64; 4]) -> u64 {
+    let database = load(sandbox);
+    let views = database.cells().flat_map(|cell| database.find_view(cell.id, ViewKind::Layout).unwrap());
+    let mut found = views.flat_map(|view| database.view(view).unwrap().shapes.values()).filter(|shape| shape.geometry == rect(x0, y0, x1, y1));
+    found.next().unwrap().id.0
+}
+
+/// What is left of the drawn inverter without the shapes and labels that lie in one of these areas.
+fn inverter_without(areas: &[[i64; 4]]) -> (Shapes, Labels) {
+    let (mut shapes, mut labels) = inverter();
+    shapes.retain(|&(_, [x0, y0, x1, y1])| !areas.iter().any(|a| x0 >= a[0] && y0 >= a[1] && x1 <= a[2] && y1 <= a[3]));
+    labels.retain(|&(_, [x, y], _)| !areas.iter().any(|a| x > a[0] && y > a[1] && x < a[2] && y < a[3]));
+    (shapes, labels)
+}
+
+#[test]
+fn an_instance_leads_to_its_channel_and_the_shapes_that_form_it() {
+    let sandbox = matched();
+    let revision = load(&sandbox).revision().unwrap().0;
+    let ids @ [active, gate] = [[0, 0, 300, 240], [100, -20, 200, 600]].map(|area| id_of(&sandbox, area));
+    let text = probe(&sandbox, "INV", "--instance MN", 0);
+    has_lines(
+        &text,
+        &[
+            &format!("Instance \"MN\" of cell \"INV\" in library \"work\" at revision {revision}"),
+            "Certain: 1 transistor(s) of the layout are this instance and nothing else",
+            "Its channels are within (100, 0) to (200, 240) nm",
+            "Transistor",
+            &format!(
+                "  layout: M_100_0 (\"nmos_core\"), channel (100, 0) to (200, 240) nm, formed by shape {active} on active, shape {gate} on gate"
+            ),
+            "  schematic: MN (\"nmos_core\")",
+            "  The comparison: Matched: 2 device(s) and 4 net(s) correspond",
+            "  The links: the layout matches the schematic",
+            "  Merged: nothing. --merge combines parallel transistors",
+            NEVER_STORED,
+        ],
+    );
+
+    let report = probe_json(&sandbox, "INV", "--instance MN", 0);
+    let [active, gate] = [(ids[0], 1, "active"), (ids[1], 2, "gate")]
+        .map(|(id, layer, name)| json!({ "path": [], "library": "work", "cell": "INV", "id": id, "layer": layer, "layer_name": name }));
+    let device = json!({
+        "name": "M_100_0",
+        "device": "nmos_core",
+        "active": { "layer": 1, "layer_name": "active" },
+        "gate": { "layer": 2, "layer_name": "gate" },
+        "channel_nm": [[100, 0], [200, 240]],
+        "channel_shapes": [active, gate],
+    });
+    let link = json!({
+        "certain": true,
+        "bulk_compared": true,
+        "same_device": true,
+        "counts": { "layout": 1, "schematic": 1 },
+        "layout": [[device]],
+        "schematic": [[{ "path": ["MN"], "device": "nmos_core" }]],
+    });
+    assert_eq!(report["asked"], json!({ "instance": ["MN"], "bounds_nm": [[100, 0], [200, 240]], "complete": true }));
+    assert_eq!((&report["links"], &report["unlinked"]), (&json!([link]), &json!([])));
+    assert_eq!((&report["certain"], &report["basis"], &report["comparison"]), (&json!(true), &json!("match"), &json!("matched")));
+    assert_eq!((&report["findings"], &report["merge"], &report["left_out"]), (&json!(0), &json!("nothing"), &json!({})));
+    assert_eq!((&report["revision"], &report["technology"]["name"]), (&json!(revision), &json!("example")));
+    assert_eq!((&report["tool"]["name"], &report["scope"]), (&json!("SiliconCraft native LVS"), &json!(NEVER_STORED)));
+
+    // A question changes nothing, and the same question has the same answer.
+    let ask = || probe(&sandbox, "INV", "--instance MP --json", 0);
+    assert_eq!(ask(), ask());
+    assert_eq!(load(&sandbox).revision().unwrap().0, revision);
+}
+
+#[test]
+fn a_net_and_a_point_lead_to_the_other_side() {
+    let sandbox = matched();
+    let text = probe(&sandbox, "INV", "--net OUT", 0);
+    has_lines(
+        &text,
+        &[
+            "Certain: this is the only net that it can be",
+            "In the schematic it is OUT",
+            "  layout: \"OUT\" (net 1), within (200, 0) to (350, 900) nm",
+        ],
+    );
+    let report = probe_json(&sandbox, "INV", "--net OUT", 0);
+    let link = json!({
+        "outermost": { "path": [], "net": "OUT" },
+        "certain": true,
+        "counts": { "layout": 1, "schematic": 1 },
+        "layout": [{ "name": "OUT", "net": 1, "bounds_nm": [[200, 0], [350, 900]] }],
+        "schematic": [{ "path": [], "net": "OUT" }],
+    });
+    assert_eq!((&report["asked"], &report["link"]), (&json!({ "net": { "path": [], "net": "OUT" } }), &link));
+
+    // On the edge of the channel, where the gate and the drain are.
+    let text = probe(&sandbox, "INV", "--at 200,100", 0);
+    has_lines(
+        &text,
+        &[
+            "Certain: everything here has one counterpart",
+            "Channels here",
+            "  M_100_0 (\"nmos_core\"), channel (100, 0) to (200, 240) nm",
+            "  schematic: MN (\"nmos_core\")",
+            "Net here on active: \"OUT\" (net 1), within (200, 0) to (350, 900) nm",
+            "  schematic: OUT",
+            "  schematic: IN",
+        ],
+    );
+    let report = probe_json(&sandbox, "INV", "--at 200,100", 0);
+    assert_eq!((&report["asked"], &report["channels_here"]), (&json!({ "at_nm": [200, 100] }), &json!(["M_100_0"])));
+    assert_eq!(report["links"][0]["schematic"], json!([[{ "path": ["MN"], "device": "nmos_core" }]]));
+    let nets: Vec<_> = report["nets_here"].as_array().unwrap().iter().map(|net| (&net["name"], &net["layers"][0]["layer_name"])).collect();
+    assert_eq!(nets, [(&json!("OUT"), &json!("active")), (&json!("IN"), &json!("gate"))]);
+
+    // A negative coordinate is no option. The source reaches to x = 0, and the metal over it too.
+    let report = probe_json(&sandbox, "INV", "--at 0,-150", 0);
+    assert_eq!((&report["nets_here"][0]["name"], &report["channels_here"]), (&json!("VSS"), &json!([])));
+    let text = probe(&sandbox, "INV", "--at -5000,-5000", 2);
+    assert!(text.contains("\nNothing: no conductor and no channel is at this point\nThis depends on\n"), "{text}");
+}
+
+#[test]
+fn a_part_of_an_unfinished_layout_is_found_and_the_rest_is_not_drawn() {
+    let sandbox = schematic_of_the_drawn_inverter();
+    // Neither the PMOS with its well and supply nor the tap of the substrate.
+    add_layout(&sandbox, "INV", inverter_without(&[[-240, 450, 900, 1100], [470, 20, 630, 180]]), &[]);
+
+    let text = probe(&sandbox, "INV", "--instance MN", 2);
+    has_lines(
+        &text,
+        &[
+            "Not certain. What follows is as much as is known",
+            "Its channels are within (100, 0) to (200, 240) nm",
+            "  The bulk was not compared, because the taps in the layout do not say which net it is on",
+            "  schematic: MN (\"nmos_core\")",
+            "  1 place(s) of the layout that were not understood. lvs lists them. Nothing is certain until there are none",
+        ],
+    );
+    assert!(text.contains("\n  The links: the comparison found no match as a whole. "), "{text}");
+    let report = probe_json(&sandbox, "INV", "--instance MN", 2);
+    assert_eq!((&report["certain"], &report["basis"], &report["findings"]), (&json!(false), &json!("named_nets"), &json!(1)));
+    assert_eq!((&report["links"][0]["certain"], &report["links"][0]["bulk_compared"]), (&json!(false), &json!(false)));
+
+    let text = probe(&sandbox, "INV", "--instance MP", 2);
+    has_lines(&text, &["No counterpart", "Without a counterpart", "  MP (\"pmos_low_vt\"): not drawn: the layout has no transistor of its model"]);
+    let report = probe_json(&sandbox, "INV", "--instance MP", 2);
+    let missing = json!({ "no_counterpart": "none_of_model", "others_of_model": null, "transistor": { "path": ["MP"], "device": "pmos_low_vt" } });
+    assert_eq!((&report["links"], &report["unlinked"]), (&json!([]), &json!([missing])));
+    assert_eq!(report["asked"], json!({ "instance": ["MP"], "bounds_nm": null, "complete": false }));
+
+    // A bent gate is not understood, so it can be the one.
+    let sandbox = schematic_of_the_drawn_inverter();
+    let (mut shapes, labels) = inverter_without(&[[-240, 450, 900, 1100], [470, 20, 630, 180]]);
+    let layer = |at: [i64; 4]| shapes.iter().find(|(_, area)| *area == at).unwrap().0;
+    let (active, gate) = (layer([0, 0, 300, 240]), layer([100, -20, 200, 600]));
+    shapes.extend([(active, [2000, 0, 2300, 240]), (gate, [2100, -20, 2200, 120]), (gate, [2150, 100, 2250, 260])]);
+    add_layout(&sandbox, "INV", (shapes, labels), &[]);
+    let text = probe(&sandbox, "INV", "--instance MP", 2);
+    let unknown = ", or one of the places that were not understood may be this transistor";
+    assert!(text.contains("  MP (\"pmos_low_vt\"): undetermined: ") && text.contains(unknown), "{text}");
+
+    // The other way round, the drawn PMOS is extra once the schematic has none.
+    let sandbox = matched();
+    act(&sandbox, "remove", "INV", &format!("--instance MP {WORK}"), 0);
+    let report = probe(&sandbox, "INV", "--at 180,700", 2);
+    assert!(report.contains(": extra: the schematic has no transistor of its model\n"), "{report}");
+    let report = probe_json(&sandbox, "INV", "--at 180,700", 2);
+    assert_eq!(report["unlinked"][0]["no_counterpart"], json!("none_of_model"));
+    assert_eq!(report["unlinked"][0]["transistor"]["name"], json!("XM_100_600"));
+}
+
+/// A second NMOS beside the first, with the same width and on the same nets, in both views.
+#[test]
+fn two_equal_transistors_are_listed_as_a_group_until_they_are_merged() {
+    let sandbox = schematic_of_the_drawn_inverter();
+    act(&sandbox, "device", "INV", &format!("M2 nmos_core --at 900,0 --set w=240n --set l=100n {WORK_PDK}"), 0);
+    for label in ["OUT M2.d", "IN M2.g", "VSS M2.s", "VSS M2.b"] {
+        act(&sandbox, "label", "INV", &format!("{label} {WORK}"), 0);
+    }
+    let (mut shapes, labels) = inverter();
+    // The second finger shares the drain of the first, and its source goes down to the supply.
+    shapes.extend([
+        (1, [300, 0, 465, 240]),
+        (2, [330, -60, 430, 300]),
+        (2, [100, -60, 430, -20]),
+        (3, [300, -30, 468, 270]),
+        (METAL1, [440, -200, 460, 60]),
+        (CONTACT, [440, 20, 460, 40]),
+    ]);
+    add_layout(&sandbox, "INV", (shapes, labels), &[]);
+
+    let text = probe(&sandbox, "INV", "--instance MN", 2);
+    has_lines(
+        &text,
+        &[
+            "Not certain. What follows is as much as is known",
+            "None of these places belongs to it alone, so there is no box around it",
+            "Group of 2 in the layout and 2 in the schematic, which the comparison cannot tell apart",
+            "  schematic: MN (\"nmos_core\")",
+            "  schematic: M2 (\"nmos_core\")",
+            "  The links: the layout matches the schematic",
+        ],
+    );
+    assert!(text.contains("\n  layout: M_100_0 (") && text.contains("\n  layout: M_330_0 ("), "{text}");
+    let report = probe_json(&sandbox, "INV", "--instance M2", 2);
+    assert_eq!((&report["basis"], &report["links"][0]["counts"]), (&json!("match"), &json!({ "layout": 2, "schematic": 2 })));
+    // The PMOS is certain all the same, and so is the net that all of them share.
+    probe(&sandbox, "INV", "--instance MP", 0);
+    probe(&sandbox, "INV", "--net OUT", 0);
+
+    // Merged they are one transistor on each side. That is still not one finger for M2.
+    let report = probe_json(&sandbox, "INV", "--instance M2 --merge widths", 2);
+    assert_eq!((&report["merge"], &report["links"][0]["counts"]), (&json!("widths"), &json!({ "layout": 1, "schematic": 1 })));
+    assert_eq!(report["links"][0]["schematic"][0].as_array().unwrap().len(), 2);
+    let text = probe(&sandbox, "INV", "--instance M2 --merge multipliers", 2);
+    has_lines(&text, &["  layout: 2 merged into one", "  schematic: 2 merged into one", "    MN (\"nmos_core\")"]);
+}
+
+/// The connections lead to a transistor of another model. The two do not share one, and the answer must not say so.
+#[test]
+fn another_model_is_found_by_its_connections_and_named_as_another_device() {
+    let sandbox = project();
+    act(&sandbox, "create", "INV", WORK_PDK, 0);
+    act(&sandbox, "device", "INV", &format!("MN pmos_low_vt --at 0,0 --set w=240n --set l=100n {WORK_PDK}"), 0);
+    act(&sandbox, "device", "INV", &format!("MP pmos_low_vt --at 900,0 --set w=300n --set l=150n {WORK_PDK}"), 0);
+    for port in ["IN input MN.g", "OUT output MN.d", "VDD supply MP.s", "VSS ground MN.s"] {
+        act(&sandbox, "port", "INV", &format!("{port} {WORK}"), 0);
+    }
+    for label in ["VSS MN.b", "OUT MP.d", "IN MP.g", "VDD MP.b"] {
+        act(&sandbox, "label", "INV", &format!("{label} {WORK}"), 0);
+    }
+    add_layout(&sandbox, "INV", inverter(), &[]);
+    let text = probe(&sandbox, "INV", "--instance MN", 2);
+    has_lines(
+        &text,
+        &[
+            "Transistor",
+            "  The two sides can be different devices of the PDK. The comparison does not tell them apart",
+            "  schematic: MN (\"pmos_low_vt\")",
+        ],
+    );
+    assert!(text.contains("\n  layout: M_100_0 (\"nmos_core\")") && !text.contains("one model"), "{text}");
+    let report = probe_json(&sandbox, "INV", "--instance MN", 2);
+    assert_eq!((&report["basis"], &report["links"][0]["same_device"]), (&json!("connections"), &json!(false)));
+    let report = probe_json(&sandbox, "INV", "--instance MP", 2);
+    assert_eq!((&report["basis"], &report["links"][0]["same_device"]), (&json!("connections"), &json!(true)));
+}
+
+/// Two inverters in a row, as two placed cells in both views. The nets between them have names of one level only.
+#[test]
+fn a_block_is_found_through_the_hierarchy() {
+    let sandbox = matched();
+    act(&sandbox, "symbol", "INV", WORK, 0);
+    act(&sandbox, "create", "BUF", WORK_PDK, 0);
+    act(&sandbox, "place", "BUF", &format!("X1 INV --at 0,0 {WORK}"), 0);
+    act(&sandbox, "place", "BUF", &format!("X2 INV --at 1000,0 {WORK}"), 0);
+    for wire in ["X1.OUT X2.IN", "X1.VDD X2.VDD", "X1.VSS X2.VSS"] {
+        act(&sandbox, "wire", "BUF", &format!("{wire} {WORK}"), 0);
+    }
+    for port in ["A input X1.IN", "Y output X2.OUT", "VDD supply X1.VDD", "VSS ground X1.VSS"] {
+        act(&sandbox, "port", "BUF", &format!("{port} {WORK}"), 0);
+    }
+    let shapes = vec![
+        // From the output of the first inverter to the gate of the second.
+        (METAL1, [240, 380, 2180, 420]),
+        (CONTACT, [2140, 390, 2160, 410]),
+        (METAL1, [0, -200, 2900, -100]),
+        (METAL1, [0, 1000, 2900, 1060]),
+    ];
+    let labels = vec![(METAL1, [300, -150], "VSS"), (METAL1, [300, 1030], "VDD"), (2, [150, 500], "A"), (METAL1, [2270, 500], "Y")];
+    let at = |x| Transform { offset: Point { x, y: 0 }, ..Transform::default() };
+    add_layout(&sandbox, "BUF", (shapes, labels), &[("left", "INV", at(0)), ("right", "INV", at(2000))]);
+
+    let text = probe(&sandbox, "BUF", "--instance X2/MN", 0);
+    let [active, gate] = [[0, 0, 300, 240], [100, -20, 200, 600]].map(|area| id_of(&sandbox, area));
+    let shapes = format!("right/shape {active} of cell \"INV\" on active, right/shape {gate} of cell \"INV\" on gate");
+    let line = format!("  layout: M_2100_0 (\"nmos_core\"), channel (2100, 0) to (2200, 240) nm, formed by {shapes}");
+    has_lines(&text, &["  schematic: X2/MN (\"nmos_core\")", &line]);
+    let block = probe_json(&sandbox, "BUF", "--instance X1", 0);
+    assert_eq!(block["asked"], json!({ "instance": ["X1"], "bounds_nm": [[100, 0], [250, 900]], "complete": true }));
+    assert_eq!(block["links"].as_array().unwrap().len(), 2);
+
+    // The output of the first is the input of the second, and a net of the cell around both.
+    let nets = ["X1/OUT", "X2/IN"].map(|net| probe_json(&sandbox, "BUF", &format!("--net {net}"), 0)["link"].clone());
+    assert_eq!(nets[0], nets[1]);
+    assert_eq!((&nets[0]["outermost"]["path"], &nets[0]["layout"][0]["bounds_nm"]), (&json!([]), &json!([[200, -20], [2250, 920]])));
+
+    let report = probe_json(&sandbox, "BUF", "--at 2150,100", 0);
+    assert_eq!(report["links"][0]["schematic"], json!([[{ "path": ["X2", "MN"], "device": "nmos_core" }]]));
+    assert_eq!(report["links"][0]["layout"][0][0]["channel_shapes"][0]["path"], json!([{ "instance": "right" }]));
+
+    let refusal = probe(&sandbox, "BUF", "--instance X2/M9", 1);
+    assert!(refusal.contains("M9"), "{refusal}");
+    let refusal = probe(&sandbox, "BUF", "--net X3/IN", 1);
+    assert!(refusal.contains("X3"), "{refusal}");
+    let refusal = probe(&sandbox, "BUF", "--net X1/NONE", 1);
+    assert!(refusal.contains("NONE"), "{refusal}");
+}
+
+/// No net of a schematic can be called gnd, so a supply with that label has another name on the other side.
+#[test]
+fn a_supply_that_the_layout_calls_gnd_is_found_by_its_connections() {
+    for (labels, shown) in [(["gnd", "0"], "gnd"), (["0", "0"], "0"), (["0", "GND"], "GND")] {
+        let sandbox = schematic_of_the_drawn_inverter();
+        let (shapes, mut drawn) = inverter();
+        drawn.retain(|(.., text)| *text != "VSS");
+        drawn.extend(labels.iter().zip([300, 700]).map(|(&text, x)| (METAL1, [x, -150], text)));
+        add_layout(&sandbox, "INV", (shapes, drawn), &[]);
+
+        let text = probe(&sandbox, "INV", "--net VSS", 2);
+        let layout = format!("  layout: {shown:?} (net 0), within (0, -200) to (900, 240) nm");
+        has_lines(&text, &["Not certain. What follows is as much as is known", "In the schematic it is VSS", &layout]);
+        assert!(!text.contains("were not understood"), "two labels on one net are no finding: {text}");
+        let report = probe_json(&sandbox, "INV", "--at 300,-150", 2);
+        let [ground] = &report["nets_here"].as_array().unwrap()[..] else { panic!("{report}") };
+        assert_eq!((&ground["name"], &report["basis"], &report["findings"]), (&json!(shown), &json!("except_ports"), &json!(0)));
+        assert_eq!(ground["schematic"], json!([{ "path": [], "net": "VSS" }]));
+        for name in ["gnd", "0"] {
+            let refusal = probe(&sandbox, "INV", &format!("--net {name}"), 1);
+            assert!(refusal.contains(&format!("there is no net {name:?}")), "{refusal}");
+        }
+    }
+}
+
+#[test]
+fn a_question_without_a_layout_or_with_wrong_options_is_refused() {
+    let sandbox = schematic_of_the_drawn_inverter();
+    let refusal = probe(&sandbox, "INV", "--instance MN", 1);
+    assert!(refusal.contains("nothing is drawn yet: cell \"INV\" has no layout"), "{refusal}");
+    for (question, reason) in [
+        ("", "one of --instance, --net and --at is required"),
+        ("--instance MN --net OUT", "only one of --instance, --net and --at can be given"),
+        ("--at 1,2 --at 1,2", "only one of --instance, --net and --at can be given"),
+        ("--at 1", "--at \"1\" must be <x>,<y> in whole nanometres"),
+        ("--instance X1//MN", "must be names with a slash between them"),
+        ("--instance", "--instance requires a value"),
+        ("--instance MN --merge fingers", "--merge"),
+        ("--instance MN --top INV", "unexpected option \"--top\""),
+    ] {
+        let refusal = run(&sandbox, format!("probe chip INV {WORK_PDK} {question}").trim_end(), 1);
+        assert!(refusal.contains(reason), "{question}: {refusal}");
+    }
+    for (command, reason) in [
+        ("probe chip", "a cell name is required"),
+        ("probe chip INV", "--library is required"),
+        ("probe chip INV --library work", "--pdk is required"),
+        ("nets chip INV --library work --at 1,2", "unexpected option \"--at\""),
+        ("probe chip NONE --library work --pdk pdks/example/1.0.0 --at 1,2", "NONE"),
+    ] {
+        let refusal = run(&sandbox, command, 1);
+        assert!(refusal.contains(reason), "{command}: {refusal}");
+    }
+}

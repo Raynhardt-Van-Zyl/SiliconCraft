@@ -195,9 +195,8 @@ impl Printer<'_> {
             PortSource::Labels => format!("Ports: the layout view has none, so its {here} labelled net(s) are taken. The netlist has {there}"),
         });
         let linked = &layout.scope().linked_names;
-        for LinkedNames { layer, conductor, names } in linked.iter().take(LISTED) {
-            let (layer, conductor) = (self.layer(*layer), self.layer(*conductor));
-            item(format!("Net names from labels on {layer} for {conductor}: {}", listing(names.iter().map(|name| quoted(name)))));
+        for names in linked.iter().take(LISTED) {
+            item(linked_names_text(names, |layer| self.layer(layer)));
         }
         if linked.len() > LISTED {
             item(format!("{} more layers give net names. Use --json to list them", linked.len() - LISTED));
@@ -368,11 +367,7 @@ impl Printer<'_> {
                 PortSource::ViewPorts => "layout_view",
                 PortSource::Labels => "labels",
             },
-            "merge": match report.options.reduction.parallel_transistors {
-                ParallelTransistors::Keep => "nothing",
-                ParallelTransistors::AddMultipliers => "multipliers",
-                ParallelTransistors::AddWidths => "widths",
-            },
+            "merge": merge_name(report.options.reduction.parallel_transistors),
             "parameter_rules": rules.collect::<Vec<_>>(),
             "default_parameters": { "layout": report.layout_defaults, "netlist": report.schematic_defaults },
             "ports_named_gnd_on_other_nets": report.ground_ports.iter().map(|GroundPort { side, subcircuit, port, instances }| {
@@ -426,7 +421,7 @@ fn layout_devices(mismatch: &Mismatch) -> Vec<&str> {
     names
 }
 
-fn status(verdict: &Verdict) -> &'static str {
+pub(crate) fn status(verdict: &Verdict) -> &'static str {
     match verdict {
         Verdict::Matched(_) => "matched",
         Verdict::Mismatched { .. } => "mismatched",
@@ -435,7 +430,7 @@ fn status(verdict: &Verdict) -> &'static str {
     }
 }
 
-fn verdict_text(verdict: &Verdict) -> String {
+pub(crate) fn verdict_text(verdict: &Verdict) -> String {
     match verdict {
         Verdict::Matched(mapping) => format!("Matched: {} device(s) and {} net(s) correspond", mapping.devices.len(), mapping.nets.len()),
         Verdict::Mismatched { mismatches, omitted } => format!("Mismatched: {} difference(s)", mismatches.len() + omitted),
@@ -444,12 +439,25 @@ fn verdict_text(verdict: &Verdict) -> String {
     }
 }
 
+/// What parallel transistors are merged by, as `--merge` calls it.
+pub(crate) fn merge_name(by: ParallelTransistors) -> &'static str {
+    match by {
+        ParallelTransistors::Keep => "nothing",
+        ParallelTransistors::AddMultipliers => "multipliers",
+        ParallelTransistors::AddWidths => "widths",
+    }
+}
+
+pub(crate) fn linked_names_text(LinkedNames { layer, conductor, names }: &LinkedNames, name: impl Fn(LayerId) -> String) -> String {
+    format!("Net names from labels on {} for {}: {}", name(*layer), name(*conductor), listing(names.iter().map(|name| quoted(name))))
+}
+
 fn or_none(text: String) -> String {
     if text.is_empty() { "none".to_owned() } else { text }
 }
 
 /// The text without what follows its first [`LINE_LENGTH`] characters.
-fn cut(text: &str) -> String {
+pub(crate) fn cut(text: &str) -> String {
     match text.char_indices().nth(LINE_LENGTH) {
         Some((end, _)) => format!("{}...", &text[..end]),
         None => text.to_owned(),

@@ -469,10 +469,12 @@ fn a_point_shared_by_two_nets_has_no_single_net() -> Result<()> {
     assert_eq!(extracted.net_at(METAL1, p(2, 3))?, Some(1));
     assert_eq!(extracted.net_at(METAL2, p(2, 2))?, Some(2));
     assert_eq!(extracted.net_at(METAL1, p(3, 1))?, None);
+    assert_eq!((extracted.nets_at(METAL1, p(2, 2))?, extracted.nets_at(METAL1, p(2, 1))?), (vec![0, 1], vec![0]));
     let refusal = extracted.net_at(METAL1, p(2, 2));
     assert!(matches!(&refusal, Err(Refusal::Unsupported { reason, .. }) if reason.contains("nets 0 and 1 meet")), "{refusal:?}");
     for layer in [VIA1, TEXT, LayerId(99)] {
         assert!(matches!(extracted.net_at(layer, p(1, 1)), Err(Refusal::Invalid { .. })));
+        assert!(matches!(extracted.nets_at(layer, p(1, 1)), Err(Refusal::Invalid { .. })));
     }
     Ok(())
 }
