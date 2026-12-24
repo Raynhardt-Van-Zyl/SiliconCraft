@@ -9,6 +9,7 @@
 //! layers, align shapes and snap them to the manufacturing grid, each as one undoable transaction.
 //! It runs the native design rule checks, extracts the nets and the transistors of a layout, and compares them
 //! with a netlist, all with the verified PDK.
+//! It imports and exports layouts as GDSII and the abstracts of cells as LEF.
 //!
 //! It draws schematics too: devices of the PDK, wires, labels, ports and symbols, each edit as one undoable
 //! transaction that connects only what was asked for. It checks the electrical rules of a schematic
@@ -23,18 +24,18 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use siliconcraft_commands::{AuditEntry, ChangeSet, History, LayoutDefinition, LayoutPlacement, Preview};
-pub use siliconcraft_commands::{Command, Origin, Transaction};
+pub use siliconcraft_commands::{Command, Origin, Transaction, UndoReach};
 pub use siliconcraft_connectivity::{
     Connectivity, DanglingCut, ExtractedNet, NameCoverage, Open, PlacedLabel, PlacedShape, Short, Status as NetStatus, UnattachedLabel,
-    UnattachedReason,
+    UnattachedReason, UncoveredPin,
 };
 pub use siliconcraft_database::{
     CellId, Database, Geometry, Instance, InstanceId, PathStep, Port, PortDirection, PortId, Shape, ShapeId, ViewId, ViewKind,
 };
-use siliconcraft_database::{Library, Revision, SCHEMA_VERSION};
+use siliconcraft_database::{Library, LibraryId, Revision, SCHEMA_VERSION};
 use siliconcraft_drc as drc;
 pub use siliconcraft_drc::{DrcReport, Exemption, RuleCoverage, Status as DrcStatus, UnsupportedRule, Violation};
-pub use siliconcraft_formats::{GdsLimits, UnsupportedRecord};
+pub use siliconcraft_formats::{GdsLimits, LefLayer, UnsupportedRecord};
 use siliconcraft_formats::{GdsOptions, ImportReport, encode_gds, read_gds};
 pub use siliconcraft_geometry::{Point, Rotation, Transform};
 use siliconcraft_layout::boolean_layers;
@@ -47,13 +48,14 @@ pub use siliconcraft_refusal::{Refusal, Result};
 pub use siliconcraft_schematic::{
     Anchor, Device, ErcHierarchy, ErcObject, ErcReport, ErcStatus, ErcViolation, Item, Loose, NetName, Nets, PinRef, PlacedPin, SchematicNet, Symbol,
 };
-use siliconcraft_storage::{self as storage, ProjectIdentity, ProjectManifest};
+use siliconcraft_storage::{self as storage, ProjectIdentity, ProjectManifest, SavedDesign};
 pub use siliconcraft_waveform::{Crossing, Edge, Measurement, Quantity, Signal, Sweep, Values, WaveformSet, measure};
 
-/// The most shapes one layer boolean adds. Each takes some hundreds of bytes in the design and again in
-/// every undo step, so this is far below the limit on the rectangles of a region.
+/// The most shapes one layer boolean adds. Each takes about a hundred bytes in the design and more on its way
+/// there, as a command, so this is far below the limit on the rectangles of a region.
 const MAX_BOOLEAN_SHAPES: usize = 1 << 20;
 
+mod lef;
 mod lvs;
 mod nets;
 mod schematics;
@@ -63,6 +65,7 @@ mod simulation;
 #[cfg(test)]
 mod tests;
 
+pub use lef::{LefExport, LefImport};
 pub use schematics::{PinTouch, Placement, SchematicErc, SchematicNetlist, SchematicObject};
 #[cfg(not(target_family = "wasm"))]
 pub use simulation::{PreparedSimulation, Simulation, SimulationJob};
@@ -71,6 +74,8 @@ pub use simulation::{PreparedSimulation, Simulation, SimulationJob};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     Changed(ChangeSet),
+    /// The project folder now holds the design of this revision, which [`Session::saved_revision`] gives too. A
+    /// save that fails after its commit also sends this, because its design is saved all the same.
     Saved {
         revision: Revision,
     },
@@ -121,7 +126,8 @@ pub struct Session {
     #[cfg_attr(target_family = "wasm", allow(dead_code))]
     package: Option<PathBuf>,
     database: Database,
-    saved_database: Database,
+    /// What the project folder holds, as far as this session knows.
+    saved: SavedDesign,
     history: History,
     subscribers: Vec<Sender<Event>>,
 }
@@ -184,7 +190,7 @@ impl Session {
             technology_lock,
             technology: None,
             package: None,
-            saved_database: database.clone(),
+            saved: SavedDesign::new(database.clone()),
             database,
             history: History::default(),
             subscribers: Vec::new(),
@@ -275,6 +281,11 @@ impl Session {
         Ok(changes)
     }
 
+    /// How many edits can be undone and made again, and how many were dropped to limit the memory of undo.
+    pub fn undo_reach(&self) -> UndoReach {
+        self.history.reach()
+    }
+
     /// Every commit, undo and redo since opening the project, oldest first.
     pub fn audit_log(&self) -> Result<Vec<AuditEntry>> {
         self.history.audit_log()
@@ -355,18 +366,7 @@ impl Session {
         origin: Origin,
     ) -> Result<GdsImport> {
         const WHAT: &str = "engine::Session::import_gds";
-        let current = self.database.revision()?;
-        if base != current {
-            return Err(Refusal::conflict(
-                WHAT,
-                format!("the import was written against revision {}, and the design is at revision {}", base.0, current.0),
-            ));
-        }
-        let target = self.library_named(WHAT, library)?;
-        if target.read_only {
-            return Err(Refusal::invalid(WHAT, format!("library {library:?} is read-only")));
-        }
-        let library_id = target.id;
+        let library_id = self.import_target(WHAT, library, base)?;
         let (layouts, report) = decode_layouts(input, layer_map)?;
         let changes = self.execute(Transaction {
             label: format!("Import GDSII into {library:?}"),
@@ -412,17 +412,30 @@ impl Session {
         Ok(bytes.len())
     }
 
-    /// Save the current design. Refuses if the saved project differs from the one opened.
+    /// Save the current design. Refuses if another program has saved something else since this session opened the
+    /// project or last saved it.
+    ///
+    /// A file error can come before or after the design is committed. Its message and [`Self::saved_revision`] tell
+    /// which. In both cases the session can go on editing, undo and redo, and save again: the next save first
+    /// finishes what this one left undone.
     pub fn save(&mut self) -> Result<Revision> {
-        let revision = storage::save_checked(&self.dir, &self.project, &self.saved_database, &self.database)?;
-        self.saved_database.clone_from(&self.database);
-        self.publish(Event::Saved { revision });
-        Ok(revision)
+        let earlier = self.saved.revision()?;
+        let result = storage::save_checked(&self.dir, &self.project, &mut self.saved, &self.database);
+        let revision = self.saved.revision()?;
+        if result.is_ok() || (revision != earlier && self.saved.opens()) {
+            self.publish(Event::Saved { revision });
+        }
+        result
     }
 
-    /// The revision last loaded or saved. The design has unsaved changes when it is at another one.
+    /// The revision that the project folder holds, as far as this session knows: the one last loaded or saved. The
+    /// design has unsaved changes when it is at another one.
+    ///
+    /// After a save that failed this is the new revision if the design is saved all the same. If the last save could
+    /// not find that out, this is the earlier revision until the next save, which does. It is the earlier one too
+    /// while another program's change keeps the save from being finished.
     pub fn saved_revision(&self) -> Result<Revision> {
-        self.saved_database.revision()
+        self.saved.revision()
     }
 
     /// Receive subsequent successful changes and saves in order.
@@ -430,6 +443,20 @@ impl Session {
         let (sender, receiver) = mpsc::channel();
         self.subscribers.push(sender);
         Ok(receiver)
+    }
+
+    /// The library that an import adds to, before any input is read.
+    fn import_target(&self, what: &'static str, library: &str, base: Revision) -> Result<LibraryId> {
+        let current = self.database.revision()?;
+        if base != current {
+            let reason = format!("the import was written against revision {}, and the design is at revision {}", base.0, current.0);
+            return Err(Refusal::conflict(what, reason));
+        }
+        let target = self.library_named(what, library)?;
+        if target.read_only {
+            return Err(Refusal::invalid(what, format!("library {library:?} is read-only")));
+        }
+        Ok(target.id)
     }
 
     fn library_named(&self, what: &'static str, name: &str) -> Result<&Library> {

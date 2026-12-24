@@ -181,7 +181,7 @@ fn labels_that_name_nothing_are_told_apart() -> Result<()> {
     bench.database.place_instance(view, cell, "inner", Transform::default())?;
     let extraction = bench.extract(view)?;
     let loose = |text: &str, x, y| Finding {
-        problem: Problem::LooseLabel { text: text.into() },
+        problem: Problem::LooseLabel { text: text.into(), conductor: None },
         places: vec![Place { layer: METAL1, area: rect(x, y, x, y) }],
     };
     assert_eq!(extraction.findings(), [loose("gap", 75, 25), loose("corner", 50, 50)]);

@@ -314,7 +314,7 @@ fn a_full_disk_leaves_the_old_design_and_names_the_file() -> Result<()> {
             assert_eq!(load(dir.path())?.1, new);
             return result.map(drop);
         };
-        let reason = format!("{}: {}", path.display(), io::Error::from_raw_os_error(FULL));
+        let reason = nothing_saved(&path, io::Error::from_raw_os_error(FULL));
         assert!(matches!(&result, Err(Refusal::Io { reason: given, .. }) if *given == reason), "{result:?} instead of {reason}");
         assert_eq!(snapshot(dir.path()), before);
         assert!(!dir.path().join("views").exists());
@@ -365,13 +365,13 @@ fn a_change_by_another_program_is_noticed_even_if_size_and_time_stay_the_same() 
         let mut foreign = original.clone();
         foreign[digit] = if foreign[digit] == b'9' { b'8' } else { foreign[digit] + 1 };
         put(&foreign);
-        let result = save_checked(dir.path(), &identity, &base, &new);
+        let result = save_checked(dir.path(), &identity, &mut knows(&base), &new);
         assert!(matches!(result, Err(Refusal::Conflict { .. } | Refusal::Invalid { .. })), "{}: {result:?}", path.display());
         assert_eq!(fs::read(&path).ok(), Some(foreign));
         put(&original);
     }
     assert_eq!(leftovers(dir.path()), Vec::<String>::new());
-    save_checked(dir.path(), &identity, &base, &new)?;
+    save_checked(dir.path(), &identity, &mut knows(&base), &new)?;
     Ok(())
 }
 
@@ -382,7 +382,7 @@ fn a_change_to_a_library_alone_is_saved() -> Result<()> {
     let (identity, base, _) = load_with_technology(dir.path())?;
     let mut new = base.clone();
     new.set_read_only(LibraryId(1), true)?;
-    save_checked(dir.path(), &identity, &base, &new)?;
+    save_checked(dir.path(), &identity, &mut knows(&base), &new)?;
     assert_eq!(load(dir.path())?.1, new);
     Ok(())
 }
@@ -399,11 +399,11 @@ fn the_same_design_in_another_notation_is_no_foreign_change() -> Result<()> {
     let (identity, base, _) = load_with_technology(dir.path())?;
     assert_eq!(base, design()?);
     let before = snapshot(dir.path());
-    save_checked(dir.path(), &identity, &base, &base)?;
+    save_checked(dir.path(), &identity, &mut knows(&base), &base)?;
     assert_eq!(snapshot(dir.path()), before, "a save without a change writes nothing");
     let mut new = base.clone();
     new.create_library("extra")?;
-    save_checked(dir.path(), &identity, &base, &new)?;
+    save_checked(dir.path(), &identity, &mut knows(&base), &new)?;
     assert_eq!(snapshot(dir.path()), snapshot(project(&new)?.path()));
     Ok(())
 }
@@ -458,12 +458,12 @@ fn a_save_into_a_folder_that_was_removed_is_refused() -> Result<()> {
     let layouts = dir.path().join("layouts");
     fs::remove_dir_all(&layouts).map_err(|e| folder::io_error("test", &layouts, e))?;
     let before = snapshot(dir.path());
-    let result = save_checked(dir.path(), &identity, &base, &new);
+    let result = save_checked(dir.path(), &identity, &mut knows(&base), &new);
     assert!(matches!(result, Err(Refusal::Invalid { .. })), "{result:?}");
     assert_eq!(snapshot(dir.path()), before);
 
     fs::remove_dir_all(dir.path()).map_err(|e| folder::io_error("test", dir.path(), e))?;
-    let result = save_checked(dir.path(), &identity, &base, &new);
+    let result = save_checked(dir.path(), &identity, &mut knows(&base), &new);
     assert!(matches!(&result, Err(Refusal::Invalid { reason, .. }) if reason.contains(&*dir.path().to_string_lossy())), "{result:?}");
     assert!(!dir.path().exists());
     Ok(())
@@ -527,7 +527,7 @@ fn a_file_that_cannot_be_replaced_refuses_the_save_and_leaves_the_old_design() -
         // As many editors do, this one lets others read and write the file, but not take it away.
         let editor = OpenOptions::new().read(true).share_mode(1 | 2).open(&path).map_err(|e| folder::io_error("test", &path, e))?;
         let result = save(dir.path(), &new);
-        let expected = format!("{}: {}", path.display(), io::Error::from_raw_os_error(32));
+        let expected = nothing_saved(&path, io::Error::from_raw_os_error(32));
         assert!(matches!(&result, Err(Refusal::Io { reason, .. }) if *reason == expected), "{result:?}");
         assert_eq!(snapshot(dir.path()), before);
         assert_eq!(load(dir.path())?.1, old);
@@ -543,7 +543,7 @@ fn a_file_that_cannot_be_replaced_refuses_the_save_and_leaves_the_old_design() -
     set_read_only(true);
     let mut patience = Patience::new();
     let result = save_with(dir.path(), None, &new, &mut patience, &|_| Ok(()));
-    let expected = format!("{}: the file is read-only", path.display());
+    let expected = nothing_saved(&path, "the file is read-only");
     assert!(matches!(&result, Err(Refusal::Io { reason, .. }) if *reason == expected), "{result:?}");
     assert_eq!(patience.waits(), 0, "waiting does not help");
     assert_eq!(snapshot(dir.path()), before);
@@ -596,7 +596,7 @@ fn a_folder_that_cannot_be_changed_refuses_the_save_and_leaves_the_old_design() 
 
 /// An edit that picks what it works on by a number.
 #[derive(Debug, Clone)]
-enum Edit {
+pub(super) enum Edit {
     AddLibrary,
     AddCell(usize),
     AddView(usize, ViewKind),
@@ -606,7 +606,7 @@ enum Edit {
     RemoveLibrary(usize),
 }
 
-fn edit() -> impl Strategy<Value = Edit> {
+pub(super) fn edit() -> impl Strategy<Value = Edit> {
     let kinds = prop::sample::select(vec![ViewKind::Layout, ViewKind::Schematic, ViewKind::Symbol, ViewKind::Abstract]);
     prop_oneof![
         1 => Just(Edit::AddLibrary),
@@ -620,7 +620,7 @@ fn edit() -> impl Strategy<Value = Edit> {
 }
 
 /// Do an edit, or nothing if there is nothing to do it on.
-fn apply(database: &mut Database, edit: &Edit) -> Result<()> {
+pub(super) fn apply(database: &mut Database, edit: &Edit) -> Result<()> {
     fn pick<T: Copy>(items: &[T], number: usize) -> Option<T> {
         items.get(number.checked_rem(items.len())?).copied()
     }
@@ -695,7 +695,7 @@ proptest! {
             let (before, after) = (texts(&base)?, texts(&next)?);
             let mut saved = Ok(Revision(0));
             let done = operations(|| {
-                saved = save_with(dir.path(), Some((&identity, &base)), &next, &mut power::one_thread(), &|_| Ok(()));
+                saved = save_with(dir.path(), Some((&identity, &mut knows(&base))), &next, &mut power::one_thread(), &|_| Ok(()));
             });
             prop_assert_eq!(saved?, next.revision()?);
 

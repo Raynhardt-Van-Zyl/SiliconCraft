@@ -10,13 +10,13 @@ type Label = (LayerId, Point, &'static str);
 
 /// Shapes and labels of one cell.
 #[derive(Clone)]
-struct Drawing {
-    shapes: Vec<(LayerId, Rect)>,
-    labels: Vec<Label>,
+pub(super) struct Drawing {
+    pub(super) shapes: Vec<(LayerId, Rect)>,
+    pub(super) labels: Vec<Label>,
 }
 
 impl Drawing {
-    fn extract(&self) -> Result<Extraction> {
+    pub(super) fn extract(&self) -> Result<Extraction> {
         let (bench, view) = drawn(documented(), &self.shapes, &self.labels)?;
         bench.extract(view)
     }
@@ -46,7 +46,7 @@ fn cuts(at: &[(Coord, Coord)]) -> Vec<(LayerId, Rect)> {
 
 /// An NMOS of 240 by 100 under a PMOS of 300 by 150, each with a tap. The output runs on to x = 1060 at the
 /// height of the gate contact, so that the next inverter of a row can be 900 further.
-fn inverter() -> Drawing {
+pub(super) fn inverter() -> Drawing {
     let mut shapes = vec![
         (ACTIVE, rect(0, 0, 300, 240)),
         (NPLUS, rect(-30, -30, 330, 270)),
@@ -76,7 +76,7 @@ fn inverter() -> Drawing {
 }
 
 /// The schematic, with the lower case and units of another author.
-fn inverter_netlist(pmos: char) -> String {
+pub(super) fn inverter_netlist(pmos: char) -> String {
     format!(
         "two transistors\n.subckt inv in out vdd vss\n{} out in vdd vdd {} w=0.3u l=150n\nMN out in vss vss NMOS_CORE_MODEL L=0.1u W=0.24u\n.ends\n",
         if pmos == 'X' { "XP" } else { "MP" },

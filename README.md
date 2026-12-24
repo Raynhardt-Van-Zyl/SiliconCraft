@@ -165,6 +165,34 @@ with sloped edges that cross.
 The file may end with null bytes, which some tools use to fill the last block. The import accepts up to
 64 MiB of them and refuses anything else after the end of the library.
 
+## Importing and exporting cell abstracts
+
+A LEF file has the abstracts of cells: the area of each, its pins and the areas it blocks. Import one into a
+library with a native layer for every LEF layer that the cells use:
+
+```sh
+cargo run -p siliconcraft-cli -- import-lef ./amplifier ./cells.lef \
+  --library analog --layer-map 11=met1 --layer-map 12=met2 --skip-layer OVERLAP
+```
+
+A cell that the library has by the same name keeps its layout and gets an abstract beside it. Other names become
+new cells. If there are layouts, import them first. The file then has to say with `FOREIGN` that both use the same
+coordinates, or its cell has to start at 0 0. The command warns about pins with no layout shape under them.
+`--skip-layer` leaves out the geometry on a layer.
+
+The whole file is imported or nothing is. Coordinates are kept exactly, and one that is not a whole number of
+nanometres is refused with its line. Statements without a place in the design, such as antenna values and the
+technology part, are counted and listed in the report. Unknown ones are refused.
+
+```sh
+cargo run -p siliconcraft-cli -- export-lef ./amplifier ./out.lef \
+  --library analog --layer-map 11=met1 --layer-map 12=met2
+```
+
+This writes every abstract of the library to a new file, or only the cells given with `--cell`. The file has no
+technology part and no `UNITS`, so read it with a technology file that has at least 1000 units per micrometre.
+Both commands accept `--json`. [What is kept, counted and refused](docs/lef-abstracts.md)
+
 ## Checking design rules
 
 Check a layout cell and its placed hierarchy against the project's installed package:
@@ -199,14 +227,20 @@ cargo run -p siliconcraft-cli -- nets ./amplifier Amp --library analog --pdk ./p
 ```
 
 The package's conducting layers and vias decide what connects. Each of the cell's own labels names the
-net of the conductor under it, which must be on the label's layer. Names are compared exactly. The
-command reports:
+net of the conductor under it. That conductor is on the label's layer, or on the layer that the package
+[gives as its conductor](docs/pdk-package-format.md#labels-and-pins-on-their-own-layers). Names are
+compared exactly, and a name that no label on the conductor's own layer gives is listed with the layer it
+comes from. The command reports:
 
 - a short, which is a net with several names, with the shortest chain of shapes between its first name
   and the nearest other one;
 - an open, which is a name on several nets, with the number of pieces and a label on each;
-- loose ends: labels on no net, cuts that join nothing or leave a conductor they cover apart, and
-  rectangles without width or height.
+- loose ends: labels on no net, cuts that join nothing or leave a conductor they cover apart,
+  rectangles without width or height, and pin shapes that are not wholly on their conductor.
+
+A shape on a pin or label layer is a mark and connects nothing. If the process makes metal from it, draw it
+on the metal's layer as well. Labels on such a layer name nothing while the package gives it no conductor,
+and the report then says what to declare.
 
 A shape inside a placed cell is named by the instances on the way down, such as
 `X1/bars[2,0]/shape 17 of cell "LEAF" on metal1`, with the column and row of an array element. The
@@ -221,9 +255,10 @@ The exit code is 0 when nothing was found, 2 when there is a short, an open or a
 the command could not run. It is also 2 when labels name a net in fewer than two places, because no
 short or open could have shown. A short needs two different names and an open needs one name in two
 places, so a cell with one label on each net can exit with 0 although no open could have shown. The
-report says which of the two it checked, and for how many names. Geometry on a conducting or cut layer
-that is not Manhattan stops the command with an error that names the shape. So does a cell that places
-more than 2^21 rectangles and labels, with an error that gives their number.
+report says which of the two it checked, and for how many names. Geometry that is not Manhattan stops the
+command with an error that names the shape, if it is on a conducting or cut layer or on the pin or label
+layer of a conductor. So does a cell that places more than 2^21 rectangles and labels, with an error that
+gives their number.
 
 The text lists up to 20 entries of each kind, and only counts the nets without a name. Of a chain or an
 instance path with more than 11 parts it shows the first and last five. `--json` lists every net with its
@@ -244,28 +279,29 @@ cargo run -p siliconcraft-cli -- lvs ./amplifier Amp --library analog --pdk ./pd
 
 The package's devices say which layers make a transistor. Its channel has to be a rectangle with diffusion
 along two opposite sides, under exactly the implants, wells and markers of one device. The net of its bulk
-comes from the taps in its well or in the substrate. The cell's own labels name the nets, without regard to
-case. The ports are those of the layout view, or every labelled net if it has none.
+comes from the taps in its well or in the substrate. The cell's own labels name the nets, by the same rule as
+for [`nets`](#finding-nets-shorts-and-opens) but without regard to case. The ports are those of the layout
+view, or every labelled net if it has none.
 
 `gnd` and `0` are two names of one net, the ground, in the netlist and on labels. Pieces of metal with these
 labels that do not connect are reported. A cell of the netlist with a port `gnd` on a supply such as `vss` is
 compared as the netlist connects it. The report says so, because ngspice connects that port to the ground instead.
 
 Everything that this leaves open is a finding with its place and reason, such as a bent gate, a layer that
-covers half a transistor, a transistor in a well without a tap, or one name on two nets. While there is a
-finding the result is incomplete and never a match. The report then shows how the rest compares, which proves
-nothing.
+covers half a transistor, a transistor in a well without a tap, a pin that is not on its metal, or one name on
+two nets. While there is a finding the result is incomplete and never a match. The report then shows how the
+rest compares, which proves nothing.
 
 Each finger is one transistor. If the schematic has one transistor for all fingers, `--merge multipliers`
 combines equal ones for `m=2`, and `--merge widths` adds up their widths. Only `w` and `l` are compared, and a
 schematic that sets another parameter, such as `nf`, mismatches.
 
-The report lists what the verdict depends on, such as merges, default parameters, the ports and the net of the
-substrate. It also lists what it does not cover: declared devices that cannot be recognised, models that several
-devices share, layers that took no part, and wells with neither a transistor nor a tap. Differences come with
-the channels of the layout transistors they are about, or of the first one after a merge. The text has up to 20
-entries of each kind and `--json` up to 64 MiB of them. The first line of the netlist is its title and is shown,
-because a device on that line is not read.
+The report lists what the verdict depends on, such as merges, default parameters, the ports, names from labels
+on another layer than their conductor, and the net of the substrate. It also lists what it does not cover:
+declared devices that cannot be recognised, models that several devices share, layers that took no part, and
+wells with neither a transistor nor a tap. Differences come with the channels of the layout transistors they are
+about, or of the first one after a merge. The text has up to 20 entries of each kind and `--json` up to 64 MiB
+of them. The first line of the netlist is its title and is shown, because a device on that line is not read.
 
 The netlist may be a testbench: models, sources and analyses beside the compared subcircuit play no part, and
 models are compared by name alone. A source inside it is refused, because no layout has one.
@@ -342,7 +378,8 @@ MP Y A VDD VDD pmos_core_model w=2u l=130n
 .ends INV
 ```
 
-Each command opens the project, makes one edit and saves. A refused edit changes nothing and says why.
+Each command opens the project, makes one edit and saves. A refused edit changes nothing and says why. If a
+file error stops the save, the message says whether the edit is saved all the same.
 `schematic --help` lists every action, `schematic list` prints what is in a schematic with its nets and IDs,
 and `--json` works for all of them.
 
@@ -490,7 +527,7 @@ The agent can read the design and run DRC, and change nothing. You decide what e
 
 - `--edit` lets it change the design and save it. Its edits stay in memory until it calls `project.save`,
   and edits that are not saved are lost when it disconnects. Undo takes back up to 200 edits since the
-  server started, and fewer when the design is very large.
+  server started, and fewer when those edits replaced more than about 1 GiB of the design.
 - `--export-dir <dir>` lets it write new GDSII files in that folder. It never replaces a file.
 
 `--pdk` loads the project's installed package, which DRC, grid snapping and the layer list need. The

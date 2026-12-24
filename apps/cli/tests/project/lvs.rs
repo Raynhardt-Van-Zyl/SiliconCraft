@@ -60,6 +60,11 @@ MN out in vss vss nmos_core_model w={w} l=0.1u
 
 /// A project with the documented package and the cell `INV`, and the schematic in `inv.cir`.
 fn project(shapes: &Shapes, labels: &Labels) -> (Sandbox, Database, ViewId) {
+    project_with(shapes, labels, str::to_owned)
+}
+
+/// The same with some files of the package changed.
+pub(super) fn project_with(shapes: &Shapes, labels: &Labels, edit: impl Fn(&str) -> String) -> (Sandbox, Database, ViewId) {
     let sandbox = Sandbox::new();
     let package = sandbox.0.join("process");
     fs::create_dir_all(package.join("models")).unwrap();
@@ -67,7 +72,7 @@ fn project(shapes: &Shapes, labels: &Labels) -> (Sandbox, Database, ViewId) {
         for block in include_str!("../../../../docs/pdk-package-format.md").split(fence).skip(1) {
             let text = block.split("```").next().unwrap();
             let name = text.lines().next().and_then(|line| line.strip_prefix(comment)).unwrap();
-            fs::write(package.join(name), text).unwrap();
+            fs::write(package.join(name), edit(text)).unwrap();
         }
     }
     stdout(&sandbox.cli().args(["new", "amplifier", "--pdk", "process"]).output().unwrap());
@@ -93,19 +98,19 @@ pub(super) fn draw(database: &mut Database, view: ViewId, shapes: &[(u32, [i64; 
 const NETLIST: [&str; 4] = ["--netlist", "inv.cir", "--top", "INVERTER"];
 
 /// Run `lvs` and check its exit code. Its output is a report, so nothing goes to standard error.
-fn lvs(sandbox: &Sandbox, extra: &[&str], code: i32) -> String {
+pub(super) fn lvs(sandbox: &Sandbox, extra: &[&str], code: i32) -> String {
     let output = on_cell(sandbox, "lvs", "INV", &[&PDK[..], &NETLIST, extra].concat());
     assert_eq!(output.status.code(), Some(code), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     assert!(output.stderr.is_empty());
     String::from_utf8(output.stdout).unwrap()
 }
 
-fn lvs_json(sandbox: &Sandbox, code: i32) -> Value {
+pub(super) fn lvs_json(sandbox: &Sandbox, code: i32) -> Value {
     serde_json::from_str(&lvs(sandbox, &["--json"], code)).unwrap()
 }
 
 #[track_caller]
-fn has_lines(text: &str, expected: &[&str]) {
+pub(super) fn has_lines(text: &str, expected: &[&str]) {
     for line in expected {
         assert!(text.lines().any(|found| found == *line), "{line:?} is not a line of\n{text}");
     }

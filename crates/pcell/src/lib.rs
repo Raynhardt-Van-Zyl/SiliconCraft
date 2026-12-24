@@ -34,8 +34,8 @@ mod write;
 
 pub use params::validate;
 
-/// Most rectangles in one generated cell. They are counted before any of them is made, because a
-/// session keeps up to 200 copies of the design for undo.
+/// Most rectangles in one generated cell. They are counted before any of them is made, so that a few large
+/// parameters cannot fill the memory.
 pub const MAX_SHAPES: usize = 1 << 14;
 
 /// MOSFET parameters (DESIGN_SPEC.md §9). The terminal configuration that the spec asks for is not one of

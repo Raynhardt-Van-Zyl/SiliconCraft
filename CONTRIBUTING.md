@@ -57,8 +57,10 @@ Every PR:
 - names its known limitations.
 
 `main` only changes through pull requests, and a pull request merges (squash or rebase) once all
-four CI checks pass and its review threads are resolved. A maintainer approves CI runs for
-contributors from outside the repository, so every run on your PR may wait for that. CI tests on
+four CI checks pass and its review threads are resolved. CI runs on the project's own computers, and
+those only start the maintainers' own branches. So the checks of a pull request from a fork do not
+run. A maintainer reads your change and brings it in through a branch of this repository, with your
+name on the commit. Please run the four commands above yourself and say what you ran. CI tests on
 Windows and Linux; nothing is tested on macOS, so say so if you tried your change there.
 Workflows may only use GitHub's own actions and the few third-party actions already in
 `.github/workflows`, pinned to a full commit SHA.

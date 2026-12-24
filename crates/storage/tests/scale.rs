@@ -15,7 +15,7 @@ use std::time::Instant;
 use siliconcraft_database::{Database, Geometry, SCHEMA_VERSION, ViewId, ViewKind};
 use siliconcraft_geometry::{Point, Rect};
 use siliconcraft_pdk::LayerId;
-use siliconcraft_storage::{ProjectManifest, Result, create, load_with_technology, save_checked};
+use siliconcraft_storage::{ProjectManifest, Result, SavedDesign, create, load_with_technology, save_checked};
 
 fn from_environment(name: &str) -> Option<usize> {
     std::env::var(name).ok().and_then(|text| text.parse().ok())
@@ -76,11 +76,12 @@ fn work_on(cells: usize, shapes: usize) -> Result<()> {
     let manifest = ProjectManifest { name: "scale".into(), schema_version: SCHEMA_VERSION, created_with: "siliconcraft test".into() };
     create(&dir.0, &manifest)?;
     let (project, empty, _) = load_with_technology(&dir.0)?;
-    timed("first save", || save_checked(&dir.0, &project, &empty, &first))?;
+    let mut saved = SavedDesign::new(empty);
+    timed("first save", || save_checked(&dir.0, &project, &mut saved, &first))?;
     // A virus scanner reads new files when they are first opened again, so this save waits for it.
-    timed("save right after it, with a change to one cell", || save_checked(&dir.0, &project, &first, &second))?;
-    timed("save after another change to one cell", || save_checked(&dir.0, &project, &second, &third))?;
-    timed("save without a change", || save_checked(&dir.0, &project, &third, &third))?;
+    timed("save right after it, with a change to one cell", || save_checked(&dir.0, &project, &mut saved, &second))?;
+    timed("save after another change to one cell", || save_checked(&dir.0, &project, &mut saved, &third))?;
+    timed("save without a change", || save_checked(&dir.0, &project, &mut saved, &third))?;
     let (_, opened, _) = timed("open", || load_with_technology(&dir.0))?;
     assert_eq!(opened, third);
     Ok(())

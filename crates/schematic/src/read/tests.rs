@@ -87,7 +87,7 @@ fn port_records_are_checked() -> Result<()> {
     // database, which is free to refuse it first.
     let mut twins = clean.db.view(view)?.clone();
     let id = siliconcraft_database::PortId(u64::MAX);
-    twins.ports.insert(id, siliconcraft_database::Port { id, ..twins.ports[&port].clone() });
+    twins.ports.insert(id, siliconcraft_database::Port { id, ..twins.ports.get(&port).unwrap().clone() });
     assert!(refusal(check_ports(&twins, NETS), NETS).contains("both named \"a\""));
     Ok(())
 }

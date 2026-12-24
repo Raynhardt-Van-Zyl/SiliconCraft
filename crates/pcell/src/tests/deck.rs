@@ -92,6 +92,7 @@ fn layers() -> Vec<LayerDef> {
             gds: GdsLayer { layer: id.0 as u16, datatype: 0 },
             purpose,
             conducting,
+            conductor: None,
         })
         .collect()
 }

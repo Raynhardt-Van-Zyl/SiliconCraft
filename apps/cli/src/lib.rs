@@ -4,9 +4,12 @@
 //! - Milestone: M0
 //!
 //! Create, inspect, edit or check a native project folder using the shared engine. Draw a schematic, check it
-//! and write its netlist, one edit for each command, and simulate it with ngspice.
+//! and write its netlist, one edit for each command, and simulate it with ngspice. Import and export layouts as
+//! GDSII and cell abstracts as LEF.
 
-use siliconcraft_engine::{Command, DrcReport, DrcStatus, GdsImport, GdsLayer, GdsLimits, LayerId, Origin, ProjectSummary, Session, Transaction};
+use siliconcraft_engine::{
+    Command, DrcReport, DrcStatus, GdsImport, GdsLayer, GdsLimits, LayerId, Origin, ProjectSummary, Session, Transaction, UnsupportedRecord,
+};
 pub use siliconcraft_refusal::{Refusal, Result};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -15,12 +18,14 @@ use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod lef;
 mod lvs;
 mod nets;
 mod schematic;
 mod shapes;
 mod simulate;
 
+pub use lef::LefCommand;
 pub use lvs::LvsArgs;
 pub use schematic::{NamedAnchor, SchematicAction, SchematicCommand, SchematicRequest};
 pub use simulate::{AskedMeasurement, SimulateCommand, SimulateRequest};
@@ -35,6 +40,10 @@ Usage
   siliconcraft-cli export-gds <dir> <cell> <file> --library <name>
       [--gds-library <name>] [--gds-limits <release-6|current|long-records>]
       [--layer-map <native-id>=<layer>/<datatype>]... [--json]
+  siliconcraft-cli import-lef <dir> <file> --library <name>
+      [--layer-map <native-id>=<lef-layer>]... [--skip-layer <lef-layer>]... [--json]
+  siliconcraft-cli export-lef <dir> <file> --library <name> [--cell <name>]...
+      [--layer-map <native-id>=<lef-layer>]... [--json]
   siliconcraft-cli drc <dir> <cell> --library <name> --pdk <dir> [--json]
   siliconcraft-cli nets <dir> <cell> --library <name> --pdk <dir> [--json]
   siliconcraft-cli lvs <dir> <cell> --library <name> --pdk <dir> --netlist <file> --top <name>
@@ -56,6 +65,11 @@ library name and the dates, which every file has.
 The GDSII library name defaults to the selected native library name.
 --gds-limits release-6 keeps to the manual's names, layers up to 63 and 200 points. The default
 allows current names and layers up to 65535. long-records also allows 8191 points per shape.
+import-lef adds the outline, pins and blocked areas of each MACRO to the cell of that name, or creates
+the cell. Import layouts first. Every LEF layer that the cells use needs --layer-map or --skip-layer.
+The technology part of a LEF file is counted and not used. It lists every kind of statement that the
+design could not keep, and warns about pins with no layout shape under them.
+export-lef writes the abstracts of the given cells, or of every cell that has one, to a new file.
 Use --library=<name> for a native library name that starts with --.
 DRC checks width, spacing, enclosure, extension and area rules, and names every declared rule it
 could not check, with the reason. A rule of the package can allow its two layers to overlap or to
@@ -63,9 +77,10 @@ lie apart. DRC then doesn't judge that, and says so.
 DRC exits with 0 when all checked rules pass, 2 when a rule is broken or no rule could be checked,
 and 1 when the check could not run.
 nets finds which drawn conductors connect, in the cell and the cells placed in it, and lists shorts,
-opens and loose ends: labels on no net, cuts that join nothing or leave a conductor apart, and shapes
-without area. Only the cell's own labels name nets. This is not LVS: diffusion stays connected under
-a gate, so a chain of shapes through a transistor counts as a short.
+opens and loose ends: labels on no net, cuts that join nothing or leave a conductor apart, shapes
+without area, and pins that are not wholly on their conductor. Only the cell's own labels name nets,
+on the conductor's layer or on a pin or label layer that the PDK gives that conductor. This is not LVS:
+diffusion stays connected under a gate, so a chain of shapes through a transistor counts as a short.
 nets prints up to 20 entries of each kind. --json lists every net and finding, up to 64 MiB, and
 counts what it left out.
 nets exits with 0 when it found none of these, 2 when it found one, or when labels name a net in fewer
@@ -165,6 +180,7 @@ pub enum CliCommand {
         selected: Vec<siliconcraft_engine::ShapeId>,
         json: bool,
     },
+    Lef(LefCommand),
     Schematic(SchematicCommand),
     Lvs(LvsArgs),
     Simulate(SimulateCommand),
@@ -209,6 +225,7 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
         Some("shapes") => Subcommand::Shapes,
         Some("off-grid") => Subcommand::OffGrid,
         Some("snap") => Subcommand::Snap,
+        Some(name @ ("import-lef" | "export-lef")) => return lef::parse(name, args),
         Some("schematic") => return schematic::parse(args).map(CliCommand::Schematic),
         Some("help" | "--help" | "-h") => return Ok(CliCommand::Help),
         Some("simulate") => return simulate::parse(args).map(CliCommand::Simulate),
@@ -507,24 +524,36 @@ fn drc_text(library: &str, cell: &str, report: &DrcReport) -> String {
 fn import_json(library: &str, file: &Path, cells: &[(u64, String)], revision: u64, import: &GdsImport) -> String {
     let cells: Vec<_> = cells.iter().map(|(id, name)| serde_json::json!({ "id": id, "name": name })).collect();
     let mut output = serde_json::json!({ "library": library, "cells": cells, "file": file.to_str(), "revision": revision });
-    if !import.not_kept.is_empty() {
-        let records = import.not_kept.iter().map(|item| serde_json::json!({ "record": item.record, "count": item.count, "first": item.location }));
+    add_remarks(&mut output, &import.not_kept, &import.warnings);
+    output.to_string()
+}
+
+/// Add what an import did not keep and its warnings, when there are any.
+fn add_remarks(output: &mut serde_json::Value, not_kept: &[UnsupportedRecord], warnings: &[String]) {
+    if !not_kept.is_empty() {
+        let records = not_kept.iter().map(|item| serde_json::json!({ "record": item.record, "count": item.count, "first": item.location }));
         output["not_kept"] = records.collect();
     }
-    if !import.warnings.is_empty() {
-        output["warnings"] = serde_json::json!(import.warnings);
+    if !warnings.is_empty() {
+        output["warnings"] = serde_json::json!(warnings);
     }
-    output.to_string()
+}
+
+/// The same as lines of text. `records` is what the format calls what it consists of.
+fn remark_lines(records: &str, not_kept: &[UnsupportedRecord], warnings: &[String]) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !not_kept.is_empty() {
+        lines.push(format!("The file has {records} that the design could not keep:"));
+        lines.extend(not_kept.iter().map(|item| format!("  {}: {}, first {}", item.record, item.count, item.location)));
+    }
+    lines.extend(warnings.iter().map(|warning| format!("Warning: {warning}")));
+    lines
 }
 
 fn import_text(library: &str, file: &Path, cells: &[(u64, String)], revision: u64, import: &GdsImport) -> String {
     let cells = cells.iter().map(|(id, name)| format!("{name:?} (ID {id})")).collect::<Vec<_>>().join(", ");
     let mut lines = vec![format!("Imported {cells} into library {library:?} at revision {revision} from {}", file.display())];
-    if !import.not_kept.is_empty() {
-        lines.push("The file has records that the design could not keep:".to_owned());
-        lines.extend(import.not_kept.iter().map(|item| format!("  {}: {}, first {}", item.record, item.count, item.location)));
-    }
-    lines.extend(import.warnings.iter().map(|warning| format!("Warning: {warning}")));
+    lines.extend(remark_lines("records", &import.not_kept, &import.warnings));
     lines.join("\n")
 }
 
@@ -624,6 +653,7 @@ pub fn execute(command: &CliCommand) -> Result<ExitCode> {
             report
         }
         CliCommand::Snap { dir, cell, library, pdk, selected, json } => shapes::snap(dir, library, cell, pdk, selected, *json)?,
+        CliCommand::Lef(command) => lef::run(command)?,
         CliCommand::Schematic(command) => {
             let (report, passed) = schematic::run(command)?;
             if !passed {

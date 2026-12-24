@@ -376,15 +376,18 @@ fn undo_and_redo_are_the_agents_and_stop_at_the_ends() {
     let (_scratch, _, client) = sample_client(Permission::Edit);
     let nothing = |answer: Value| {
         assert_eq!((&answer["changed"], &answer["revision"], &answer["created_count"]), (&json!(false), &json!(client.revision()), &json!(0)));
+        assert!(answer.get("note").is_none(), "no step was dropped");
     };
+    let left = |answer: &Value| (answer["undo_steps"].as_u64().unwrap(), answer["redo_steps"].as_u64().unwrap());
     nothing(client.edit("history.undo", json!({})));
     nothing(client.edit("history.redo", json!({})));
     let library = created(&client.edit("library.create", json!({"name": "a"})), "library");
     let edited = client.content();
     let undone = client.edit("history.undo", json!({}));
     assert_eq!((&undone["changed"], &undone["unsaved_changes"]), (&json!(true), &json!(true)));
+    assert_eq!((left(&undone), undone.get("note")), ((0, 1), None));
     assert_ne!(client.content(), edited);
-    client.edit("history.redo", json!({}));
+    assert_eq!(left(&client.edit("history.redo", json!({}))), (1, 0));
     assert_eq!(client.content(), edited);
     nothing(client.edit("history.redo", json!({})));
     let next = created(&client.edit("library.create", json!({"name": "b"})), "library");
@@ -398,6 +401,25 @@ fn undo_and_redo_are_the_agents_and_stop_at_the_ends() {
     let shown = pages(&client, "history.audit_log", &json!({"limit": 3}), "entries");
     assert_eq!(shown.iter().map(Vec::len).collect::<Vec<_>>(), [3, 1]);
     assert_eq!(shown.concat().iter().map(|entry| entry["action"].as_str().unwrap()).collect::<Vec<_>>(), ["commit", "undo", "redo", "commit"]);
+}
+
+/// An agent that comes to the end of undo hears that older edits were dropped, and not before.
+#[test]
+fn undo_says_when_older_edits_were_dropped() {
+    let (_scratch, _, client) = sample_client(Permission::Edit);
+    for index in 0..203 {
+        client.edit("library.create", json!({"name": format!("l{index}")}));
+    }
+    for left in (0..200).rev() {
+        let undone = client.edit("history.undo", json!({}));
+        assert_eq!((&undone["changed"], &undone["undo_steps"], undone.get("note").is_some()), (&json!(true), &json!(left), left == 0));
+    }
+    let ended = client.edit("history.undo", json!({}));
+    let note = "3 earlier edits can no longer be undone: undo keeps at most 200 edits";
+    assert_eq!(
+        (&ended["changed"], &ended["undo_steps"], &ended["redo_steps"], &ended["note"]),
+        (&json!(false), &json!(0), &json!(200), &json!(note))
+    );
 }
 
 #[test]
@@ -425,7 +447,7 @@ fn aligning_and_snapping_say_which_shapes_moved() {
     let snap = |shapes: &[u64]| json!({"view_id": view, "shape_ids": shapes});
     let answer = client.edit("layout.snap_shapes", snap(&[ids[0], ids[1]]));
     assert_eq!((&answer["moved_shape_ids"], &answer["changed"]), (&json!([ids[1]]), &json!(true)));
-    client.design(|database| assert_eq!(database.view(sample.view).unwrap().shapes[&sample.shapes[1]].geometry, rect(105, 5, 160, 60)));
+    client.design(|database| assert_eq!(database.view(sample.view).unwrap().shapes.get(&sample.shapes[1]).unwrap().geometry, rect(105, 5, 160, 60)));
     let (_, message) = client.refused_edit("layout.snap_shapes", snap(&[ids[1], ids[4]]));
     assert!(message.contains(&format!("{:?}", sample.shapes[4])), "{message}");
     for shapes in [&[ids[0], ids[0]][..], &[999]] {
@@ -515,6 +537,30 @@ fn edits_are_in_memory_until_they_are_saved() {
     let (kind, message) = client.refused_edit("project.save", json!({}));
     assert!(kind == "conflict" && message.contains("differs from the one opened"), "{message}");
     assert_eq!(scratch.saved(), *other.database().unwrap());
+}
+
+/// A save can fail when the design is already saved, and when it is not. The agent is told which, and can edit on.
+#[test]
+fn a_save_that_fails_says_whether_the_design_is_saved() {
+    for (failing, saved) in [("checked", false), ("committed", true)] {
+        let (scratch, sample, client) = sample_client(Permission::Edit);
+        let earlier = sample.database.revision().unwrap().0;
+        client.edit("library.create", json!({"name": "digital"}));
+        let revision = client.revision();
+        let fail = move |step: &str| if step == failing { Err(siliconcraft_engine::Refusal::io("test", "disk removed")) } else { Ok(()) };
+        let (kind, message) = storage::faults::during_saves(fail, || client.refused_edit("project.save", json!({})));
+        let says = if saved { "the design is saved all the same" } else { "nothing was saved" };
+        assert!(kind == "io" && message.contains(says), "{message}");
+        let state = client.call("project.inspect", json!({}));
+        assert_eq!(
+            (&state["revision"], &state["saved_revision"], &state["unsaved_changes"]),
+            (&json!(revision), &json!(if saved { revision } else { earlier }), &json!(!saved))
+        );
+
+        client.edit("library.create", json!({"name": "later"}));
+        assert_eq!(client.edit("project.save", json!({}))["unsaved_changes"], false);
+        assert_eq!(scratch.saved(), client.design(Clone::clone));
+    }
 }
 
 /// Library settings hold for agents as they do for people.

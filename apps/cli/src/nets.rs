@@ -1,15 +1,16 @@
 //! Listing the nets of a layout cell, with the shorts, opens and loose ends found in it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::ops::Range;
 use std::path::Path;
 
 use serde_json::{Value, json};
 use siliconcraft_engine::{
-    Connectivity, DanglingCut, ExtractedNet, Instance, LayerId, NameCoverage, NetStatus, Open, PlacedShape, Result, Session, Short, UnattachedLabel,
-    UnattachedReason,
+    Connectivity, DanglingCut, ExtractedNet, Instance, LayerId, NameCoverage, NetStatus, Open, PlacedLabel, PlacedShape, Result, Session, Short,
+    UnattachedLabel, UnattachedReason, UncoveredPin,
 };
+use siliconcraft_geometry::Rect;
 
 /// The most entries of one kind that the text report lists.
 pub(crate) const LISTED: usize = 20;
@@ -22,20 +23,25 @@ pub(crate) const JSON_LISTS: usize = 64 << 20;
 
 const SCOPE: &str = "This is the connectivity of the drawn conductors and the cuts between them. It is not LVS. \
                      Diffusion stays connected under a gate, so a chain of shapes through a transistor counts as a short.";
+const UNCOVERED_PINS: &str = "Pins off their conductor. A pin shape is not read as conductor, so if the process makes metal from it, draw it \
+                              on the conductor's layer as well";
 const HIGHER_CELLS: &str = "A cell that places this one could still connect the pieces of an open, or complete the via of a cut.";
 
 /// A report of the nets of a cell, and whether the names could be checked and nothing was found.
 pub(crate) fn list(dir: &Path, library: &str, cell: &str, pdk: &Path, json: bool) -> Result<(String, bool)> {
     let session = Session::open_with_pdk(dir, pdk)?;
     let found = session.extract_nets(session.find_layout(library, cell)?)?;
-    let layers = session.technology()?.layers.iter().map(|layer| (layer.id, layer.name.as_str())).collect();
+    let technology = session.technology()?;
+    let layers = technology.layers.iter().map(|layer| (layer.id, layer.name.as_str())).collect();
+    let checks_pins = technology.layers.iter().any(|layer| layer.conductor.is_some());
     let mut anchors = BTreeMap::new();
     for (net, extracted) in found.nets().iter().enumerate() {
         for label in extracted.naming_labels() {
             anchors.entry((net, &*label.text)).or_insert([label.at.x, label.at.y]);
         }
     }
-    let report = Report { session: &session, found: &found, layers, anchors, library, cell };
+    let without_conductor = layers_without_conductor(&session, found.unattached_labels().iter())?;
+    let report = Report { session: &session, found: &found, layers, checks_pins, without_conductor, anchors, library, cell };
     let output = if json { report.json(JSON_LISTS)? } else { report.text()? };
     Ok((output, found.status() == NetStatus::NothingFound))
 }
@@ -44,6 +50,10 @@ struct Report<'a> {
     session: &'a Session,
     found: &'a Connectivity,
     layers: BTreeMap<LayerId, &'a str>,
+    /// Whether the technology has a layer with pins that lie on another one.
+    checks_pins: bool,
+    /// The pin and label layers whose labels name nothing because the technology gives them no conductor.
+    without_conductor: Vec<LayerId>,
     /// Where the first label of the cell gives a net its name.
     anchors: BTreeMap<(usize, &'a str), [i64; 2]>,
     library: &'a str,
@@ -55,7 +65,8 @@ impl Report<'_> {
         let found = self.found;
         let (shorts, opens) = (found.shorts()?, found.opens()?);
         let (labels, cuts, lines_without_area) = (found.unattached_labels(), found.dangling_cuts(), found.without_area());
-        let loose = labels.len() + cuts.len() + lines_without_area.len();
+        let pins = found.uncovered_pins();
+        let loose = labels.len() + cuts.len() + lines_without_area.len() + pins.len();
         let named: Vec<_> = named_nets(found).collect();
         let provenance = found.provenance();
         let NameCoverage { names, repeated } = found.coverage();
@@ -88,14 +99,18 @@ impl Report<'_> {
         lines.push(format!("{} net(s), {} with a name", found.nets().len(), named.len()));
 
         section(&mut lines, "Named nets", &named, |&(number, net)| {
-            Ok(format!("net {number} {}: {} shape(s)", listing(net.names.iter().map(|name| quoted(name))), net.shapes.len()))
+            Ok(format!("net {number} {}: {} shape(s)", self.names_text(number, &net.names), net.shapes.len()))
         })?;
         section(&mut lines, "Shorts", &shorts, |short| self.short_text(short))?;
         section(&mut lines, "Opens", &opens, |open| Ok(self.open_text(open)))?;
         section(&mut lines, "Labels on no net", labels, |label| self.label_text(label))?;
         section(&mut lines, "Cuts that leave a conductor apart or cover none", cuts, |cut| self.cut_text(cut))?;
         section(&mut lines, "Shapes without area, which connect nothing", lines_without_area, |shape| self.shape_text(shape))?;
+        section(&mut lines, UNCOVERED_PINS, pins, |pin| self.pin_text(pin))?;
 
+        if !self.without_conductor.is_empty() {
+            lines.push(no_conductor_text(self.without_conductor.iter().map(|&layer| self.layer(layer))));
+        }
         if !opens.is_empty() || !cuts.is_empty() {
             lines.push(HIGHER_CELLS.to_owned());
         }
@@ -114,7 +129,7 @@ impl Report<'_> {
 
     fn short_text(&self, short: &Short) -> Result<String> {
         let Short { net, names, between: [from, to], path } = short;
-        let names = listing(names.iter().map(|name| quoted(name)));
+        let names = self.names_text(*net, names);
         let mut lines = vec![format!("net {net} has the names {names}. {} shape(s) from {} to {}:", path.len(), quoted(from), quoted(to))];
         let hidden = middle(path.len());
         for (index, shape) in path.iter().enumerate() {
@@ -125,6 +140,15 @@ impl Report<'_> {
             }
         }
         Ok(lines.join("\n"))
+    }
+
+    /// The names of a net. One that only labels on other layers than their conductor give has these layers beside it.
+    fn names_text(&self, net: usize, names: &[String]) -> String {
+        let linked = self.found.nets().get(net).map(ExtractedNet::linked_names).unwrap_or_default();
+        listing(names.iter().map(|name| match linked.get(name.as_str()) {
+            Some(layers) => format!("{} (from {})", quoted(name), listing(layers.iter().map(|&layer| self.layer(layer)))),
+            None => quoted(name),
+        }))
     }
 
     fn open_text(&self, open: &Open) -> String {
@@ -138,6 +162,7 @@ impl Report<'_> {
     fn label_text(&self, UnattachedLabel { label, reason }: &UnattachedLabel) -> Result<String> {
         let reason = match reason {
             UnattachedReason::LayerNotConducting => "its layer does not conduct".to_owned(),
+            UnattachedReason::NoConductor if label.is_linked() => format!("no conductor of {} is there", self.layer(label.target)),
             UnattachedReason::NoConductor => "no conductor of its layer is there".to_owned(),
             UnattachedReason::BetweenNets([first, second]) => format!("nets {first} and {second} meet there without connecting"),
         };
@@ -153,6 +178,12 @@ impl Report<'_> {
             _ => format!("joins {} and leaves {} apart", names(joins), names(&apart)),
         };
         Ok(format!("{}: {what}", self.shape_text(cut)?))
+    }
+
+    /// The bounds come with the pin, because it is not among the conductors.
+    fn pin_text(&self, UncoveredPin { pin, conductor, bounds: Rect { min, max }, gap }: &UncoveredPin) -> Result<String> {
+        let (name, conductor) = (self.name(pin)?, self.layer(*conductor));
+        Ok(format!("{name}, ({}, {}) to ({}, {}) nm: {conductor} is missing, first at ({}, {}) nm", min.x, min.y, max.x, max.y, gap.x, gap.y))
     }
 
     /// The name of a placed shape with its bounds, unless it has no area.
@@ -222,21 +253,24 @@ impl Report<'_> {
         let (shorts, opens) = (found.shorts()?, found.opens()?);
         let (labels, cuts, without_area) = (found.unattached_labels(), found.dangling_cuts(), found.without_area());
         let mut lists = Lists { room: limit, left_out: BTreeMap::new() };
-        let net = |_: &mut Lists, (number, net): (usize, &ExtractedNet)| self.net_json(number, net);
+        let net = |lists: &mut Lists, (number, net): (usize, &ExtractedNet)| self.net_json(lists, number, net);
         let named = named_nets(found);
         let unnamed = found.nets().iter().enumerate().filter(|(_, net)| net.names.is_empty());
-        let arrays = [
+        let mut arrays = vec![
             ("named_nets", lists.array("named_nets", named, net)?),
             ("opens", lists.array("opens", &opens, |_, open| Ok(self.open_json(open)))?),
             ("shorts", lists.array("shorts", &shorts, |lists, short| self.short_json(lists, short))?),
             ("labels_on_no_net", lists.array("labels_on_no_net", labels, |_, label| self.label_json(label))?),
             ("dangling_cuts", lists.array("dangling_cuts", cuts, |_, cut| self.cut_json(cut))?),
             ("shapes_without_area", lists.array("shapes_without_area", without_area, |_, shape| Ok(self.shape_json(shape)?.to_string()))?),
-            ("unnamed_nets", lists.array("unnamed_nets", unnamed, net)?),
         ];
+        if self.checks_pins {
+            arrays.push(("uncovered_pins", lists.array("uncovered_pins", found.uncovered_pins(), |_, pin| self.pin_json(pin))?));
+        }
+        arrays.push(("unnamed_nets", lists.array("unnamed_nets", unnamed, net)?));
         let (NameCoverage { names, repeated }, provenance) = (found.coverage(), found.provenance());
         let named = named_nets(found).count();
-        let members = json!({
+        let mut members = json!({
             "library": self.library,
             "cell": self.cell,
             "status": match found.status() {
@@ -262,12 +296,20 @@ impl Report<'_> {
             "technology": provenance.pdk,
             "tool": { "name": provenance.tool, "version": provenance.tool_version },
         });
+        if self.checks_pins {
+            members["counts"]["uncovered_pins"] = json!(found.uncovered_pins().len());
+        }
+        if !self.without_conductor.is_empty() {
+            members["layers_without_conductor"] = layers_json(&self.layers, self.without_conductor.iter());
+        }
         Ok(object(&members, &arrays))
     }
 
-    fn net_json(&self, number: usize, net: &ExtractedNet) -> Result<String> {
+    fn net_json(&self, lists: &mut Lists, number: usize, net: &ExtractedNet) -> Result<String> {
         let first = net.shapes.first().map(|shape| self.shape_json(shape)).transpose()?;
-        Ok(json!({ "net": number, "names": net.names, "shape_count": net.shapes.len(), "first_shape": first }).to_string())
+        let members = json!({ "net": number, "names": net.names, "shape_count": net.shapes.len(), "first_shape": first });
+        let linked = linked_names_json(lists, &self.layers, net)?;
+        Ok(object(&members, &linked.map(|names| ("names_from_other_layers", names)).into_iter().collect::<Vec<_>>()))
     }
 
     fn short_json(&self, lists: &mut Lists, short: &Short) -> Result<String> {
@@ -293,7 +335,24 @@ impl Report<'_> {
         if let UnattachedReason::BetweenNets(nets) = reason {
             entry["nets"] = json!(nets);
         }
+        if label.is_linked() {
+            self.add_conductor(&mut entry, label.target);
+        }
         Ok(entry.to_string())
+    }
+
+    fn pin_json(&self, UncoveredPin { pin, conductor, bounds: Rect { min, max }, gap }: &UncoveredPin) -> Result<String> {
+        let mut entry = self.name_json(pin)?;
+        entry["bounds_nm"] = json!([[min.x, min.y], [max.x, max.y]]);
+        self.add_conductor(&mut entry, *conductor);
+        entry["first_gap_nm"] = json!([gap.x, gap.y]);
+        Ok(entry.to_string())
+    }
+
+    /// The layer that the layer of a label or pin belongs to.
+    fn add_conductor(&self, entry: &mut Value, conductor: LayerId) {
+        entry["conductor"] = json!(conductor.0);
+        entry["conductor_name"] = json!(self.layers.get(&conductor));
     }
 
     fn cut_json(&self, DanglingCut { cut, lands_on, joins }: &DanglingCut) -> Result<String> {
@@ -338,6 +397,42 @@ fn named_nets(found: &Connectivity) -> impl Iterator<Item = (usize, &ExtractedNe
 pub(crate) fn labels_in_placed_cells(found: &Connectivity) -> usize {
     let attached = found.nets().iter().map(|net| net.labels.len() - net.naming_labels().count()).sum::<usize>();
     attached + found.unattached_labels().iter().filter(|label| !label.label.placed.path.is_empty()).count()
+}
+
+/// The pin and label layers of these labels, by ID, for the labels that name nothing because the technology doesn't
+/// say which conductor their layer belongs to. A label on any other layer that does not conduct was not meant to
+/// name a net.
+pub(crate) fn layers_without_conductor<'a>(session: &Session, labels: impl Iterator<Item = &'a UnattachedLabel>) -> Result<Vec<LayerId>> {
+    let unread = labels.filter(|label| label.reason == UnattachedReason::LayerNotConducting);
+    let layers: BTreeSet<LayerId> = unread.map(|UnattachedLabel { label: PlacedLabel { placed, .. }, .. }| placed.layer).collect();
+    let annotates = session.technology()?.layers.iter().filter(|layer| layer.purpose.annotates()).map(|layer| layer.id);
+    let annotates: BTreeSet<LayerId> = annotates.collect();
+    Ok(layers.intersection(&annotates).copied().collect())
+}
+
+/// What a reader can do about labels on these layers.
+pub(crate) fn no_conductor_text(layers: impl ExactSizeIterator<Item = String>) -> String {
+    format!(
+        "Labels on {} name nothing, because the PDK gives no conductor for these layers. If one belongs to a single conductor, set conductor for it \
+         in layers.toml",
+        listing(layers)
+    )
+}
+
+/// The names that only labels on other layers than their conductor give the net, each with these layers. A plate under
+/// a large text layer can have very many, so they are written one by one like every other list.
+fn linked_names_json(lists: &mut Lists, layers: &BTreeMap<LayerId, &str>, net: &ExtractedNet) -> Result<Option<String>> {
+    let linked = net.linked_names();
+    if linked.is_empty() {
+        return Ok(None);
+    }
+    let name =
+        |_: &mut Lists, (name, on): (&str, BTreeSet<LayerId>)| Ok(json!({ "name": name, "layers": layers_json(layers, on.iter()) }).to_string());
+    lists.array("names_from_other_layers", linked, name).map(Some)
+}
+
+pub(crate) fn layers_json<'a>(names: &BTreeMap<LayerId, &str>, layers: impl Iterator<Item = &'a LayerId>) -> Value {
+    layers.map(|layer| json!({ "layer": layer.0, "layer_name": names.get(layer) })).collect()
 }
 
 /// Add a titled list of at most [`LISTED`] entries, and say how many more there are.
@@ -432,6 +527,9 @@ pub(crate) fn object(members: &Value, arrays: &[(&str, String)]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use siliconcraft_engine::ShapeId;
+    use siliconcraft_geometry::Point;
+
     use super::*;
 
     #[test]
@@ -443,6 +541,31 @@ mod tests {
         assert_eq!(outer, "[{\"n\":[0,1,2]},{\"n\":[0,1,2,3,4,5,6]}]");
         assert_eq!(lists.array("late", 0..4, number)?, "[]");
         assert_eq!(lists.left_out, BTreeMap::from([("inner", 2), ("outer", 1), ("late", 4)]));
+        Ok(())
+    }
+
+    /// The names of one net are a list of their own, so a net with very many cannot go past the limit.
+    #[test]
+    fn names_from_another_layer_stop_at_the_limit_too() -> Result<()> {
+        let [metal, text] = [LayerId(11), LayerId(15)];
+        let label = |number: usize, layer| {
+            let placed = PlacedShape { path: vec![], shape: ShapeId(number as u64), layer };
+            PlacedLabel { placed, at: Point { x: 0, y: 0 }, text: format!("n{number}").into(), target: metal }
+        };
+        let net = |layer| {
+            let labels: Vec<_> = (0..9).map(|number| label(number, layer)).collect();
+            ExtractedNet { names: labels.iter().map(|label| label.text.to_string()).collect(), labels, shapes: vec![] }
+        };
+        let layers = BTreeMap::from([(text, "text")]);
+        let entry = |number: usize| json!({ "name": format!("n{number}"), "layers": [{ "layer": 15, "layer_name": "text" }] });
+        for (room, listed) in [(1000, 9), (2 * entry(0).to_string().len(), 2), (1, 1), (0, 0)] {
+            let mut lists = Lists { room, left_out: BTreeMap::new() };
+            let names = linked_names_json(&mut lists, &layers, &net(text))?.unwrap_or_default();
+            assert_eq!(serde_json::from_str::<Value>(&names).ok(), Some((0..listed).map(entry).collect()), "{room}");
+            assert_eq!(lists.left_out.get("names_from_other_layers").copied().unwrap_or(0), 9 - listed);
+        }
+        let mut lists = Lists { room: 0, left_out: BTreeMap::new() };
+        assert_eq!((linked_names_json(&mut lists, &layers, &net(metal))?, lists.left_out), (None, BTreeMap::new()));
         Ok(())
     }
 

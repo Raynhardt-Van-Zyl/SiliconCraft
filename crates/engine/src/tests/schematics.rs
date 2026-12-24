@@ -133,7 +133,7 @@ impl Sheet<'_> {
         Ok(used
             .map(|net| {
                 let name = if let NetName::Named(name) = &net.name { format!("{name}:") } else { "-:".to_owned() };
-                net.pins.iter().fold(name, |line, pin| format!("{line} {}.{}", view.instances[&pin.pin.instance].name, pin.pin.pin))
+                net.pins.iter().fold(name, |line, pin| format!("{line} {}.{}", view.instances.get(&pin.pin.instance).unwrap().name, pin.pin.pin))
             })
             .collect())
     }
@@ -462,7 +462,7 @@ fn a_port_is_one_step_with_its_net_and_label() -> TestResult {
     let (net, port, label) = (NetId(next), PortId(next + 1), ShapeId(next + 2));
     assert_eq!(made.created, [Created::Net(net), Created::Port(port), Created::Shape(label)]);
     assert_eq!(made.revision, Revision(base.0 + 3));
-    assert_eq!(sheet.view().ports[&port].net, net);
+    assert_eq!(sheet.view().ports.get(&port).unwrap().net, net);
     assert_eq!(sheet.nets()?, ["-: M1.d", "IN: M1.g", "-: M1.s", "-: M1.b"]);
     sheet.session.undo()?.ok_or("nothing to undo")?;
     assert!(sheet.view().ports.is_empty() && sheet.view().nets.is_empty());
@@ -478,7 +478,7 @@ fn a_port_is_one_step_with_its_net_and_label() -> TestResult {
     assert_eq!(sheet.nets()?[1], "IN: M1.g", "the label stays");
     let made = sheet.port("IN", PortDirection::InOut, &gate)?;
     let [Created::Port(again)] = made.created[..] else { return Err(format!("{:?}", made.created).into()) };
-    assert_eq!((sheet.port_names(), sheet.view().ports[&again].net), (vec!["OUT", "IN"], net));
+    assert_eq!((sheet.port_names(), sheet.view().ports.get(&again).unwrap().net), (vec!["OUT", "IN"], net));
 
     // A net with the name somewhere else becomes one with this one, as labels do.
     let source = sheet.pin("M1.s");
@@ -696,7 +696,7 @@ fn parameters_are_set_together_or_not_at_all() -> TestResult {
     }
     sheet.set("M1", "w=1u m=2")?;
     let id = sheet.instance("M1");
-    assert_eq!(sheet.view().instances[&id].parameters, values("l=130n w=1u m=2"));
+    assert_eq!(sheet.view().instances.get(&id).unwrap().parameters, values("l=130n w=1u m=2"));
     let (base, entries) = (sheet.base(), sheet.session.audit_log()?.len());
     let same = sheet.set("M1", "m=2 w=1u")?;
     assert_eq!((same, sheet.base(), sheet.session.audit_log()?.len()), (ChangeSet { revision: base, ..ChangeSet::default() }, base, entries));

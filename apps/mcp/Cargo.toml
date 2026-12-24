@@ -28,4 +28,4 @@ siliconcraft-pdk = { workspace = true }
 
 [dev-dependencies]
 proptest = { version = "1.12", default-features = false, features = ["std"] }
-siliconcraft-storage = { workspace = true }
+siliconcraft-storage = { workspace = true, features = ["fault-injection"] }

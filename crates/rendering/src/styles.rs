@@ -114,7 +114,8 @@ mod tests {
     use super::*;
 
     fn layer(id: u32, purpose: LayerPurpose) -> LayerDef {
-        LayerDef { id: LayerId(id), name: format!("layer{id}"), gds: GdsLayer { layer: 1, datatype: 0 }, purpose, conducting: false }
+        let gds = GdsLayer { layer: 1, datatype: 0 };
+        LayerDef { id: LayerId(id), name: format!("layer{id}"), gds, purpose, conducting: false, conductor: None }
     }
 
     fn technology(layers: Vec<LayerDef>) -> Technology {

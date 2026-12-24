@@ -80,7 +80,9 @@ fn serve(options: Options) -> Result<()> {
     let mut server = Server::new(INFO, Project::new(session, permission, options.export_dir()?)?);
     let served = server.serve(io::stdin().lock(), io::stdout().lock());
     if server.tools().has_unsaved_changes()? {
-        tell("The client disconnected without saving. Its unsaved changes are lost; the project folder is as it was last saved.\n");
+        tell(
+            "The client disconnected with changes that no save has confirmed. What is not saved is lost; the project folder is as the last save left it.\n",
+        );
     }
     served.map_err(|error| Refusal::io("mcp::serve", format!("the connection to the client failed: {error}")))
 }

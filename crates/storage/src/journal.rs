@@ -108,6 +108,8 @@ struct Prepared {
     stage: Option<PathBuf>,
     /// Document folders that did not exist.
     folders: Vec<PathBuf>,
+    /// Whether the rename that commits the save has been tried.
+    renames: bool,
 }
 
 impl Prepared {
@@ -121,34 +123,75 @@ impl Prepared {
     }
 }
 
-/// A save that can no longer be undone. If it is not finished, the next save or load does that.
+/// A committed save. If it is not finished, the next save or load does that. It can only be undone while none of
+/// the documents is in place, and only if their new contents are lost.
 #[must_use]
 pub(crate) struct Committed {
     changes: Vec<Change>,
+    /// The list of the changes, which tells this journal from others.
+    pub(crate) journal: Fingerprint,
     /// The wait count from before the documents were last checked.
     since: u32,
 }
 
-/// Commit the edits, which are in the order of their paths, so that the folder will hold all of them. An error
-/// means that it holds none of them.
-pub(crate) fn commit(root: &Path, edits: &[Edit<'_>], patience: &mut Patience, checkpoint: Checkpoint<'_>) -> Result<Committed> {
+/// A save that failed at its commit or before.
+pub(crate) struct Uncommitted {
+    pub(crate) refusal: Refusal,
+    /// Whether the edits can be committed all the same, because the rename that does it may have taken effect.
+    pub(crate) in_doubt: bool,
+}
+
+/// Commit the edits, which are in the order of their paths, so that the folder will hold all of them. After an
+/// error it holds none of them, unless that is in doubt.
+pub(crate) fn commit(
+    root: &Path,
+    edits: &[Edit<'_>],
+    patience: &mut Patience,
+    checkpoint: Checkpoint<'_>,
+) -> std::result::Result<Committed, Uncommitted> {
     if let Some(edit) = edits.iter().find(|edit| !is_document_path(&edit.path)) {
-        return Err(Refusal::invalid(SAVE, format!("{:?} is not a project document path", edit.path)));
+        let refusal = Refusal::invalid(SAVE, format!("{:?} is not a project document path", edit.path));
+        return Err(Uncommitted { refusal, in_doubt: false });
     }
     let mut prepared = Prepared::default();
-    // A rename of the staging folder that reports an error can have taken effect all the same. The journal then
-    // finds no siblings, and the next save or load undoes the save.
-    prepare_and_commit(root, edits, &mut prepared, patience, checkpoint).inspect_err(|_| prepared.discard(patience))
+    prepare_and_commit(root, edits, &mut prepared, patience, checkpoint).map_err(|refusal| {
+        // A rename of the staging folder that reports an error can have taken effect all the same. The journal then
+        // finds no siblings, and the next save or load undoes the save. If they could not be removed, it finishes it.
+        let renames = prepared.renames;
+        prepared.discard(patience);
+        Uncommitted { refusal, in_doubt: renames && may_have_journal(root, patience) }
+    })
+}
+
+/// Whether there is a journal, or no way to tell.
+fn may_have_journal(root: &Path, patience: &mut Patience) -> bool {
+    has_journal(root, patience).unwrap_or(true) || !is_there(root, patience)
+}
+
+/// Whether the project folder can be seen. On a disk or a network share that is gone, its files look as if something
+/// had removed them.
+fn is_there(root: &Path, patience: &mut Patience) -> bool {
+    patience.retry(Step::Read, root, || root.try_exists()).unwrap_or(false)
 }
 
 impl Committed {
     /// Put the new contents in place. The edits stay committed if this fails.
-    pub(crate) fn finish(self, root: &Path, patience: &mut Patience, checkpoint: Checkpoint<'_>) -> Result<()> {
+    pub(crate) fn finish(&self, root: &Path, patience: &mut Patience, checkpoint: Checkpoint<'_>) -> Result<()> {
         checkpoint("renamed")?;
         sync_folder(root)?;
         checkpoint("committed")?;
         publish(root, &self.changes.iter().collect::<Vec<_>>(), self.since, patience, checkpoint)?;
         retire(root, &self.changes, patience, checkpoint)
+    }
+
+    /// Whether a document already has its new contents, so that no recovery can undo the save any more. One that
+    /// cannot be read counts as one that does not.
+    pub(crate) fn is_final(&self, root: &Path, patience: &mut Patience) -> bool {
+        let in_place = self.changes.iter().any(|change| {
+            let target = document_path(root, &change.path);
+            patience.retry(Step::Read, &target, || Fingerprint::of_file(&target)).is_ok_and(|now| now == change.after)
+        });
+        in_place && is_there(root, patience)
     }
 }
 
@@ -212,8 +255,9 @@ fn prepare_and_commit(
         Err(e) => Err(e),
     };
     let commit = || disk::rename(&stage, &journal_dir);
+    prepared.renames = true;
     patience.repeat(Step::Rename, &journal_dir, checked, commit, look, |e| io_error(SAVE, &journal_dir, e))?;
-    Ok(Committed { changes, since: checked })
+    Ok(Committed { changes, journal: written, since: checked })
 }
 
 /// The folders of some documents, each once.
@@ -280,13 +324,18 @@ fn publish(root: &Path, changes: &[&Change], since: u32, patience: &mut Patience
             let now = Fingerprint::of_file(&target)?;
             Ok(if now == change.after {
                 Look::Done(())
-            } else if now == change.before {
-                Look::Ready
-            } else {
+            } else if now != change.before {
                 Look::Refuse(changed_during_recovery(&change.path))
+            } else if is_lost(root, change) {
+                Look::Refuse(lost_during_save(&target))
+            } else {
+                Look::Ready
             })
         };
-        let refuse = |e| io_error(RECOVER, &target, e);
+        let refuse = |e: io::Error| match e.kind() {
+            ErrorKind::NotFound if is_lost(root, change) => lost_during_save(&target),
+            _ => io_error(RECOVER, &target, e),
+        };
         if change.after.is_some() {
             let sibling = temporary_path(&target);
             patience.repeat(Step::Rename, &target, since, || disk::rename(&sibling, &target), look, refuse)?;
@@ -307,8 +356,31 @@ fn publish(root: &Path, changes: &[&Change], since: u32, patience: &mut Patience
     Ok(())
 }
 
+/// Whether something has removed the new contents of a document before they were put in place.
+fn is_lost(root: &Path, change: &Change) -> bool {
+    let target = document_path(root, &change.path);
+    change.after.is_some()
+        && fs::symlink_metadata(temporary_path(&target)).is_err_and(|e| e.kind() == ErrorKind::NotFound)
+        && Fingerprint::of_file(&target).is_ok_and(|now| now != change.after)
+        && is_there(root, &mut Patience::single_try())
+}
+
+/// The next save or load finds out what this means: it undoes the save, or stops if other documents are in place.
+fn lost_during_save(target: &Path) -> Refusal {
+    let reason = format!(
+        "another program removed {} before a save had put it in place, so the design of that save is not saved. Save again or open the \
+         project to go on from what is there",
+        temporary_path(target).display()
+    );
+    Refusal::conflict(RECOVER, reason)
+}
+
 fn changed_during_recovery(path: &str) -> Refusal {
-    Refusal::conflict(RECOVER, format!("{path} changed outside the interrupted save; recovery stopped"))
+    let reason = format!(
+        "another program changed {path} before an interrupted save had put its files in place. The project can be opened and saved \
+         again once this file holds what it held before that save or what the save was to write"
+    );
+    Refusal::conflict(RECOVER, reason)
 }
 
 /// Step 5: make the published documents durable and take the journal away.
@@ -331,8 +403,8 @@ fn retire(root: &Path, changes: &[Change], patience: &mut Patience, checkpoint: 
     let since = patience.waits();
     patience.repeat(Step::Rename, &retired, since, || disk::rename(&journal_dir, &retired), look, |e| io_error(RECOVER, &retired, e))?;
     checkpoint("retirement-renamed")?;
-    // A later operation leaves this directory alone, so a crash before the rename is durable
-    // cannot leave a replayable journal with its files removed.
+    // Nothing in this directory is deleted before this flush, here or by a later save, which flushes the
+    // project folder first. So a crash cannot leave a replayable journal with its files removed.
     sync_folder(root)?;
     checkpoint("retirement-synced")?;
     patience.discard(&retired, || disk::remove_folder(&retired));
@@ -375,11 +447,12 @@ pub(crate) fn recover(root: &Path, patience: &mut Patience, checkpoint: Checkpoi
     let lost = changes.iter().zip(&progress).find(|(_, at)| **at == Progress::Lost).map(|(change, _)| change);
     if let Some(lost) = lost {
         if progress.contains(&Progress::Published) {
-            let sibling = temporary_path(&document_path(root, &lost.path));
-            return Err(Refusal::conflict(
-                RECOVER,
-                format!("{} no longer holds what the interrupted save wrote to it; recovery stopped", sibling.display()),
-            ));
+            let reason = format!(
+                "another program changed or removed {} before an interrupted save had put it in place, and other files are new already. \
+                 The project can be opened and saved again once this file holds what that save wrote to it",
+                temporary_path(&document_path(root, &lost.path)).display()
+            );
+            return Err(Refusal::conflict(RECOVER, reason));
         }
         retire(root, &changes, patience, checkpoint)?;
         let siblings: Vec<PathBuf> = changes.iter().map(|change| temporary_path(&document_path(root, &change.path))).collect();
@@ -402,6 +475,12 @@ pub(crate) fn recover(root: &Path, patience: &mut Patience, checkpoint: Checkpoi
 pub(crate) fn has_journal(root: &Path, patience: &mut Patience) -> Result<bool> {
     let path = root.join(JOURNAL_DIR);
     patience.retry(Step::Read, &path, || path.try_exists()).map_err(|e| io_error(RECOVER, &path, e))
+}
+
+/// Whether this is the journal in the folder. It is not if that cannot be read.
+pub(crate) fn is_current(root: &Path, journal: Fingerprint, patience: &mut Patience) -> bool {
+    let path = root.join(JOURNAL_DIR).join(CHANGES_FILE);
+    patience.retry(Step::Read, &path, || Fingerprint::of_file(&path)).is_ok_and(|current| current == Some(journal))
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path, patience: &mut Patience) -> Result<T> {
