@@ -75,6 +75,19 @@ fn parameters_keep_their_text() {
     refused("M1 d g s b nch w=1 off", ngspice, "\"off\" comes after a parameter");
     refused("M1 d g s b nch w=1 W=2", ngspice, "\"W\" is given twice");
     refused("M1 d g s b nch 2=1", ngspice, "does not start with a letter");
+    for line in ["X1 a b s param:w=2", ".subckt s a b w=1 lib:k=2"] {
+        refused(line, ngspice, "has a colon");
+    }
+    for line in [
+        ".subckt s a b params:w=1",
+        "X1 a b s params:w=2",
+        ".subckt s a b w=1 PARAMS:k=2",
+        // ngspice 42 connects nothing to these.
+        ".subckt s a params:b",
+        "X1 a xParams:b s",
+    ] {
+        refused(line, ngspice, "ngspice 42 takes params: out of a word");
+    }
     refused("M1 d g s b nch w={a", ngspice, "not closed");
     refused("M1 d g s b nch w='a", ngspice, "not closed");
     refused("M1 d g s b nch w={'a'}", ngspice, "inside an expression");
@@ -173,7 +186,7 @@ fn a_name_is_what_a_netlist_reads_back_as_one() {
     }
     // Text that is a word to nobody, or that starts a comment, a value or another word somewhere.
     let marks = [",", ";", "=", "(", ")", "{", "}", "'", "\"", "//"].map(|mark| format!("a{mark}b"));
-    let whole = ["", " ", "a b", "a\tb", " a", "a ", "*a", "$a", "a$", "a\\", "a:", "/", "{a}", "'a'", "n\u{e9}t", "a\nb", "a\0"];
+    let whole = ["", " ", "a b", "a\tb", " a", "a ", "*a", "$a", "a$", "a\\", "a:", "Params:a", "/", "{a}", "'a'", "n\u{e9}t", "a\nb", "a\0"];
     for text in marks.iter().map(String::as_str).chain(whole) {
         assert!(!is_name(text), "{text:?}");
         let instance = SubcircuitInstance { name: "X1".into(), subcircuit: "s".into(), connections: vec![text.into()], parameters: vec![] };

@@ -58,7 +58,7 @@ Stubs: functions that still return `Refusal::NotImplemented`. The first command 
 | `schematic` | §4.1 | M2 | done | database, geometry, netlist, pdk | Stored form of schematics and symbols, exact nets, junctions, the rules for edits, symbols of cells and PDK devices, ERC and hierarchical netlisting, with the way back from a name in the netlist to the drawing |
 | `connectivity` | §6.2 | M2 | 1 | database, geometry, netlist, pdk | Nets extracted through the placed hierarchy, with their geometry, shorts and opens, named by labels on the conductor or on a label layer of it, with names compared as in a netlist, and with a layer cut under another if the caller asks. Incremental updates are planned. |
 | `pcell` | §9 | M2 | 3 | database, drc, geometry, pdk | MOS transistors, via arrays and guard rings drawn from the declared rules and checked against them by native DRC. Resistors, capacitors and scripted generators are planned. |
-| `waveform` | §4.3 | M3 | 2 | | ngspice raw files, four-state VCD, measurements, comma-separated values, run comparison and display decimation. FST and derived signals are planned. |
+| `waveform` | §4.3 | M3 | 1 | | ngspice raw files, four-state VCD, measurements, derived signals, comma-separated values, run comparison and display decimation. FST is planned. |
 | `adapters` | §15 | M3 | 6 | netlist, waveform | Finds ngspice and KLayout and runs simulations and DRC decks as separate processes, with a record of each run. KLayout LVS, Netgen, Magic, Yosys, OpenROAD and OpenSTA are planned. |
 | `drc` | §4.4 | M3 | 1 | database, geometry, layout, pdk | Native width, spacing, enclosure, extension, area and density checks, the one implementation of what a declared rule means, rule coverage and report comparison. Antenna checks are planned. |
 | `lvs` | §4.4 | M3-M5 | done | database, geometry, spatial, netlist, pdk, layout, connectivity | MOS transistors extracted from a layout, with everything that was not understood. Comparison of netlists, with parameterised hierarchies on either side and a checked mapping of devices and nets, groups that belong together before any choice, and reduction of parallel and series devices. Other kinds of devices are planned. |
@@ -76,7 +76,7 @@ Stubs: functions that still return `Refusal::NotImplemented`. The first command 
 | `apps/desktop` | §13 | M1 | done | engine, geometry, rendering | `siliconcraft`: a window that shows layouts, and pictures of them without a window ([ADR 0004](docs/adr/0004-desktop-interface.md)). The other workspaces are planned. |
 | `apps/web` | §13.3 | M1 | 1 | engine, rendering | Browser build |
 
-58 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
+57 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
 dependency graph above is declared before code uses it; set it back to `warn` once the crates are
 implemented.
 

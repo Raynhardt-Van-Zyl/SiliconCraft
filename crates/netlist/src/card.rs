@@ -300,6 +300,10 @@ impl Fields {
                 if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
                     return Err(Refusal::invalid(WHAT, format!("the parameter name {name:?} does not start with a letter")));
                 }
+                // ngspice drops `param:w=1` on an instance.
+                if name.contains(':') {
+                    return Err(Refusal::unsupported(WHAT, format!("the parameter name {name:?} has a colon; write it without what is before that")));
+                }
                 let Some(value) = tokens.next().filter(|value| *value != Token::Equals) else {
                     return Err(Refusal::invalid(WHAT, format!("the parameter {name:?} has no value")));
                 };

@@ -457,6 +457,10 @@ steps of 0.1 mV, and ngspice stops at an error of some microvolts unless `.optio
 - **Measurements.** `simulate --help` lists what `--measure` takes: values, extremes, averages, crossings, delays,
   rise times and bandwidths. Each is printed with its unit and every digit. `--waveforms` writes all signals to a
   new CSV file, with the numbers as ngspice wrote them.
+- **Derived signals.** `--derive "gain = v(out)/v(in)"` calculates a signal from others for each point of the sweep.
+  `--measure "bandwidth gain"` can then use it, and `--waveforms` writes it too. The report shows its unit where the
+  expression settles one. An expression that can be read in two ways, such as `-2^2` or `v(net-1)`, is refused, and
+  `simulate --help` lists the functions and what to write.
 - **ngspice.** It is the program in `--ngspice`, in the environment variable `SILICONCRAFT_NGSPICE`, or in `PATH`.
   SiliconCraft has been tried with ngspice 42 on Linux only. On Windows, give the console program,
   `ngspice_con.exe`, which has not been tried yet. If you have ngspice inside WSL, build SiliconCraft there and
@@ -465,8 +469,8 @@ steps of 0.1 mV, and ngspice stops at an error of some microvolts unless `.optio
   after a failed one. `--run-folder` names a new folder that is always kept.
 
 The report names the revision, the corner, the version of ngspice and the SHA-256 of the PDK, the testbench and
-the circuit that ran. `erc` runs too. The exit code is 0 when it passed and every measurement was taken, 2 when
-the result is there but one of the two is not so, and 1 when there is no result.
+the circuit that ran. `erc` runs too. The exit code is 0 when it passed, every signal was derived and every
+measurement was taken, 2 when the result is there but one of these is not so, and 1 when there is no result.
 
 ## Comparing a layout with a netlist
 
