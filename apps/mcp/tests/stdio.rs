@@ -224,17 +224,62 @@ fn hostile_input_is_answered_and_the_server_goes_on() {
     assert_eq!(agent.disconnect(), "");
 }
 
+/// The version is no part of the protocol, so the program ends without a look at what a client sends.
+#[test]
+fn the_version_is_printed_in_place_of_serving() {
+    let sandbox = Sandbox::new();
+    for args in [&["--version"][..], &["chip", "--edit", "--version"], &["nowhere", "--version", "--help", "--bogus"]] {
+        let mut program = sandbox.command(args).spawn().unwrap();
+        // A server would answer this. The program can have ended before it is written.
+        let _ = program.stdin.take().unwrap().write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n");
+        let output = program.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(0), "{args:?}");
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), concat!("siliconcraft-mcp ", env!("CARGO_PKG_VERSION"), "\n"), "{args:?}");
+        assert!(output.stderr.is_empty(), "{args:?}");
+    }
+}
+
+/// The person who starts the server with a package that does not fit reads why, and no client is served.
+#[test]
+fn a_package_that_the_project_was_not_made_with_is_refused_before_serving() {
+    let sandbox = Sandbox::new();
+    let package = |name: &str, version: &str| {
+        let folder = sandbox.0.join(name);
+        fs::create_dir(&folder).unwrap();
+        let manifest = format!("schema = 1\nname = 'kit'\nversion = '{version}'\nprocess = 'Test process'\ngrid_nm = 5\n");
+        fs::write(folder.join("pdk.toml"), manifest).unwrap();
+        let layer = "[[layers]]\nid = 4\nname = 'metal1'\ngds_layer = 5\ngds_datatype = 0\npurpose = 'drawing'\nconducting = true\n";
+        fs::write(folder.join("layers.toml"), layer).unwrap();
+        folder
+    };
+    Session::create(&sandbox.0.join("bound"), "Bound", Some(&package("kit", "1.0"))).unwrap();
+    package("newer", "1.1");
+    let without = "engine::Session::open_with_pdk does not support this: the project was made without a PDK package, and one cannot be added \
+                   later. To work with a package, make a new project with it: siliconcraft-cli new <new folder> --pdk <package folder>\n";
+    for (args, reason) in [
+        (["chip", "--pdk", "kit"], without),
+        (["bound", "--pdk", "newer"], "and newer holds another one, \"kit 1.1\" (SHA-256 "),
+        (["bound", "--pdk", "out"], "out has no pdk.toml"),
+    ] {
+        let output = sandbox.run(&args);
+        let message = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.code() == Some(1) && message.contains(reason), "{args:?}: {message}");
+        assert!(output.stdout.is_empty());
+    }
+}
+
 /// A server that cannot start says why on standard error and writes nothing on standard output.
 #[test]
 fn a_bad_command_line_or_project_is_refused_before_serving() {
     let sandbox = Sandbox::new();
     fs::write(sandbox.0.join("file"), "").unwrap();
-    let cases: [(&[&str], &str); 12] = [
+    let cases: [(&[&str], &str); 13] = [
         (&[], "a project folder is required"),
         (&["--edit"], "a project folder is required"),
         (&["chip", "chip"], "a server has one project"),
         (&["chip", "--eddit"], "unknown option"),
         (&["chip", "--pdk"], "needs a folder"),
+        (&["chip", "--pdk", "--version"], "needs a folder"),
         (&["chip", "--export-dir", "--edit"], "needs a folder"),
         (&["chip", "--export-dir", ""], "needs a folder"),
         (&["chip", "--export-dir", "out", "--export-dir", "out"], "more than once"),
@@ -252,6 +297,7 @@ fn a_bad_command_line_or_project_is_refused_before_serving() {
     for option in ["--help", "-h"] {
         let help = sandbox.run(&["chip", option]);
         assert!(help.status.success() && help.stdout.is_empty());
-        assert!(String::from_utf8(help.stderr).unwrap().contains("--export-dir"));
+        let help = String::from_utf8(help.stderr).unwrap();
+        assert!(help.contains("--export-dir") && help.contains("siliconcraft-mcp --version"), "{help}");
     }
 }

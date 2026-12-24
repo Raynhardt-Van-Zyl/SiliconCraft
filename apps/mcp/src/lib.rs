@@ -31,13 +31,15 @@ mod options;
 mod protocol;
 mod tools;
 
-pub use options::{Options, parse_args};
+pub use options::{Options, Request, parse_args};
 
 const HELP: &str = "\
 Serve one SiliconCraft project to an AI agent over MCP, on standard input and output.
 
 Usage
   siliconcraft-mcp <project dir> [--pdk <dir>] [--edit] [--export-dir <dir>]
+  siliconcraft-mcp --help
+  siliconcraft-mcp --version
 
 --pdk loads the installed package that the project is bound to. Design rule checks, the layer list
 and grid snapping need it.
@@ -57,16 +59,21 @@ const INFO: Info = Info {
 /// Parse native arguments, excluding the executable name, and serve until the client disconnects.
 pub fn run(args: &[OsString]) -> Result<()> {
     match parse_args(args)? {
-        Some(options) => serve(options),
-        None => {
+        Request::Serve(options) => serve(options),
+        Request::Help => {
             tell(HELP);
             Ok(())
+        }
+        Request::Version => {
+            // No client is served, so this is the one use of standard output that is not the protocol.
+            let line = format!("{} {}", INFO.name, INFO.version);
+            writeln!(io::stdout().lock(), "{line}").map_err(|error| Refusal::io("mcp::version", format!("standard output: {error}")))
         }
     }
 }
 
-/// Write to the person who runs the server. Standard output is only for protocol messages. A client
-/// may have closed standard error, which is no reason to fail.
+/// Write to the person who runs the server. While it serves, standard output is only for protocol messages. A
+/// client may have closed standard error, which is no reason to fail.
 pub fn tell(message: &str) {
     let _ = io::stderr().write_all(message.as_bytes());
 }

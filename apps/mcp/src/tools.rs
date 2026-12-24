@@ -223,7 +223,12 @@ impl Tools for Project {
         match self.run(name, Args(arguments)) {
             Ok(reply) => text_result(reply.into_text(), false),
             Err(refusal) => {
-                let mut error = json!({"error": {"kind": kind(&refusal), "message": cut_message(&refusal.to_string())}});
+                let mut message = cut_message(&refusal.to_string());
+                // The engine says what to do about a missing package. No tool can do it.
+                if self.session.technology().is_err_and(|missing| refusal == missing) {
+                    message.push_str(". Only the person who runs this server can start it with another project or with --pdk");
+                }
+                let mut error = json!({"error": {"kind": kind(&refusal), "message": message}});
                 if let Ok(revision) = self.session.database().and_then(Database::revision) {
                     error["revision"] = json!(revision.0);
                 }

@@ -32,17 +32,27 @@ mod fonts;
 mod test_font;
 mod ui;
 
-pub use args::{Options, PictureOptions, parse_args};
+pub use args::{Options, PictureOptions, Request, parse_args};
 pub use ui::{App, show};
+
+/// The name of the program, which is not that of its package, and its version.
+const VERSION: &str = concat!("siliconcraft ", env!("CARGO_PKG_VERSION"));
 
 /// The exit code for a picture in which something is missing.
 const INCOMPLETE: u8 = 2;
 
 /// Run the app with its arguments, excluding the executable name.
 pub fn run_os(args: &[OsString]) -> Result<ExitCode> {
-    let Some(options) = parse_args(args)? else {
-        print(args::HELP.trim_end());
-        return Ok(ExitCode::SUCCESS);
+    let options = match parse_args(args)? {
+        Request::Show(options) => options,
+        Request::Help => {
+            print(args::HELP.trim_end());
+            return Ok(ExitCode::SUCCESS);
+        }
+        Request::Version => {
+            print(VERSION);
+            return Ok(ExitCode::SUCCESS);
+        }
     };
     if let Some(picture) = &options.picture {
         // Before any work, and once more when the file is made.
@@ -105,7 +115,11 @@ fn write_picture(viewer: &mut Viewer, options: &PictureOptions) -> Result<ExitCo
     let place = viewer.open_entry().map(|entry| format!("library {:?}, cell {:?}", entry.library, entry.cell)).unwrap_or_default();
     print(&format!("Wrote {}: {place}, {width} x {height} pixels of {}", options.file.display(), viewer.pixel_text()));
     let has_labels = !viewer.labels()?.labels.is_empty();
-    let texts = has_labels.then(|| "Labels are dots in a picture. Their texts are only in the window.".to_owned());
+    // Not a larger mark: that would keep its size in pixels at every zoom, and in a picture of a large cell the
+    // marks would cover the layout.
+    let texts =
+        "A label is one pixel in a picture, in the colour of its layer, and cannot be seen on a shape of that layer. The window shows the texts.";
+    let texts = has_labels.then(|| texts.to_owned());
     for text in viewer.message().into_iter().chain(viewer.sentences()).chain(texts).chain(viewer.pdk_note()) {
         print(&text);
     }

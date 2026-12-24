@@ -434,8 +434,11 @@ fn a_check_or_a_netlist_needs_the_verified_package() -> TestResult {
         without.set_device_parameters(view, id, &values("m=2"), base, origin()).map(drop),
         without.create_schematic(LIBRARY, "NEW", base, origin()).map(drop),
     ] {
-        assert!(reason_of(refused).contains("open the project with its installed PDK"));
+        assert!(reason_of(refused).contains("open the project with its installed PDK package, --pdk <folder> of \"example 1.0.0\""));
     }
+    let named = reason_of(without.create_schematic(LIBRARY, "NEW", base, origin()));
+    let start = "the name \"NEW\" cannot be checked against the devices of the PDK, because the technology of the project is not loaded";
+    assert!(named.starts_with(start), "{named}");
     // Everything else is drawing, and needs no device.
     let mut sheet = Sheet { session: &mut without, view };
     sheet.wire(&free(400, 300), &free(600, 500))?;
@@ -446,7 +449,7 @@ fn a_check_or_a_netlist_needs_the_verified_package() -> TestResult {
     bare.execute(transaction(Revision(0), vec![create_library(LIBRARY)]))?;
     bare.create_schematic(LIBRARY, "nmos_core", Revision(1), origin())?;
     let view = bare.find_schematic(LIBRARY, "nmos_core")?;
-    assert!(reason_of(bare.run_erc(view)).contains("has no technology lock"));
+    assert!(reason_of(bare.run_erc(view)).contains("made without a PDK package"));
     Ok(())
 }
 

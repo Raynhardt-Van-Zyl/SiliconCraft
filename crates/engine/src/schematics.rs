@@ -179,9 +179,8 @@ impl Session {
         const WHAT: &str = "engine::Session::create_schematic";
         self.check_base(WHAT, "the new schematic", base)?;
         let Some(devices) = self.known_devices() else {
-            let lock = self.technology_lock.as_ref().map(|lock| lock.name.as_str()).unwrap_or_default();
-            let reason = format!("the name {cell:?} cannot be checked against the devices of PDK {lock:?}; open the project with its installed PDK");
-            return Err(Refusal::unsupported(WHAT, reason));
+            let why = self.why_no_technology();
+            return Err(Refusal::unsupported(WHAT, format!("the name {cell:?} cannot be checked against the devices of the PDK, because {why}")));
         };
         schematic::check_cell_name(cell, devices)?;
         let library_id = self.library_named(WHAT, library)?.id;

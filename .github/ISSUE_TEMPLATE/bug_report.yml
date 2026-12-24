@@ -32,8 +32,10 @@ body:
   - type: input
     id: version
     attributes:
-      label: Revision
-      description: The commit hash you built from.
+      label: Version or commit
+      description: |
+        The version, such as 0.1.0. Every program prints its own with `--version`, for example `siliconcraft-cli --version`.
+        If you built from source that is not a release, give the commit hash, which `git rev-parse HEAD` prints.
     validations:
       required: true
   - type: input
