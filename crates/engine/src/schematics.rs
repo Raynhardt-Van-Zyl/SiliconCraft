@@ -21,6 +21,7 @@ use crate::{
 mod draft;
 
 pub use draft::SchematicDraft;
+pub(crate) use draft::reason;
 
 /// What to do when a pin of a placed or moved part touches a wire, a pin or a label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -352,7 +353,7 @@ impl Session {
     /// The devices of the verified package, none for a project without a PDK, or nothing if the package of the
     /// project is not open.
     fn known_devices(&self) -> Option<&[DeviceDef]> {
-        match (&self.technology, &self.technology_lock) {
+        match (&self.technology, self.project.technology()) {
             (Some(technology), _) => Some(&technology.devices),
             (None, None) => Some(&[]),
             (None, Some(_)) => None,

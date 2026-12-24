@@ -18,6 +18,9 @@
 //! - Only a proven match of layout and schematic reads as one. An incomplete or undecided comparison says that
 //!   it is no match.
 //! - No tool reads a file that a client names. A netlist to compare with is text in the call.
+//! - The person who starts the server chooses the PDK package. No tool adds one to a project that has none, and
+//!   `--pdk` does not either: that is for good, and a person first has to check what the package calls the layers of
+//!   the design. The server says which command does it.
 //! - Edits stay in memory until `project.save`. Edits that are not saved are lost when the client
 //!   disconnects, and the server says so on standard error.
 //! - An answer has a size limit, and lists continue on the next page.
@@ -47,7 +50,8 @@ Usage
   siliconcraft-mcp --version
 
 --pdk loads the installed package that the project is bound to. Every check, the layer and device
-lists, grid snapping, PDK devices in schematics and netlists need it.
+lists, grid snapping, PDK devices in schematics and netlists need it. For a project without a package
+first run siliconcraft-cli add-package <project dir> --pdk <dir>.
 Without --edit the agent can read the design and not change it. With --edit its changes stay in
 memory until it calls project.save. Changes that are not saved are lost when it disconnects.
 --export-dir lets the agent write new GDSII and netlist files in that folder. It never replaces a

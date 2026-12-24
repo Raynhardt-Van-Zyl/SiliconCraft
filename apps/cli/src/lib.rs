@@ -3,10 +3,10 @@
 //! - Design: DESIGN_SPEC.md §19
 //! - Milestone: M0
 //!
-//! Create, inspect, edit or check a native project folder using the shared engine. Draw a schematic, check it
-//! and write its netlist, one edit for each command, and simulate it with ngspice. Ask where an instance or a net of the
-//! schematic is in the layout, and what a point of the layout belongs to. Import and export layouts as GDSII and cell
-//! abstracts as LEF.
+//! Create, inspect, edit or check a native project folder using the shared engine, and add a PDK package to one that
+//! was made without. Draw a schematic, check it and write its netlist, one edit for each command, and simulate it with
+//! ngspice. Ask where an instance or a net of the schematic is in the layout, and what a point of the layout belongs
+//! to. Import and export layouts as GDSII and cell abstracts as LEF.
 
 use siliconcraft_engine::{
     Command, DrcReport, DrcStatus, GdsImport, GdsLayer, GdsLimits, LayerId, Origin, ProjectSummary, Session, Transaction, UnsupportedRecord,
@@ -22,6 +22,7 @@ use std::process::ExitCode;
 mod lef;
 mod lvs;
 mod nets;
+mod package;
 mod probe;
 mod schematic;
 mod shapes;
@@ -40,6 +41,7 @@ const HELP: &str = "\
 Usage
   siliconcraft-cli new <dir> [--name <name>] [--pdk <dir>] [--json]
   siliconcraft-cli info <dir> [--pdk <dir>] [--json]
+  siliconcraft-cli add-package <dir> --pdk <dir> [--dry-run] [--json]
   siliconcraft-cli add-library <dir> <name> [--json]
   siliconcraft-cli import-gds <dir> <file> --library <name>
       [--layer-map <native-id>=<layer>/<datatype>]... [--json]
@@ -65,8 +67,14 @@ Usage
   siliconcraft-cli --version
 
 The directory name is used as the project name unless --name is supplied.
-The commands with --pdk need a project that new --pdk made with an installed PDK package. A package
-cannot be added to a project later. info --pdk verifies that a package is the one of the project.
+The commands with --pdk need a project with an installed PDK package. new --pdk makes one, and
+add-package adds a package to a project that was made without. info --pdk verifies that a package is
+the one of the project.
+add-package first compares the design with the package. It refuses a package that does not have every
+layer that the design uses, or with devices whose names the design has for other cells. Otherwise it
+lists the layers with the names that the package gives them, and the layouts with shapes off its grid.
+Check the names: a layer with the same number and another meaning looks the same to it. --dry-run
+lists all this and adds nothing. A package cannot be taken away again or replaced by another version.
 GDSII import requires an existing destination library and a mapping for every GDSII pair in use.
 GDSII export requires a new output file and a mapping for every native layer in use.
 A label's text type takes the place of the datatype in a mapping.
@@ -137,6 +145,13 @@ pub enum CliCommand {
     InfoWithPdk {
         dir: PathBuf,
         pdk: PathBuf,
+        json: bool,
+    },
+    /// Add a PDK package to a project that has none, or with `dry_run` only say whether it fits the design.
+    AddPackage {
+        dir: PathBuf,
+        pdk: PathBuf,
+        dry_run: bool,
         json: bool,
     },
     AddLibrary {
@@ -212,6 +227,7 @@ pub enum CliCommand {
 enum Subcommand {
     New,
     Info,
+    AddPackage,
     AddLibrary,
     ImportGds,
     ExportGds,
@@ -238,6 +254,7 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
     let subcommand = match command.to_str() {
         Some("new") => Subcommand::New,
         Some("info") => Subcommand::Info,
+        Some("add-package") => Subcommand::AddPackage,
         Some("add-library") => Subcommand::AddLibrary,
         Some("import-gds") => Subcommand::ImportGds,
         Some("export-gds") => Subcommand::ExportGds,
@@ -264,6 +281,7 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
         subcommand,
         Subcommand::New
             | Subcommand::Info
+            | Subcommand::AddPackage
             | Subcommand::Drc
             | Subcommand::Nets
             | Subcommand::Lvs
@@ -297,6 +315,7 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
     let mut target = None;
     let mut layer = None;
     let mut selected = Vec::new();
+    let mut dry_run = false;
     let mut json = false;
     let mut positional_only = false;
 
@@ -307,6 +326,7 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
             Some("--help" | "-h") => return Ok(CliCommand::Help),
             Some("--version") => return Ok(CliCommand::Version),
             Some("--json") => json = true,
+            Some("--dry-run") if subcommand == Subcommand::AddPackage => dry_run = true,
             Some("--name") if subcommand == Subcommand::New && name.is_none() => name = Some(text_option(&mut args, "--name")?.to_owned()),
             Some("--pdk") if takes_pdk && pdk.is_none() => {
                 pdk = Some(PathBuf::from(option_value(&mut args, "--pdk")?));
@@ -374,6 +394,10 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
             Some(pdk) => Ok(CliCommand::InfoWithPdk { dir, pdk, json }),
             None => Ok(CliCommand::Info { dir, json }),
         },
+        Subcommand::AddPackage => {
+            let pdk = pdk.ok_or_else(|| Refusal::invalid(WHAT, "--pdk is required to select the PDK package to add"))?;
+            Ok(CliCommand::AddPackage { dir, pdk, dry_run, json })
+        }
         Subcommand::AddLibrary => {
             let name = name.ok_or_else(|| Refusal::invalid(WHAT, "a library name is required. Use --help for usage."))?;
             Ok(CliCommand::AddLibrary { dir, name, json })
@@ -440,9 +464,8 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
 /// A command without the package that it needs, and why it needs that. The project is not open yet, so this cannot
 /// say which package it is, or whether there is one.
 fn pdk_required(what: &'static str, why: &str) -> Refusal {
-    let advice = "Give the folder of the PDK package that the project was made with, which siliconcraft-cli info <dir> names. If the project \
-                  was made without one, one cannot be added later: make a new project with siliconcraft-cli new <new folder> --pdk <package \
-                  folder>";
+    let advice = "Give the folder of the project's PDK package, which siliconcraft-cli info <dir> names. If the project has none, first add one \
+                  with siliconcraft-cli add-package <dir> --pdk <package folder>";
     Refusal::invalid(what, format!("--pdk is required {why}. {advice}"))
 }
 
@@ -497,7 +520,7 @@ fn summary_json(summary: &ProjectSummary) -> String {
 fn summary_text(summary: &ProjectSummary) -> String {
     let technology = match &summary.technology {
         Some(lock) => format!("{} {} (SHA-256 {})", lock.name, lock.version, lock.sha256),
-        None => "none: the project was made without a PDK package, and one cannot be added later".to_owned(),
+        None => "none. Add a PDK package with siliconcraft-cli add-package <dir> --pdk <package folder>".to_owned(),
     };
     let libraries = if summary.libraries.is_empty() { "none".to_owned() } else { summary.libraries.join(", ") };
     format!("Project {}\nRevision {}\nTechnology {technology}\nLibraries {libraries}", summary.name, summary.revision.0)
@@ -640,6 +663,7 @@ pub fn execute(command: &CliCommand) -> Result<ExitCode> {
             let summary = Session::open_with_pdk(dir, pdk)?.summary()?;
             if *json { summary_json(&summary) } else { summary_text(&summary) }
         }
+        CliCommand::AddPackage { dir, pdk, dry_run, json } => package::add(dir, pdk, *dry_run, *json)?,
         CliCommand::AddLibrary { dir, name, json } => {
             let mut session = Session::open(dir)?;
             let base = session.database()?.revision()?;

@@ -170,7 +170,7 @@ fn may_have_journal(root: &Path, patience: &mut Patience) -> bool {
 
 /// Whether the project folder can be seen. On a disk or a network share that is gone, its files look as if something
 /// had removed them.
-fn is_there(root: &Path, patience: &mut Patience) -> bool {
+pub(crate) fn is_there(root: &Path, patience: &mut Patience) -> bool {
     patience.retry(Step::Read, root, || root.try_exists()).unwrap_or(false)
 }
 

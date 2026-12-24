@@ -647,7 +647,7 @@ impl Viewer {
         match (&self.technology, &self.lock) {
             (Some(_), _) => None,
             (None, Some(lock)) => Some(format!("Layers have no names. Start with --pdk <folder> of {} {}.", plain(&lock.name), plain(&lock.version))),
-            (None, None) => Some("This project has no PDK, so layers have numbers only.".into()),
+            (None, None) => Some("This project has no PDK, so layers have numbers only. siliconcraft-cli add-package adds one.".into()),
         }
     }
 

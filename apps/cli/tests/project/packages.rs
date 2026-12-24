@@ -42,8 +42,8 @@ fn a_project_without_a_package_gets_one_message_from_every_command() {
     let sandbox = Sandbox::new();
     write_documented_package(&sandbox);
     let database = project_with_flat_layouts(&sandbox);
-    let expected = "engine::Session::open_with_pdk does not support this: the project was made without a PDK package, and one cannot be added \
-                    later. To work with a package, make a new project with it: siliconcraft-cli new <new folder> --pdk <package folder>\n";
+    let expected = "engine::Session::open_with_pdk does not support this: the project has no PDK package. Add one with siliconcraft-cli \
+                    add-package <project folder> --pdk <package folder>\n";
     for command in all_with("amplifier", PDK) {
         assert_eq!(run(&sandbox, &command, 1), expected, "{command}");
     }
@@ -51,13 +51,15 @@ fn a_project_without_a_package_gets_one_message_from_every_command() {
     assert_eq!(run(&sandbox, "info amplifier --pdk missing", 1), expected);
     assert_eq!(siliconcraft_storage::load(&sandbox.0.join("amplifier")).unwrap().1, database);
     let info = run(&sandbox, "info amplifier", 0);
-    assert!(info.contains("\nTechnology none: the project was made without a PDK package, and one cannot be added later\n"), "{info}");
+    let command = "add-package <dir> --pdk <package folder>";
+    assert!(info.contains(&format!("\nTechnology none. Add a PDK package with siliconcraft-cli {command}\n")), "{info}");
 
-    // The command in the message makes a project that the others take.
-    let command = expected.trim_end().split("siliconcraft-cli ").nth(1).unwrap();
-    run(&sandbox, &command.replace("<new folder>", "bound").replace("<package folder>", PDK), 0);
-    run(&sandbox, "add-library bound digital", 0);
-    run(&sandbox, &format!("schematic create bound INV --library digital --pdk {PDK}"), 0);
+    // After the command in the messages the others work.
+    run(&sandbox, "new bare", 0);
+    run(&sandbox, "add-library bare digital", 0);
+    assert_eq!(expected.trim_end().split("siliconcraft-cli ").nth(1), Some(command.replace("<dir>", "<project folder>").as_str()));
+    run(&sandbox, &command.replace("<dir>", "bare").replace("<package folder>", PDK), 0);
+    run(&sandbox, &format!("schematic create bare INV --library digital --pdk {PDK}"), 0);
 }
 
 #[test]
@@ -69,9 +71,8 @@ fn a_command_without_the_package_of_its_project_asks_for_that_one() {
         for project in ["chip", "bare"] {
             let refused = run(&sandbox, &command.replace("{}", project), 1);
             assert!(refused.contains("--pdk is required "), "{command}: {refused}");
-            let advice = ". Give the folder of the PDK package that the project was made with, which siliconcraft-cli info <dir> names. If the project \
-                          was made without one, one cannot be added later: make a new project with siliconcraft-cli new <new folder> --pdk <package \
-                          folder>\n";
+            let advice = ". Give the folder of the project's PDK package, which siliconcraft-cli info <dir> names. If the project has none, first \
+                          add one with siliconcraft-cli add-package <dir> --pdk <package folder>\n";
             assert!(refused.ends_with(advice), "{command}: {refused}");
         }
     }
@@ -89,9 +90,8 @@ fn another_package_is_refused_with_both_names() {
     let digest = |project: &str| siliconcraft_storage::read_lock(&sandbox.0.join(project)).unwrap().sha256;
     let expected = |found: &str, sha256: &str| {
         format!(
-            "engine::Session::open_with_pdk refused invalid input: the project was made with the PDK package \"example\" version \"1.0.0\" \
-             (SHA-256 {}), and {found} (SHA-256 {sha256}). Open the project with the package that it was made with, unchanged. It cannot change \
-             to another one\n",
+            "engine::Session::open_with_pdk refused invalid input: the project has the PDK package \"example\" version \"1.0.0\" \
+             (SHA-256 {}), and {found} (SHA-256 {sha256}). Open the project with its own package, unchanged. It cannot change to another one\n",
             digest("chip")
         )
     };

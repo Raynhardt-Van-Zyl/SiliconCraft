@@ -433,8 +433,8 @@ fn a_package_that_the_project_was_not_made_with_is_refused_before_serving() {
     };
     Session::create(&sandbox.0.join("bound"), "Bound", Some(&package("kit", "1.0"))).unwrap();
     package("newer", "1.1");
-    let without = "engine::Session::open_with_pdk does not support this: the project was made without a PDK package, and one cannot be added \
-                   later. To work with a package, make a new project with it: siliconcraft-cli new <new folder> --pdk <package folder>\n";
+    let without = "engine::Session::open_with_pdk does not support this: the project has no PDK package. Add one with siliconcraft-cli \
+                   add-package <project folder> --pdk <package folder>\n";
     for (args, reason) in [
         (["chip", "--pdk", "kit"], without),
         (["bound", "--pdk", "newer"], "and newer holds another one, \"kit\" version \"1.1\" (SHA-256 "),
@@ -445,6 +445,8 @@ fn a_package_that_the_project_was_not_made_with_is_refused_before_serving() {
         assert!(output.status.code() == Some(1) && message.contains(reason), "{args:?}: {message}");
         assert!(output.stdout.is_empty());
     }
+    // Starting it does not add the package either.
+    assert!(!sandbox.0.join("chip/technology.lock").exists());
 }
 
 /// A server that cannot start says why on standard error and writes nothing on standard output.

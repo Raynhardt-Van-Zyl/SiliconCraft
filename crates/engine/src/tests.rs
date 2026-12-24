@@ -13,6 +13,7 @@ mod cross_probe;
 mod lef;
 mod lvs;
 mod nets;
+mod package;
 mod saves;
 mod schematics;
 mod shapes;
@@ -236,18 +237,17 @@ fn create_binds_the_package_and_reopening_verifies_its_contents() -> std::result
     Ok(())
 }
 
-/// The message is for people who never heard of a lock: what is the matter, that it stays so, and the way out.
+/// The message is for people who never heard of a lock: what is the matter, and the way out.
 #[test]
-fn a_project_without_a_package_says_so_and_how_to_make_one_with_it() -> std::result::Result<(), Box<dyn std::error::Error>> {
+fn a_project_without_a_package_says_so_and_how_to_add_one() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let scratch = Scratch::new()?;
     let (package, project) = (scratch.0.join("package"), scratch.0.join("bare"));
     write_installed_pdk(&package)?;
     let bare = Session::create(&project, "Bare", None)?;
-    let expected = "the project was made without a PDK package, and one cannot be added later. To work with a package, make a new project with it: \
-                    siliconcraft-cli new <new folder> --pdk <package folder>";
+    let expected = "the project has no PDK package. Add one with siliconcraft-cli add-package <project folder> --pdk <package folder>";
     let refused = Session::open_with_pdk(&project, &package).unwrap_err();
     assert_eq!(refused, Refusal::unsupported("engine::Session::open_with_pdk", expected));
-    // It is no use to correct a package that the project cannot take.
+    // It is no use to correct the folder: opening the project adds no package.
     assert_eq!(Session::open_with_pdk(&project, &scratch.0.join("missing")).unwrap_err(), refused);
 
     let needed = Refusal::unsupported("engine::Session::technology", expected);
@@ -267,8 +267,8 @@ fn a_package_that_is_not_the_one_of_the_project_is_refused_with_what_differs() -
         Err(Refusal::Invalid { what: "engine::Session::open_with_pdk", reason }) => reason,
         other => panic!("{other:?}"),
     };
-    let start = format!("the project was made with the PDK package \"example\" version \"1\" (SHA-256 {}), and ", lock.sha256);
-    let end = "Open the project with the package that it was made with, unchanged. It cannot change to another one";
+    let start = format!("the project has the PDK package \"example\" version \"1\" (SHA-256 {}), and ", lock.sha256);
+    let end = "Open the project with its own package, unchanged. It cannot change to another one";
 
     let model = package.join("models.spice");
     fs::write(&model, "another test model\n")?;
@@ -299,11 +299,7 @@ fn a_package_that_is_not_the_one_of_the_project_is_refused_with_what_differs() -
 
     // The lock comes with the project, from anyone. What it holds cannot act on a terminal or look like more text.
     storage::write_lock(&project, &PdkLock { name: "a\n\u{1b}[2J".into(), version: "\"1".into(), sha256: "\u{7}\n".into() })?;
-    assert!(
-        refusal().starts_with(r#"the project was made with the PDK package "a\n\u{1b}[2J" version "\"1" (SHA-256 \u{7}\n), and "#),
-        "{}",
-        refusal()
-    );
+    assert!(refusal().starts_with(r#"the project has the PDK package "a\n\u{1b}[2J" version "\"1" (SHA-256 \u{7}\n), and "#), "{}", refusal());
     let Refusal::Unsupported { reason, .. } = Session::open(&project)?.technology().unwrap_err() else { return Err("another refusal".into()) };
     let expected = "the technology of the project is not loaded: open the project with its installed PDK package, --pdk <folder> of ";
     assert_eq!(reason, format!(r#"{expected}"a\n\u{{1b}}[2J" version "\"1""#));

@@ -615,11 +615,11 @@ fn nets_that_cannot_be_extracted_are_an_error_and_not_a_report() {
     failure(sandbox.cli().args(["nets", "amplifier", "--library", "analog"]).args(PDK).output().unwrap(), "a cell name is required");
     failure(on_cell(&sandbox, "nets", "TOP", &[&PDK[..], &["--layer", "11"]].concat()), "unexpected option \"--layer\"");
 
-    // A project that was made without a package has no layers or vias to go by.
+    // A project without a package has no layers or vias to go by.
     stdout(&sandbox.cli().args(["new", "unbound"]).output().unwrap());
     siliconcraft_storage::save(&sandbox.0.join("unbound"), &design.database).unwrap();
     let unbound = sandbox.cli().args(["nets", "unbound", "TOP", "--library", "analog"]).args(PDK).output().unwrap();
-    failure(unbound, "the project was made without a PDK package");
+    failure(unbound, "the project has no PDK package");
 
     fs::write(sandbox.0.join("process/vias.toml"), "vias = []").unwrap();
     failure(on_cell(&sandbox, "nets", "TOP", &PDK), "the same name and version, but not the same files");

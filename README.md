@@ -64,11 +64,22 @@ cargo run -p siliconcraft-cli -- add-library ./amplifier analog
 cargo run -p siliconcraft-cli -- info ./amplifier --pdk ./pdks/example/1.0.0 --json
 ```
 
-`new` accepts a new or empty folder, and names the project after it if there is no `--name`. Without `--pdk`
-it makes a project without a package, and a package can't be added later. `add-library` saves an empty library
-to an existing project. `info` with `--pdk` verifies that the package has not changed. Without it, `info`
-shows the recorded lock, also when the package is unavailable. All three commands accept `--json`, which
-reports the project name, design revision, technology lock and library names.
+`new` accepts a new or empty folder, and names the project after it if there is no `--name`. `add-library`
+saves an empty library to an existing project. `info` with `--pdk` verifies that the package has not changed.
+Without it, `info` shows the recorded lock, also when the package is unavailable. All three commands accept
+`--json`, which reports the project name, design revision, technology lock and library names.
+
+Without `--pdk`, `new` makes a project without a package. Such a project can get one later:
+
+```sh
+cargo run -p siliconcraft-cli -- new ./sketch
+cargo run -p siliconcraft-cli -- add-package ./sketch --pdk ./pdks/example/1.0.0
+```
+
+`add-package` refuses a package that doesn't have every layer that the design uses, or that has a device with
+the name of a drawn cell. Otherwise it lists these layers with the names that the package gives them. Check the
+names, because it can't tell if a layer with the same number means something else, and a package can't be taken
+away or replaced. `--dry-run` only shows the list.
 
 A project is a folder of text files, and a finished command can't be undone. So keep the folder in Git to go
 back. Don't merge two branches that both changed the project: Git can report a clean merge although both gave

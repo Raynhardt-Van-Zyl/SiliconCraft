@@ -362,7 +362,7 @@ fn check_parameters(what: &'static str, device: &Device, values: &[(String, Stri
 }
 
 /// The reason of a refusal without its origin.
-fn reason(refusal: Refusal) -> String {
+pub(crate) fn reason(refusal: Refusal) -> String {
     match refusal {
         Refusal::Invalid { reason, .. } | Refusal::Unsupported { reason, .. } => reason,
         other => other.to_string(),

@@ -259,8 +259,11 @@ impl Tools for Project {
                 // The engine says what to do about a missing package. No tool can do it.
                 if self.session.technology().is_err_and(|missing| refusal == missing) {
                     let has_package = self.session.summary().is_ok_and(|summary| summary.technology.is_some());
-                    let how = if has_package { "with --pdk" } else { "with another project" };
-                    message.push_str(&format!(". Only the person who runs this server can start it {how}"));
+                    let how = if has_package { "start it with --pdk" } else { "do that, and then start it with --pdk" };
+                    message.push_str(&format!(". Only the person who runs this server can {how}"));
+                    if !has_package && self.has_unsaved_changes().unwrap_or(true) {
+                        message.push_str(". Save the project first: once it has a package, this server can't save its edits any more");
+                    }
                 }
                 let mut error = json!({"error": {"kind": kind(&refusal), "message": message}});
                 if let Ok(revision) = self.session.database().and_then(Database::revision) {

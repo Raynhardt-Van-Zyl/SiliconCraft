@@ -903,3 +903,27 @@ entries must use UTF-8 names, and files inside a package must be regular files. 
 package preserves its digest.
 The loader checks the file list and metadata again after reading a package and refuses observed
 changes during the read.
+
+## Binding a project to a package
+
+`siliconcraft-cli new --pdk` makes a project with the lock of a package. `add-package` gives the lock to a project
+that has none, and `Session::add_package` does the same in Rust. A project keeps its package: no command removes the
+lock or replaces it, also not with that of another version.
+
+`add-package` first compares the design with the package. It refuses the package if
+
+- a shape or a label in any view of any cell is on a layer that the package doesn't have. The numbers that schematics
+  and symbols use for the parts of a drawing are not layers.
+- a cell with a schematic or a symbol has the name of a device, or of a subcircuit that a device uses, in any case. One
+  exception: a cell with exactly the name of a device, a symbol whose pins have the names of its terminals and no
+  schematic stands for this device from then on.
+- the library that has the name of the package can't hold the cells of the devices: one of these names is taken by a
+  cell that can't stand for the device, or the library is read-only and has no cell for a device.
+
+The same holds for the saved design if there are unsaved edits, and for the designs that undo and redo can bring back.
+
+Some things are only reported, for a person to look at: the layers that the design uses, with the names, purposes and
+GDSII numbers that the package gives them; layouts with shapes off the grid, which `snap` can move; and cells that now
+stand for a device. The positions of placed cells and the shapes of abstracts are not compared with the grid. A layer
+that has the same number in the package but was drawn with another meaning can't be detected. An instance in a
+schematic that doesn't fit the devices is refused when the schematic is netlisted, as in any project.

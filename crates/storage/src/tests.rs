@@ -15,6 +15,7 @@ mod denials;
 mod journals;
 mod power;
 mod resaves;
+mod technology;
 
 /// A fresh, empty scratch folder, removed when dropped.
 struct Scratch(PathBuf);

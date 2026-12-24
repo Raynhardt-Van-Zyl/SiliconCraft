@@ -24,6 +24,12 @@ pub(super) struct Log {
     waited: Duration,
 }
 
+impl Log {
+    pub(super) fn tried(&self) -> &[Operation] {
+        &self.tried
+    }
+}
+
 fn operation(step: Step, path: &Path) -> Operation {
     let names = path.iter().rev().take(3).map(|name| {
         let name = name.to_string_lossy();

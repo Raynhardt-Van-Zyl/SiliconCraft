@@ -449,7 +449,7 @@ fn a_check_or_a_netlist_needs_the_verified_package() -> TestResult {
     bare.execute(transaction(Revision(0), vec![create_library(LIBRARY)]))?;
     bare.create_schematic(LIBRARY, "nmos_core", Revision(1), origin())?;
     let view = bare.find_schematic(LIBRARY, "nmos_core")?;
-    assert!(reason_of(bare.run_erc(view)).contains("made without a PDK package"));
+    assert!(reason_of(bare.run_erc(view)).contains("has no PDK package"));
     Ok(())
 }
 
@@ -585,9 +585,7 @@ fn a_new_package_version_gives_the_lines_and_refuses_devices_that_changed() -> T
     fn declared(session: &mut Session) -> &mut DeviceDef {
         session.technology.as_mut().unwrap().devices.iter_mut().find(|device| device.name == "nmos_core").unwrap()
     }
-    for lock in [&mut session.technology.as_mut().unwrap().lock, session.technology_lock.as_mut().unwrap()] {
-        lock.version = "2.0.0".into();
-    }
+    session.technology.as_mut().unwrap().lock.version = "2.0.0".into();
 
     // Another model, another order of the same terminals, and a parameter that instances do not set yet.
     declared(&mut session).spice_model = "nmos_v2".into();
