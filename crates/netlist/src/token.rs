@@ -179,6 +179,9 @@ fn read_word(word: &str) -> Result<Token> {
     if word.contains([',', ';', '(', ')', '}', '"']) || word.starts_with(['*', '$']) || word.ends_with(['$', '\\', ':']) {
         return Err(Refusal::unsupported(WHAT, format!("{word:?} is neither a name nor a value")));
     }
+    if folded(word).contains("params:") {
+        return Err(Refusal::unsupported(WHAT, format!("{word:?}: ngspice 42 takes params: out of a word; write it without that")));
+    }
     Ok(Token::Word(word.to_owned()))
 }
 

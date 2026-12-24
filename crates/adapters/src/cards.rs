@@ -11,12 +11,13 @@
 
 use std::collections::BTreeSet;
 
-pub(crate) use ports::{Text, refuse_ground_ports};
+pub(crate) use ports::{Text, refuse_misconnected};
 
 use crate::log::quoted;
 use crate::ngspice::WHAT;
 use crate::{Refusal, Result};
 
+mod nets;
 mod ports;
 
 /// Where a text stands in the input of ngspice.
@@ -104,8 +105,10 @@ pub(crate) fn check(text: &[u8], role: Role, place: &str) -> Result<Vec<String>>
         names.extend(check_card(card, role)?);
         Ok(())
     })?;
-    // In a comment, as in `.param w=3 ; gnd = 0`, it is no parameter.
-    each_card_of(text, place, without_comment, refuse_parameter_gnd)?;
+    each_card_of(text, place, without_comment, |card| {
+        refuse_parameter_gnd(card)?;
+        nets::refuse_misread(card)
+    })?;
     Ok(names)
 }
 
@@ -117,6 +120,7 @@ pub(crate) fn check_written(text: &str, place: &str) -> Result<Vec<String>> {
         names.extend(check_card(card, Role::Circuit).map_err(|reason| format!("{}: {reason}", quoted(card)))?);
         Ok(())
     })?;
+    each_card_of(text.as_bytes(), place, without_comment, nets::refuse_misread)?;
     Ok(names)
 }
 
@@ -162,6 +166,19 @@ fn each_card_of(text: &[u8], place: &str, read: impl Fn(&str) -> &str, mut each:
         if line.ends_with('\\') {
             return refuse("it ends with a backslash, which not every simulator reads as a continued line; start the next line with +");
         }
+        if is_comment_hidden(&line) {
+            return refuse(
+                "ngspice 42 does not start a comment here, because of the quote before it; put a blank before the comment, and if the quote \
+                 starts or ends on another line, put the comment on a line of its own",
+            );
+        }
+        // Between a card and its + lines, ngspice 42 skips a line that is a comment behind $ or // as it does one with *.
+        if line.starts_with(';') {
+            return refuse("it starts with ; and ngspice 42 would lose the lines with + behind it; start the comment with *");
+        }
+        if line.starts_with('$') || line.starts_with("//") {
+            continue;
+        }
         let loose = std::mem::replace(&mut loose, line.is_empty());
         if line.is_empty() {
             continue;
@@ -190,7 +207,7 @@ fn each_card_of(text: &[u8], place: &str, read: impl Fn(&str) -> &str, mut each:
 }
 
 /// A line without the comment at its end, as ngspice 42 reads it. `;` and `//` start one anywhere, and `$` only after a
-/// blank or a comma: `n$1` is a name.
+/// blank or a comma: `n$1` is a name. Where quotes change that, [`each_card_of`] refuses the line.
 fn without_comment(line: &str) -> &str {
     let mut before = ' ';
     for (at, character) in line.char_indices() {
@@ -206,6 +223,15 @@ fn without_comment(line: &str) -> &str {
         before = character;
     }
     line
+}
+
+/// Whether ngspice 42 reads on where [`without_comment`] ends a line. It looks at each line by itself, and there is no comment
+/// for it inside quotes, nor behind a `;` that is attached to a quote. So it sets `k` in `w='2'; k=3`, and also in the line
+/// `+ 1' ; k=3` if the quote started on the line above.
+fn is_comment_hidden(line: &str) -> bool {
+    let before = without_comment(line);
+    let is_open = |quote: char| before.matches(quote).count() % 2 == 1;
+    before.len() < line.len() && (is_open('\'') || is_open('"') || line[before.len()..].starts_with(';') && before.ends_with(['\'', '"']))
 }
 
 /// What a name stands for. Each kind has names of its own.
@@ -254,6 +280,7 @@ fn possible_nets<'a>(head: &str, rest: &'a str) -> impl Iterator<Item = &'a str>
         _ => rest,
     };
     nets.split(move |c: char| c.is_ascii_whitespace() || c == ',' || is_expression && "=(){}'\"*/+-?:<>&|!^".contains(c))
+        .map(|word| word.trim_matches(['(', ')', '"']))
 }
 
 /// Collect the definitions of a text that [`check`] has accepted: those of one of its `.lib` sections, or
@@ -265,14 +292,16 @@ pub(crate) fn definitions(text: &[u8], section: Option<&str>, nets: &BTreeSet<St
     // The parameters of the subcircuit that is being read, and whether it places another one.
     let mut parameters = Vec::new();
     let mut places = false;
-    each_card(text, "the text", |card| {
+    each_card_of(text, "the text", without_comment, |card| {
         let card = card.to_ascii_lowercase();
-        let (head, rest) = card.split_once([' ', '\t']).unwrap_or((&card, ""));
+        let (head, rest) = nets::split_head(&card);
         let first = || rest.split_ascii_whitespace().next().unwrap_or_default();
         match head {
             ".lib" => inside = section.is_some_and(|section| first().eq_ignore_ascii_case(section)),
             ".endl" => inside = section.is_none(),
             _ if !inside => {}
+            // Inside a subcircuit too, it is about all of them.
+            ".global" => found.globals.extend(nets::globals(rest).map(str::to_owned)),
             ".subckt" => {
                 let (name, rest) = rest.trim_start().split_once([' ', '\t']).unwrap_or((rest.trim_start(), ""));
                 if depth == 0 {
@@ -312,7 +341,6 @@ pub(crate) fn definitions(text: &[u8], section: Option<&str>, nets: &BTreeSet<St
             ".temp" => {
                 found.names.insert((Kind::Option, "temp".to_owned()));
             }
-            ".global" => found.globals.extend(rest.split_ascii_whitespace().map(str::to_owned)),
             _ => {}
         }
         Ok(())
@@ -377,6 +405,10 @@ fn check_card(card: &str, role: Role) -> std::result::Result<Vec<String>, String
             if !MODEL_TYPES.contains(&kind) {
                 return Err(format!("the model type {} is not one that this adapter passes on", quoted(kind)));
             }
+            if matches!(kind, "r" | "res" | "c" | "l") && name.trim_start_matches(['+', '-']).starts_with(|c: char| c == '.' || c.is_ascii_digit()) {
+                let name = quoted(name);
+                return Err(format!("ngspice 42 takes the model name {name} on an element for a number, which is its value; start it with a letter"));
+            }
         }
         (".option" | ".options", _) => drop(check_options(&card[head.len()..])?),
         (".save", Role::Circuit) => {
@@ -388,6 +420,9 @@ fn check_card(card: &str, role: Role) -> std::result::Result<Vec<String>, String
         (".lib", Role::Models) => {
             return match (words.next(), words.next()) {
                 (Some(section), None) if is_plain(section) => Ok(vec![section.to_owned()]),
+                _ if without_comment(&card).len() < card.len() => {
+                    Err("another reader could take the comment for a file or a section; put it on a line of its own".to_owned())
+                }
                 _ => Err("it reads another file; pass every file of models by itself".to_owned()),
             };
         }
@@ -417,7 +452,8 @@ fn refuse_replaced<'a>(kind: &str, names: impl IntoIterator<Item = &'a str>) -> 
     }
 }
 
-/// Refuse a parameter with the name `gnd`, on a card without its comments.
+/// Refuse a parameter with the name `gnd`, on a card without its comments. In a comment, as in `.param w=3 ; gnd = 0`, it is
+/// no parameter.
 fn refuse_parameter_gnd(card: &str) -> std::result::Result<(), String> {
     match card.split_once([' ', '\t']) {
         Some((head, rest)) if [".param", ".subckt"].iter().any(|name| head.eq_ignore_ascii_case(name)) => {
@@ -465,8 +501,8 @@ fn check_options(text: &str) -> std::result::Result<Vec<String>, String> {
         names.push(name.to_owned());
         if words.next_if_eq(&"=").is_some() {
             let value = words.next().unwrap_or_default();
-            let number = value.starts_with(|c: char| c.is_ascii_digit() || "+-.".contains(c))
-                && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"+-.".contains(&byte));
+            // Of `27-2`, ngspice 42 reads 27.
+            let number = value.starts_with(|c: char| c.is_ascii_digit() || "+-.".contains(c)) && nets::number_length(value) == value.len();
             let expression = [('{', '}'), ('\'', '\'')].iter().any(|&(open, close)| {
                 value.strip_prefix(open).and_then(|rest| rest.strip_suffix(close)).is_some_and(|inside| !inside.contains([open, close]))
             });
