@@ -294,7 +294,7 @@ fn the_other_blocks_and_the_list_of_this_test_are_up_to_date() {
     let settings: Value = serde_json::from_str(settings.unwrap()).unwrap();
     let args = settings["mcpServers"]["siliconcraft"]["args"].as_array().unwrap();
     let args: Vec<_> = args.iter().map(|arg| OsString::from(arg.as_str().unwrap())).collect();
-    let options = siliconcraft_mcp::parse_args(&args).unwrap().unwrap();
+    let siliconcraft_mcp::Request::Serve(options) = siliconcraft_mcp::parse_args(&args).unwrap() else { panic!("{args:?} serves nothing") };
     assert!(!options.edit && options.exports.is_none() && options.pdk.is_some(), "the page says that such an agent changes nothing");
     // The crate has the same code in its own documentation, where a test runs it as a function that returns a result. The
     // hidden line there is what a reader has to add.
