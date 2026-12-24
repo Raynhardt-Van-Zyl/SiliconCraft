@@ -6,6 +6,14 @@ use std::path::PathBuf;
 
 use crate::{Refusal, Result};
 
+/// What the person who starts the program asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Request {
+    Help,
+    Version,
+    Serve(Options),
+}
+
 /// What the person who starts the server allows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
@@ -18,8 +26,9 @@ pub struct Options {
     pub exports: Option<PathBuf>,
 }
 
-/// Parse the arguments, excluding the executable name. `None` is a request for help.
-pub fn parse_args(args: &[OsString]) -> Result<Option<Options>> {
+/// Parse the arguments, excluding the executable name. The first of `--help` and `--version` ends the reading, so
+/// nothing after it is looked at.
+pub fn parse_args(args: &[OsString]) -> Result<Request> {
     const WHAT: &str = "mcp::parse_args";
     let (mut project, mut pdk, mut exports) = (None, None, None);
     let mut edit = false;
@@ -32,7 +41,8 @@ pub fn parse_args(args: &[OsString]) -> Result<Option<Options>> {
                 options_ended = true;
                 continue;
             }
-            Some("--help" | "-h") => return Ok(None),
+            Some("--help" | "-h") => return Ok(Request::Help),
+            Some("--version") => return Ok(Request::Version),
             Some("--edit") => {
                 edit = true;
                 continue;
@@ -56,7 +66,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Option<Options>> {
         }
     }
     let project = project.ok_or_else(|| Refusal::invalid(WHAT, "a project folder is required. Use --help for usage."))?;
-    Ok(Some(Options { project, pdk, edit, exports }))
+    Ok(Request::Serve(Options { project, pdk, edit, exports }))
 }
 
 impl Options {
