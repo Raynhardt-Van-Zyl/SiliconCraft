@@ -321,8 +321,10 @@ fn fingers_match_one_transistor_only_with_merge() {
     ] {
         fs::write(counting.0.join("inv.cir"), circuit(device)).unwrap();
         let text = lvs(&counting, &["--merge", merge], code);
-        let note = "  Netlist transistors whose w is that of several fingers, compared finger by finger: \"MN\" with 2";
-        assert_eq!(text.lines().any(|line| line == note), device.ends_with("nf=2"), "{text}");
+        let how = if merge == "widths" { "by that width and not by the number of fingers" } else { "finger by finger" };
+        let note = format!("  Netlist transistors whose w is that of several fingers, compared {how}: \"MN\" with 2");
+        let notes: Vec<_> = text.lines().filter(|line| line.contains("several fingers")).collect();
+        assert_eq!(notes, if device.ends_with("nf=2") { vec![note.as_str()] } else { vec![] }, "{text}");
         has_lines(&text, &["  Parameters that are not extracted: \"m\" of \"nmos_core\""]);
     }
     fs::write(counting.0.join("inv.cir"), circuit("w=480n l=100n nf=2")).unwrap();

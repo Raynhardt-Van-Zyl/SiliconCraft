@@ -233,6 +233,60 @@ fn devices_that_share_a_model_are_counted_by_their_channels() -> TestResult {
     Ok(())
 }
 
+/// Declare `nmos_twin`, which is an `nmos_core` under a marker with the same model.
+fn add_twin(chip: &mut Chip) -> TestResult {
+    let technology = chip.session.technology.as_mut().ok_or("no technology")?;
+    let nmos = technology.devices.iter().find(|device| device.name == "nmos_core").ok_or("no device")?;
+    let mut twin = siliconcraft_pdk::DeviceDef { name: "nmos_twin".into(), ..nmos.clone() };
+    twin.layout.as_mut().ok_or("no layout")?.markers.push(LOW_VT);
+    technology.devices.push(twin);
+    Ok(())
+}
+
+/// Merged, there is one transistor of each device on both sides, and the number of channels is right in all. One of the
+/// two has a finger too many all the same, and the other one too few.
+#[test]
+fn a_finger_of_one_device_does_not_make_up_for_one_of_another() -> TestResult {
+    for (drawn, is_other) in [([3, 2], true), ([2, 3], false), ([2, 2], false)] {
+        let mut chip = counting()?;
+        add_twin(&mut chip)?;
+        let parts = [("M1", "nmos_core", "w=480n l=100n ng=2", NETS), ("M2", "nmos_twin", "w=1440n l=100n ng=3", NETS)];
+        let schematic = chip.schematic("CELL", "Y A VSS", &parts)?;
+        let fets: Vec<_> = [N, WIDE].into_iter().zip(drawn).flat_map(|(fet, count)| vec![(fet, "Y A VSS"); count]).collect();
+        let mut shapes = row(&fets, "Y A VSS");
+        let twins = fets.iter().enumerate().filter(|(_, (fet, _))| fet.w == WIDE.w);
+        shapes.extend(twins.map(|(at, _)| 5000 * at as i64).map(|x| (LOW_VT, boxed(x - 30, -30, x + 330, 510))));
+        let layout = chip.layout("CELL", shapes, &[])?;
+        let probe = probe(&chip, layout, schematic, ParallelTransistors::AddMultipliers)?;
+        let answer = chip.session.probe_instance(&probe, &[])?;
+        assert_eq!(answer.links.iter().any(|link| link.other_type), is_other, "{drawn:?}");
+        assert_eq!(answer.is_certain(), drawn == [2, 3]);
+    }
+    Ok(())
+}
+
+/// Three transistors on drains that no label tells apart. With added widths nobody knows how many channels are asked for, and
+/// two of one device do not stand for two of the other all the same.
+#[test]
+fn devices_are_counted_where_the_number_of_channels_is_not_known() -> TestResult {
+    for (twins, is_same) in [(1, false), (2, true)] {
+        let mut chip = counting()?;
+        add_twin(&mut chip)?;
+        let part = |name, device, nets| (name, device, "w=240n l=100n", nets);
+        let parts = [part("M1", "nmos_core", "x A VSS VSS"), part("M2", "nmos_twin", "y A VSS VSS"), part("M3", "nmos_twin", "z A VSS VSS")];
+        let schematic = chip.schematic("CELL", "A VSS", &parts)?;
+        let mut shapes = row(&[(N, "x A VSS"), (N, "y A VSS"), (N, "z A VSS")], "A VSS");
+        shapes.extend((0..twins).map(|at| 5000 * at).map(|x| (LOW_VT, boxed(x - 30, -30, x + 330, 270))));
+        let layout = chip.layout("CELL", shapes, &[])?;
+        let probe = probe(&chip, layout, schematic, ParallelTransistors::AddWidths)?;
+        let answer = chip.session.probe_instance(&probe, &[])?;
+        let [link] = &answer.links[..] else { return Err("one group".into()) };
+        assert_eq!((link.basis, link.channels(), answer.complete), (Basis::Match, (3, None), true));
+        assert_eq!((link.other_type, answer.is_certain()), (!is_same, is_same), "{twins}");
+    }
+    Ok(())
+}
+
 /// An empty project whose taps may abut other diffusion if they hold a square of 250.
 fn with_abutted_taps() -> TestResult<Chip> {
     let mut chip = Chip::new()?;

@@ -15,7 +15,7 @@ const WHAT: &str = "lvs::compare_layout";
 /// - Transistors that the technology declares as subcircuits of its model library are compared as
 ///   transistors ([`CompareOptions::device_subcircuits`]), whether the schematic writes them as `X` lines or not
 ///   at all.
-/// - A transistor whose model counts its fingers is compared finger by finger ([`CompareOptions::finger_counts`]).
+/// - A transistor whose model counts its fingers is divided into them first ([`CompareOptions::finger_counts`]).
 /// - If the labels are the ports of the layout, they do not say whether the ground is a port. So a net labelled `gnd` or
 ///   `0` corresponds to the ground of the netlist whether or not that has a port for it. A layout view with ports
 ///   has to have one for the ground exactly if the netlist does.

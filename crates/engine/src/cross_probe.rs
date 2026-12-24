@@ -345,7 +345,7 @@ impl Budget {
 }
 
 /// Whether the sides of a group can differ in their PDK devices, whatever their models. In a group with as many compared
-/// devices on both sides, each PDK device has to be there as often. In any other, each needs as many channels, if the
+/// devices on both sides, each PDK device has to be there as often. In every group each needs as many channels, if the
 /// sides have as many in all: `m=2` of one device stands for two of its channels. If something is missing or extra, only
 /// a device that one side does not have at all counts. One that was merged from several PDK devices does not say how
 /// much of each it has.
@@ -359,7 +359,9 @@ fn have_other_types(layout: &[Vec<PlacedDevice>], schematic: &[Vec<DrawnDevice>]
     }
     if layout.len() == schematic.len() {
         types.iter_mut().for_each(|side| side.sort_unstable());
-        return types[0] != types[1];
+        if types[0] != types[1] {
+            return true;
+        }
     }
     let mut drawn: BTreeMap<&str, u64> = BTreeMap::new();
     layout.iter().flatten().for_each(|device| *drawn.entry(&device.device).or_default() += 1);
@@ -487,7 +489,7 @@ impl Session {
     ///
     /// The circuits do not have to match. Every link says what it rests on ([`Basis`]), and a layout that is half
     /// drawn has links where its labels support them. What a link says holds under `options`: with fingers merged by
-    /// width, nothing was said about the width of one of them.
+    /// width, nothing was said about how many there are or the width of one of them.
     ///
     /// An extracted transistor is one gate finger. So an instance with several fingers, or an `m` above 1, matches its
     /// drawn channels only if `options` merge parallel transistors. Without that its fingers are found by the names of

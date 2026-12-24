@@ -20,7 +20,8 @@
 //!   exactly one declaration. A layer that covers a part of it is reported, however small the part is.
 //! - Each finger is a device. [`CompareOptions::reduction`] can merge them. If the schematic has one transistor with the
 //!   total width and a number of fingers, the technology says which parameter counts them
-//!   ([`DeviceDef::finger_count`](siliconcraft_pdk::DeviceDef)), and the comparison goes finger by finger.
+//!   ([`DeviceDef::finger_count`](siliconcraft_pdk::DeviceDef)), and the comparison goes finger by finger. If widths are added
+//!   up, only the total counts.
 //! - A device is named after the lower left corner of its channel, such as `M_100_n120`, so an edit elsewhere does
 //!   not rename it. The source is the end at the lower coordinate, which [`compare`] may exchange with the drain.
 //! - Only `w` and `l` are written, if the device declares them, as `300n` for 300 nm. [`LayoutScope::not_given`]

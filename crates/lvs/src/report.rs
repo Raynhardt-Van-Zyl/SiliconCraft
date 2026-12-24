@@ -111,7 +111,8 @@ pub struct LvsReport {
     /// run the same netlist.
     pub model_lines: usize,
     /// The transistors that [`CompareOptions::finger_counts`] divided into several fingers. A match says that all fingers are
-    /// there with the right sizes and nets. It does not say which of them share diffusion.
+    /// there with the right sizes and nets. With [`AddWidths`](crate::ParallelTransistors::AddWidths) it only says that their
+    /// widths add up to the right one, however many there are. It never says which of them share diffusion.
     pub fingers: Vec<Fingers>,
     /// What [`CompareOptions::reduction`] merged in the layout netlist. The verdict names merged devices.
     pub layout_merges: Vec<Merge>,

@@ -237,13 +237,13 @@ impl Compared {
             );
         }
         if !report.fingers.is_empty() {
-            // The layout netlist has a device for each finger, so all of these are on the other side.
-            reply.list_cut(
-                "compared_finger_by_finger",
-                PART / 2,
-                report.fingers.iter(),
-                |fingers| json!({"device": text(&fingers.device), "finger_count": fingers.count}),
-            );
+            // The layout netlist has a device for each finger, so all of these are on the other side. Added widths forget how
+            // many there were.
+            let key = match report.options.reduction.parallel_transistors {
+                ParallelTransistors::AddWidths => "compared_by_total_width",
+                ParallelTransistors::Keep | ParallelTransistors::AddMultipliers => "compared_finger_by_finger",
+            };
+            reply.list_cut(key, PART / 2, report.fingers.iter(), |fingers| json!({"device": text(&fingers.device), "finger_count": fingers.count}));
         }
         if report.model_lines > 0 {
             reply.set("m_lines_read_as_subcircuit_transistors", json!(report.model_lines));

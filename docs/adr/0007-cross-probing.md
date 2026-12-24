@@ -63,9 +63,9 @@ For the first three, a port whose labels contradict each other is not used to te
 
 An answer is certain only with the basis `Match`, no place that was not understood, and one on each side. A
 block is certain too if each of its groups lies wholly in it and has as many members on both sides. Several
-devices of a PDK can share a model, and only models are compared. So each group also needs as many of each PDK
-device on both sides, counted in channels if merges or fingers make the numbers of transistors differ, and none that
-was merged from different ones.
+devices of a PDK can share a model, and only models are compared. So each group also needs as many channels of each
+PDK device on both sides, as many transistors if the number of channels is not known, and none that was merged from
+different ones.
 
 ### When there is no counterpart
 

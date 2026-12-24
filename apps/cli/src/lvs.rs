@@ -275,7 +275,11 @@ impl Printer<'_> {
         }
         let several = report.fingers.iter().map(|fingers| format!("{} with {}", quoted(&fingers.device), fingers.count));
         if !report.fingers.is_empty() {
-            item(format!("Netlist transistors whose w is that of several fingers, compared finger by finger: {}", listing(several)));
+            let how = match report.options.reduction.parallel_transistors {
+                ParallelTransistors::AddWidths => "by that width and not by the number of fingers",
+                ParallelTransistors::Keep | ParallelTransistors::AddMultipliers => "finger by finger",
+            };
+            item(format!("Netlist transistors whose w is that of several fingers, compared {how}: {}", listing(several)));
         }
         if report.model_lines > 0 {
             item(format!(

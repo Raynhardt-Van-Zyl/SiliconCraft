@@ -615,6 +615,23 @@ fn four_fingers_are_a_multiplier_or_a_width_only_when_asked() -> Result<()> {
     Ok(())
 }
 
+/// The caller names no parameter for that, because the technology does.
+#[test]
+fn a_technology_says_which_parameter_counts_the_fingers_in_a_width() -> Result<()> {
+    let mut technology = documented();
+    technology.devices[0].parameters.push("nf".into());
+    technology.devices[0].finger_count = Some("nf".into());
+    let (bench, view) = drawn(technology, &NMOS, &NMOS_LABELS)?;
+    let extraction = bench.extract(view)?;
+    assert_eq!(extraction.scope().not_given, [("nmos_core".to_owned(), vec!["m".to_owned()])]);
+    for (device, matching) in [("w=240n l=100n nf=1", true), ("w=240n l=100n nf=2", false), ("w=480n l=100n nf=2", false)] {
+        let report =
+            compared(&extraction, &format!("t\n.subckt s D G S B\nM1 D G S B nmos_core_model {device}\n.ends\n"), &CompareOptions::default())?;
+        assert_eq!((report.matched(), report.fingers.len()), (matching, usize::from(!matching)), "{device}: {:?}", report.verdict);
+    }
+    Ok(())
+}
+
 #[test]
 fn devices_of_one_model_are_listed_because_the_netlist_cannot_tell_them_apart() -> Result<()> {
     let mut technology = documented();

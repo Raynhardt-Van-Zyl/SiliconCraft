@@ -318,11 +318,12 @@ impl Printer<'_> {
             ParallelTransistors::Keep => "Merged: nothing. --merge combines parallel transistors".to_owned(),
             ParallelTransistors::AddMultipliers => "Merged: parallel transistors that are equal, by their multipliers".to_owned(),
             ParallelTransistors::AddWidths => {
-                "Merged: parallel transistors by their widths, so nothing is said about the width of one of them".to_owned()
+                "Merged: parallel transistors by their widths, so nothing is said about the number of fingers or the width of one of them".to_owned()
             }
         });
         if several > 0 {
-            item(format!("{several} instance(s) have the width of several fingers together, and were compared finger by finger"));
+            let how = if self.args.merge == ParallelTransistors::AddWidths { "by that width" } else { "finger by finger" };
+            item(format!("{several} instance(s) have the width of several fingers together, and were compared {how}"));
         }
         item(ignored_text(&self.probe.report().options.parameters));
         linked_names_text(&self.probe.extraction().scope().linked_names, |layer| self.names.layer(layer)).for_each(&mut item);

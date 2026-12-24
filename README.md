@@ -496,8 +496,9 @@ rest compares, which proves nothing.
 Each finger is one transistor. If the schematic has one transistor for all fingers, `--merge multipliers`
 combines equal ones for `m=2`, and `--merge widths` adds up their widths. Only `w` and `l` are compared, and a
 schematic that sets another parameter mismatches. The exception is a number of fingers such as `ng`, if the package
-says that `w` is the width of all of them. `w=2u ng=2` is then compared as two fingers of 1 um. `--ignore ad` leaves
-the areas `ad` and `as` out of the comparison, and the report says that they were.
+says that `w` is the width of all of them. `w=2u ng=2` is then compared as two fingers of 1 um, or with `--merge widths`
+as 2 um in any number of fingers. `--ignore ad` leaves the areas `ad` and `as` out of the comparison, and the report
+says that they were.
 
 The report lists what the verdict depends on, such as merges, default parameters, the ports, names from labels
 on another layer than their conductor, and the net of the substrate. It also lists what it does not cover:

@@ -745,8 +745,9 @@ designer expects, because a netlist then uses that default without a message. Ea
 
 Models differ in what `w` means for a transistor with several gate fingers. If it is the width of all fingers together,
 name the parameter that counts them in `finger_count`: with `finger_count = "ng"`, `w=2u ng=2` is two fingers of
-1 um each. A comparison with a layout then goes finger by finger, and the size limits below hold for one finger. The
-parameter is spelled as in `parameters`, which also has `w`. Devices that share a model have the same `finger_count`.
+1 um each. A comparison with a layout then goes finger by finger, unless it adds up widths, and the size limits below
+hold for one finger. The parameter is spelled as in `parameters`, which also has `w`. Devices that share a model have
+the same `finger_count`.
 Without the field, a schematic that sets such a parameter does not match a layout, because nothing says what it means.
 
 Parameter values are written to a netlist as the designer gave them, and this format has no unit for them.

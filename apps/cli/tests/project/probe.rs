@@ -310,6 +310,16 @@ fn an_instance_with_two_fingers_leads_to_both_and_is_certain_once_they_are_merge
     assert_eq!((&report["channels_here"], &report["links"][0]["schematic"]), (&json!(["M_330_0"]), &drawn));
     let report = probe_json(&sandbox, "INV", "--instance MN --merge widths", 0);
     assert_eq!(report["links"][0]["channels"], json!({ "layout": 2, "schematic": null }));
+    // Two other fingers with the same width in all would be certain too, so nothing may read as if each was compared.
+    let text = probe(&sandbox, "INV", "--instance MN --merge widths", 0);
+    has_lines(
+        &text,
+        &[
+            "  Merged: parallel transistors by their widths, so nothing is said about the number of fingers or the width of one of them",
+            "  1 instance(s) have the width of several fingers together, and were compared by that width",
+        ],
+    );
+    assert!(!text.contains("finger by finger"), "{text}");
 }
 
 /// Merged, a single finger stands against the instance as one device against one.
