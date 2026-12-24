@@ -83,8 +83,8 @@ fn an_abstract_reopens_identical_with_its_record_at_the_end_of_the_view() -> Res
     assert_eq!(snapshot(a.path()), files);
 
     let names: Vec<_> = files.iter().map(|(name, _)| name.as_str()).collect();
-    assert_eq!(names, ["design.json", "libraries/L1.json", "project.toml", "views/V3.json"]);
-    let view = String::from_utf8_lossy(&files[3].1);
+    assert_eq!(names, [".gitattributes", "design.json", "libraries/L1.json", "project.toml", "views/V3.json"]);
+    let view = String::from_utf8_lossy(&files[4].1);
     assert!(view.starts_with("{\n  \"id\": 3,\n  \"cell\": 2,\n  \"kind\": \"abstract\",\n") && view.ends_with(RECORD), "{view}");
 
     // A view without a record has none in its file.
@@ -119,7 +119,7 @@ fn an_earlier_version_refuses_an_abstract_and_does_not_drop_it() -> Result<()> {
     create(dir.path(), &manifest())?;
     save(dir.path(), &abstracts()?)?;
     let files = snapshot(dir.path());
-    let refused = serde_json::from_slice::<EarlierViewFile>(&files[3].1).map(|view| view.id).map_err(|error| error.to_string());
+    let refused = serde_json::from_slice::<EarlierViewFile>(&files[4].1).map(|view| view.id).map_err(|error| error.to_string());
     assert!(refused.as_ref().is_err_and(|error| error.contains("unknown field `abstract`")), "{refused:?}");
     save(dir.path(), &design()?)?;
     let layout = snapshot(dir.path()).into_iter().find(|(name, _)| name == "layouts/V3.json").map(|(_, bytes)| bytes).unwrap_or_default();

@@ -11,13 +11,21 @@
 //! ```text
 //! amplifier/
 //! ├── project.toml           the manifest
+//! ├── .gitattributes         how Git treats the design files
 //! ├── technology.lock        the PDK lock, once a PDK is chosen
 //! ├── design.json            format tag, id counter and revision
 //! ├── libraries/L<id>.json   a library and its cells
 //! ├── layouts/V<id>.json     layout views
 //! ├── schematics/V<id>.json  schematic views
-//! └── views/V<id>.json       symbol, abstract, behavioural and extracted views
+//! ├── views/V<id>.json       symbol, abstract, behavioural and extracted views
+//! └── before-merge-<n>/      the project as it was before a merge, which nothing else reads
 //! ```
+//!
+//! Git merges text, and two designs that are merged as text can fail to open or be a drawing that nobody made.
+//! So a new project has a `.gitattributes` that keeps Git from joining two versions of one design file. Nothing
+//! else reads it. A file that Git has left with conflict marks, or a design whose files do not fit together, is
+//! refused with a message that names the merge command (`docs/adr/0008-merging-branches.md`). [`replace_design`]
+//! copies the project to a folder of its own before it saves (`kept.rs`). Such a folder is the person's to remove.
 //!
 //! A save writes only files that changed, removes design files that no longer exist, and leaves every
 //! other file in the folder alone. The names `.siliconcraft-create`, `.siliconcraft-save`,
@@ -53,7 +61,7 @@ use std::io::{self, ErrorKind, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use siliconcraft_database::{Database, Revision, SCHEMA_VERSION};
+use siliconcraft_database::{Database, DatabaseParts, Revision, SCHEMA_VERSION};
 use siliconcraft_pdk::PdkLock;
 pub use siliconcraft_refusal::{Refusal, Result};
 
@@ -65,13 +73,14 @@ pub mod faults;
 mod fingerprint;
 mod folder;
 mod journal;
+mod kept;
 mod retry;
 mod saved;
 #[cfg(test)]
 mod tests;
 
-pub use documents::DESIGN_FORMAT;
 use documents::Document;
+pub use documents::{DESIGN_FORMAT, document_path};
 pub use export::publish_export;
 #[cfg(feature = "fault-injection")]
 use faults::at_step;
@@ -87,6 +96,17 @@ pub const PROJECT_FILE: &str = "project.toml";
 pub const TECHNOLOGY_LOCK: &str = "technology.lock";
 /// Reserves an empty project folder while its initial design is written.
 const CREATE_FILE: &str = ".siliconcraft-create";
+/// Tells Git to take a design file whole from one branch, with a conflict if both have changed it.
+const GIT_ATTRIBUTES_FILE: &str = ".gitattributes";
+const GIT_ATTRIBUTES: &str = "\
+# Git must not join two versions of a design file: the result can be a drawing that nobody made.
+# After a Git merge, siliconcraft-cli merge --help says how to combine the designs of both branches.
+/design.json text eol=lf -merge
+/libraries/*.json text eol=lf -merge
+/layouts/*.json text eol=lf -merge
+/schematics/*.json text eol=lf -merge
+/views/*.json text eol=lf -merge
+";
 /// Folders of authored data in a project (DESIGN_SPEC.md §12.3). `libraries`, `layouts` and
 /// `schematics` hold design files today; the rest are reserved.
 pub const AUTHORED_DIRS: [&str; 6] = ["libraries", "schematics", "layouts", "testbenches", "constraints", "verification"];
@@ -186,7 +206,11 @@ pub struct RecoveryPoint {
 }
 
 fn parse_toml<T: serde::de::DeserializeOwned>(what: &'static str, path: &Path, text: &str) -> Result<T> {
-    toml::from_str(text).map_err(|e| Refusal::invalid(what, format!("{}: {e}", path.display())))
+    toml::from_str(text).map_err(|e| {
+        let reason = documents::conflict_marks(path.display(), text.as_bytes())
+            .map_or_else(|| format!("{}: {e}", path.display()), |marks| format!("{marks} Keep the lines of one version and remove the marks."));
+        Refusal::invalid(what, reason)
+    })
 }
 
 enum ProjectLock {
@@ -238,7 +262,32 @@ fn lock_project(what: &'static str, dir: &Path, mode: ProjectLock, patience: &mu
     Ok((file, manifest))
 }
 
-/// Create a project folder holding the manifest and an empty design. The folder may exist only if it
+/// Read the manifest alone, also of a project whose design does not open.
+pub fn read_manifest(dir: &Path) -> Result<ProjectManifest> {
+    lock_project("storage::read_manifest", dir, ProjectLock::Shared, &mut Patience::new()).map(|(_, manifest)| manifest)
+}
+
+/// Read the design files of a project whose design does not open. Files that cannot be read are left out, and whether they fit
+/// together is not checked. If Git has left two versions of the counter and the revision in `design.json`, these are the
+/// higher ones, and they are 0 if it cannot be read at all.
+pub fn read_parts(dir: &Path) -> Result<DatabaseParts> {
+    let patience = &mut Patience::new();
+    let _lock = lock_project("storage::read_parts", dir, ProjectLock::Shared, patience)?;
+    let read = |name: &str, path: &Path| {
+        let bytes = folder::read_regular(path)?;
+        let contents = |bytes: &[u8]| match documents::decode(name, bytes) {
+            Err(_) if name == documents::DESIGN_FILE => documents::design_with_marks(bytes),
+            contents => contents.ok(),
+        };
+        Ok(bytes.map(|bytes| (Fingerprint::of(&bytes), contents(&bytes))))
+    };
+    let found = folder::read_documents(dir, patience, read)?.documents;
+    let mut parts = DatabaseParts { next_id: 0, revision: Revision(0), libraries: vec![], cells: vec![], views: vec![] };
+    found.into_values().filter_map(|(_, contents)| contents).for_each(|contents| contents.add_to(&mut parts));
+    Ok(parts)
+}
+
+/// Create a project folder holding the manifest, an empty design and a `.gitattributes`. The folder may exist only if it
 /// is empty; the manifest must name the current schema. If creation is interrupted before the
 /// manifest is published, it can leave temporary files or an empty design. Retry in a new or empty
 /// folder.
@@ -292,7 +341,7 @@ fn create_project(what: &'static str, dir: &Path, manifest: &ProjectManifest, te
         if let Some(technology) = technology {
             write_technology_lock(what, dir, technology, patience)?;
         }
-        Ok(())
+        folder::write_synced(what, &dir.join(GIT_ATTRIBUTES_FILE), GIT_ATTRIBUTES.as_bytes(), patience)
     })();
     drop(file);
     if let Err(err) = result {
@@ -395,6 +444,24 @@ pub fn save_checked(dir: &Path, project: &ProjectIdentity, saved: &mut SavedDesi
     save_with(dir, Some((project, saved)), database, &mut Patience::new(), &at_step())
 }
 
+/// Put the design in the place of whatever design files the project folder has, and keep those: before the first of them
+/// changes, all are copied to a new folder `before-merge-<number>` in the project, byte by byte. With the manifest and the
+/// technology lock beside them it is a project of its own, and a `.gitignore` keeps it out of commits. No save removes it.
+///
+/// Returns the name of that folder, or `None` if the project had this design already and nothing was written. `opened` is
+/// the project as this session knows it, if its design opens. The save is then a checked one, as [`save_checked`].
+///
+/// If this fails before its commit, the project is as it was, without a copy. After any later error and after a crash the
+/// copy is there, and [`last_kept`] names it.
+pub fn replace_design(dir: &Path, opened: Option<(&ProjectIdentity, &mut SavedDesign)>, database: &Database) -> Result<Option<String>> {
+    save_and_keep(dir, opened, database, true, &mut Patience::new(), &at_step()).map(|(_, kept)| kept)
+}
+
+/// The name of the last folder that [`replace_design`] has made in this project, if one is there.
+pub fn last_kept(dir: &Path) -> Result<Option<String>> {
+    Ok(kept::last(dir, &mut Patience::new())?.map(|(_, name)| name))
+}
+
 /// What a save does at each of its steps: nothing, unless a test wants to stop it there.
 #[cfg(not(feature = "fault-injection"))]
 fn at_step() -> impl Fn(&str) -> Result<()> + Sync {
@@ -408,6 +475,18 @@ fn save_with(
     patience: &mut Patience,
     checkpoint: journal::Checkpoint<'_>,
 ) -> Result<Revision> {
+    save_and_keep(dir, known, database, false, patience, checkpoint).map(|(revision, _)| revision)
+}
+
+/// Save, and if `keeps` is set, first copy the project. Returns the name of the folder with the copy too.
+fn save_and_keep(
+    dir: &Path,
+    known: Option<(&ProjectIdentity, &mut SavedDesign)>,
+    database: &Database,
+    keeps: bool,
+    patience: &mut Patience,
+    checkpoint: journal::Checkpoint<'_>,
+) -> Result<(Revision, Option<String>)> {
     let what = if known.is_some() { "storage::save_checked" } else { "storage::save" };
     let (project, mut saved) = known.unzip();
     let early = |outcome, refusal, saved: Option<&mut SavedDesign>, patience: &mut Patience| match refusal {
@@ -415,7 +494,7 @@ fn save_with(
         other => other,
     };
 
-    let _lock = lock_opened(what, dir, project, patience).map_err(|e| early(Outcome::NothingSaved, e, saved.as_deref_mut(), patience))?;
+    let lock = lock_opened(what, dir, project, patience).map_err(|e| early(Outcome::NothingSaved, e, saved.as_deref_mut(), patience))?;
     if let Err(refusal) = journal::recover(dir, patience, checkpoint) {
         if let (Some(saved), false) = (saved.as_deref_mut(), matches!(refusal, Refusal::Io { .. })) {
             saved.doubt();
@@ -427,10 +506,20 @@ fn save_with(
     let Plan { edits, mut siblings, folders } =
         plan(what, dir, saved.as_deref_mut(), database, patience).map_err(|e| early(Outcome::NothingSaved, e, saved.as_deref_mut(), patience))?;
 
+    let mut kept = None;
     if !edits.is_empty() {
+        if keeps {
+            let copied = kept::keep(dir, &lock, &edits, patience, checkpoint);
+            kept = Some(copied.map_err(|refusal| Outcome::NothingSaved.explain(what, refusal))?);
+        }
         let committed = match journal::commit(dir, &edits, patience, checkpoint) {
             Ok(committed) => committed,
-            Err(Uncommitted { refusal, in_doubt: false }) => return Err(Outcome::NothingSaved.explain(what, refusal)),
+            Err(Uncommitted { refusal, in_doubt: false }) => {
+                if let Some(kept) = kept {
+                    kept::discard(dir, &kept, patience);
+                }
+                return Err(Outcome::NothingSaved.explain(what, refusal));
+            }
             Err(Uncommitted { refusal, in_doubt: true }) => {
                 if let Some(saved) = saved {
                     saved.leave_open(database);
@@ -461,7 +550,7 @@ fn save_with(
             patience.discard_each(&folders, disk::remove_folder);
         }
     }
-    database.revision()
+    Ok((database.revision()?, kept))
 }
 
 /// Lock the project for a save, which only the one that was opened may be used for.

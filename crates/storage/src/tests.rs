@@ -13,6 +13,8 @@ use crate::folder::{JOURNAL_DIR, RETIRED_PREFIX};
 mod abstracts;
 mod denials;
 mod journals;
+mod kept;
+mod merges;
 mod power;
 mod resaves;
 mod technology;
@@ -342,6 +344,7 @@ fn identical_designs_save_to_identical_bytes() -> Result<()> {
     assert_eq!(
         names,
         vec![
+            ".gitattributes",
             "design.json",
             "layouts/V3.json",
             "layouts/V7.json",

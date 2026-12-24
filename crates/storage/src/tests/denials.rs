@@ -210,7 +210,7 @@ fn every_file_operation_of_a_call_can_be_repeated() -> Result<()> {
             "Read: . .siliconcraft-save-retired design.json design.json.siliconcraft-tmp",
             "Rename: .siliconcraft-save .siliconcraft-save-retired design.json project.toml technology.lock",
             "Reserve: .siliconcraft-create .siliconcraft-stage",
-            "Write: .siliconcraft-create .siliconcraft-stage/changes.json .siliconcraft-stage/journal.json \
+            "Write: .gitattributes .siliconcraft-create .siliconcraft-stage/changes.json .siliconcraft-stage/journal.json \
              design.json.siliconcraft-tmp technology.lock.siliconcraft-tmp",
         ]
     );

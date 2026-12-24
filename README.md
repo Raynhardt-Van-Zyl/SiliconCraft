@@ -82,9 +82,15 @@ names, because it can't tell if a layer with the same number means something els
 away or replaced. `--dry-run` only shows the list.
 
 A project is a folder of text files, and a finished command can't be undone. So keep the folder in Git to go
-back. Don't merge two branches that both changed the project: Git can report a clean merge although both gave
-the same ID to different objects, and then the project doesn't open
-([#132](https://github.com/Raynhardt-Van-Zyl/SiliconCraft/issues/132)).
+back. If two people change the project on two branches, run `merge` after every Git merge of the two, also when
+Git reports no conflict. Git joins files and knows nothing of a design, so the project may not open before that.
+`merge` knows cells by their names and takes each view whole from one branch. If both branches changed one view,
+it stops and lets you choose, so two people should work on different views. It first copies the project as it was
+to `before-merge-1` in the same folder, or to the next number. Its help has the commands to paste:
+
+```sh
+cargo run -p siliconcraft-cli -- merge --help
+```
 
 ## Looking at a layout
 

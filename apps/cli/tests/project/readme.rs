@@ -75,7 +75,7 @@ fn commands(prose: &str) -> impl Iterator<Item = String> {
 /// Whether Bash, PowerShell 7 and Windows PowerShell 5.1 read a line as the same words. A backslash at its end, an
 /// apostrophe, a dollar sign or a comma outside of quotes are some that they do not. PowerShell also splits `-a.b` and
 /// `"a"b` in two, version 5.1 drops `""`, and Git Bash puts its own folder before a path that starts with a slash.
-fn is_the_same_in_every_shell(line: &str) -> bool {
+pub(super) fn is_the_same_in_every_shell(line: &str) -> bool {
     let line = format!(" {line} ");
     let known = |text: &str, more: &str| text.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:= ".contains(c) || more.contains(c));
     let word = |word: &str| !word.starts_with('-') || word.starts_with("--") || !word.contains(['.', ':', '=']);

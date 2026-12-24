@@ -48,7 +48,7 @@ use crate::folder::{
 };
 use crate::retry::{Look, Patience, Step};
 
-const SAVE: &str = "storage::save";
+pub(crate) const SAVE: &str = "storage::save";
 const RECOVER: &str = "storage::recover";
 /// The journal's version, and in version 1 its documents.
 const JOURNAL_FILE: &str = "journal.json";
@@ -267,7 +267,7 @@ fn folders<'a>(root: &Path, paths: impl Iterator<Item = &'a str>) -> Vec<PathBuf
 }
 
 /// Create a document folder where it is missing. Returns whether it was.
-fn create_folder(what: &'static str, folder: &Path, patience: &mut Patience) -> Result<bool> {
+pub(crate) fn create_folder(what: &'static str, folder: &Path, patience: &mut Patience) -> Result<bool> {
     match patience.retry(Step::CreateFolders, folder, || disk::create_folder(folder)) {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
@@ -275,7 +275,7 @@ fn create_folder(what: &'static str, folder: &Path, patience: &mut Patience) -> 
     }
 }
 
-fn changed_during_save(path: &str) -> Refusal {
+pub(crate) fn changed_during_save(path: &str) -> Refusal {
     Refusal::conflict(SAVE, format!("{path} was changed by another program during the save; nothing was saved"))
 }
 

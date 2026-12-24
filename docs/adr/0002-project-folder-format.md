@@ -21,6 +21,9 @@ amplifier/
 └── views/V<id>.json       symbol, abstract, behavioural and extracted-netlist views
 ```
 
+Amended on 2026-12-24 by [ADR 0008](0008-merging-branches.md): a folder `before-merge-<number>` has the project
+as it was before a merge. It is a project of its own, and nothing else reads it.
+
 - **File names use ids, not names.** Ids never change and are safe on every filesystem (no
   reserved Windows names, no case clashes, no characters to escape). Names are inside the files.
 - **Deterministic bytes (DB-009):** pretty-printed JSON, two-space indent, `\n` line endings and a
@@ -156,6 +159,8 @@ amplifier/
     a design would first have to be compared with that as well.
 - **Other files are left alone.** Only `design.json` and the numbered files in the four design
   folders belong to SiliconCraft; a README, notes or scripts in the folder survive every save.
+  Amended on 2026-12-24 by [ADR 0008](0008-merging-branches.md): a new project also has a `.gitattributes`, which
+  keeps Git from joining two versions of a design file. Saves leave it alone, and a project works without it.
 
 ## Alternatives considered
 
