@@ -161,22 +161,34 @@ impl DeviceLink {
         (drawn, self.schematic.iter().flatten().try_fold(0_u64, |sum, device| sum.checked_add(device.channels?)))
     }
 
-    /// Whether the layout is known to have all channels of these instances and no more. Where the values agree, that is part
-    /// of the comparison. On any other basis one instance can stand against one transistor although it asks for two, so
-    /// there the channels are counted.
+    /// Whether the layout is known to have all channels of these instances and no more.
+    ///
+    /// - With [`Basis::NamedNets`] all members are on the same nets, so both sides need the same number together.
+    /// - Otherwise they can be on different ones, where a channel too many does not stand for one that is missing elsewhere.
+    ///   Nothing says which is which, so every member of both sides needs the same number.
+    /// - If a number is not known, the values still agree with [`Basis::Match`] and [`Basis::ExceptPorts`]. So the added
+    ///   widths do, and it is all there. A comparison that ignores `m` or `w` says as little about it here as anywhere.
     pub fn is_whole(&self) -> bool {
-        match self.basis {
-            Basis::Match | Basis::ExceptPorts => self.layout.len() == self.schematic.len(),
-            Basis::Connections | Basis::NamedNets => {
-                let (drawn, asked) = self.channels();
-                asked == Some(drawn)
-            }
+        if self.basis == Basis::NamedNets {
+            let (drawn, asked) = self.channels();
+            return asked == Some(drawn);
         }
+        let of_one = |merged: &Vec<DrawnDevice>| merged.iter().try_fold(0_u64, |sum, device| sum.checked_add(device.channels?));
+        let asked: Option<Vec<u64>> = self.schematic.iter().map(of_one).collect();
+        let is_equal = match asked {
+            Some(asked) => {
+                let mut each = self.layout.iter().map(|merged| merged.len() as u64).chain(asked);
+                let first = each.next();
+                each.all(|channels| Some(channels) == first)
+            }
+            None => self.basis != Basis::Connections,
+        };
+        self.layout.len() == self.schematic.len() && is_equal
     }
 
     /// Whether a match leaves one instance and what is drawn for it, which can be several merged fingers.
     pub fn is_certain(&self) -> bool {
-        self.is_match() && self.layout.len() == 1 && matches!(&self.schematic[..], [only] if only.len() == 1)
+        self.is_match() && self.is_whole() && matches!(&self.schematic[..], [only] if only.len() == 1)
     }
 }
 

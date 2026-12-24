@@ -35,9 +35,11 @@ Members are counted in channels. A drawn gate finger is one channel. An instance
 fingers, times `m`, its own and that of the blocks around it. The comparison splits the width into those fingers first.
 So an instance with `ng=2` and its two fingers are a group of two against one, which only a merge turns into one against
 one. A merge can hide a finger that is missing, because the group is one against one then as well. So off a match an
-answer says that it lists all channels of an instance only if both sides of each of its groups have as many. On a match
-none is missing. If the merge added widths, the number of channels in the schematic is not known: the comparison asked
-for the total width and not for a number of fingers.
+answer says that it lists all channels of an instance only if both sides of each of its groups have as many. With the
+basis `Connections` the members of a group can be on different nets, and a finger too many on one doesn't stand for one
+that is missing on another. There every member of both sides needs the same number. On a match none is missing. If the
+merge added widths, the number of channels in the schematic is not known: the comparison asked for the total width and
+not for a number of fingers.
 
 ### What a link rests on
 

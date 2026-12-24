@@ -332,6 +332,37 @@ fn a_finger_that_is_not_drawn_is_counted_as_missing() {
     has_lines(&probe(&sandbox, "INV", "--instance MP --merge multipliers", 2), &["Its channels are within (100, 600) to (250, 900) nm"]);
 }
 
+/// Two transistors that differ only in their drains, which have no label. Of their four fingers one is on the wrong drain.
+#[test]
+fn a_finger_on_another_net_is_no_reason_to_call_an_instance_complete() {
+    let sandbox = folded("--set w=480n --set l=100n --set ng=2");
+    act(&sandbox, "create", "PAIR", WORK_PDK, 0);
+    for (name, at) in [("M1", "0,0"), ("M2", "900,0")] {
+        act(&sandbox, "device", "PAIR", &format!("{name} nmos_core --at {at} --set w=480n --set l=100n --set ng=2 {WORK_PDK}"), 0);
+        for label in [format!("drain{name} {name}.d"), format!("IN {name}.g"), format!("VSS {name}.s"), format!("VSS {name}.b")] {
+            act(&sandbox, "label", "PAIR", &format!("{label} {WORK}"), 0);
+        }
+    }
+    // Fingers from left to right, the first three on one drain and the last one on the other. A tap is on the right.
+    let mut shapes = vec![(1, [0, 0, 1000, 240]), (3, [-30, -30, 1030, 270]), (2, [120, 290, 880, 330])];
+    shapes.extend([120, 340, 560, 780].map(|x| (2, [x, -20, x + 100, 330])));
+    shapes.extend([(1, [1100, 50, 1200, 150]), (4, [1070, 20, 1230, 180])]);
+    shapes.extend([(METAL1, [200, -200, 1200, -100]), (METAL1, [40, 400, 520, 440])]);
+    for (x, metal, cut) in [(260, [-200, 60], 20), (700, [-200, 60], 20), (1130, [-200, 100], 60), (40, [100, 440], 110), (480, [100, 440], 110)] {
+        shapes.extend([(METAL1, [x, metal[0], x + 40, metal[1]]), (CONTACT, [x + 10, cut, x + 30, cut + 20])]);
+    }
+    shapes.extend([(METAL1, [920, 100, 960, 440]), (CONTACT, [930, 110, 950, 130])]);
+    add_layout(&sandbox, "PAIR", (shapes, vec![(METAL1, [500, -150], "VSS"), (2, [300, 310], "IN")]), &[]);
+
+    let line = "  Both sides have 4 channels here, and not each member as many. So some can be missing and others extra";
+    for block in ["M1", "M2"] {
+        has_lines(&probe(&sandbox, "PAIR", &format!("--instance {block} --merge multipliers"), 2), &[line]);
+        let report = probe_json(&sandbox, "PAIR", &format!("--instance {block} --merge multipliers"), 2);
+        assert_eq!((&report["asked"]["complete"], &report["basis"]), (&json!(false), &json!("connections")));
+        assert_eq!(report["links"][0]["channels"], json!({ "layout": 4, "schematic": 4 }));
+    }
+}
+
 #[test]
 fn probe_ignores_the_parameters_that_lvs_ignores_and_names_them() {
     let sandbox = folded("--set w=480n --set l=100n --set ng=2 --set ad=1p --set as=2p");

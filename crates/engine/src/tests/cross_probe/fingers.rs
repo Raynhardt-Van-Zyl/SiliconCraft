@@ -2,17 +2,24 @@
 
 use super::*;
 
+mod random;
+
 const HOW: [ParallelTransistors; 3] = [ParallelTransistors::Keep, ParallelTransistors::AddMultipliers, ParallelTransistors::AddWidths];
 
 /// An empty project whose devices count their fingers with `ng`, so that `w=480n ng=2` is two fingers of 240.
 fn counting() -> TestResult<Chip> {
     let mut chip = Chip::new()?;
+    count_fingers(&mut chip)?;
+    Ok(chip)
+}
+
+fn count_fingers(chip: &mut Chip) -> TestResult {
     for device in chip.session.technology.as_mut().ok_or("no technology")?.devices.iter_mut().filter(|device| device.name != "gate_resistor") {
         device.parameters.push("ng".into());
         device.optional_parameters.push("ng".into());
         device.finger_count = Some("ng".into());
     }
-    Ok(chip)
+    Ok(())
 }
 
 fn probe(chip: &Chip, layout: ViewId, schematic: ViewId, parallel_transistors: ParallelTransistors) -> Result<CrossProbe> {
@@ -147,6 +154,54 @@ fn an_answer_is_complete_only_if_every_finger_is_drawn_and_no_more() -> TestResu
         assert_eq!((answer.links[0].is_whole(), answer.bounds.is_some()), (complete, true));
         assert_eq!(chip.session.probe_point(&probe, p(150, 100))?.links, answer.links);
     }
+    Ok(())
+}
+
+/// Two instances that nothing tells apart, on drains of their own. One finger too many on one drain does not stand for the one
+/// that is missing on the other, although the numbers add up.
+#[test]
+fn a_finger_on_the_wrong_net_does_not_make_up_for_a_missing_one() -> TestResult {
+    use ParallelTransistors::{AddMultipliers, AddWidths};
+    let mut chip = counting()?;
+    let part = |name, size, nets| (name, "nmos_core", size, nets);
+    let (two, one) = ("w=480n l=100n ng=2", "w=240n l=100n");
+    let even = chip.schematic("EVEN", "A VSS", &[part("M1", two, "x A VSS VSS"), part("M2", two, "y A VSS VSS")])?;
+    let uneven = chip.schematic("UNEVEN", "A VSS", &[part("M1", two, "x A VSS VSS"), part("M2", one, "y A VSS VSS")])?;
+    let mut layout = |name: &str, drains: &[(Fet, &str)]| {
+        let nets: Vec<_> = drains.iter().map(|(fet, drain)| (*fet, format!("{drain} A VSS"))).collect();
+        chip.layout(name, row(&nets.iter().map(|(fet, nets)| (*fet, nets.as_str())).collect::<Vec<_>>(), "A VSS"), &[])
+    };
+    let moved = layout("MOVED", &[(N, "x"), (N, "x"), (N, "x"), (N, "y")])?;
+    let wide = layout("WIDE", &[(WIDE, "x"), (WIDE, "x"), (WIDE, "y"), (WIDE, "y")])?;
+    let three = layout("THREE", &[(WIDE, "x"), (WIDE, "x"), (WIDE, "y")])?;
+    for (layout, schematic, how, complete) in [
+        (moved, even, AddMultipliers, false),
+        (moved, even, AddWidths, false),
+        // Every pairing gives each instance its two fingers, all with another width.
+        (wide, even, AddMultipliers, true),
+        // The instances cannot be told apart, so either could be the one with two fingers here.
+        (three, uneven, AddMultipliers, false),
+    ] {
+        let probe = probe(&chip, layout, schematic, how)?;
+        let answer = chip.session.probe_instance(&probe, &[])?;
+        let [link] = &answer.links[..] else { return Err("one group".into()) };
+        assert_eq!((link.basis, link.layout.len(), link.schematic.len()), (Basis::Connections, 2, 2), "{how:?}");
+        assert_eq!((answer.complete, link.is_whole(), answer.is_certain()), (complete, complete, false), "{how:?}: {:?}", link.channels());
+    }
+    Ok(())
+}
+
+/// With a tolerance for `m`, a match allows a finger to be missing. The numbers are known, so no answer calls it whole.
+#[test]
+fn a_match_that_allows_another_number_of_fingers_does_not_make_the_answer_certain() -> TestResult {
+    let mut chip = counting()?;
+    let schematic = chip.schematic("TWO", "Y A VSS", &[("M1", "nmos_core", "w=480n l=100n ng=2", NETS)])?;
+    let layout = chip.layout("ONE", row(&[(N, "Y A VSS")], "Y A VSS"), &[])?;
+    let check = siliconcraft_lvs::Check::Within { ppm: 500_000 };
+    let parameters = vec![siliconcraft_lvs::ParameterRule { element: 'M', parameter: "m".into(), check }];
+    let probe = chip.session.cross_probe(layout, schematic, &CompareOptions { parameters, ..CompareOptions::default() })?;
+    assert_eq!(asked(&chip, &probe, "M1")?, (Basis::Match, members(&["M_100_0"], &["M1"]), false, false));
+    assert!(!chip.session.probe_point(&probe, p(150, 100))?.is_certain());
     Ok(())
 }
 

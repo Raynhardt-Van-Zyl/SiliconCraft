@@ -351,6 +351,9 @@ impl Printer<'_> {
             }
             if !link.is_whole() {
                 lines.push(match link.channels() {
+                    (drawn, Some(asked)) if drawn == asked => {
+                        format!("  Both sides have {drawn} channels here, and not each member as many. So some can be missing and others extra")
+                    }
                     (drawn, Some(asked)) => format!("  The layout has {drawn} channel(s) here, and the schematic asks for {asked}"),
                     (_, None) => "  How many channels the schematic asks for here is not known, so some can be missing or extra".to_owned(),
                 });
