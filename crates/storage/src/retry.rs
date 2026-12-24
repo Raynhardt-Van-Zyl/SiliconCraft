@@ -380,7 +380,9 @@ impl Patience {
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
+    use std::collections::BTreeMap;
     use std::rc::Rc;
+    use std::sync::{Condvar, Mutex};
 
     use proptest::prelude::*;
 
@@ -535,12 +537,15 @@ mod tests {
     fn work_on_many_items_is_shared_and_its_results_are_in_order() {
         let items: Vec<usize> = (0..500).collect();
         for threads in [1, 2, 8, 600] {
-            let workers = std::sync::Mutex::new(std::collections::BTreeMap::new());
+            let workers = Mutex::new(BTreeMap::new());
+            let another = Condvar::new();
             let results = threaded(true, threads).each(&items, |patience, &item| {
                 assert_eq!((patience.remaining, patience.waits()), (Duration::ZERO, 0));
-                *workers.lock().unwrap().entry(format!("{:?}", thread::current().id())).or_insert(0) += 1;
-                // Give the other threads a turn.
-                thread::sleep(Duration::from_micros(10));
+                let mut workers = workers.lock().unwrap();
+                *workers.entry(format!("{:?}", thread::current().id())).or_insert(0) += 1;
+                another.notify_all();
+                // Keep this item until a second thread has one. On a busy computer a thread can take long to start.
+                drop(another.wait_timeout_while(workers, Duration::from_secs(300), |workers| threads > 1 && workers.len() < 2).unwrap());
                 Ok::<_, io::Error>(item * 2)
             });
             assert_eq!(results.unwrap(), items.iter().map(|item| item * 2).collect::<Vec<_>>());
