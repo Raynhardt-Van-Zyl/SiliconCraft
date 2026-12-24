@@ -134,6 +134,24 @@ fn saved_signals_are_there_or_the_run_is_refused() -> Result<()> {
     Ok(())
 }
 
+/// The two names are one net, and a cell with a port `gnd` can only be on it.
+#[test]
+#[ignore = "needs an installed ngspice"]
+fn gnd_is_the_ground_in_every_text_of_a_run() -> Result<()> {
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("cells {}.lib", std::process::id()));
+    fs::write(&path, ".global GND\n.subckt load a GND\nR1 a gnd 1k\n.ends\n").expect("a file of cells");
+    let cells = [ModelFile { path: path.clone(), sha256: None, section: None }];
+    let run = |netlist: &str, testbench: &str| simulate_with(netlist, testbench, &cells, &Analysis::OperatingPoint);
+    let point = run("R1 in a 1k\nX1 a gnd load\nX2 a 0 load", "V1 in Gnd 3\n.save v(a) v(a,gnd) v(GND) v(0)");
+    let refused = run("R1 in a 1k\nX1 a vss load\nR2 vss 0 1k", "V1 in 0 3");
+    let _ = fs::remove_file(path);
+    // Two of 1k in parallel, behind one.
+    assert!((real(&point?, "v(a)")[0] - 1.0).abs() < 1e-9);
+    let refused = refused.expect_err("a port gnd on another net").to_string();
+    assert!(refused.contains("\"X1 a vss load\" connects \"vss\" to the port \"gnd\" of \"load\""), "{refused}");
+    Ok(())
+}
+
 #[test]
 #[ignore = "needs an installed ngspice"]
 fn a_circuit_that_cannot_be_simulated_is_refused() {

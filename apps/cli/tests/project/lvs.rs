@@ -318,6 +318,39 @@ fn fingers_match_one_transistor_only_with_merge() {
     assert_eq!((&report["merge"], &report["layout_merges"]), (&json!("widths"), &json!([{ "device": "M_100_0", "from": ["M_100_0", "M_300_0"] }])));
 }
 
+/// `gnd` and `0` are one net in the netlist, and two in a layout that does not connect them.
+#[test]
+fn the_ground_is_one_net_by_either_name() {
+    let (shapes, mut labels) = inverter();
+    labels[0].2 = "GND";
+    let (sandbox, _, _) = project(&shapes, &labels);
+    let circuit = SCHEMATIC.replace("vdd vss w", "vdd w").replace("vss vss", "gnd 0");
+    fs::write(sandbox.0.join("inv.cir"), &circuit).unwrap();
+    has_lines(&lvs(&sandbox, &[], 0), &["Matched: 2 device(s) and 4 net(s) correspond"]);
+    assert_eq!(lvs_json(&sandbox, 0)["ports_named_gnd_on_other_nets"], json!([]));
+
+    // A cell with the port on a supply is what the layout is, but not what ngspice simulates.
+    let (shapes, mut labels) = inverter();
+    let (sandbox, _, _) = project(&shapes, &labels);
+    let cell = SCHEMATIC.replace("subckt inverter", "subckt cell").replace("vss", "gnd");
+    fs::write(sandbox.0.join("inv.cir"), format!("{cell}.subckt inverter in out vdd vss\nX1 in out vdd vss cell\n.ends\n")).unwrap();
+    let note = "  Port \"gnd\" of \"cell\" in the netlist is on the net that its 1 instance(s) give it, which is not the ground. ngspice would connect it \
+                to the ground";
+    has_lines(&lvs(&sandbox, &[], 0), &["Matched: 2 device(s) and 4 net(s) correspond", note]);
+    let expected = json!([{ "side": "netlist", "subcircuit": "cell", "port": "gnd", "instances": 1 }]);
+    assert_eq!(lvs_json(&sandbox, 0)["ports_named_gnd_on_other_nets"], expected);
+
+    // The strip at the substrate tap without the rail that joins it to the source.
+    let mut open = shapes;
+    open.iter_mut().filter(|(_, area)| *area == [0, -200, 900, -100]).for_each(|(_, area)| *area = [0, -200, 400, -100]);
+    labels[0].2 = "gnd";
+    labels.push((METAL1, [560, -150], "0"));
+    let (sandbox, _, _) = project(&open, &labels);
+    fs::write(sandbox.0.join("inv.cir"), circuit).unwrap();
+    let text = lvs(&sandbox, &[], 2);
+    assert!(text.contains("\"0\", \"gnd\" are all names of the ground, but the nets with them do not connect: "), "{text}");
+}
+
 #[test]
 fn a_comparison_that_cannot_run_exits_with_1() {
     let (shapes, labels) = inverter();

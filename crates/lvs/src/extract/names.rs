@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 use siliconcraft_connectivity::{Connectivity, PlacedLabel, UnattachedReason};
 use siliconcraft_database::CellView;
 use siliconcraft_geometry::Rect;
-use siliconcraft_netlist::is_name;
+use siliconcraft_netlist::{is_ground, is_name, net_key};
 use siliconcraft_pdk::LayerId;
 
 use super::{Finding, LinkedNames, Place, Problem};
@@ -50,10 +50,17 @@ struct Given<'a> {
 }
 
 impl<'a> Given<'a> {
-    /// The first spelling of each name, in byte order.
+    /// The first spelling of each name, in byte order. All names of the ground are one.
     fn different(&self) -> Vec<(&'a str, &'a PlacedLabel)> {
         let mut seen = HashSet::new();
-        self.usable.iter().filter(|(name, _)| seen.insert(folded(name))).map(|(&name, &label)| (name, label)).collect()
+        self.usable.iter().filter(|(name, _)| seen.insert(net_key(name))).map(|(&name, &label)| (name, label)).collect()
+    }
+
+    /// The name for the net: the first one, but `gnd` before `0`, which no port can have.
+    fn name(&self) -> Option<&'a str> {
+        let (&first, _) = self.usable.first_key_value()?;
+        let other = self.usable.keys().find(|name| first == "0" && is_ground(name) && **name != first);
+        Some(other.copied().unwrap_or(first))
     }
 }
 
@@ -69,7 +76,7 @@ impl Names {
                 names.entry(&label.text).or_insert(label);
             }
         }
-        // For each name in lower case: its first spelling, and every net it is on with its first label there.
+        // For each name by its key: every net it is on, with its first spelling and label there.
         let mut on: BTreeMap<String, Vec<(usize, &str, &PlacedLabel)>> = BTreeMap::new();
         for (&net, given) in &given {
             let different = given.different();
@@ -79,13 +86,21 @@ impl Names {
                 findings.push(Finding { problem: Problem::Short { net, names }, places });
             }
             for (name, label) in different {
-                on.entry(folded(name)).or_default().push((net, name, label));
+                on.entry(net_key(name)).or_default().push((net, name, label));
             }
         }
         for nets in on.values().filter(|nets| nets.len() > 1) {
-            let name = nets.iter().map(|(_, name, _)| *name).min().unwrap_or_default().to_owned();
             let places = nets.iter().map(|(.., label)| anchor(label)).collect();
-            findings.push(Finding { problem: Problem::NameOnSeveralNets { name, nets: nets.iter().map(|(net, ..)| *net).collect() }, places });
+            let mut names: Vec<&str> = nets.iter().map(|(_, name, _)| *name).collect();
+            let nets = nets.iter().map(|(net, ..)| *net).collect();
+            names.sort_unstable();
+            names.dedup_by_key(|name| folded(name));
+            // Only the ground has several names.
+            let problem = match names[..] {
+                [name] => Problem::NameOnSeveralNets { name: name.to_owned(), nets },
+                _ => Problem::GroundOnSeveralNets { names: names.into_iter().map(str::to_owned).collect(), nets },
+            };
+            findings.push(Finding { problem, places });
         }
         for given in given.values() {
             for (&name, label) in &given.unusable {
@@ -97,8 +112,8 @@ impl Names {
         let mut nets = vec![String::new(); connectivity.nets().len()];
         let mut labelled = Vec::new();
         for (&net, given) in &given {
-            if let Some((&name, _)) = given.usable.first_key_value()
-                && on.get(&folded(name)).and_then(|nets| nets.first()).is_some_and(|(first, ..)| *first == net)
+            if let Some(name) = given.name()
+                && on.get(&net_key(name)).and_then(|nets| nets.first()).is_some_and(|(first, ..)| *first == net)
             {
                 nets[net] = name.to_owned();
                 labelled.push(name);
@@ -116,9 +131,9 @@ impl Names {
             let mut seen = HashSet::new();
             let mut ports = Vec::new();
             for port in view.ports.values() {
-                let name = folded(&port.name);
+                let name = net_key(&port.name);
                 let report = |problem| Finding { problem, places: Vec::new() };
-                if !is_name(&port.name) || name == "0" || !seen.insert(name.clone()) {
+                if !is_name(&port.name) || port.name == "0" || !seen.insert(name.clone()) {
                     findings.push(report(Problem::UnusableName { name: port.name.clone() }));
                     continue;
                 }
@@ -126,9 +141,13 @@ impl Names {
                 if net.is_none() {
                     findings.push(report(Problem::PortWithoutNet { name: port.name.clone() }));
                 }
+                // A net that is only labelled `0` gets the name of its port.
+                if let Some(net) = net.filter(|&net| nets[net] == "0") {
+                    nets[net].clone_from(&port.name);
+                }
                 // On a net with several names, another one may stand for it. Then this port has no net in the
                 // netlist, and the short is reported.
-                let spelled = net.map(|net| &nets[net]).filter(|spelled| folded(spelled) == name);
+                let spelled = net.map(|net| &nets[net]).filter(|spelled| net_key(spelled) == name);
                 ports.push(spelled.unwrap_or(&port.name).clone());
             }
             (ports, PortSource::ViewPorts)

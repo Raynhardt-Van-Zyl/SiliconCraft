@@ -3,12 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use siliconcraft_database::{CellId, CellView, Database, Instance, InstanceId, ViewKind};
-use siliconcraft_netlist::{DeviceInstance, Dialect, Netlist, Subcircuit, SubcircuitInstance, parse_spice_number, write};
+use siliconcraft_netlist::{DeviceInstance, Dialect, Netlist, Subcircuit, SubcircuitInstance, is_ground, parse_spice_number, write};
 
 use crate::item::check_name;
 use crate::nets::{Source, Sources, trace};
 use crate::read::{Masters, Sheet};
-use crate::{ErcObject, MAX_CONNECTIONS, MAX_PINS_PER_VIEW, NetName, Nets, Refusal, Result, Symbol, folded, is_ground, locate, place};
+use crate::{ErcObject, MAX_CONNECTIONS, MAX_PINS_PER_VIEW, NetName, Nets, Refusal, Result, Symbol, folded, locate, place};
 
 const WHAT: &str = "schematic::to_netlist";
 
@@ -113,7 +113,7 @@ impl Device {
 ///
 /// - A view that [`nets`](crate::nets()) refuses, a net with two names, and a label or dot that does
 ///   nothing. Other rules of [`erc`](crate::erc()) are not checked here: run it too.
-/// - A net named `0` or `gnd`, and names that differ only in case, among the nets or the element names of
+/// - A net with a name of the ground, which [`is_ground`] tells: `0`, or `gnd` in any case. And names that differ only in case, among the nets or the element names of
 ///   one cell or among the subcircuits.
 /// - A cell whose name is outside the rule in the crate documentation.
 /// - A cell that has neither a schematic nor an entry in `devices`, or both; a cell with two entries; and a

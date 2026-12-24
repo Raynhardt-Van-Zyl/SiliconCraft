@@ -164,7 +164,9 @@ fn model(shapes: &[Shape], labels: &[(LayerId, Point, &str)], technology: &Techn
         let around = [(0, 0), (-1, 0), (0, -1), (-1, -1)].map(|(dx, dy)| (layer, (at.x + dx, at.y + dy)));
         let nets: BTreeSet<Net> = around.iter().filter_map(|site| expected.sites.get(site)).copied().collect();
         if nets.len() == 1 {
-            names.entry(*nets.first().unwrap()).or_default().entry(text.to_lowercase()).or_default().push(text);
+            // Two words for one name.
+            let name = if text.to_lowercase() == "gnd" { "0".to_owned() } else { text.to_lowercase() };
+            names.entry(*nets.first().unwrap()).or_default().entry(name).or_default().push(text);
         } else {
             findings.push(Finding {
                 problem: Problem::LooseLabel { text: text.into(), conductor: None },
@@ -174,15 +176,23 @@ fn model(shapes: &[Shape], labels: &[(LayerId, Point, &str)], technology: &Techn
     }
     let is_connected = |net: Net| layers_of[&net].len() > 1 || names.contains_key(&net);
     for names in names.values().filter(|names| names.len() > 1) {
-        let names = names.values().map(|spellings| (*spellings.iter().min().unwrap()).to_owned()).collect();
+        let mut names: Vec<_> = names.values().map(|spellings| (*spellings.iter().min().unwrap()).to_owned()).collect();
+        names.sort_unstable();
         findings.push(Finding { problem: Problem::Short { net: 0, names }, places: vec![] });
     }
     let folded: BTreeSet<&String> = names.values().flat_map(BTreeMap::keys).collect();
     for name in folded {
         let nets: Vec<_> = names.values().filter_map(|names| names.get(name)).collect();
         if nets.len() > 1 {
-            let first = nets.into_iter().flatten().min().unwrap();
-            findings.push(Finding { problem: Problem::NameOnSeveralNets { name: (*first).into(), nets: vec![] }, places: vec![] });
+            // Of each net the first spelling. If some are 0 and some are not, those are two names.
+            let firsts: BTreeSet<&str> = nets.iter().map(|spellings| *spellings.iter().min().unwrap()).collect();
+            let zero = firsts.contains("0").then_some("0");
+            let word = firsts.iter().copied().find(|name| *name != "0");
+            let problem = match (zero, word) {
+                (Some(zero), Some(word)) => Problem::GroundOnSeveralNets { names: vec![zero.into(), word.into()], nets: vec![] },
+                (name, other) => Problem::NameOnSeveralNets { name: name.or(other).unwrap().into(), nets: vec![] },
+            };
+            findings.push(Finding { problem, places: vec![] });
         }
     }
 
@@ -365,7 +375,7 @@ fn comparable(finding: &Finding) -> String {
             *net = 0;
             finding.places.clear();
         }
-        Problem::NameOnSeveralNets { nets, .. } => {
+        Problem::NameOnSeveralNets { nets, .. } | Problem::GroundOnSeveralNets { nets, .. } => {
             nets.clear();
             finding.places.clear();
         }
@@ -602,7 +612,7 @@ fn cases() -> impl Strategy<Value = Case> {
         3 => (0usize..13, any_rect).prop_map(|(layer, area)| Edit::Add(layer, area)),
     ];
     // On a shape, or at its edge, if the layer of the shape conducts.
-    let label = (0usize..16, 0i64..14, 0i64..14, 0usize..4);
+    let label = (0usize..16, 0i64..14, 0i64..14, 0usize..7);
     let placed = (0usize..8, -20i64..20, -20i64..20, prop::collection::vec(any::<bool>(), 24));
     (0usize..12, prop::collection::vec(edit, 0..5), prop::collection::vec(label, 0..4), placed).prop_map(|(start, edits, labels, placed)| {
         let mut shapes = starts().swap_remove(start);
@@ -634,7 +644,7 @@ fn cases() -> impl Strategy<Value = Case> {
             .filter(|((layer, _), ..)| conducts.contains(layer));
         let labels = named.map(|((layer, area), x, y, name)| {
             let at = p(area.min.x + x % (area.max.x - area.min.x + 1), area.min.y + y % (area.max.y - area.min.y + 1));
-            (layer, at, ["a", "A", "b", "c"][name])
+            (layer, at, ["a", "A", "b", "c", "0", "gnd", "GND"][name])
         });
         let labels = labels.collect();
         let (orientation, x, y, inside) = placed;
@@ -668,6 +678,7 @@ fn random_layouts_agree_with_a_model_of_unit_squares() {
         "BodiesNotIsolated",
         "Short",
         "NameOnSeveralNets",
+        "GroundOnSeveralNets",
         "LooseLabel",
         "DanglingCut",
     ];

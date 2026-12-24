@@ -22,6 +22,27 @@ fn resistor(name: &str, nets: &str, value: &str) -> DeviceInstance {
     }
 }
 
+/// ngspice reads both names as one net, so nothing has to be changed for it.
+#[test]
+fn a_netlist_keeps_the_names_it_has_for_the_ground() -> Result<()> {
+    let cards = [
+        ".global gnd",
+        ".subckt inv a GND",
+        "R1 a gnd 1",
+        "R2 a 0 1",
+        ".ends inv",
+        "R1 b Gnd 1",
+        "X1 b gnd inv",
+        "X2 b 0 inv",
+        ".save v(gnd) v(b,GND) v(0)",
+        ".ic v(gnd)=0",
+        ".nodeset v(0)=0",
+    ];
+    let text = format!("title\n{}\n.end\n", cards.join("\n"));
+    assert_eq!(write(&parse(&text, Dialect::Ngspice)?, Dialect::Ngspice)?, text);
+    Ok(())
+}
+
 fn example() -> Netlist {
     let mos = DeviceInstance {
         name: "M1".into(),

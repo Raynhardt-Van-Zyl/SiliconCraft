@@ -1,16 +1,18 @@
 //! One side as one flat circuit, with every value worked out.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use siliconcraft_netlist::{DeviceInstance, Netlist, Subcircuit, SubcircuitInstance, flatten};
+use siliconcraft_netlist::{DeviceInstance, Netlist, Subcircuit, SubcircuitInstance, flatten_as_drawn, is_ground, net_key};
 
 use crate::circuit::{Rules, folded, locate, positional};
-use crate::{Refusal, Result, Source};
+use crate::{GroundPort, Refusal, Result, Side, Source};
 
 /// Flatten one side, without reading the values that `rules` ignore. `place` starts the reason of a refusal.
 ///
-/// This refuses some netlists that `flatten` accepts: one with files that were not read, which could define or join
+/// A port `gnd` is on the net that its instance gives it, as [`flatten_as_drawn`] says and as a layout is drawn.
+///
+/// This refuses some netlists that `flatten_as_drawn` accepts: one with files that were not read, which could define or join
 /// anything, one with models inside a subcircuit, which have no name that the other side could use, and one in which
 /// [`Hierarchy`] finds something that the flat circuit would not show.
 pub(crate) fn flat(source: Source<'_>, rules: &Rules, what: &'static str, place: &str) -> Result<Subcircuit> {
@@ -19,7 +21,7 @@ pub(crate) fn flat(source: Source<'_>, rules: &Rules, what: &'static str, place:
         return Err(unsupported(format!("the netlist includes {path:?}, which has not been read")));
     }
     let netlist = without_ignored(source.netlist, rules);
-    let circuit = flatten(&netlist, source.top).map_err(|refusal| locate(refusal, what, place))?;
+    let circuit = flatten_as_drawn(&netlist, source.top).map_err(|refusal| locate(refusal, what, place))?;
     let hierarchy = Hierarchy::new(&netlist, source.top);
     hierarchy.refuse_empty().and_then(|()| hierarchy.refuse_outer_words()).map_err(unsupported)?;
     if let Some(model) = circuit.models.first() {
@@ -27,6 +29,36 @@ pub(crate) fn flat(source: Source<'_>, rules: &Rules, what: &'static str, place:
         return Err(unsupported(format!("the model {:?} {reason}; define it outside the subcircuits", model.name)));
     }
     Ok(circuit)
+}
+
+/// The ports named `gnd` that are on another net than the ground somewhere under the top, for a netlist that [`flat`]
+/// accepted.
+pub(crate) fn ground_ports(source: Source<'_>, side: Side) -> Vec<GroundPort> {
+    let circuits = &source.netlist.subcircuits;
+    let hierarchy = Hierarchy::new(source.netlist, source.top);
+    // For each port of each circuit, whether it is on another net somewhere. Those above a circuit come before it.
+    let mut is_elsewhere: Vec<Vec<bool>> = circuits.iter().map(|circuit| vec![false; circuit.ports.len()]).collect();
+    if let Some(&top) = hierarchy.order.first() {
+        is_elsewhere[top] = circuits[top].ports.iter().map(|port| !is_ground(port)).collect();
+    }
+    let mut found: BTreeMap<usize, GroundPort> = BTreeMap::new();
+    for &at in &hierarchy.order {
+        let ports: HashMap<String, usize> = circuits[at].ports.iter().map(|port| net_key(port)).zip(0..).collect();
+        for instance in &circuits[at].instances {
+            // A library transistor is no subcircuit here.
+            let Some(child) = hierarchy.position(&instance.subcircuit) else { continue };
+            for (place, (port, net)) in circuits[child].ports.iter().zip(&instance.connections).enumerate() {
+                if ports.get(&net_key(net)).map_or(!is_ground(net), |&port| is_elsewhere[at][port]) {
+                    is_elsewhere[child][place] = true;
+                    if is_ground(port) {
+                        let new = || GroundPort { side, subcircuit: circuits[child].name.clone(), port: port.clone(), instances: 0 };
+                        found.entry(child).or_insert_with(new).instances += 1;
+                    }
+                }
+            }
+        }
+    }
+    found.into_values().collect()
 }
 
 /// The netlist with an `M` in place of every instance of a subcircuit that `models` lists, with the same name,
@@ -94,6 +126,8 @@ fn without_ignored<'a>(netlist: &'a Netlist, rules: &Rules) -> Cow<'a, Netlist> 
 /// The subcircuits of a netlist that `flatten` accepted.
 struct Hierarchy<'a> {
     netlist: &'a Netlist,
+    /// Each subcircuit by its name in lower case.
+    positions: HashMap<String, usize>,
     /// For each instance in each subcircuit, the position of what it is an instance of.
     children: Vec<Vec<usize>>,
     /// The top and everything under it, each after all that contain it.
@@ -132,7 +166,11 @@ impl<'a> Hierarchy<'a> {
             }
             next += 1;
         }
-        Self { netlist, children, order }
+        Self { netlist, positions, children, order }
+    }
+
+    fn position(&self, name: &str) -> Option<usize> {
+        self.positions.get(&folded(name)).copied()
     }
 
     /// Refuse an instance of a subcircuit with nothing in it. It leaves no trace in the flat circuit, and usually

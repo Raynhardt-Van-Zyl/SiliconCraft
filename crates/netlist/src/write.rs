@@ -1,6 +1,7 @@
 //! A netlist to text.
 
 use crate::card::Card;
+use crate::ground::refuse_second_ground;
 use crate::parse::Builder;
 use crate::{DeviceInstance, Dialect, Model, Netlist, Refusal, Result, Subcircuit, SubcircuitInstance, locate};
 
@@ -12,6 +13,9 @@ const WHAT: &str = "netlist::write";
 /// Anything that would not read back is refused with the item it is in: a name with a blank in it,
 /// an element letter that does not match its name, a title in CDL. Each card is read back as it is
 /// written, under the rules `parse` applies.
+///
+/// Every net keeps its name, so a netlist that calls the ground both `0` and `gnd` still does. For ngspice that is one net.
+/// For SPICE3 and CDL such a name can mean another net, and the write is refused as [`parse`](crate::parse) would refuse it.
 ///
 /// The text holds the title, the includes, the parameters, the global nets, the models, the subcircuits, the
 /// main circuit and then the directives, with one card on each line however long it is. Each `.param` card
@@ -54,6 +58,7 @@ pub fn write(netlist: &Netlist, dialect: Dialect) -> Result<String> {
     for directive in directives {
         writer.card(&Card::Directive(directive.clone()), || directive.head().to_owned())?;
     }
+    refuse_second_ground(subcircuits, dialect).map_err(|refusal| locate(refusal, WHAT, ""))?;
     if dialect != Dialect::Cdl {
         writer.line(".end");
     }
