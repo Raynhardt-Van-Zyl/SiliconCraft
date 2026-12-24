@@ -36,7 +36,7 @@ fn reads_an_ascii_transient_with_its_metadata() -> Result<()> {
     let sweep = set.sweep.as_ref().expect("a transient has a sweep");
     assert_eq!((sweep.name.as_str(), &sweep.quantity, &sweep.values[..]), ("time", &Quantity::Time, &[0.0, 1e-9][..]));
     assert_eq!(set.signals.iter().map(|signal| signal.name.as_str()).collect::<Vec<_>>(), ["v(out)", "i(v1)"]);
-    assert_eq!(set.signals[0].quantity.unit(), Some("V"));
+    assert_eq!(set.signals[0].quantity.unit().as_deref(), Some("V"));
     assert_eq!(real(&set.signals[0].values), [1.0, 0.999]);
     let current = real(&set.signals[1].values);
     assert!(current[0] == -0.0025 && current[1].is_nan(), "a recorded NaN is kept");

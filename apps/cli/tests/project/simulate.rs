@@ -322,16 +322,97 @@ fn an_operating_point_prints_its_values() {
         "tool 回路/result.raw",
         &raw("Operating Point", &[("v(in)", "voltage"), ("v(out)", "voltage"), ("i(vdd)", "current")], &[vec![0.0, 1.8, -1e-12]]),
     );
-    let report = lab.simulate("--measure \"value v(out)\" --waveforms op.csv", 0);
+    let report = lab.simulate("--derive \"drop = v(out)-v(in)\" --measure \"value v(out)\" --waveforms op.csv", 0);
     assert!(
         report.contains(
-            "Analysis .op\nOperating point\n  \"v(in)\" = 0.0 V\n  \"v(out)\" = 1.8 V\n  \"i(vdd)\" = -1e-12 A\nMeasured\n  value v(out) = 1.8 V\n"
+            "Analysis .op\nOperating point\n  \"v(in)\" = 0.0 V\n  \"v(out)\" = 1.8 V\n  \"i(vdd)\" = -1e-12 A\nDerived signals\n  drop = v(out)-v(in) = 1.8 V\nMeasured\n  value v(out) = 1.8 V\n"
         ),
         "{report}"
     );
-    assert_eq!(lab.read("op.csv"), "v(in),v(out),i(vdd)\n0.0,1.8,-1e-12\n");
-    let report = lab.json("", 0);
+    assert_eq!(lab.read("op.csv"), "v(in),v(out),i(vdd),drop\n0.0,1.8,-1e-12,1.8\n");
+    let report = lab.json("--derive \"power = v(out)*i(vdd)\"", 0);
+    assert_eq!((&report["derived"][0]["value"], &report["derived"][0]["unit"]), (&json!(1.8 * -1e-12), &json!("W")));
     assert_eq!((&report["sweep"], &report["signals"][1]), (&Value::Null, &json!({ "name": "v(out)", "unit": "V", "value": 1.8 })));
+}
+
+/// An ngspice raw file of an AC analysis with these signals behind the frequency.
+fn raw_response(names: &[(&str, &str)], points: &[(f64, Vec<[f64; 2]>)]) -> String {
+    let mut text = format!(
+        "Title: a title\nDate: Tue Dec 22 10:00:00  2026\nPlotname: AC Analysis\nFlags: complex\nNo. Variables: {}\nNo. Points: {}\nVariables:\n\t0\tfrequency\tfrequency\tgrid=3\n",
+        names.len() + 1,
+        points.len()
+    );
+    for (index, (name, kind)) in names.iter().enumerate() {
+        text.push_str(&format!("\t{}\t{name}\t{kind}\n", index + 1));
+    }
+    text.push_str("Values:\n");
+    for (index, (frequency, values)) in points.iter().enumerate() {
+        text.push_str(&format!(" {index}\t{frequency:e},0.0\n"));
+        values.iter().for_each(|[re, im]| text.push_str(&format!("\t{re:e},{im:e}\n")));
+        text.push('\n');
+    }
+    text
+}
+
+/// A low pass with its corner at 1 MHz, behind an input of 0.5j V.
+#[test]
+fn a_gain_is_derived_measured_and_written() {
+    let lab = Lab::new("copy result.raw");
+    let bench = TESTBENCH.replace("VIN in 0 0", "VIN in 0 0 AC 0.5 90").replace(".dc VIN 0 1.8 0.1m", ".ac dec 50 1k 100meg");
+    lab.write("tb.cir", &bench);
+    let points = (0..=250).map(|index| 1e3 * 10_f64.powf(f64::from(index) / 50.0)).map(|frequency| {
+        let ratio = frequency / 1e6;
+        let square = 1.0 + ratio * ratio;
+        // 0.5j / (1 + j ratio)
+        (frequency, vec![[0.0, 0.5], [0.5 * ratio / square, 0.5 / square], [1e-6, 0.0]])
+    });
+    let names = [("v(in)", "voltage"), ("v(out)", "voltage"), ("i(vdd)", "current")];
+    lab.write("tool 回路/result.raw", &raw_response(&names, &points.collect::<Vec<_>>()));
+    let derived = "--derive \"Gain = V(out)/v(in)\" --derive \"level = db20(gain)\" --derive \"ph = phase_deg(gain)\"";
+    let measured = "--measure \"bandwidth GAIN\" --measure \"cross level falling -3.0103\" --measure \"value ph at 1meg\" --measure \"max level\"";
+    let report = lab.simulate(&format!("{derived} {measured} --waveforms out.csv"), 0);
+    let lines = "Derived signals\n  gain = V(out)/v(in), complex, a number without a unit\n  level = db20(gain), in dB\n  ph = phase_deg(gain), in deg\nMeasured\n";
+    assert!(report.contains("3 signal(s): \"v(in)\", \"v(out)\", \"i(vdd)\"\n") && report.contains(lines), "{report}");
+    let measured = values(&report);
+    let value = |name: &str| measured.iter().find(|(found, _)| found.starts_with(name)).unwrap().1;
+    assert!((value("bandwidth") / 1e6 - 1.0).abs() < 1e-3 && (value("cross level") / 1e6 - 1.0).abs() < 1e-3, "{report}");
+    assert!((value("value ph") + 45.0).abs() < 1e-9 && value("max level").abs() < 1e-5, "{report}");
+    for unit in ["Hz\n", " deg\n", " dB\n"] {
+        assert!(report.contains(unit), "{report}");
+    }
+    let csv = lab.read("out.csv");
+    assert!(csv.starts_with("frequency,re(v(in)),im(v(in)),re(v(out)),im(v(out)),re(i(vdd)),im(i(vdd)),re(gain),im(gain),level,ph\n1000.0,0.0,0.5,"));
+
+    // What is wrong with one signal is no reason to lose the others.
+    let some = "--derive \"pole = 1/im(v(in)/v(in))\" --derive \"z = v(in)/i(vdd)\" --derive \"half = z/2\" --derive \"none = v(x)\" --derive \"more = none+1\"";
+    let report = lab.simulate(&format!("{some} --measure \"max more\" --measure \"max z\" --waveforms some.csv"), 2);
+    for expected in [
+        "  pole = 1/im(v(in)/v(in)): not derived, at character 2 of the expression, \"/im(v(in)/v(in))\": 1.0 / 0.0 is not a finite number at point 0",
+        "  z = v(in)/i(vdd), complex, in ohm\n  half = z/2, complex, in a unit that the expression does not say\n",
+        "  none = v(x): not derived, there is no signal \"v(x)\", only \"frequency\", \"v(in)\", \"v(out)\", \"i(vdd)\", \"z\", \"half\"\n",
+        "  more = none+1: not derived, it uses \"none\", which could not be derived\n",
+        "  max more: not measured, \"more\" could not be derived\n",
+        "  max z: not measured, the signal \"z\" is complex",
+        "ERC passed",
+    ] {
+        assert!(report.contains(expected), "{report}\nlacks: {expected}");
+    }
+    assert!(lab.read("some.csv").lines().next().unwrap().ends_with(",re(z),im(z),re(half),im(half)"));
+
+    let report = lab.json(&format!("{derived} --derive \"none = v(x)\" --derive \"half = gain/2\""), 2);
+    assert_eq!(report["derived"][0], json!({ "name": "gain", "expression": "V(out)/v(in)", "unit": null, "unit_is_known": true, "complex": true }));
+    assert_eq!(report["derived"][1], json!({ "name": "level", "expression": "db20(gain)", "unit": "dB", "unit_is_known": true, "complex": false }));
+    assert!(report["derived"][3]["reason"].as_str().unwrap().contains("no signal \"v(x)\"") && report["derived"][3]["unit"].is_null());
+    assert_eq!(report["derived"][4]["unit_is_known"], json!(false));
+    assert_eq!(report["signals"].as_array().unwrap().len(), 3, "only those of ngspice");
+
+    // What this analysis can never give is said before ngspice runs.
+    lab.write("tool 回路/ngspice.run", "write ran");
+    let refusal = lab.simulate("--derive \"power = v(in)*i(vdd)\"", 1);
+    assert!(
+        refusal.contains("--derive \"power\" cannot come from this analysis: at character 6 of the expression, \"*i(vdd)\": the product"),
+        "{refusal}"
+    );
 }
 
 #[test]
@@ -439,6 +520,20 @@ fn mistakes_are_reported_before_anything_runs() {
     }
     let started = refused("--testbench own.cir --corner slow --measure \"peak v(out)\"");
     assert!(started.contains("is none of these forms"), "{started}");
+    let twice = refused("--testbench own.cir --corner slow --derive \"a = v(in)\" --derive \"a = v(out)\"");
+    assert!(twice.contains("two derived signals have the name \"a\"") && !twice.contains("Install ngspice"), "{twice}");
+    assert!(refused("--testbench own.cir --corner slow --derive \"a = -2^2\"").contains("Write -(a^b) or (-a)^b"));
+    for (derivation, expected) in [
+        (
+            "ph = phase_deg(v(out))",
+            "\"ph\" cannot come from this analysis: at character 1 of the expression, \"phase_deg(v(out))\": phase_deg needs complex",
+        ),
+        ("sum = v(out)+i(vdd)", "this puts V and A together"),
+        ("out = 2*v(out)", "the result has \"v(out)\", so the name \"out\" could mean that. Choose another name"),
+    ] {
+        let refusal = refused(&format!("--testbench tb.cir --corner slow --derive \"{derivation}\""));
+        assert!(refusal.contains(expected) && !refusal.contains("Install ngspice"), "{refusal}");
+    }
 
     lab.write("out.csv", "mine");
     assert!(refused("--testbench tb.cir --corner slow --waveforms out.csv").contains("out.csv already exists"));

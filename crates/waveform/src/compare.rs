@@ -83,7 +83,7 @@ pub enum Difference {
 ///
 /// Refused: a negative or non-finite tolerance, NaN or infinite samples, a sweep that is not
 /// strictly monotonic, sweeps over different quantities or without a shared point, a sweep in only
-/// one run, and a signal name that occurs twice in a run.
+/// one run, a signal name that occurs twice in a run, and a phase that is not unwrapped.
 pub fn compare(a: &WaveformSet, b: &WaveformSet, tolerance: Tolerance) -> Result<Vec<Difference>> {
     if [tolerance.absolute, tolerance.relative].iter().any(|allowance| !allowance.is_finite() || *allowance < 0.0) {
         return Err(Refusal::invalid(WHAT, "a tolerance must be finite and not negative"));
@@ -117,6 +117,13 @@ pub fn compare(a: &WaveformSet, b: &WaveformSet, tolerance: Tolerance) -> Result
             let (a, b) = (signal.quantity.clone(), other.quantity.clone());
             differences.push(Difference::Quantity { signal: signal.name.clone(), a, b });
             continue;
+        }
+        if signal.quantity == Quantity::WrappedPhase {
+            let reason = format!(
+                "the phase {:?} jumps by 360 degrees where it passes 180, so two equal phases can be far apart. Derive both with unwrapped_phase_deg",
+                signal.name
+            );
+            return Err(Refusal::unsupported(WHAT, reason));
         }
         differences.extend(worst(&run_a, signal, &run_b, other, tolerance));
     }

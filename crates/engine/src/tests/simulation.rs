@@ -3,11 +3,11 @@
 
 use siliconcraft_adapters::{Analysis, RunOptions, Tool, ToolVersion};
 use siliconcraft_netlist::{Dialect, write};
-use siliconcraft_waveform::Quantity;
+use siliconcraft_waveform::{Quantity, derive};
 
 use super::schematics::{inverter, project, reason_of};
 use super::*;
-use crate::{PreparedSimulation, SimulationJob};
+use crate::{PreparedSimulation, SimulationJob, add_derived, parse_spice_number, read_derivations};
 
 type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 
@@ -335,6 +335,81 @@ fn a_large_testbench_is_checked_without_deep_recursion_or_long_refusals() -> Tes
     let analyses = ".op\n".repeat(1000);
     let reason = lab.refused(&format!("title\nX1 a y vdd 0 INV\n{analyses}"));
     assert!(reason.contains("1000 analyses") && reason.len() < 1000, "{reason}");
+    Ok(())
+}
+
+/// An expression and a testbench never disagree on what a number means.
+#[test]
+fn a_number_in_an_expression_is_the_number_of_spice() {
+    let one = WaveformSet::default();
+    let mut read = 0;
+    for digits in ["1", "0.9", "4.70", ".5", "3.", "0", "123456789.123456789"] {
+        for suffix in
+            ["", "e3", "e-9", "E+2", "t", "g", "G", "meg", "MEG", "k", "K", "m", "u", "U", "n", "p", "f", "M", "F", "mil", "a", "V", "Hz", "pF", "x"]
+        {
+            let text = format!("{digits}{suffix}");
+            // What is refused here can be read there, because units and capitals are left to those who know SPICE.
+            let Ok(signal) = derive(&one, &text) else { continue };
+            read += 1;
+            let expected: f64 = parse_spice_number(&text).unwrap().parse().unwrap();
+            assert_eq!(signal.values, Values::Real(vec![expected]), "{text}");
+        }
+    }
+    assert_eq!(read, 7 * 17, "digits and suffixes that both read");
+}
+
+#[test]
+fn derivations_have_the_names_of_ngspice() -> TestResult {
+    let signal = |name: &str| Signal { name: name.into(), quantity: Quantity::Voltage, attributes: Vec::new(), values: Values::Real(vec![2.0, 4.0]) };
+    let sweep = Sweep { name: "time".into(), quantity: Quantity::Time, attributes: Vec::new(), values: vec![0.0, 1.0] };
+    let mut set = WaveformSet { sweep: Some(sweep), signals: vec![signal("v(out)"), signal("v(net-1)")], ..WaveformSet::default() };
+    let derivations = read_derivations(["Sum = V(OUT) + 'V(Net-1)'", "Half = SUM / 2"])?;
+    assert!(add_derived(&mut set, &derivations).iter().all(Result::is_ok));
+    assert_eq!((set.signals[3].name.as_str(), &set.signals[3].values), ("half", &Values::Real(vec![2.0, 4.0])));
+
+    let refused = |texts: &[&str]| reason_of(read_derivations(texts.iter().copied()));
+    assert!(refused(&["a = 1", "b = v(x)+"]).starts_with("\"b = v(x)+\": at the end of the expression"));
+    assert!(refused(&["a = 1", "A = 2"]).contains("two derived signals have the name \"a\""));
+    assert!(refused(&["a = v(0)*2"]).contains("\"v(0)\", which is the ground"));
+    assert!(refused(&["a = 'V(gnd)'"]).contains("the ground"));
+    assert!(read_derivations(["a = i(0)", "b = 'v(gnd!)'"]).is_ok());
+    let long = refused(&[&format!("a = {}", "1+".repeat(5000))]);
+    assert!(long.contains("at most 4096 are read") && long.len() < 300, "{long}");
+    Ok(())
+}
+
+/// A mistake that no result can mend is found before a simulation that may take hours.
+#[test]
+fn derivations_are_checked_against_the_analysis() -> TestResult {
+    let lab = Lab::new()?;
+    let check = |analysis: &str, texts: &[&str]| {
+        let bench = TESTBENCH.replace(".dc VA 0 1.8 1m", analysis).replace("VA a 0 0", "VA a 0 0 AC 1");
+        lab.prepare(&bench)?.check_derivations(&read_derivations(texts.iter().copied())?)
+    };
+    let refused = |analysis: &str, text: &str, expected: &str| {
+        let reason = reason_of(check(analysis, &["first = v(y)", text]));
+        assert!(reason.contains(" cannot come from this analysis: ") && reason.contains(expected), "{analysis}, {text}: {reason}");
+    };
+    let (op, dc, ac, tran) = (".op", ".dc VA 0 1.8 1m", ".ac dec 10 1 1meg", ".tran 1n 1u");
+    for analysis in [op, dc, tran] {
+        refused(analysis, "ph = phase_deg(first)", "at character 1 of the expression, \"phase_deg(first)\": phase_deg needs complex values");
+        check(analysis, &["power = v(y)*i(vdd)", "level = db10(power/1m)", "r = v(y)/i(vdd)", "first = v(y)^2"])?;
+    }
+    for analysis in [op, dc, ac, tran] {
+        refused(analysis, "sum = v(a)-i(vdd)", "this puts V and A together");
+        refused(analysis, "y = v(y)*2", "the result has \"v(y)\", so the name \"y\" could mean that");
+        // The unit of these is not known before the run, and a signal may not be there.
+        check(analysis, &["sum = v(a)+@m1[vth]", "gain = i(vdd)+'v(@m1[gm])'", "x = v(none)+none", "z = 1/(v(a)-v(a))"])?;
+    }
+    refused(op, "slope = deriv(v(y))", "deriv needs a sweep, and this result has none");
+    refused(ac, "power = v(y)*i(vdd)", "the product of a complex voltage and a complex current is not their power");
+    refused(ac, "low = min(v(y), 1)", "min needs real values, and these are complex");
+    refused(ac, "twice = 2*phase_deg(first)", "phase_deg jumps by 360 where it passes 180");
+    refused(tran, "sum = time+v(y)", "this puts s and V together");
+    check(ac, &["ph = phase_deg(v(y)/v(a))", "delay = 0-deriv(unwrapped_phase_deg(v(y)))/360", "level = db20(v(y))+db20(frequency)"])?;
+    // The voltage that is swept has a name of ngspice, and its slope against the sweep can have any unit.
+    check(dc, &["off = v(y)-'v(v-sweep)'", "slope = deriv(v(y))+1", "gm = deriv(i(vdd))+@m1[gm]"])?;
+    check(tran, &["edge = deriv(v(y))*time+v(a)", "charge = integ(i(vdd))"])?;
     Ok(())
 }
 

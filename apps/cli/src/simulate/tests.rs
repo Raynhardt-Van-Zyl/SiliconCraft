@@ -34,18 +34,22 @@ fn reads_every_option() {
     let least = request(NEEDED, &[]);
     assert_eq!((least.dir.as_path(), least.cell.as_str(), least.library.as_str()), (Path::new("chip"), "INV", "work"));
     assert_eq!((least.pdk.as_path(), least.testbench.as_path()), (Path::new("pdk"), Path::new("tb.cir")));
-    assert_eq!((least.timeout, least.json, least.measurements.len()), (Duration::from_secs(600), false, 0));
+    assert_eq!((least.timeout, least.json, least.measurements.len(), least.derivations.len()), (Duration::from_secs(600), false, 0, 0));
     assert_eq!((&least.corner, &least.waveforms, &least.ngspice, &least.run_folder), (&None, &None, &None, &None));
 
     let options = "--corner tt --waveforms out.csv --ngspice bin/ngspice --timeout 5 --run-folder run --json --measure";
-    let all =
-        request(&format!("--library=-odd --testbench tb.cir --pdk pdk {options}"), &["max  v(Y)", "--measure", "min v(y)", "--", "chip", "-INV"]);
+    let more = ["max  v(Y)", "--derive", "Gain = V(Y)/v(a)", "--measure", "min v(y)", "--derive", "level=db20(gain)", "--", "chip", "-INV"];
+    let all = request(&format!("--library=-odd --testbench tb.cir --pdk pdk {options}"), &more);
     assert_eq!((all.library.as_str(), all.cell.as_str(), all.corner.as_deref()), ("-odd", "-INV", Some("tt")));
     assert_eq!((all.waveforms, all.ngspice, all.run_folder), (Some("out.csv".into()), Some("bin/ngspice".into()), Some("run".into())));
     assert_eq!((all.timeout, all.json), (Duration::from_secs(5), true));
     // The text is kept, but for the blanks between its words.
     assert_eq!(all.measurements[0], AskedMeasurement { text: "max v(Y)".into(), measurement: Measurement::Max { signal: "v(y)".into() } });
     assert_eq!(all.measurements[1].text, "min v(y)");
+    // ngspice writes every name in lower case, so the new ones are in it too.
+    let derived: Vec<_> = all.derivations.iter().map(|derivation| (derivation.to_string(), derivation.expression().names().to_vec())).collect();
+    let names = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>();
+    assert_eq!(derived, [("gain = V(Y)/v(a)".to_owned(), names(&["v(y)", "v(a)"])), ("level = db20(gain)".to_owned(), names(&["gain"]))]);
 }
 
 #[test]
@@ -66,6 +70,13 @@ fn refuses_arguments_that_are_missing_repeated_or_unknown() {
         (&["--timeout", "1.5"], "must be a whole number"),
         (&["--timeout", "99999999999999999999"], "must be a whole number"),
         (&["--measure", "max"], "--measure \"max\" is none of these forms:\n  value <signal> at <x>"),
+        (&["--derive", "v(y)/v(a)"], "--derive \"v(y)/v(a)\": expected a name, = and an expression, as in gain = v(out)/v(in)"),
+        (&["--derive", "g = v(y)/"], "--derive \"g = v(y)/\": at the end of the expression: expected a number, a signal"),
+        (&["--derive", "g = db(v(y))"], "at character 1 of the expression, \"db(v(y))\": there is no function \"db\": write db20(x)"),
+        (&["--derive", "g = v(net-1)"], "Write 'v(net-1)', in single quotes, for the signal"),
+        (&["--derive", "g = 1", "--derive", "G = 2"], "--derive two derived signals have the name \"g\""),
+        (&["--derive", "g = h", "--derive", "h = 1"], "\"g\" uses \"h\", which is derived after it"),
+        (&["--derive", "g = v(y)-V(GND)"], "\"g\" uses \"v(gnd)\", which is the ground: it is 0 V and has no signal"),
     ] {
         let reason = refused(NEEDED, more);
         assert!(reason.contains(expected), "{more:?}: {reason}");
@@ -80,10 +91,21 @@ fn help_lists_every_option_and_form() {
     }
     let (help, passed) = run(&SimulateCommand::Help).unwrap();
     assert!(passed && help.contains(measurement::FORMS));
-    for option in ["--library", "--pdk", "--testbench", "--corner", "--measure", "--waveforms", "--ngspice", "--timeout", "--run-folder", "--json"] {
+    for option in
+        ["--library", "--pdk", "--testbench", "--corner", "--derive", "--measure", "--waveforms", "--ngspice", "--timeout", "--run-folder", "--json"]
+    {
         assert!(help.contains(option), "{option}");
     }
     assert!(help.lines().all(|line| line.len() <= 112), "a line is too long for a console");
+    // Every function is in it, and what it shows can be written.
+    let functions = parsed(NEEDED, &["--derive", "x = none(1)"]).unwrap_err().to_string();
+    let functions = functions.split_once("the functions are ").unwrap().1.split_once(". ").unwrap().0;
+    for function in functions.split(", ") {
+        assert!(help.contains(&format!(" {function}(")), "{function}");
+    }
+    for example in help.split("--derive \"").skip(1).map(|rest| rest.split('"').next().unwrap()).filter(|example| !example.contains('<')) {
+        assert_eq!(request(NEEDED, &["--derive", example]).derivations.len(), 1, "{example}");
+    }
 }
 
 #[test]
@@ -134,11 +156,16 @@ fn a_measurement_gives_a_value_with_its_unit_or_a_reason() {
     let sweep = Sweep { name: "time".into(), quantity: Quantity::Time, attributes: Vec::new(), values: vec![0.0, 1.0, 2.0] };
     let signals = vec![signal("v(y)", Quantity::Voltage, vec![0.0, 0.1, 0.3]), signal("i(v1)", Quantity::Current, vec![-1.0, -1.0, -1.0])];
     let set = WaveformSet { sweep: Some(sweep), signals, ..WaveformSet::default() };
-    let take = |text: &str| AskedMeasurement::parse(text).unwrap().take(&set);
-    assert_eq!(take("max v(y)"), Ok((0.3, Some("V"))));
-    assert_eq!(take("average i(v1)"), Ok((-1.0, Some("A"))));
+    let derivations = read_derivations(["gain = v(y)/v(z)", "level = v(y)"]).unwrap();
+    let derived = [(&derivations[0], Err("there is no v(z)".to_owned())), (&derivations[1], Ok(()))];
+    let take = |text: &str| AskedMeasurement::parse(text).unwrap().take(&set, &derived);
+    let volt = Some("V".to_owned());
+    assert_eq!(take("max v(y)"), Ok((0.3, volt.clone())));
+    assert_eq!(take("average i(v1)"), Ok((-1.0, Some("A".into()))));
+    assert_eq!(take("max gain"), Err("\"gain\" could not be derived".into()));
+    assert_eq!(take("max level"), Err("the result has no signal \"level\", only \"v(y)\", \"i(v1)\"".into()));
     let (at, unit) = take("cross v(y) rising 0.05").unwrap();
-    assert!((at - 0.5).abs() < 1e-12 && unit == Some("s"));
+    assert!((at - 0.5).abs() < 1e-12 && unit.as_deref() == Some("s"));
     assert_eq!(take("max v(z)"), Err("the result has no signal \"v(z)\", only \"v(y)\", \"i(v1)\"".into()));
     for ground in ["v(0)", "v(gnd)", "V(GND)"] {
         let expected = format!("{:?} is the ground, which is 0 V and has no signal", ground.to_lowercase());
@@ -147,7 +174,7 @@ fn a_measurement_gives_a_value_with_its_unit_or_a_reason() {
     assert!(take("cross v(y) falling 0.05").unwrap_err().contains("v(y)"));
     assert!(take("value v(y)").unwrap_err().contains("name a point"));
 
-    assert_eq!(measurement::exact(0.1 + 0.2, Some("V")), "0.30000000000000004 V");
+    assert_eq!(measurement::exact(0.1 + 0.2, volt.as_deref()), "0.30000000000000004 V");
     assert_eq!(measurement::exact(1e-300, None), "1e-300");
 }
 
