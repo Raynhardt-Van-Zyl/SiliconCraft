@@ -248,6 +248,22 @@ fn accepted_cards_are_read_as_they_are_written() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// Each cell uses its own `in`, and the main circuit the one that is not in a cell, of which the first counts.
+#[test]
+#[ignore = "needs an installed ngspice"]
+fn a_nested_subcircuit_is_the_one_that_is_defined_nearest() {
+    let inner = |ports: &str, volts: u32| format!(".subckt in {ports}\nV1 a 0 {volts}\n.ends\n");
+    let circuit = format!(
+        "{}X1 p one\nX2 q other\nX3 r in\n.subckt one a\nX1 a in\n{}.ends\n.subckt other a\n{}X1 a 0 in\n.ends\n{}.if (1)\n{}.endif",
+        loads(&["p", "q", "r"]),
+        inner("a", 1),
+        inner("a gnd", 2),
+        inner("a", 3),
+        inner("a b", 4),
+    );
+    assert_eq!(difference(&circuit, &Analysis::OperatingPoint, &[("v(p)", 1.0), ("v(q)", 2.0), ("v(r)", 3.0)]), None);
+}
+
 #[test]
 #[ignore = "needs an installed ngspice"]
 fn a_file_of_models_with_every_harmless_form_is_simulated() -> Result<()> {
@@ -277,6 +293,7 @@ fn refused_circuits_are_refused_before_ngspice_starts() {
         (cell("p w=1 gnd"), "\".subckt s p w=1 gnd\": \"gnd\" behind the parameter \"w\""),
         (cell("p gnd"), "\"X1 y vss s\" connects \"vss\" to the port \"gnd\" of \"s\""),
         (cell("p"), "the number of nets is 2, but the number of ports of \"s\" is 1"),
+        ("V1 a 0 10\nX1 a (gnd) a s\n.subckt s p q r\nR1 p r 1k\n.ends".to_owned(), "\"(gnd)\": ngspice 42 takes this bracket for a net"),
     ] {
         let refused = simulate("R9 idle 0 1k", &circuit, &Analysis::OperatingPoint).expect_err(&circuit);
         assert!(matches!(refused, Refusal::Unsupported { .. }) && refused.to_string().contains(reason), "{refused}");

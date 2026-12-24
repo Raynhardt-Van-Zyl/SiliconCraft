@@ -166,6 +166,12 @@ fn each_card_of(text: &[u8], place: &str, read: impl Fn(&str) -> &str, mut each:
         if line.ends_with('\\') {
             return refuse("it ends with a backslash, which not every simulator reads as a continued line; start the next line with +");
         }
+        if is_comment_hidden(&line) {
+            return refuse(
+                "ngspice 42 does not start a comment here, because of the quote before it; put a blank before the comment, and if the quote \
+                 starts or ends on another line, put the comment on a line of its own",
+            );
+        }
         let loose = std::mem::replace(&mut loose, line.is_empty());
         if line.is_empty() {
             continue;
@@ -194,7 +200,7 @@ fn each_card_of(text: &[u8], place: &str, read: impl Fn(&str) -> &str, mut each:
 }
 
 /// A line without the comment at its end, as ngspice 42 reads it. `;` and `//` start one anywhere, and `$` only after a
-/// blank or a comma: `n$1` is a name.
+/// blank or a comma: `n$1` is a name. Where quotes change that, [`each_card_of`] refuses the line.
 fn without_comment(line: &str) -> &str {
     let mut before = ' ';
     for (at, character) in line.char_indices() {
@@ -210,6 +216,15 @@ fn without_comment(line: &str) -> &str {
         before = character;
     }
     line
+}
+
+/// Whether ngspice 42 reads on where [`without_comment`] ends a line. It looks at each line by itself, and there is no comment
+/// for it inside quotes, nor behind a `;` that is attached to a quote. So it sets `k` in `w='2'; k=3`, and also in the line
+/// `+ 1' ; k=3` if the quote started on the line above.
+fn is_comment_hidden(line: &str) -> bool {
+    let before = without_comment(line);
+    let is_open = |quote: char| before.matches(quote).count() % 2 == 1;
+    before.len() < line.len() && (is_open('\'') || is_open('"') || line[before.len()..].starts_with(';') && before.ends_with(['\'', '"']))
 }
 
 /// What a name stands for. Each kind has names of its own.

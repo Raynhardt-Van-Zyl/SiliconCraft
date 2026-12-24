@@ -72,11 +72,12 @@
 //! subcircuit two ways is refused.
 //!
 //! A name is one word of printable ASCII. It has none of `, ; = ( ) { } ' "` and no `//`. It does
-//! not start with `*` or `$`, does not end with `$`, `\` or `:`, and is not a lone `/`. Some tool gives
-//! each of these a meaning of its own.
+//! not start with `*` or `$`, does not end with `$`, `\` or `:`, has no `params:` in it, and is not a lone `/`. Some tool
+//! gives each of these a meaning of its own.
 //!
 //! Only blanks separate the names on a card, and all of them stand before its first parameter. ngspice 42 would leave out the
-//! port `b` of `.subckt s a w=1 b` without a word, so that is refused. So is `params:`, by itself or attached to a parameter.
+//! port `b` of `.subckt s a w=1 b` without a word, so that is refused. So is `params:`, by itself or attached to a parameter
+//! or a name.
 //!
 //! # Ground
 //!

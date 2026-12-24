@@ -62,7 +62,7 @@ pub const SUBCIRCUITS: [&str; 56] = [
 ];
 
 /// Instances of the subcircuit `s` on the nets `p` and `q`. If there is a parameter `w`, it is 2.
-pub const INSTANCES: [&str; 36] = [
+pub const INSTANCES: [&str; 42] = [
     "X1 p q s",
     "x1\tP\tQ\tS ",
     "X1 p,q s",
@@ -76,6 +76,9 @@ pub const INSTANCES: [&str; 36] = [
     "X1 (p),(q) s",
     "X1 ( p q ) s",
     "X1 p (q) s",
+    "X1 p,(q) s",
+    "X1 (p,q ) s",
+    "X1 (p, q ) , s",
     "X1 \"p\" q s",
     "X1 p q / s",
     "X1 p\n+ q\n+ s",
@@ -90,6 +93,9 @@ pub const INSTANCES: [&str; 36] = [
     "X1 p q s params: w=2",
     "X1 p q s params:w=2",
     "X1 p q s w=2 params: k=3",
+    "X1 p q s k=3 params:w=2",
+    "X1 p q s params:w=2 params: k=3",
+    "X1 p q s params: k=3 , params: w=2",
     "X1 p q s w=2 params:",
     "X1 p q s w=2 , k=3",
     "X1 p q s w='2'k=3",

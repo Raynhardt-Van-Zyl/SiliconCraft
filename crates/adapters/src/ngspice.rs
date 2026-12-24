@@ -171,21 +171,27 @@ pub fn check_ngspice(job: &NgspiceJob) -> Result<()> {
 /// refused, with the card, the word and how to write it:
 /// - on `.subckt`, a comma without a blank beside it, a port behind the first parameter or attached to it, a port that
 ///   stands twice, more than one pair of brackets, and `*` or `/` as a word;
-/// - on an instance, a bracket attached to its name, as in `X1(a b) s`, brackets inside brackets, and one inside the list with
-///   a blank after it;
+/// - on an instance, a bracket attached to its name, as in `X1(a b) s`, brackets inside brackets, one inside the list with a
+///   blank, a comma or `gnd` beside it, and a `params:` that is attached to a parameter but is not the first one;
 /// - on both, `params:` among the names, a name in single quotes or braces, a value such as `1 + 1` that is not in braces, and
 ///   any other word behind a parameter that belongs to none;
 /// - an instance with another number of nets than its subcircuit has ports;
 /// - an instance that connects another net to a port with the name of a net on a `.global` card;
 /// - on `.global`, a comma or bracket attached to a name, on `.ic` and `.nodeset`, a voltage without a value, and a model of a
-///   resistor, capacitor or inductor with a name that reads as a value, such as `1m`.
+///   resistor, capacitor or inductor with a name that reads as a value, such as `1m`;
+/// - a value such as `4-2` without braces, on `.model` and for a resistor, capacitor or inductor;
+/// - a comment that starts inside quotes, also in those that started on the line above, or with a `;` attached to a quote.
 ///
 /// Tabs, commas with a blank, one pair of brackets, continued lines, comments, `params:` in front of the parameters and `.ends`
 /// with any name are read as they are written, and pass.
 ///
-/// Two things are not noticed. ngspice ignores a parameter on an instance that the subcircuit does not have. And it uses the
+/// A subcircuit that is defined inside another one is known only there, and there it comes before one of that name outside.
+///
+/// Four things are not noticed. ngspice ignores a parameter on an instance that the subcircuit does not have. It uses the
 /// first of two subcircuits with one name, even one in a branch of an `.if` that does not count. If one file has both, only
-/// a line in [`ToolRun::warnings`] says so.
+/// a line in [`ToolRun::warnings`] says so. For a controlled source, it takes `{3}-1` for the two coefficients 3 and -1 of a
+/// polynomial. And it stops at a subcircuit that places itself, but not if one of the same name is defined outside: then it
+/// uses that one after some twenty rounds.
 ///
 /// This is not a sandbox. ngspice itself, the start-up file of its installation, `tool` and
 /// [`RunOptions::environment`] are trusted, and so is the caller's choice of `models`.

@@ -105,6 +105,12 @@ fn an_instance_has_one_net_for_each_port() {
         // Under the main circuit, and not in the subcircuit that nothing places.
         (".subckt unused a\nX1 a inv\n.ends\n.subckt top\nX1 a inv\n.ends\nX1 top", 11, "the number of nets is 1"),
         (".if (0)\nX1 a b c 0 inv\n.else\nX1 a b c inv\n.endif", 10, "the number of nets is 3"),
+        // ngspice 42 uses the first of two, whether or not the condition of its branch holds.
+        (
+            ".if (0)\n.subckt res a b\n.ends\n.else\n.subckt res a b c\n.ends\n.endif\nX1 a b res\nX2 a b c res",
+            15,
+            "the number of nets is 3, but the number of ports of \"res\" is 2",
+        ),
     ] {
         let found = refusal(&[text(&format!("{INVERTER}{two}{cards}"), "the netlist")]).expect(cards);
         assert!(found.contains(&format!(": line {line} of the netlist: ")) && found.contains(reason), "{found}");
@@ -117,14 +123,50 @@ fn an_instance_has_one_net_for_each_port() {
         ".subckt none\n.ends\nX1 none",
         // ngspice stops, because it does not know the subcircuit.
         "X1 a b inv2",
-        // Each of them can be the one that is used.
-        ".if (0)\n.subckt res a b\n.ends\n.else\n.subckt res a b c\n.ends\n.endif\nX1 a b res\nX2 a b c res",
+        // The second one is not used, so what is in it does not count.
+        ".subckt res a b\n.ends\n.subckt res a b c\nX1 a inv\n.ends\nX1 a b res",
     ] {
         assert_eq!(refusal(&[text(&format!("{INVERTER}{two}{cards}"), "the netlist")]), None, "{cards}");
     }
     let found =
         refusal(&[text("X1 a b two", "the netlist"), text(".subckt two a b\nX1 a cell\n.ends", "x.lib"), text(".subckt cell\n.ends", "y.lib")]);
     assert!(found.is_some_and(|found| found.contains("line 2 of x.lib: \"X1 a cell\": the number of nets is 1")));
+}
+
+/// A subcircuit that is defined in another one is known only there, and there it comes before one of that name outside, also
+/// if it is defined further down. All of this was tried with ngspice 42.
+#[test]
+fn a_subcircuit_is_the_one_that_is_defined_nearest() {
+    let one = ".subckt one a b\n.subckt in a b\n.ends\nX1 a b in\n.ends\n";
+    let other = ".subckt other a b\nX1 a b b in\n.subckt in a b c\n.ends\n.ends\n";
+    let grounded = ".subckt low a\n.subckt in a gnd\nR1 a gnd 1\n.ends\nX1 a 0 in\n.ends\n";
+    for cards in [
+        format!("{one}{other}X1 a b one\nX2 a b other"),
+        // The port `gnd` is that of another cell.
+        format!("{one}{grounded}X1 a b one\nX2 a low"),
+        format!("{grounded}{one}X1 a b one\nX2 a low"),
+        format!("{one}.subckt in a b c\n.ends\nX1 a b one\nX2 a b c in"),
+        // One in between, and the cell of the main circuit that is used in another one.
+        ".subckt top a b\n.subckt mid a b\nX1 a b in\n.ends\n.subckt in a b\n.ends\nX1 a b mid\n.ends\n.subckt in a\n.ends\nX1 a b top".to_owned(),
+        ".subckt mid a\nX1 a in\n.ends\n.subckt top a\n.subckt in a b\n.ends\nX1 a mid\n.ends\n.subckt in a\n.ends\nX1 a top".to_owned(),
+        // One with the name of the cell that it is in.
+        ".subckt same a b\n.subckt same a\n.ends\nX1 a same\n.ends\nX1 a b same".to_owned(),
+        // ngspice does not know this one, and stops.
+        format!("{one}X1 a b c in"),
+    ] {
+        assert_eq!(refusal(&[text(&cards, "the netlist")]), None, "{cards}");
+    }
+    for (cards, reason) in [
+        (format!("{}{other}X1 a b one\nX2 a b other", one.replace("X1 a b in", "X1 a b b in")), "line 4 of the netlist: \"X1 a b b in\": the number"),
+        (format!("{}{grounded}X1 a b other\nX2 a low", other.replace("a b b in", "a b in")), "line 2 of the netlist: \"X1 a b in\": the number"),
+        (format!("{one}{}X1 a b one\nX2 b low", grounded.replace("a 0 in", "a a in")), "line 10 of the netlist: \"X1 a a in\" connects \"a\""),
+        (format!("{one}.subckt in a b c\n.ends\nX1 a b one\nX2 a b in"), "line 9 of the netlist: \"X2 a b in\": the number of nets is 2"),
+    ] {
+        assert!(refusal(&[text(&cards, "the netlist")]).is_some_and(|found| found.contains(reason)), "{cards}");
+    }
+    // The main circuit and the files of models are one circuit, and each file can define its own cells in a cell.
+    let found = refusal(&[text("X1 a b one\nX2 a b in", "the netlist"), text(one, "a.lib"), text(".subckt in a\n.ends", "b.lib")]);
+    assert!(found.is_some_and(|found| found.contains("line 2 of the netlist: \"X2 a b in\": the number of nets is 2")));
 }
 
 /// ngspice 42 connects a port with the name of a global net to that net, wherever the `.global` card stands.
@@ -204,6 +246,10 @@ fn the_followed_connections_have_a_limit() -> Result<()> {
     refuse_within(&[text(&cells, "the netlist")], count)?;
     let nets: String = (0..count).map(|at| format!(" n{at}")).collect();
     assert!(refuse_within(&[text(&format!(".global{nets}"), "the netlist")], count).is_err());
+    let nested = |count: usize| format!("{}{}", ".subckt s a\n".repeat(count), "X1 a s\n.ends\n".repeat(count));
+    refuse_misconnected(&[text(&nested(MAX_NESTED), "the netlist")])?;
+    let refused = refuse_misconnected(&[text(&nested(MAX_NESTED + 1), "the netlist")]).expect_err("too deep").to_string();
+    assert!(refused.contains("line 65 of the netlist: at most 64 subcircuits may be defined inside one another"), "{refused}");
     Ok(())
 }
 

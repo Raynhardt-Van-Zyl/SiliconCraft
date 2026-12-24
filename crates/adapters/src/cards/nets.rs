@@ -25,25 +25,36 @@
 //! | `.subckt s 'a' {b}` | two ports that no net inside is connected to | refused |
 //! | `.subckt s "gnd"` | a port `gnd` that is not the ground | refused |
 //! | `.subckt s a a` | two ports, of which the second is left open | refused |
+//! | `.subckt s a k(1)=3`, `s a w=2"k=3` | no parameter, or one that is 0 | refused |
 //! | `X1 p,q s`, `X1 (p q) s`, `X1,p q s`, `X1 p a(0) s`, `X1 p q / s` | two nets | passes |
-//! | `X1 p ( q ) s`, `X1 (p(0)) q s` | a net for the bracket too, so each of the next ones is on the wrong port | refused |
+//! | `X1 p (q) s`, `X1 p (q r) s`, `X1 ( p q ) s` | the nets without the brackets | passes |
+//! | `X1 p ( q ) s`, `X1 p (q ) s`, `X1 p (q,r) s`, `X1 (p(0)) q s` | a net for the bracket too, so each of the next ones is on the wrong port | refused |
+//! | `X1 p (gnd) q s`, `X1 p (gnd q) s` | the same, because ` 0 ` with blanks is put in the place of `gnd` | refused |
 //! | `X1(p q) s`, `V1(p 0) 5` | an element `x1(p` or `v1(p` whose first net is the next word | refused |
 //! | `V1(p) 0 5`, and the same for `I`, `R`, `C` and `L` | a source `v1(p)` between the nets `0` and `5` | refused |
 //! | `X1 'p' q s`, `M1 d g s '0' n` | a net `{p}`, and a net `0.000000000000000e+00` | refused |
 //! | `X1 "gnd" q s`, `V1 p "gnd" 5` | a net `gnd` that is not the ground | refused |
 //! | `X1 p q s w=1 + 1`, `X1 p q s w=1 k` | a `w` of 1, and nothing else | refused |
 //! | `X1 p q s ,w=2`, `(w=2)`, `"w"=2`, `param:w=2`, `w= k=2` | no `w`, or a wrong one | refused |
+//! | `X1 p q s params: k=3 params:w=2`, `k={3}params:w=2`, `,params:w=2` | no `w` | refused |
+//! | `T1 a 0 b '0' z0=50` | a net `0.000000000000000e+00` | refused |
 //! | `.global a b`, `.global a , b`, `.global "a" b` | `a` and `b` are global | passes |
 //! | `.global a,b`, `.global a, b`, `.global (a b)` | a net `a,b`, `a,` or `(a` is global | refused |
 //! | `.ic v(a)=1,v(b)=2`, `.ic v(a) 1`, and `.nodeset` | all voltages | passes |
 //! | `.ic v(a),v(b)=2`, `.ic v(a) v(b)=2`, and `.nodeset` | nothing for `a` | refused |
+//! | `.ic v(a)=2 v(b` and `.nodeset` | nothing for `b` | refused |
+//! | `.model d1 d n=4-2`, `n={1}+1`, `n="1+1"` | an `n` of 4, or of 1 | refused |
+//! | `R1 a 0 3-1`, `R1 a 0 1+1`, and the same for `C` and `L` | -1 ohm, and 1 ohm | refused |
 //! | `.ends t` at the end of a subcircuit `s` | the end of the innermost subcircuit, whatever the name is | passes |
 //!
 //! What ngspice does with several pairs of brackets depends on how many there are and what stands beside them. Some of these
-//! cards are read as they are written, such as `.subckt s (a) (b)` and `X1 ((p q)) s`. They are refused with the others.
+//! cards are read as they are written, such as `.subckt s (a) (b)`, `X1 ((p q)) s` and `X1 p (q, r) s`. They are refused with the
+//! others.
 //!
 //! A bracket in the name of a `V`, `I`, `R`, `C` or `L` can also be meant as part of it: `Rb(1) p 0 100` is a resistor
 //! `rb(1)`. It is refused too, because the card does not say which. An `X` with such a name stops ngspice.
+//!
+//! A comment that ngspice does not see, because of a quote before it, is refused for every card.
 //!
 //! Other cards that stop ngspice with an error are left to it. The number of nets of an instance is another matter: see
 //! [`refuse_misconnected`](super::refuse_misconnected).
@@ -115,11 +126,16 @@ fn refuse_lower(card: &str) -> Check {
             }
             ".global" => refuse_global(rest),
             ".ic" | ".nodeset" => refuse_missing_voltage(rest),
+            ".model" => next_value(rest).map_or(Ok(()), refuse_sums),
             _ => Ok(()),
         },
         Some(b'v' | b'i' | b'r' | b'c' | b'l' | b'x') if head.contains(['(', ')']) => refuse_head(head),
         _ if head.matches('(').count() != head.matches(')').count() => refuse_head(head),
         Some(b'x') => refuse_names_and_parameters(rest, true),
+        Some(element @ (b'r' | b'c' | b'l')) => {
+            refuse_nets(*element, rest)?;
+            refuse_sums(behind_two_nets(rest))
+        }
         Some(element) => refuse_nets(*element, rest),
         None => Ok(()),
     }
@@ -132,7 +148,7 @@ fn refuse_nets(element: u8, rest: &str) -> Check {
     }
     // What comes after the nets can be an expression.
     let count = match element {
-        b'm' | b's' => 4,
+        b'm' | b'o' | b's' | b't' => 4,
         b'j' | b'q' | b'z' => 3,
         _ => 2,
     };
@@ -141,6 +157,74 @@ fn refuse_nets(element: u8, rest: &str) -> Check {
         Some(net) => Err(format!("{}: {EXPRESSION}", quoted(net))),
         None => Ok(()),
     }
+}
+
+/// What stands behind the two nets of a resistor, capacitor or inductor.
+fn behind_two_nets(mut rest: &str) -> &str {
+    const SEPARATORS: [char; 3] = [' ', '\t', ','];
+    let mut left = 2;
+    while left > 0 && !rest.is_empty() {
+        rest = rest.trim_start_matches(SEPARATORS);
+        let (word, after) = rest.split_at(rest.find(SEPARATORS).unwrap_or(rest.len()));
+        // A bracket by itself is no net.
+        left -= usize::from(!word.trim_matches(['(', ')']).is_empty());
+        rest = after;
+    }
+    rest.trim_start_matches([' ', '\t', ',', ')'])
+}
+
+/// Refuse a value such as `1+1`, first in a text or behind an equal sign. On a `.model` card, and for a resistor, capacitor or
+/// inductor, ngspice 42 takes one of the numbers and says nothing.
+fn refuse_sums(values: &str) -> Check {
+    let mut rest = values.trim_start_matches(BLANKS);
+    loop {
+        let length = number_length(rest);
+        if length > 0 && rest[length..].starts_with(['+', '-']) {
+            let end = rest[length..].find([' ', '\t', ',']).map_or(rest.len(), |end| length + end);
+            return Err(format!("{}: ngspice 42 reads only one number of this; put the sum in braces", quoted(&rest[..end])));
+        }
+        match next_value(&rest[length..]) {
+            Some(next) => rest = next,
+            None => return Ok(()),
+        }
+    }
+}
+
+/// The length of the number, or of the expression in braces or quotes, that a text starts with. 0 if there is none.
+fn number_length(text: &str) -> usize {
+    if text.starts_with(['{', '\'']) {
+        return value_length(text).unwrap_or(0);
+    }
+    let is_digit = |c: char| c.is_ascii_digit() || c == '.';
+    // ngspice takes double quotes away before it reads the number.
+    let unsigned = text.trim_start_matches(['"', '+', '-']);
+    let after = unsigned.trim_start_matches(is_digit);
+    if after.len() == unsigned.len() {
+        return 0;
+    }
+    let exponent = after.strip_prefix('e').map(|exponent| exponent.strip_prefix(['+', '-']).unwrap_or(exponent));
+    let after = exponent.filter(|exponent| exponent.starts_with(|c: char| c.is_ascii_digit())).unwrap_or(after);
+    // A unit can follow.
+    text.len() - after.trim_start_matches(is_digit).trim_start_matches(|c: char| c.is_ascii_alphabetic()).len()
+}
+
+/// The text behind the next equal sign that sets something: not one in an expression, and not that of a comparison.
+fn next_value(text: &str) -> Option<&str> {
+    let mut closing = None;
+    let mut before = ' ';
+    for (at, c) in text.char_indices() {
+        match (closing, c) {
+            (Some(close), _) => closing = closing.filter(|_| c != close),
+            (None, '\'' | '"') => closing = Some(c),
+            (None, '{') => closing = Some('}'),
+            (None, '=') if !matches!(before, '<' | '>' | '!' | '=') && !text[at + 1..].starts_with('=') => {
+                return Some(text[at + 1..].trim_start_matches(BLANKS));
+            }
+            _ => {}
+        }
+        before = c;
+    }
+    None
 }
 
 fn refuse_head(head: &str) -> Check {
@@ -165,7 +249,8 @@ fn refuse_names_and_parameters(rest: &str, is_instance: bool) -> Check {
         let reason = "ngspice 42 takes all of it for the name of the subcircuit; put blanks around the name, and params: behind it if you like";
         return Err(format!("{}: {reason}", quoted(name)));
     }
-    refuse_parameters(parameters, is_instance)
+    let has_keyword = rest[names.len()..rest.len() - parameters.len()].contains("params:");
+    refuse_parameters(parameters, is_instance, has_keyword)
 }
 
 /// Refuse a word among the names of a subcircuit or an instance that is not one name with separators around it.
@@ -177,7 +262,8 @@ fn refuse_words(names: &str, is_instance: bool) -> Check {
             quoted(name)
         ));
     }
-    let mut brackets = Brackets { is_instance, is_open: false, has_pair: false };
+    let starts_with_comma = names.trim_start_matches(BLANKS).starts_with(',');
+    let mut brackets = Brackets { is_instance, starts_with_comma, open: None, has_pair: false };
     for (at, word) in words.enumerate() {
         let refuse = |reason: &str| Err(format!("{}: {reason}", quoted(word)));
         brackets.read(word, at == 0).or_else(refuse)?;
@@ -209,35 +295,55 @@ fn refuse_words(names: &str, is_instance: bool) -> Check {
             }
         }
     }
-    if brackets.is_open { Err("a bracket is not closed; close it, or leave it out".to_owned()) } else { Ok(()) }
+    if brackets.open.is_some() { Err("a bracket is not closed; close it, or leave it out".to_owned()) } else { Ok(()) }
 }
 
 /// The brackets around names. ngspice takes them for blanks only in some places.
 struct Brackets {
     is_instance: bool,
-    is_open: bool,
+    /// Whether there is a comma before the first net.
+    starts_with_comma: bool,
+    /// Whether the open bracket is the first thing on the list, if one is open.
+    open: Option<bool>,
     has_pair: bool,
 }
 
 impl Brackets {
     /// Go on with the next word.
+    ///
+    /// Which brackets of an instance are read as nets was found by trying every way to write one or more pairs around three
+    /// nets, with commas and blanks in every place, also with `gnd` for one of them. A pair at the start of the list does no
+    /// harm. Any other one has to be attached to a name on both sides, with no comma behind the first name and none before
+    /// the list.
     fn read(&mut self, word: &str, is_first: bool) -> std::result::Result<(), &'static str> {
+        const IS_NET: &str = "ngspice 42 takes this bracket for a net; leave it out";
         for (at, bracket) in word.match_indices(['(', ')']) {
+            let before = word[..at].chars().next_back();
             if bracket == ")" {
-                if !self.is_open {
+                let Some(is_at_start) = self.open.take() else {
                     return Err("this bracket has no partner; leave it out");
+                };
+                self.has_pair = true;
+                if self.is_instance && !is_at_start && matches!(before, None | Some(',' | '(')) {
+                    return Err(IS_NET);
                 }
-                (self.is_open, self.has_pair) = (false, true);
                 continue;
             }
-            if self.is_open || self.has_pair && !self.is_instance {
+            if self.open.is_some() || self.has_pair && !self.is_instance {
                 return Err("ngspice 42 loses names in more than one pair of brackets; leave the brackets out");
             }
-            let is_apart = matches!(word.as_bytes().get(at + 1), None | Some(b'"' | b')'));
-            if self.is_instance && is_apart && !(is_first && at == 0) {
-                return Err("ngspice 42 takes this bracket for a net; leave it out");
+            let is_at_start = is_first && at == 0;
+            if self.is_instance && !is_at_start {
+                let inside = &word[at + 1..];
+                let (name, after) = inside.split_at(inside.find([',', '(', ')', '"']).unwrap_or(inside.len()));
+                // In `a(0,1)` the bracket is no net. That is refused for the comma.
+                let is_index = !matches!(before, None | Some(',' | ')' | '"'));
+                // ngspice puts a 0 with blanks around it in the place of `gnd`.
+                if self.starts_with_comma || matches!(name, "" | "gnd") || !is_index && !matches!(after.chars().next(), None | Some(')')) {
+                    return Err(IS_NET);
+                }
             }
-            self.is_open = true;
+            self.open = Some(is_at_start);
         }
         Ok(())
     }
@@ -261,8 +367,9 @@ fn refuse_second_port(rest: &str, limit: usize) -> Check {
     Ok(())
 }
 
-/// Refuse a word among the parameters that belongs to none of them, and a parameter that ngspice does not set.
-fn refuse_parameters(parameters: &str, is_instance: bool) -> Check {
+/// Refuse a word among the parameters that belongs to none of them, and a parameter that ngspice does not set. `has_keyword` says
+/// whether a `params:` stands before them.
+fn refuse_parameters(parameters: &str, is_instance: bool, mut has_keyword: bool) -> Check {
     let mut previous = "";
     let mut rest = parameters;
     loop {
@@ -271,8 +378,16 @@ fn refuse_parameters(parameters: &str, is_instance: bool) -> Check {
         if text.is_empty() {
             return Ok(());
         }
-        if let Some(text) = text.strip_prefix("params:") {
-            rest = text;
+        if let Some(after) = text.strip_prefix("params:") {
+            // On an instance, ngspice takes only the first one off the name of the parameter that it is attached to, and none that
+            // is attached to the value before it.
+            let is_repeated = has_keyword || !previous.is_empty() && text.len() == rest.len();
+            if is_instance && (is_joined || is_repeated && !after.is_empty() && !after.starts_with(BLANKS)) {
+                let reason = "ngspice 42 does not set the parameter behind it; write params: once, with a blank before it";
+                return Err(format!("{}: {reason}", quoted("params:")));
+            }
+            has_keyword = true;
+            rest = after;
             continue;
         }
         let (name, after) = text.split_at(text.find([' ', '\t', ',', '=']).unwrap_or(text.len()));
@@ -280,7 +395,8 @@ fn refuse_parameters(parameters: &str, is_instance: bool) -> Check {
             let reason = "ngspice 42 ignores it. Ports and nets stand before the first parameter, a value with blanks stands in braces, and a comment starts with ;";
             return Err(format!("{} behind the parameter {}: {reason}", quoted(name), quoted(previous)));
         };
-        if is_joined || name.is_empty() || name.contains(DELIMITERS) || is_instance && name.contains(['"', '(', ')', ':']) {
+        let unquoted = name.strip_prefix('"').and_then(|name| name.strip_suffix('"')).filter(|_| !is_instance).unwrap_or(name);
+        if is_joined || name.is_empty() || name.contains(DELIMITERS) || unquoted.contains(['"', '(', ')']) || is_instance && name.contains(':') {
             let reason = "ngspice 42 does not set this parameter; write its name alone, with a blank before it";
             return Err(format!("{}: {reason}", quoted(name)));
         }
@@ -315,9 +431,10 @@ fn value_length(text: &str) -> std::result::Result<usize, &'static str> {
                 c == '"' || depth == 0 && [' ', '\t', ','].contains(&c)
             });
             let value = &text[..end.unwrap_or(text.len())];
-            // In `w= k=2` the value of `w` is missing.
+            // In `w= k=2` the value of `w` is missing, and in `w=2== k=2` a part of it.
             let is_comparison = |at: usize| value[..at].ends_with(['=', '<', '>', '!']) || value[at + 1..].starts_with('=');
-            return if value.match_indices('=').all(|(at, _)| is_comparison(at)) { Ok(value.len()) } else { Err("has no value") };
+            let is_whole = !value.ends_with('=') && value.match_indices('=').all(|(at, _)| is_comparison(at));
+            return if is_whole { Ok(value.len()) } else { Err("has no value") };
         }
     };
     let Some((end, _)) = end else { return Err("has a value that is not closed") };
@@ -348,7 +465,9 @@ fn refuse_missing_voltage(voltages: &str) -> Check {
         if !before.trim_end_matches(BLANKS).strip_suffix('v').is_some_and(|before| !before.ends_with(is_name)) {
             continue;
         }
-        let Some((net, after)) = after.split_once(')') else { break };
+        let Some((net, after)) = after.split_once(')') else {
+            return Err("a bracket is not closed; write v(net)=value for each net".to_owned());
+        };
         // The net can be in quotes, with or without the `v`.
         let value = after.trim_start_matches([' ', '\t', '"']);
         let is_next = value.strip_prefix('v').is_some_and(|value| value.trim_start_matches(BLANKS).starts_with('('));

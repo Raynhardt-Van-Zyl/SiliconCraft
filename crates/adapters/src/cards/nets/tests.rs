@@ -169,6 +169,10 @@ fn a_subcircuit_whose_ports_ngspice_reads_differently_is_refused() {
         (".subckt s a b w=", "w", "has no value"),
         (".subckt s a b w= k=1", "w", "has no value"),
         (".subckt s a b w={1 + 1", "w", "has a value that is not closed"),
+        (".subckt s a \"b\"w=2", "\"b\"w", "does not set this parameter"),
+        (".subckt s a b w=2\"k=3", "\"k", "does not set this parameter"),
+        (".subckt s a b k(1)=3", "k(1)", "no bracket or comma at it"),
+        (".subckt s a b w=2 k(1)=3", "k(1)", "does not set this parameter"),
     ]);
     assert!(refusal(".subckt s (a b").contains("a bracket is not closed"));
     for card in [".subckt", ".subckt w=1"] {
@@ -199,11 +203,22 @@ fn an_instance_whose_nets_ngspice_reads_differently_is_refused() {
         ("R1 {p} 0 100", "{p}", "write the name without quotes and braces"),
         ("C1 p '0' 1n", "'0'", "write the name without quotes and braces"),
         ("Q1 c b {e} npn", "{e}", "write the name without quotes and braces"),
+        ("T1 a 0 b '0' z0=50 td=1n", "'0'", "write the name without quotes and braces"),
         ("X1 \"p q\" s", "\"p", "does not read what is in double quotes as one name"),
         ("X1 p(0,1) q s", "p(0,1)", "leave the bracket out"),
         ("X1 (p(0)) q s", "(p(0))", "loses names in more than one pair of brackets"),
         ("X1 ((p q)) s", "((p", "loses names in more than one pair of brackets"),
         ("X1 p ( q ) s", "(", "takes this bracket for a net; leave it out"),
+        // ngspice puts 0 with blanks around it in the place of gnd.
+        ("X1 p (gnd) q s", "(gnd)", "takes this bracket for a net; leave it out"),
+        ("X1 (p) (GND q) s", "(gnd", "takes this bracket for a net"),
+        ("X1 a(gnd) q s", "a(gnd)", "takes this bracket for a net"),
+        ("X1 p (q ) r s", ")", "takes this bracket for a net"),
+        ("X1 p (q,r) s", "(q,r)", "takes this bracket for a net"),
+        ("X1 p (, q r) s", "(,", "takes this bracket for a net"),
+        ("X1 p,(q,r) s", "p,(q,r)", "takes this bracket for a net"),
+        ("X1 , (p,q) r s", "(p,q)", "takes this bracket for a net"),
+        ("X1,(p,q ) r s", ",(p,q", "takes this bracket for a net"),
         ("X1 (p) ( ) q s", "(", "takes this bracket for a net"),
         ("X1 (p) () q s", "()", "takes this bracket for a net"),
         ("X1 \"p\" (\"q\" r) s", "(\"q\"", "takes this bracket for a net"),
@@ -235,6 +250,13 @@ fn an_instance_whose_nets_ngspice_reads_differently_is_refused() {
         ("X1 p q s w=2 t", "t", "behind the parameter \"w\": ngspice 42 ignores it"),
         ("X1 p q s w=\"1 + 1\"", "w", "put it in braces"),
         ("X1 p q s w==2", "w", "has no value"),
+        ("X1 p q s w=2== k=3", "w", "has no value"),
+        ("X1 p q s params:params:w=2", "params:", "does not set the parameter behind it; write params: once"),
+        ("X1 p q s params: w=2 params:k=3", "params:", "does not set the parameter behind it"),
+        ("X1 p q s w=2 params: x=1 PARAMS:k=3", "params:", "does not set the parameter behind it"),
+        ("X1 p q s ,params:w=2", "params:", "does not set the parameter behind it"),
+        ("X1 p q s w={2}params:k=3", "params:", "does not set the parameter behind it"),
+        ("X1 p q s w=2 ,params:k=3", "params:", "does not set the parameter behind it"),
         ("X1 p q s w= k=2", "w", "has no value"),
     ]);
 }
@@ -273,6 +295,79 @@ fn a_net_that_would_not_be_global_and_a_voltage_that_would_be_lost_are_refused()
             assert!(refused.contains("has no value, and ngspice 42 goes on without it; write v(net)=value for each net"), "{refused}");
             assert!(refused.contains(&format!(": v({}) ", net.trim())), "{refused}");
         }
+        for text in [format!("{card} v(a)=2 v(b"), format!("{card} v(a = 2")] {
+            assert!(refusal(&text).contains("a bracket is not closed; write v(net)=value for each net"), "{text}");
+        }
+    }
+}
+
+/// ngspice 42 reads `n=4-2` as 4 on a `.model` card. A resistor of `3-1` has -1 ohm, and a capacitor and an inductor are the same.
+#[test]
+fn a_sum_of_which_only_one_number_counts_is_refused() {
+    for (card, value) in [
+        (".model d1 d n=1+1", "1+1"),
+        (".MODEL d1 D(is=1e-16, N = 4-2)", "4-2)"),
+        (".model d1 d n=1e+1-8 is=1e-16", "1e+1-8"),
+        (".model d1 d is=1e-16\n+ n=.5V+1.5", ".5v+1.5"),
+        (".model d1 d n=2-m", "2-m"),
+        (".model d1 d n={1}+1", "{1}+1"),
+        (".model d1 d n='1 * 1'+1", "'1 * 1'+1"),
+        (".model d1 d n=\"1+1\"", "\"1+1\""),
+        ("R1 a 0 1k+1k", "1k+1k"),
+        ("R1 (a 0) 3-1", "3-1"),
+        ("R1 a 0 r = 1+1", "1+1"),
+        ("C1 a 0 {1u}+1u", "{1u}+1u"),
+        ("l1 a 0 '1u'-1u ic=0", "'1u'-1u"),
+    ] {
+        let refused = refusal(card);
+        assert!(refused.contains(&format!("{value:?}: ngspice 42 reads only one number of this; put the sum in braces")), "{card}: {refused}");
+    }
+    for card in [
+        ".model d1 d(is=1e-14 n=+2, tnom=-2.7e+1 eg = 1.1V)",
+        ".model d1 d n={1+1} is='1e-14 + 1e-15' bv=(1+1) cjo=max(1+1, 2) m=k+1 vj=x-1",
+        ".model d1 d n='k==1+1 ? 2 : 1' is={k >= 1+1}",
+        ".model d1 d n 1 is 1e-14",
+        ".model n-1+2 nmos level=1",
+        "R1 a+1 1-2 1k tc=1e-3,-2e-6",
+        "R1 a 0 {1+1}",
+        "R1 a 0 r='1+1' tc1=-1e-3",
+        "R1 1+1 2-1 rmod l=1e-6 w=1u",
+        "C1 a 0 c='x+1'",
+        "C1 a 0 1e-12",
+    ] {
+        accepted(card);
+    }
+}
+
+/// ngspice 42 looks for the comment on each line by itself, and a quote hides it. What stands behind `;` is then a part of the
+/// card: `.param w='1 +` with the line `+ 1' ; k=5` sets `k`.
+#[test]
+fn a_comment_that_ngspice_reads_is_refused() {
+    for (text, line) in [
+        (".subckt s a \"b\";c", 1),
+        (".subckt s a w='2'; k=3", 1),
+        (".subckt s a\n+ w='1 +\n+ 1' ; k=5", 3),
+        (".param w='1 +\n+ 1' $ k=5", 2),
+        (".param w='1 +\n+ 1' // k=5", 2),
+        (".model d1 d n='1 +\n+ 1' ; is=1e-16", 2),
+        ("X1 p q s w='1 ; one\n+ + 1'", 1),
+        (".global \"a ; b\"", 1),
+    ] {
+        let refused = refusal(text);
+        assert!(refused.contains(&format!("line {line} of the text: ngspice 42 does not start a comment here, because of the quote")), "{refused}");
+    }
+    for text in [
+        ".subckt s \"a\" b;c",
+        ".subckt s a \"b\" ; it's",
+        ".subckt s a w='2' ; k=3",
+        ".subckt s a w='2'// k=3",
+        ".param w={1 +\n+ 1} ; k=5",
+        ".param w={1 ; one\n+ + 1}",
+        ".param w='1 +\n+ 1'\n* k=5",
+        ".param w=1 ; it's one\n+ k='2' $ it's two",
+        "* it's ; a note\n  * and it's // another\n.param w=1\n* it's $ the last",
+    ] {
+        accepted(text);
     }
 }
 
@@ -331,6 +426,7 @@ fn long_cards_are_read_in_time() {
     assert_eq!(refuse_misconnected(&[text]), Ok(()));
     accepted(&format!(".subckt s {}a", ",".repeat(COUNT)));
     accepted(&format!("X1 {} s", "a(0) ".repeat(COUNT)));
+    accepted(&format!(".model d1 d {}", "n=1 (= '".repeat(COUNT)));
     for text in [
         format!(".subckt s a w=1 {}", "b".repeat(COUNT)),
         format!("X{} s", "(".repeat(COUNT)),
