@@ -18,6 +18,8 @@ mod lef;
 mod lvs;
 #[path = "project/nets.rs"]
 mod nets;
+#[path = "project/readme.rs"]
+mod readme;
 #[path = "project/saves.rs"]
 mod saves;
 #[path = "project/schematic.rs"]
@@ -33,7 +35,8 @@ impl Sandbox {
         // On the volume of the programs under test, because some tests link to one of them. The temporary folder of the
         // system can be on another one.
         let name = format!("siliconcraft-cli-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
-        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+        // Absolute, so that a target folder with forward slashes has on Windows the form that the programs print.
+        let path = std::path::absolute(Path::new(env!("CARGO_TARGET_TMPDIR")).join(name)).unwrap();
         fs::create_dir(&path).unwrap();
         Self(path)
     }

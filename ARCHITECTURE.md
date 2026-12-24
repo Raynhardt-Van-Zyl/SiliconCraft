@@ -37,7 +37,8 @@ the apps talk to the engine.
 
 ## Crate map
 
-Stubs: functions that still return `Refusal::NotImplemented`.
+Stubs: functions that still return `Refusal::NotImplemented`. The first command in
+[CONTRIBUTING.md](CONTRIBUTING.md#finding-work) lists them, one line for each.
 
 | Crate | Spec | Milestone | Stubs | Depends on | Purpose |
 | --- | --- | --- | --- | --- | --- |
@@ -75,7 +76,7 @@ Stubs: functions that still return `Refusal::NotImplemented`.
 | `apps/desktop` | §13 | M1 | done | engine, geometry, rendering | `siliconcraft`: a window that shows layouts, and pictures of them without a window ([ADR 0004](docs/adr/0004-desktop-interface.md)). The other workspaces are planned. |
 | `apps/web` | §13.3 | M1 | 1 | engine, rendering | Browser build |
 
-62 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
+60 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
 dependency graph above is declared before code uses it; set it back to `warn` once the crates are
 implemented.
 
