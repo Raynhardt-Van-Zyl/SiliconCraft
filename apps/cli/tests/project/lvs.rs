@@ -169,6 +169,7 @@ fn a_matching_inverter_exits_with_0_and_says_what_the_match_rests_on() {
             "shared_models": [],
             "unread_layers": [],
             "idle_diffusion": 0,
+            "shorted_junctions": 0,
             "idle_wells": 0,
             "labels_on_other_layers": 0,
             "labels_in_placed_cells": 0,
@@ -308,6 +309,29 @@ fn fingers_match_one_transistor_only_with_merge() {
             assert!(text.contains(&format!("  Merged: parallel transistors by their {by}, into 1 in the layout and")), "{text}");
         }
     }
+    // A package can say that nf counts the fingers that share the width.
+    let counted = |text: &str| text.replace("[\"w\", \"l\", \"m\"]", "[\"w\", \"l\", \"m\", \"nf\"]\nfinger_count = \"nf\"");
+    let (counting, _, _) = project_with(&shapes, &labels, counted);
+    for (device, merge, code) in [
+        ("w=480n l=100n nf=2", "multipliers", 0),
+        ("w=480n l=100n nf=2", "widths", 0),
+        ("w=482n l=100n nf=2", "multipliers", 2),
+        ("w=480n l=100n", "multipliers", 2),
+        ("w=240n l=100n m=2 nf=1", "multipliers", 0),
+    ] {
+        fs::write(counting.0.join("inv.cir"), circuit(device)).unwrap();
+        let text = lvs(&counting, &["--merge", merge], code);
+        let note = "  Netlist transistors whose w is that of several fingers, compared finger by finger: \"MN\" with 2";
+        assert_eq!(text.lines().any(|line| line == note), device.ends_with("nf=2"), "{text}");
+        has_lines(&text, &["  Parameters that are not extracted: \"m\" of \"nmos_core\""]);
+    }
+    fs::write(counting.0.join("inv.cir"), circuit("w=480n l=100n nf=2")).unwrap();
+    assert_eq!(lvs_json(&counting, 2)["netlist_fingers"], json!([{ "netlist_name": "MN", "fingers": 2 }]));
+    fs::write(counting.0.join("inv.cir"), circuit("w=480n l=100n nf=2 ad=1p")).unwrap();
+    let output = on_cell(&counting, "lvs", "INV", &[&PDK[..], &NETLIST].concat());
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("\"MN\" has nf=2, and its ad at the drain or the source"), "{}", stderr(&output));
+
     // The one name in the difference stands for both fingers, and only the first is at that place.
     fs::write(sandbox.0.join("inv.cir"), circuit("w=481n l=100n")).unwrap();
     has_lines(
@@ -316,6 +340,18 @@ fn fingers_match_one_transistor_only_with_merge() {
     );
     let report: Value = serde_json::from_str(&lvs(&sandbox, &["--merge", "widths", "--json"], 2)).unwrap();
     assert_eq!((&report["merge"], &report["layout_merges"]), (&json!("widths"), &json!([{ "device": "M_100_0", "from": ["M_100_0", "M_300_0"] }])));
+}
+
+/// Schematic tools write `M` lines for transistors that the PDK declares as subcircuits.
+#[test]
+fn a_subcircuit_transistor_on_an_m_line_matches_and_is_counted() {
+    let (shapes, labels) = inverter();
+    let (sandbox, _, _) = project(&shapes, &labels);
+    assert_eq!(lvs_json(&sandbox, 0)["m_lines_for_subcircuits"], json!(0));
+    fs::write(sandbox.0.join("inv.cir"), SCHEMATIC.replace("XP out", "MP out")).unwrap();
+    let note = "  1 M line(s) name a transistor that the PDK declares as a subcircuit, and were read as that transistor. ngspice needs an X line";
+    has_lines(&lvs(&sandbox, &[], 0), &["Matched: 2 device(s) and 4 net(s) correspond", note]);
+    assert_eq!(lvs_json(&sandbox, 0)["m_lines_for_subcircuits"], json!(1));
 }
 
 /// `gnd` and `0` are one net in the netlist, and two in a layout that does not connect them.
@@ -353,6 +389,42 @@ fn the_ground_is_one_net_by_either_name() {
     let report = nets::nets_json(&sandbox, "INV", 2);
     let opens: Vec<_> = report["opens"].as_array().unwrap().iter().map(|open| (&open["name"], open["pieces"].as_array().unwrap().len())).collect();
     assert_eq!(opens, [(&json!("0"), 2)]);
+}
+
+#[test]
+fn an_ignored_parameter_is_named_in_every_report() {
+    let (shapes, labels) = inverter();
+    let (sandbox, _, _) = project(&shapes, &labels);
+    let write = |more: &str| fs::write(sandbox.0.join("inv.cir"), SCHEMATIC.replace("l=0.1u", &format!("l=0.1u {more}"))).unwrap();
+    write("AD=1p as=2p pd=1u");
+    assert!(lvs(&sandbox, &[], 2).contains("\nMismatched: "));
+    lvs(&sandbox, &["--ignore", "ad"], 2);
+    // An ignored value is not read.
+    write("AD=1p as=2p pd={undefined}");
+    let text = lvs(&sandbox, &["--ignore", "as", "--ignore", "pd"], 0);
+    has_lines(&text, &["  Ignored parameters: M as and ad, M pd and ps"]);
+    let report: Value = serde_json::from_str(&lvs(&sandbox, &["--ignore", "as", "--ignore", "PD", "--ignore", "nf", "--json"], 0)).unwrap();
+    let rule =
+        |name: &str, other: Option<&str>| json!({ "element": "M", "parameter": name, "other_end": other, "ignored": true, "tolerance_ppm": null });
+    assert_eq!(report["parameter_rules"], json!([rule("as", Some("ad")), rule("PD", Some("ps")), rule("nf", None)]));
+
+    // Size and number of the transistors always count.
+    write("");
+    let refused = |sandbox: &Sandbox, parameters: &[&str], reason: &str| {
+        let extra: Vec<&str> = parameters.iter().flat_map(|name| ["--ignore", name]).collect();
+        let output = on_cell(sandbox, "lvs", "INV", &[&PDK[..], &NETLIST, &extra].concat());
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.code() == Some(1) && error.contains(reason), "{error}");
+    };
+    for name in ["w", "L", "m"] {
+        refused(&sandbox, &[name], "would leave out the size or the number of transistors");
+    }
+    refused(&sandbox, &["ad", "AD"], "is given more than once");
+    refused(&sandbox, &["a d"], "must be the name of a parameter");
+    refused(&sandbox, &[""], "must be the name of a parameter");
+    let counted = |text: &str| text.replace("[\"w\", \"l\", \"m\"]", "[\"w\", \"l\", \"m\", \"nf\"]\nfinger_count = \"nf\"");
+    let (counting, _, _) = project_with(&shapes, &labels, counted);
+    refused(&counting, &["NF"], "would leave out the number of gate fingers of \"nmos_core\"");
 }
 
 #[test]

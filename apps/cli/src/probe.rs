@@ -11,7 +11,7 @@ use siliconcraft_engine::{
 use siliconcraft_geometry::Rect;
 use siliconcraft_lvs::{ParallelTransistors, Reduction};
 
-use crate::lvs::{cut, linked_names_json, linked_names_text, merge_name, status, verdict_text};
+use crate::lvs::{cut, ignore_rules, ignored_text, linked_names_json, linked_names_text, merge_name, rules_json, status, verdict_text};
 use crate::nets::{JSON_LISTS, LISTED, Lists, Names, listing, object, quoted, section};
 use crate::{Refusal, Result};
 
@@ -40,6 +40,8 @@ pub struct ProbeArgs {
     pub target: ProbeTarget,
     /// Which parallel transistors to merge on both sides first.
     pub merge: ParallelTransistors,
+    /// Parameters of MOS transistors that are not compared, as for `lvs`.
+    pub ignore: Vec<String>,
     pub json: bool,
 }
 
@@ -102,7 +104,11 @@ pub(crate) fn run(args: &ProbeArgs) -> Result<(String, bool)> {
         ProbeTarget::Net(names, net) => Question::Net(session.find_schematic_net(schematic, &borrowed(names), net)?),
         ProbeTarget::At(at) => Question::At(*at),
     };
-    let options = CompareOptions { reduction: Reduction { parallel_transistors: args.merge, ..Reduction::default() }, ..CompareOptions::default() };
+    let options = CompareOptions {
+        parameters: ignore_rules("cli::probe", &args.ignore, session.technology()?)?,
+        reduction: Reduction { parallel_transistors: args.merge, ..Reduction::default() },
+        ..CompareOptions::default()
+    };
     let probe = session.cross_probe(layout, schematic, &options)?;
     let answer = match question {
         Question::Instance(path) => Answer::Instance(session.probe_instance(&probe, &path)?),
@@ -219,8 +225,10 @@ impl Printer<'_> {
         Ok(cut(&names.join("/")))
     }
 
+    /// An instance, with the number of its channels if that is known and not 1.
     fn drawn_text(&self, device: &DrawnDevice) -> Result<String> {
-        Ok(format!("{} ({})", self.path_text(&device.path)?, quoted(&device.device)))
+        let channels = device.channels.filter(|&channels| channels != 1).map(|channels| format!(", {channels} channels"));
+        Ok(format!("{} ({}){}", self.path_text(&device.path)?, quoted(&device.device), channels.unwrap_or_default()))
     }
 
     fn placed_text(&self, device: &PlacedDevice) -> String {
@@ -264,9 +272,8 @@ impl Printer<'_> {
             Answer::Instance(InstanceAnswer { links, unlinked, bounds, complete }) => {
                 match bounds {
                     Some(bounds) if *complete => lines.push(format!("Its channels are within {}", box_text(bounds))),
-                    Some(bounds) => {
-                        lines.push(format!("The channels that belong to it alone are within {}, and that is not all of it", box_text(bounds)))
-                    }
+                    Some(bounds) => lines
+                        .push(format!("The channels that belong to it alone are within {}. It is not known that these are all", box_text(bounds))),
                     None if links.is_empty() => {}
                     None => lines.push("None of these places belongs to it alone, so there is no box around it".to_owned()),
                 }
@@ -303,13 +310,21 @@ impl Printer<'_> {
                 self.findings()
             ));
         }
+        let several = self.probe.report().fingers.len();
         item(match self.args.merge {
+            ParallelTransistors::Keep if several > 0 => {
+                format!("Merged: nothing, so the {several} instance(s) with several fingers cannot match. --merge combines the fingers")
+            }
             ParallelTransistors::Keep => "Merged: nothing. --merge combines parallel transistors".to_owned(),
             ParallelTransistors::AddMultipliers => "Merged: parallel transistors that are equal, by their multipliers".to_owned(),
             ParallelTransistors::AddWidths => {
                 "Merged: parallel transistors by their widths, so nothing is said about the width of one of them".to_owned()
             }
         });
+        if several > 0 {
+            item(format!("{several} instance(s) have the width of several fingers together, and were compared finger by finger"));
+        }
+        item(ignored_text(&self.probe.report().options.parameters));
         linked_names_text(&self.probe.extraction().scope().linked_names, |layer| self.names.layer(layer)).for_each(&mut item);
         let provenance = self.probe.provenance();
         lines.push(SCOPE.to_owned());
@@ -333,6 +348,12 @@ impl Printer<'_> {
             }
             if link.other_type {
                 lines.push("  The two sides can be different devices of the PDK. The comparison does not tell them apart".to_owned());
+            }
+            if !link.is_whole() {
+                lines.push(match link.channels() {
+                    (drawn, Some(asked)) => format!("  The layout has {drawn} channel(s) here, and the schematic asks for {asked}"),
+                    (_, None) => "  How many channels the schematic asks for here is not known, so some can be missing or extra".to_owned(),
+                });
             }
             // One list for each side, with all that was merged on the same line as the first of it.
             for (side, count) in [("layout", link.layout.len()), ("schematic", link.schematic.len())] {
@@ -421,15 +442,17 @@ impl Printer<'_> {
     }
 
     fn drawn_json(&self, device: &DrawnDevice) -> Result<Value> {
-        Ok(json!({ "path": self.path_names(&device.path)?, "device": device.device }))
+        Ok(json!({ "path": self.path_names(&device.path)?, "device": device.device, "channels": device.channels }))
     }
 
     fn link_json(&self, lists: &mut Lists, link: &DeviceLink) -> Result<String> {
+        let (drawn, asked) = link.channels();
         let members = json!({
             "certain": link.is_certain(),
             "bulk_compared": !link.bulk_open,
             "same_device": !link.other_type,
             "counts": { "layout": link.layout.len(), "schematic": link.schematic.len() },
+            "channels": { "layout": drawn, "schematic": asked },
         });
         let layout = lists.array("link_layout", &link.layout, |lists, merged| {
             lists.array("merged_layout", merged, |lists, device| self.placed_json(lists, device))
@@ -523,6 +546,7 @@ impl Printer<'_> {
             "comparison": status(&self.probe.report().verdict),
             "findings": self.findings(),
             "merge": merge_name(self.args.merge),
+            "parameter_rules": rules_json(&self.probe.report().options.parameters),
             "left_out": lists.left_out,
             "scope": SCOPE,
             "revision": provenance.revision.0,
@@ -586,6 +610,7 @@ mod tests {
             pdk: package,
             target: ProbeTarget::At(at),
             merge: ParallelTransistors::Keep,
+            ignore: Vec::new(),
             json: true,
         };
         let probe = session.cross_probe(layout, schematic, &CompareOptions::default())?;

@@ -632,12 +632,14 @@ fn assert_same_comparison_with(scratch: &Scratch, compare: &Value) {
         "layout_merges",
         "left_out",
         "library",
+        "m_lines_for_subcircuits",
         // Which device and net is which is not in the tool's answer, nor what each merged one is made of.
         "matched_devices",
         "matched_nets",
         "merge",
         "mismatches",
         "netlist",
+        "netlist_fingers",
         "netlist_merges",
         "not_covered",
         "parameter_rules",
@@ -672,6 +674,9 @@ fn assert_same_comparison_with(scratch: &Scratch, compare: &Value) {
     let devices: serde_json::Map<_, _> =
         list(&answer["layout_transistors"]).iter().map(|entry| (entry["device"].as_str().unwrap().to_owned(), entry["count"].clone())).collect();
     assert_eq!(report["layout_devices_by_name"], Value::Object(devices));
+    assert_eq!(answer.get("m_lines_read_as_subcircuit_transistors").unwrap_or(&json!(0)), &report["m_lines_for_subcircuits"]);
+    let fingers = each(&report["netlist_fingers"], |entry| json!({"device": entry["netlist_name"], "finger_count": entry["fingers"]}));
+    assert_eq!(answer.get("compared_finger_by_finger").unwrap_or(&json!([])), &fingers);
     // The nets of the taps are in the finding if there are several of them.
     let (body, substrate) = (&report["substrate"], &answer["substrate"]);
     assert_eq!(keys(body), BTreeSet::from(["devices", "net", "tap_nets", "taps"]));
@@ -688,6 +693,7 @@ fn assert_same_comparison_with(scratch: &Scratch, compare: &Value) {
         ("models_shared_by_devices", "shared_models"),
         ("layer_ids_not_read", "unread_layers"),
         ("idle_diffusion_count", "idle_diffusion"),
+        ("junction_shorted_by_abutting_tap_count", "shorted_junctions"),
         ("idle_well_count", "idle_wells"),
         ("label_on_other_layers_count", "labels_on_other_layers"),
         ("label_in_placed_cells_count", "labels_in_placed_cells"),

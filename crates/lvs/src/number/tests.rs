@@ -97,6 +97,26 @@ fn sums_are_exact_or_none() {
     assert_eq!(large.decimal().as_deref(), Some("0"));
 }
 
+#[test]
+fn a_quotient_is_exact_or_none() {
+    let divided = |value: &str, divisor: u64| read(value).divided_by(divisor).and_then(Number::decimal);
+    assert_eq!(divided("1.48u", 2).as_deref(), Some("0.00000074"));
+    assert_eq!(divided("-3", 8).as_deref(), Some("-0.375"));
+    assert_eq!(divided("0", 7).as_deref(), Some("0"));
+    assert_eq!(divided("1e35", 1).as_deref(), Some("100000000000000000000000000000000000"));
+    assert_eq!(divided("36893488147419103230", u64::MAX).as_deref(), Some("2"));
+    assert_eq!(divided("1e-36", 1).as_deref(), Some("0.000000000000000000000000000000000001"));
+    for (value, divisor) in [("1u", 3), ("1e-36", 2), ("1", u64::MAX), ("1", 0), ("0", 0)] {
+        assert_eq!(divided(value, divisor), None, "{value} by {divisor}");
+    }
+    let whole = |value: &str| read(value).whole();
+    assert_eq!((whole("2"), whole("0"), whole("999999999999999999")), (Some(2), Some(0), Some(999_999_999_999_999_999)));
+    for value in ["1e18", "-1", "1.5", "1e-36"] {
+        assert_eq!(whole(value), None, "{value}");
+    }
+    assert_eq!(Number::from_whole(u64::MAX).decimal(), Some(u64::MAX.to_string()));
+}
+
 /// The oracle: decimal digits, the lowest first, and school arithmetic with them.
 type Digits = Vec<u32>;
 
@@ -167,6 +187,29 @@ proptest! {
             (false, true) => Ordering::Greater,
         };
         prop_assert_eq!(left.cmp(&right), order);
+    }
+
+    /// Long division of the digits gives the same quotient, or a rest where there is none.
+    #[test]
+    fn quotients_agree_with_school_arithmetic(a in parts(), divisor in prop_oneof![1_u64..50, 1..1_000_000_000_000_u64]) {
+        let mut rest = 0_u128;
+        let mut quotient = digits(a.1, a.2);
+        for digit in quotient.iter_mut().rev() {
+            let part = rest * 10 + u128::from(*digit);
+            (*digit, rest) = ((part / u128::from(divisor)) as u32, part % u128::from(divisor));
+        }
+        match read(&text(a)).divided_by(divisor) {
+            None => prop_assert!(rest != 0),
+            Some(found) => {
+                let mut sum = Sum::default();
+                sum.add(found, Number::from_whole(divisor));
+                prop_assert_eq!((rest, sum.decimal()), (0, read(&text(a)).decimal()));
+                let shown: String = quotient.iter().rev().map(u32::to_string).collect();
+                let (whole, fraction) = shown.split_at(shown.len() - 36);
+                let expected = parse_spice_number(&format!("{}{whole}.{fraction}", if a.0 { "-" } else { "" })).ok();
+                prop_assert_eq!(found.decimal(), expected);
+            }
+        }
     }
 
     /// A sum in any order is the sum of the digits, or there is none if those need more than 36 digits.

@@ -239,17 +239,17 @@ impl<R: Read> Elements<'_, R> {
         let layer = u16::from_be_bytes(layer.expect(LAYER)?.fixed::<2>()?);
         let datatype = u16::from_be_bytes(self.stream.expect(kind)?.fixed::<2>()?);
         let pair = GdsLayer { layer, datatype };
-        let layer = self
+        let native = self
             .layer_map
             .get(&pair)
             .copied()
-            .ok_or_else(|| element.invalid(format_args!("unmapped GDSII pair {pair:?} on {}", record_name(element.code))))?;
-        if let Some(previous) = self.used_layers.insert(layer, pair)
+            .ok_or_else(|| element.invalid(format_args!("unmapped GDSII pair {layer}/{datatype} on {}", record_name(element.code))))?;
+        if let Some(previous) = self.used_layers.insert(native, pair)
             && previous != pair
         {
-            return Err(element.invalid(format_args!("GDSII pairs {previous:?} and {pair:?} both map to {layer:?}")));
+            return Err(element.invalid(format_args!("GDSII pairs {previous:?} and {pair:?} both map to {native:?}")));
         }
-        Ok(layer)
+        Ok(native)
     }
 
     fn read_boundary(&mut self, element: &Record) -> Result<Vec<Geometry>> {

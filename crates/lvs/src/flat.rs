@@ -61,9 +61,26 @@ pub(crate) fn ground_ports(source: Source<'_>, side: Side) -> Vec<GroundPort> {
     found.into_values().collect()
 }
 
+/// The number of `M` lines under the top that name one of `models`, for a netlist that [`with_transistors`] accepted.
+pub(crate) fn model_lines(source: Source<'_>, models: &[String]) -> usize {
+    let models: HashSet<String> = models.iter().map(|model| folded(model)).collect();
+    if models.is_empty() {
+        return 0;
+    }
+    let hierarchy = Hierarchy::new(source.netlist, source.top);
+    let devices = hierarchy.order.iter().flat_map(|&at| &source.netlist.subcircuits[at].devices);
+    devices.filter(|device| is_transistor_of(device, &|name| models.contains(&folded(name)))).count()
+}
+
+/// Whether a device is an `M` whose model is listed.
+fn is_transistor_of(device: &DeviceInstance, is_listed: &dyn Fn(&str) -> bool) -> bool {
+    device.element == 'M' && device.model.as_deref().is_some_and(is_listed)
+}
+
 /// The netlist with an `M` in place of every instance of a subcircuit that `models` lists, with the same name,
 /// nets and parameters. The model library describes each of them as one transistor, so there is nothing in the
-/// netlist to flatten. A netlist that contradicts that is refused.
+/// netlist to flatten. An `M` that already names such a subcircuit stays as it is. A netlist that contradicts the
+/// model library is refused.
 pub(crate) fn with_transistors<'a>(netlist: &'a Netlist, models: &[String], what: &'static str, place: &str) -> Result<Cow<'a, Netlist>> {
     let models: HashSet<String> = models.iter().map(|model| folded(model)).collect();
     if models.is_empty() {
@@ -74,11 +91,15 @@ pub(crate) fn with_transistors<'a>(netlist: &'a Netlist, models: &[String], what
     if let Some(circuit) = netlist.subcircuits.iter().find(|circuit| is_listed(&circuit.name)) {
         return invalid(format!("the netlist defines subcircuit {:?}, which the options list as one transistor of a model library", circuit.name));
     }
+    // With a card for it, an `M` is a transistor of that model, whose sizes can mean something else than those of the subcircuit.
+    let own_model = netlist.models.iter().chain(netlist.subcircuits.iter().flat_map(|circuit| &circuit.models));
+    let own_model = own_model.filter(|model| is_listed(&model.name)).map(|model| folded(&model.name)).collect::<HashSet<_>>();
     for circuit in &netlist.subcircuits {
-        let is_wrong = |device: &&DeviceInstance| device.element == 'M' && device.model.as_deref().is_some_and(is_listed);
-        if let Some(device) = circuit.devices.iter().find(is_wrong) {
+        let is_ambiguous = |device: &&DeviceInstance| is_transistor_of(device, &|name| own_model.contains(&folded(name)));
+        if let Some(device) = circuit.devices.iter().find(is_ambiguous) {
             let model = device.model.as_deref().unwrap_or_default();
-            return invalid(format!("{:?} in {:?} uses {model:?} as a model, but it is a subcircuit and needs an X line", device.name, circuit.name));
+            let reason = "for which the netlist has a .model card, but the options list it as a subcircuit of a model library";
+            return invalid(format!("{:?} in {:?} uses the model {model:?}, {reason}", device.name, circuit.name));
         }
         if let Some(instance) = circuit.instances.iter().find(|instance| is_listed(&instance.subcircuit) && instance.connections.len() != 4) {
             let (name, count) = (&instance.name, instance.connections.len());

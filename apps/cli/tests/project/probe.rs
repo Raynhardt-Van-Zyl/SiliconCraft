@@ -4,7 +4,9 @@ use siliconcraft_database::PortDirection;
 
 use super::labels::inverter_on_the_label_layer;
 use super::lvs::{Labels, Shapes, has_lines, inverter};
-use super::schematic::{WORK, WORK_PDK, act, add_layout, load, project, run, schematic_of_the_drawn_inverter};
+use super::schematic::{
+    PDK as PACKAGE, WORK, WORK_PDK, act, add_layout, draw_the_inverter, load, project, run, schematic_of_the_drawn_inverter, write_documented_package,
+};
 use super::*;
 
 const METAL1: u32 = 11;
@@ -64,6 +66,7 @@ fn an_instance_leads_to_its_channel_and_the_shapes_that_form_it() {
             "  The comparison: Matched: 2 device(s) and 4 net(s) correspond",
             "  The links: the layout matches the schematic",
             "  Merged: nothing. --merge combines parallel transistors",
+            "  Ignored parameters: none",
             NEVER_STORED,
         ],
     );
@@ -84,13 +87,15 @@ fn an_instance_leads_to_its_channel_and_the_shapes_that_form_it() {
         "bulk_compared": true,
         "same_device": true,
         "counts": { "layout": 1, "schematic": 1 },
+        "channels": { "layout": 1, "schematic": 1 },
         "layout": [[device]],
-        "schematic": [[{ "path": ["MN"], "device": "nmos_core" }]],
+        "schematic": [[{ "path": ["MN"], "device": "nmos_core", "channels": 1 }]],
     });
     assert_eq!(report["asked"], json!({ "instance": ["MN"], "bounds_nm": [[100, 0], [200, 240]], "complete": true }));
     assert_eq!((&report["links"], &report["unlinked"]), (&json!([link]), &json!([])));
     assert_eq!((&report["certain"], &report["basis"], &report["comparison"]), (&json!(true), &json!("match"), &json!("matched")));
     assert_eq!((&report["findings"], &report["merge"], &report["left_out"]), (&json!(0), &json!("nothing"), &json!({})));
+    assert_eq!(report["parameter_rules"], json!([]));
     assert_eq!((&report["revision"], &report["technology"]["name"]), (&json!(revision), &json!("example")));
     assert_eq!((&report["tool"]["name"], &report["scope"]), (&json!("SiliconCraft native LVS"), &json!(NEVER_STORED)));
 
@@ -138,7 +143,7 @@ fn a_net_and_a_point_lead_to_the_other_side() {
     );
     let report = probe_json(&sandbox, "INV", "--at 200,100", 0);
     assert_eq!((&report["asked"], &report["channels_here"]), (&json!({ "at_nm": [200, 100] }), &json!(["M_100_0"])));
-    assert_eq!(report["links"][0]["schematic"], json!([[{ "path": ["MN"], "device": "nmos_core" }]]));
+    assert_eq!(report["links"][0]["schematic"], json!([[{ "path": ["MN"], "device": "nmos_core", "channels": 1 }]]));
     let nets: Vec<_> = report["nets_here"].as_array().unwrap().iter().map(|net| (&net["name"], &net["layers"][0]["layer_name"])).collect();
     assert_eq!(nets, [(&json!("OUT"), &json!("active")), (&json!("IN"), &json!("gate"))]);
 
@@ -174,7 +179,8 @@ fn a_part_of_an_unfinished_layout_is_found_and_the_rest_is_not_drawn() {
     let text = probe(&sandbox, "INV", "--instance MP", 2);
     has_lines(&text, &["No counterpart", "Without a counterpart", "  MP (\"pmos_low_vt\"): not drawn: the layout has no transistor of its model"]);
     let report = probe_json(&sandbox, "INV", "--instance MP", 2);
-    let missing = json!({ "no_counterpart": "none_of_model", "others_of_model": null, "transistor": { "path": ["MP"], "device": "pmos_low_vt" } });
+    let device = json!({ "path": ["MP"], "device": "pmos_low_vt", "channels": 1 });
+    let missing = json!({ "no_counterpart": "none_of_model", "others_of_model": null, "transistor": device });
     assert_eq!((&report["links"], &report["unlinked"]), (&json!([]), &json!([missing])));
     assert_eq!(report["asked"], json!({ "instance": ["MP"], "bounds_nm": null, "complete": false }));
 
@@ -199,14 +205,8 @@ fn a_part_of_an_unfinished_layout_is_found_and_the_rest_is_not_drawn() {
     assert_eq!(report["unlinked"][0]["transistor"]["name"], json!("XM_100_600"));
 }
 
-/// A second NMOS beside the first, with the same width and on the same nets, in both views.
-#[test]
-fn two_equal_transistors_are_listed_as_a_group_until_they_are_merged() {
-    let sandbox = schematic_of_the_drawn_inverter();
-    act(&sandbox, "device", "INV", &format!("M2 nmos_core --at 900,0 --set w=240n --set l=100n {WORK_PDK}"), 0);
-    for label in ["OUT M2.d", "IN M2.g", "VSS M2.s", "VSS M2.b"] {
-        act(&sandbox, "label", "INV", &format!("{label} {WORK}"), 0);
-    }
+/// The inverter with a second NMOS beside the first, with the same width and on the same nets.
+fn inverter_with_two_fingers() -> (Shapes, Labels) {
     let (mut shapes, labels) = inverter();
     // The second finger shares the drain of the first, and its source goes down to the supply.
     shapes.extend([
@@ -217,7 +217,17 @@ fn two_equal_transistors_are_listed_as_a_group_until_they_are_merged() {
         (METAL1, [440, -200, 460, 60]),
         (CONTACT, [440, 20, 460, 40]),
     ]);
-    add_layout(&sandbox, "INV", (shapes, labels), &[]);
+    (shapes, labels)
+}
+
+#[test]
+fn two_equal_transistors_are_listed_as_a_group_until_they_are_merged() {
+    let sandbox = schematic_of_the_drawn_inverter();
+    act(&sandbox, "device", "INV", &format!("M2 nmos_core --at 900,0 --set w=240n --set l=100n {WORK_PDK}"), 0);
+    for label in ["OUT M2.d", "IN M2.g", "VSS M2.s", "VSS M2.b"] {
+        act(&sandbox, "label", "INV", &format!("{label} {WORK}"), 0);
+    }
+    add_layout(&sandbox, "INV", inverter_with_two_fingers(), &[]);
 
     let text = probe(&sandbox, "INV", "--instance MN", 2);
     has_lines(
@@ -244,6 +254,104 @@ fn two_equal_transistors_are_listed_as_a_group_until_they_are_merged() {
     assert_eq!(report["links"][0]["schematic"][0].as_array().unwrap().len(), 2);
     let text = probe(&sandbox, "INV", "--instance M2 --merge multipliers", 2);
     has_lines(&text, &["  layout: 2 merged into one", "  schematic: 2 merged into one", "    MN (\"nmos_core\")"]);
+}
+
+/// The schematic of the inverter with an NMOS of these sizes. The package has a number of fingers and the areas of the
+/// diffusion for it.
+fn folded(sizes: &str) -> Sandbox {
+    let sandbox = Sandbox::new();
+    write_documented_package(&sandbox);
+    let file = sandbox.0.join(PACKAGE).join("devices.toml");
+    let text = fs::read_to_string(&file).unwrap();
+    let (list, optional) = (r#"parameters = ["w", "l", "m"]"#, r#"optional_parameters = ["ad", "as", "m", "ng"]"#);
+    let counting = text.replacen(list, &format!("{}\n{optional}\nfinger_count = \"ng\"", r#"parameters = ["w", "l", "ad", "as", "m", "ng"]"#), 1);
+    assert_ne!(counting, text);
+    fs::write(file, counting).unwrap();
+    run(&sandbox, &format!("new chip --pdk {PACKAGE}"), 0);
+    run(&sandbox, "add-library chip work", 0);
+    draw_the_inverter(&sandbox, sizes);
+    sandbox
+}
+
+/// One instance for two fingers, as the schematics of real processes have it.
+#[test]
+fn an_instance_with_two_fingers_leads_to_both_and_is_certain_once_they_are_merged() {
+    let sandbox = folded("--set w=480n --set l=100n --set ng=2");
+    add_layout(&sandbox, "INV", inverter_with_two_fingers(), &[]);
+    let text = probe(&sandbox, "INV", "--instance MN", 2);
+    has_lines(
+        &text,
+        &[
+            "Not certain. What follows is as much as is known",
+            "Its channels are within (100, 0) to (430, 240) nm",
+            "Group of 2 in the layout and 1 in the schematic, which the comparison cannot tell apart",
+            "  schematic: MN (\"nmos_core\"), 2 channels",
+            "  Merged: nothing, so the 1 instance(s) with several fingers cannot match. --merge combines the fingers",
+            "  1 instance(s) have the width of several fingers together, and were compared finger by finger",
+        ],
+    );
+    let link = &probe_json(&sandbox, "INV", "--instance MN", 2)["links"][0];
+    assert_eq!((&link["counts"], &link["channels"]), (&json!({ "layout": 2, "schematic": 1 }), &json!({ "layout": 2, "schematic": 2 })));
+
+    let text = probe(&sandbox, "INV", "--instance MN --merge multipliers", 0);
+    has_lines(
+        &text,
+        &[
+            "Certain: 2 transistor(s) of the layout are this instance and nothing else",
+            "Its channels are within (100, 0) to (430, 240) nm",
+            "  layout: 2 merged into one",
+            "  schematic: MN (\"nmos_core\"), 2 channels",
+            "  Merged: parallel transistors that are equal, by their multipliers",
+        ],
+    );
+    // From the second finger back.
+    let report = probe_json(&sandbox, "INV", "--at 380,100 --merge multipliers", 0);
+    let drawn = json!([[{ "path": ["MN"], "device": "nmos_core", "channels": 2 }]]);
+    assert_eq!((&report["channels_here"], &report["links"][0]["schematic"]), (&json!(["M_330_0"]), &drawn));
+    let report = probe_json(&sandbox, "INV", "--instance MN --merge widths", 0);
+    assert_eq!(report["links"][0]["channels"], json!({ "layout": 2, "schematic": null }));
+}
+
+/// Merged, a single finger stands against the instance as one device against one.
+#[test]
+fn a_finger_that_is_not_drawn_is_counted_as_missing() {
+    let sandbox = folded("--set w=480n --set l=100n --set ng=2");
+    add_layout(&sandbox, "INV", inverter(), &[]);
+    let part = "The channels that belong to it alone are within (100, 0) to (200, 240) nm. It is not known that these are all";
+    for (merge, line) in [
+        ("", "  The layout has 1 channel(s) here, and the schematic asks for 2"),
+        ("--merge multipliers", "  The layout has 1 channel(s) here, and the schematic asks for 2"),
+        ("--merge widths", "  How many channels the schematic asks for here is not known, so some can be missing or extra"),
+    ] {
+        let text = probe(&sandbox, "INV", format!("--instance MN {merge}").trim_end(), 2);
+        has_lines(&text, &["Transistor", part, line]);
+        let report = probe_json(&sandbox, "INV", format!("--instance MN {merge}").trim_end(), 2);
+        assert_eq!((&report["asked"]["complete"], &report["basis"]), (&json!(false), &json!("connections")));
+    }
+    // The other transistor has all of its channels, whatever is wrong with this one.
+    has_lines(&probe(&sandbox, "INV", "--instance MP --merge multipliers", 2), &["Its channels are within (100, 600) to (250, 900) nm"]);
+}
+
+#[test]
+fn probe_ignores_the_parameters_that_lvs_ignores_and_names_them() {
+    let sandbox = folded("--set w=480n --set l=100n --set ng=2 --set ad=1p --set as=2p");
+    add_layout(&sandbox, "INV", inverter_with_two_fingers(), &[]);
+    // The areas are those of both fingers together.
+    let refusal = probe(&sandbox, "INV", "--instance MN --merge multipliers", 1);
+    assert!(refusal.contains("\"MN\" has ng=2, and its ad at the drain or the source") && refusal.contains("ignore ad"), "{refusal}");
+    let text = probe(&sandbox, "INV", "--instance MN --merge multipliers --ignore ad", 0);
+    has_lines(&text, &["Certain: 2 transistor(s) of the layout are this instance and nothing else", "  Ignored parameters: M ad and as"]);
+    let report = probe_json(&sandbox, "INV", "--instance MN --merge multipliers --ignore AS", 0);
+    let rule = json!({ "element": "M", "parameter": "AS", "other_end": "ad", "ignored": true, "tolerance_ppm": null });
+    assert_eq!(report["parameter_rules"], json!([rule]));
+    for (parameter, reason) in [
+        ("NG", "cli::probe refused invalid input: --ignore \"NG\" would leave out the number of gate fingers of \"nmos_core\""),
+        ("w", "would leave out the size or the number of transistors"),
+        ("ad --ignore AD", "is given more than once"),
+    ] {
+        let refusal = probe(&sandbox, "INV", &format!("--instance MN --ignore {parameter}"), 1);
+        assert!(refusal.contains(reason), "{refusal}");
+    }
 }
 
 /// The connections lead to a transistor of another model. The two do not share one, and the answer must not say so.
@@ -316,7 +424,7 @@ fn a_block_is_found_through_the_hierarchy() {
     assert_eq!((&nets[0]["outermost"]["path"], &nets[0]["layout"][0]["bounds_nm"]), (&json!([]), &json!([[200, -20], [2250, 920]])));
 
     let report = probe_json(&sandbox, "BUF", "--at 2150,100", 0);
-    assert_eq!(report["links"][0]["schematic"], json!([[{ "path": ["X2", "MN"], "device": "nmos_core" }]]));
+    assert_eq!(report["links"][0]["schematic"], json!([[{ "path": ["X2", "MN"], "device": "nmos_core", "channels": 1 }]]));
     assert_eq!(report["links"][0]["layout"][0][0]["channel_shapes"][0]["path"], json!([{ "instance": "right" }]));
 
     let refusal = probe(&sandbox, "BUF", "--instance X2/M9", 1);

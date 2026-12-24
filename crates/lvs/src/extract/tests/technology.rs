@@ -83,7 +83,8 @@ fn a_tap_that_looks_like_a_source_is_refused() -> Result<()> {
     assert!(text.contains("the source and drain of device \"pmos_low_vt\" have the active, implant and well layers of a declared tap"), "{text}");
     // An active layer of its own tells the tap apart again.
     declare(&mut technology, TAP, true);
-    layout_of(&mut technology, "pmos_low_vt").bulk_tap = Some(BulkTap { active: TAP, implant: None, via: "active_contact".into() });
+    layout_of(&mut technology, "pmos_low_vt").bulk_tap =
+        Some(BulkTap { active: TAP, implant: None, via: "active_contact".into(), abutted_min: None });
     assert_eq!(run(&technology)?.findings(), []);
     Ok(())
 }

@@ -18,12 +18,14 @@
 //!   the length of such a side and its length is the distance between them, in exact nanometres.
 //! - The implants, wells and markers that cover the channel with its source and drain have to be those of
 //!   exactly one declaration. A layer that covers a part of it is reported, however small the part is.
-//! - Each finger is a device. [`CompareOptions::reduction`] can merge them.
+//! - Each finger is a device. [`CompareOptions::reduction`] can merge them. If the schematic has one transistor with the
+//!   total width and a number of fingers, the technology says which parameter counts them
+//!   ([`DeviceDef::finger_count`](siliconcraft_pdk::DeviceDef)), and the comparison goes finger by finger.
 //! - A device is named after the lower left corner of its channel, such as `M_100_n120`, so an edit elsewhere does
 //!   not rename it. The source is the end at the lower coordinate, which [`compare`] may exchange with the drain.
 //! - Only `w` and `l` are written, if the device declares them, as `300n` for 300 nm. [`LayoutScope::not_given`]
-//!   lists the other declared parameters, `m`, `nf` and `ad` included. A schematic that sets one of those
-//!   mismatches unless the caller ignores it, but a missing `m` is 1. A size that varies and is not declared as a
+//!   lists the other declared parameters, `m`, `nf` and `ad` included, without the number of fingers. A schematic that sets
+//!   one of those mismatches unless the caller ignores it, but a missing `m` is 1. A size that varies and is not declared as a
 //!   parameter is reported, because no comparison would see it.
 //! - The size limits of a device are checked and never choose between two declarations.
 //! - A gate that ends exactly at the edge of the active gives a device. It lacks an end cap, which is for design
@@ -44,6 +46,12 @@
 //!   is one p-type body for the whole view. A body is on the net of its taps. Those are pieces of diffusion beside
 //!   no channel, under the layers of a declared tap, that something connects to. A label or the name of a
 //!   global net cannot take the place of a tap, so a cell without its own taps is never complete.
+//! - A tap may abut a source if the technology gives the smallest square that such a tap has to hold, see
+//!   [`BulkTap::abutted_min`](siliconcraft_pdk::BulkTap). The diffusion is then divided at the edges of implants, never at
+//!   those of wells or markers. The two parts are one net, because the surface connects them. A source or drain that goes
+//!   on across the edge of a well is reported, also where an implant ends too. Diffusion under the layers of a
+//!   source that is beside no channel and shares an edge with a tap in the same well or substrate is a junction with both
+//!   sides on one net. It is no device, and [`LayoutScope::shorted_junctions`] counts it.
 //!
 //! # What is not understood
 //!
@@ -118,8 +126,8 @@
 //!   still has to have one meaning on the instances.
 //! - An instance of a subcircuit with nothing in it is refused, because flattening would drop it.
 //! - A transistor that a model library defines as a subcircuit is compared as an `M` if
-//!   [`CompareOptions::device_subcircuits`] names it. An instance of anything else that the netlist does not define
-//!   is refused.
+//!   [`CompareOptions::device_subcircuits`] names it, whether an `X` line or an `M` line calls it. An instance of
+//!   anything else that the netlist does not define is refused.
 //!
 //! # Parameters
 //!
@@ -150,6 +158,7 @@ mod compare;
 mod correspond;
 mod explain;
 mod extract;
+mod fingers;
 mod flat;
 mod layout;
 mod number;
@@ -171,8 +180,8 @@ pub use extract::{
 pub use layout::compare_layout;
 pub use reduce::{Merge, ParallelTransistors, Reduced, Reduction, reduce};
 pub use report::{
-    Check, CompareOptions, DesignRevision, GroundPort, LvsReport, Mapping, Mismatch, NetRef, Pair, ParameterRule, Side, Terminal, TextParameter,
-    Verdict,
+    Check, CompareOptions, DesignRevision, FingerCount, Fingers, GroundPort, LvsReport, Mapping, Mismatch, NetRef, Pair, ParameterRule, Side,
+    Terminal, TextParameter, Verdict,
 };
 pub use siliconcraft_refusal::{Refusal, Result};
 

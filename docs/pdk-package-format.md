@@ -5,7 +5,8 @@ An installed package directory holds `pdk.toml`, `layers.toml` and any accompany
 `<root>/<name>/<version>`, using the exact name and version declared in `pdk.toml`.
 
 The examples on this page form one complete package. Each block starts with its file name. The process
-and all its numbers are made up. A test loads the package from this page.
+and all its numbers are made up. A test loads the package from this page. `siliconcraft-cli build-pdk` writes a package
+for a real process, [IHP SG13G2](ihp-sg13g2.md).
 
 ## Package metadata
 
@@ -716,6 +717,7 @@ parameters = ["w", "l"]
 | `terminals` | Terminal names in SPICE netlist order |
 | `parameters` | Parameter names that the model accepts, or `[]` |
 | `optional_parameters` | Optional. Those of `parameters` that an instance may leave out |
+| `finger_count` | Optional, for MOS devices only. The one of `parameters` that counts gate fingers |
 | `layout` | Optional layer roles and size limits, for MOS devices only |
 
 The position of a terminal gives its role:
@@ -741,6 +743,12 @@ out, and then the device counts once. List a parameter as optional only if its d
 designer expects, because a netlist then uses that default without a message. Each entry is spelled as in
 `parameters` and occurs once. The loader doesn't check the defaults against the model.
 
+Models differ in what `w` means for a transistor with several gate fingers. If it is the width of all fingers together,
+name the parameter that counts them in `finger_count`: with `finger_count = "ng"`, `w=2u ng=2` is two fingers of
+1 um each. A comparison with a layout then goes finger by finger, and the size limits below hold for one finger. The
+parameter is spelled as in `parameters`, which also has `w`. Devices that share a model have the same `finger_count`.
+Without the field, a schematic that sets such a parameter does not match a layout, because nothing says what it means.
+
 Parameter values are written to a netlist as the designer gave them, and this format has no unit for them.
 SPICE takes `w=1u` as one micrometre and `w=1` as one metre. Which unit a parameter has is a property of the
 model, so check its documentation.
@@ -760,7 +768,7 @@ the layer roles of those devices yet.
 | `markers` | Optional. Other layers that cover the whole device and tell it apart from similar devices. |
 | `source_drain_via` | Name of the via from `active` upwards |
 | `gate_via` | Name of the via from `gate` upwards |
-| `bulk_tap` | Optional table with `active`, optional `implant` and `via`: the contact to the well or substrate |
+| `bulk_tap` | Optional table with `active`, optional `implant` and `via`: the contact to the well or substrate. `abutted_min_nm` is optional, see below. |
 | `min_width_nm`, `max_width_nm` | Drawn channel width of one gate finger. The maximum is optional. |
 | `min_length_nm`, `max_length_nm` | Drawn channel length. The maximum is optional. |
 
@@ -778,6 +786,14 @@ other two implants are p-type. A layer that two devices use differently is refus
 
 Two devices of one kind may have the same layers. Such devices look the same in a layout, so give each its
 own `markers` if they must be told apart there.
+
+A layout can tie a source to its well or substrate by letting the source diffusion go on under the implant of the tap.
+Silicide on the surface connects the two. If the process allows this, `abutted_min_nm` is the side of the smallest square
+that the part under the tap's implant has to hold. LVS then divides such diffusion at the edges of the implants. A
+source or drain that goes on across the edge of a well is still reported. Without
+the field, LVS reports a transistor with such a source as not understood. The tap needs the `active` layer of the device
+for this. The size is a positive multiple of the grid, and is the same for all taps with the same `active`, `implant`
+and `well`.
 
 ### Rules that the generators need
 

@@ -236,6 +236,18 @@ impl Compared {
                 |compared| json!({"element": compared.element.to_string(), "parameter": text(&compared.parameter), "device_count": compared.devices}),
             );
         }
+        if !report.fingers.is_empty() {
+            // The layout netlist has a device for each finger, so all of these are on the other side.
+            reply.list_cut(
+                "compared_finger_by_finger",
+                PART / 2,
+                report.fingers.iter(),
+                |fingers| json!({"device": text(&fingers.device), "finger_count": fingers.count}),
+            );
+        }
+        if report.model_lines > 0 {
+            reply.set("m_lines_read_as_subcircuit_transistors", json!(report.model_lines));
+        }
         if !report.ground_ports.is_empty() {
             reply.list_cut(
                 "ports_named_gnd_on_other_nets",
@@ -261,6 +273,7 @@ impl Compared {
             shared_models,
             unread_layers,
             idle_diffusion,
+            shorted_junctions,
             idle_wells,
             labels_not_read,
             linked_names,
@@ -303,6 +316,7 @@ impl Compared {
         put_list(&mut not, "layer_ids_not_read", PART, unread_layers.iter(), |layer| json!(layer.0));
         for (key, count) in [
             ("idle_diffusion_count", *idle_diffusion),
+            ("junction_shorted_by_abutting_tap_count", *shorted_junctions),
             ("idle_well_count", *idle_wells),
             ("label_on_other_layers_count", *labels_not_read),
             ("label_in_placed_cells_count", labels_in_placed_cells(self.layout.connectivity())),

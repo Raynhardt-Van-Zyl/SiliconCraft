@@ -328,7 +328,7 @@ fn rejects_bad_names_and_used_map_aliases() -> Result<()> {
     let (mut database, library) = destination()?;
     let mut map = BTreeMap::from([(METAL_PAIR, METAL)]);
     let failure = assert_atomic_refusal(bytes.as_slice(), &mut database, library, &map)?;
-    assert!(matches!(&failure, Refusal::Invalid { reason, .. } if reason.contains("unmapped GDSII pair") && reason.contains("datatype: 7")));
+    assert!(matches!(&failure, Refusal::Invalid { reason, .. } if reason.contains("unmapped GDSII pair 5/7 on ")));
     map.insert(PIN_PAIR, METAL);
     let failure = assert_atomic_refusal(bytes.as_slice(), &mut database, library, &map)?;
     assert!(matches!(&failure, Refusal::Invalid { reason, .. } if reason.contains("both map to LayerId(14)")));
@@ -918,7 +918,7 @@ fn layer_numbers_use_all_sixteen_bits_without_a_sign() -> Result<()> {
     let report = read_gds(bytes.as_slice(), &mut database, library, &map)?;
     let layers: Vec<_> = layout(&database, report.cells[0])?.shapes.values().map(|shape| shape.layer.0).collect();
     assert_eq!(layers, [100, 101, 102, 103]);
-    invalid(&bytes, "unmapped GDSII pair GdsLayer { layer: 0, datatype: 64 } on BOUNDARY")?;
+    invalid(&bytes, "unmapped GDSII pair 0/64 on BOUNDARY")?;
     Ok(())
 }
 

@@ -23,9 +23,23 @@ pub struct CompareOptions {
     pub design: Option<DesignRevision>,
     /// Subcircuits that a model library defines and that are one MOS transistor each, with the terminals drain,
     /// gate, source and bulk. An `X` line of one is compared as an `M` with that name as its model, on both
-    /// sides. The names are compared without regard to case. [`compare_layout`](crate::compare_layout) adds
-    /// those that the technology declares.
+    /// sides. An `M` line that names one is the same transistor, as many schematic tools write it, and
+    /// [`LvsReport::model_lines`] counts those. The names are compared without regard to case.
+    /// [`compare_layout`](crate::compare_layout) adds those that the technology declares.
     pub device_subcircuits: Vec<String>,
+    /// The models whose `w` is the width of several gate fingers together, each with the parameter that counts them. A
+    /// transistor with `w=2u ng=2` is then compared as `w=1u m=2`, on both sides, and a missing count is 1. This comes
+    /// before `reduction`. [`compare_layout`](crate::compare_layout) adds those that the technology declares.
+    pub finger_counts: Vec<FingerCount>,
+}
+
+/// How the fingers of a transistor model are counted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FingerCount {
+    /// The model or the subcircuit in [`CompareOptions::device_subcircuits`], in any case.
+    pub model: String,
+    /// The parameter, in any case, such as `ng`.
+    pub parameter: String,
 }
 
 /// A committed state of a design and the technology it is bound to.
@@ -33,6 +47,13 @@ pub struct CompareOptions {
 pub struct DesignRevision {
     pub revision: Revision,
     pub pdk: PdkLock,
+}
+
+impl ParameterRule {
+    /// The parameter of the other end of a transistor that the rule covers too, such as `as` for `ad`.
+    pub fn other_end(&self) -> Option<&'static str> {
+        crate::circuit::other_end(self.element, &self.parameter)
+    }
 }
 
 /// How to check one parameter of one kind of element.
@@ -85,6 +106,13 @@ pub struct LvsReport {
     /// each as connected to that net. ngspice 42 connects it to the ground and ignores the net, so **a simulation of the
     /// same netlist is about another circuit**.
     pub ground_ports: Vec<GroundPort>,
+    /// The number of `M` lines under both tops whose model is one of [`CompareOptions::device_subcircuits`]. They were read
+    /// as those transistors. ngspice looks for a `.model` card with that name and needs an `X` line instead, so it does not
+    /// run the same netlist.
+    pub model_lines: usize,
+    /// The transistors that [`CompareOptions::finger_counts`] divided into several fingers. A match says that all fingers are
+    /// there with the right sizes and nets. It does not say which of them share diffusion.
+    pub fingers: Vec<Fingers>,
     /// What [`CompareOptions::reduction`] merged in the layout netlist. The verdict names merged devices.
     pub layout_merges: Vec<Merge>,
     /// The same for the schematic netlist.
@@ -165,6 +193,16 @@ pub struct GroundPort {
     pub port: String,
     /// The number of `X` lines that connect it to another net. One in a subcircuit that is placed twice counts once.
     pub instances: usize,
+}
+
+/// A transistor that a netlist describes as several gate fingers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fingers {
+    pub side: Side,
+    /// Its name in the flattened netlist.
+    pub device: String,
+    /// More than 1. Its `m` does not count here.
+    pub count: u64,
 }
 
 /// One difference between layout and schematic. Differences with one cause share an entry.

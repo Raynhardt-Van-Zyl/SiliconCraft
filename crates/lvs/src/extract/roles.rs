@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use siliconcraft_geometry::Coord;
 use siliconcraft_netlist::is_name;
 use siliconcraft_pdk::{DeviceDef, DeviceKind, LayerId, MosLayout, Technology};
 
@@ -45,8 +46,9 @@ pub(super) struct Known<'a> {
 pub(super) struct Roles<'a> {
     layers: BTreeMap<LayerId, Role>,
     pub(super) devices: Vec<Known<'a>>,
-    /// The active layer of every tap, with the implant and well over it.
-    taps: BTreeSet<(LayerId, Vec<LayerId>)>,
+    /// The active layer of every tap, with the implant and well over it, and the smallest square that it has to hold where
+    /// it abuts other diffusion.
+    taps: BTreeMap<(LayerId, Vec<LayerId>), Option<Coord>>,
 }
 
 /// Layers in ID order, each once.
@@ -58,7 +60,7 @@ impl<'a> Roles<'a> {
     /// Read the layer roles of all devices together. [`Technology`] is a plain struct, and package loading
     /// checks the roles within each device only, so what recognition relies on is checked here.
     pub(super) fn read(technology: &'a Technology) -> Result<Self> {
-        let mut roles = Self { layers: BTreeMap::new(), devices: Vec::new(), taps: BTreeSet::new() };
+        let mut roles = Self { layers: BTreeMap::new(), devices: Vec::new(), taps: BTreeMap::new() };
         for device in &technology.devices {
             let Some(layout) = &device.layout else {
                 continue;
@@ -96,7 +98,13 @@ impl<'a> Roles<'a> {
                 }
             }
             if let Some(tap) = tap {
-                roles.taps.insert((tap.active, sorted([tap.implant, layout.well].into_iter().flatten())));
+                if tap.abutted_min.is_some_and(|min| min <= 0) {
+                    return Err(invalid("has a smallest abutted tap that is not positive".to_owned()));
+                }
+                let layers = (tap.active, sorted([tap.implant, layout.well].into_iter().flatten()));
+                if *roles.taps.entry(layers).or_insert(tap.abutted_min) != tap.abutted_min {
+                    return Err(invalid("has a tap with the layers of another one and another smallest abutted size".to_owned()));
+                }
             }
             let covers = sorted([layout.implant, layout.well].into_iter().flatten().chain(layout.markers.iter().copied()));
             roles.devices.push(Known { device, layout, covers });
@@ -107,7 +115,7 @@ impl<'a> Roles<'a> {
         }
         for Known { device, layout, .. } in &roles.devices {
             let source = (layout.active, sorted([layout.implant, layout.well].into_iter().flatten()));
-            if roles.taps.contains(&source) {
+            if roles.taps.contains_key(&source) {
                 let reason = format!(
                     "the source and drain of device {:?} have the active, implant and well layers of a declared tap, so the two cannot be told apart",
                     device.name
@@ -148,6 +156,10 @@ impl<'a> Roles<'a> {
         self.with(|role| role == Role::Gate)
     }
 
+    pub(super) fn implants(&self) -> Vec<LayerId> {
+        self.with(|role| matches!(role, Role::Implant { .. }))
+    }
+
     /// Every implant, well and marker layer.
     pub(super) fn covers(&self) -> Vec<LayerId> {
         self.with(|role| !matches!(role, Role::Active | Role::Gate))
@@ -176,8 +188,19 @@ impl<'a> Roles<'a> {
         self.devices.iter().filter(|known| known.layout.active == active && known.layout.gate == gate && known.covers == covers).collect()
     }
 
-    /// Whether diffusion under exactly these implants and wells is a declared tap. `covers` is in ID order.
-    pub(super) fn is_tap(&self, active: LayerId, covers: &[LayerId]) -> bool {
-        self.taps.contains(&(active, covers.to_vec()))
+    /// Whether diffusion under exactly these layers is the source and drain of some device. `covers` is in ID order.
+    pub(super) fn is_source(&self, active: LayerId, covers: &[LayerId]) -> bool {
+        self.devices.iter().any(|known| known.layout.active == active && known.covers == covers)
+    }
+
+    /// Whether diffusion under exactly these implants and wells is a declared tap, and then its smallest size where it abuts
+    /// other diffusion, if it may do that. `covers` is in ID order.
+    pub(super) fn tap(&self, active: LayerId, covers: &[LayerId]) -> Option<Option<Coord>> {
+        self.taps.get(&(active, covers.to_vec())).copied()
+    }
+
+    /// Whether some tap may abut other diffusion on this active layer.
+    pub(super) fn may_abut(&self, active: LayerId) -> bool {
+        self.taps.iter().any(|((layer, _), min)| *layer == active && min.is_some())
     }
 }

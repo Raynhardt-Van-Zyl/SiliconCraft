@@ -143,9 +143,13 @@ fn an_inverter_and_a_gate_match_their_schematics() -> Result<()> {
         (net.map(NetPlace::Conductors), Some(rect(100, 600, 250, 900)))
     });
     names_lead_back(&extraction, &report);
-    // A library transistor on an M line is another device, and the refusal says so.
-    let text = refusal(compared(&extraction, &inverter_netlist('M'), &CompareOptions::default()));
-    assert!(text.contains("\"MP\" in \"inv\" uses \"pmos_low_vt\" as a model, but it is a subcircuit and needs an X line"), "{text}");
+    // A library transistor on an M line is the same device, and the report counts it: ngspice needs an X line.
+    assert_eq!(report.model_lines, 0);
+    let on_m = compared(&extraction, &inverter_netlist('M'), &CompareOptions::default())?;
+    assert_eq!((on_m.matched(), on_m.model_lines), (true, 1));
+    let with_card = inverter_netlist('M').replacen(".subckt", ".model pmos_low_vt pmos level=1\n.subckt", 1);
+    let text = refusal(compared(&extraction, &with_card, &CompareOptions::default()));
+    assert!(text.contains("\"MP\" in \"inv\" uses the model \"pmos_low_vt\", for which the netlist has a .model card"), "{text}");
 
     let extraction = nand2().extract()?;
     assert_eq!((extraction.findings(), extraction.devices().len()), (&[][..], 4));
