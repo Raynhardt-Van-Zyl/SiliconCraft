@@ -133,8 +133,9 @@ impl Expression {
         let lower = self.in_lower_case.then(|| self.text.to_ascii_lowercase());
         let text = lower.as_deref().unwrap_or(&self.text);
         self.tokens.iter().enumerate().find_map(|(first, token)| {
-            let end = token.start + name.len();
-            let last = self.tokens[first..].iter().position(|token| token.end == end).filter(|_| text[token.start..].starts_with(name))?;
+            // A result can have a hundred thousand names, so what costs little comes first. The tokens are in order.
+            let end = text[token.start..].starts_with(name).then_some(token.start + name.len())?;
+            let last = self.tokens[first..].binary_search_by_key(&end, |token| token.end).ok()?;
             (last > 0 || matches!(token.kind, Kind::Number(_))).then_some(token.start)
         })
     }

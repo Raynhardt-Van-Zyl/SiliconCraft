@@ -18,7 +18,7 @@ use siliconcraft_netlist::{
 };
 use siliconcraft_pdk::{self as pdk, Corner};
 use siliconcraft_storage as storage;
-use siliconcraft_waveform::{Derivation, WaveformSet, check_derivations, write_csv};
+use siliconcraft_waveform::{Derivation, Quantity, WaveformSet, check_derivations, check_for_analysis, write_csv};
 
 use crate::{Refusal, Result, SchematicErc, Session, ViewId, quoted};
 
@@ -92,6 +92,7 @@ fn listing<'a>(names: impl ExactSizeIterator<Item = &'a str>) -> String {
 ///
 /// [`Derivation::parse`] says how each is written. ngspice writes all names in lower case, so they are read in that case
 /// here, the new ones too. The voltage of the ground is refused, because it is 0 V and ngspice has no signal for it.
+/// [`PreparedSimulation::check_derivations`] checks what depends on the analysis.
 pub fn read_derivations<'a>(texts: impl IntoIterator<Item = &'a str>) -> Result<Vec<Derivation>> {
     const WHAT: &str = "engine::read_derivations";
     let mut derivations = Vec::new();
@@ -192,6 +193,19 @@ impl PreparedSimulation {
     /// The testbench with the drawn cell in it, without the analysis and the models.
     pub fn circuit(&self) -> &Netlist {
         &self.circuit
+    }
+
+    /// Refuse a signal that this analysis cannot give, such as the phase of a signal of a transient or a voltage added to a
+    /// current. [`check_for_analysis`] says what is checked. A signal that does not exist is only found after the run.
+    pub fn check_derivations(&self, derivations: &[Derivation]) -> Result<()> {
+        let (sweep, complex) = match self.analysis {
+            Analysis::OperatingPoint => (None, false),
+            // A source is swept, and it can be a voltage or a current. ngspice has names such as v(v-sweep) for it.
+            Analysis::DcSweep { .. } => (Some(("", Quantity::Other("notype".into()))), false),
+            Analysis::Ac { .. } => (Some(("frequency", Quantity::Frequency)), true),
+            Analysis::Transient { .. } => (Some(("time", Quantity::Time)), false),
+        };
+        check_for_analysis(derivations, sweep, complex)
     }
 
     fn job(&self) -> NgspiceJob<'_> {

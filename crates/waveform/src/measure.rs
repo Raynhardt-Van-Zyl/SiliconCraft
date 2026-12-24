@@ -140,7 +140,10 @@ pub fn measure(set: &WaveformSet, measurement: &Measurement) -> Result<f64> {
         }
         Measurement::RiseTime { signal, low_fraction, high_fraction } => {
             ascending(Quantity::Time)?;
-            rise_time(points, real_values(set, signal, points)?, *low_fraction, *high_fraction)
+            let (measured, values) = real_signal(set, signal, points)?;
+            // The two levels are between the extremes, which are far apart if the phase goes around anywhere.
+            check_lines(measured, points, values)?;
+            rise_time(points, values, *low_fraction, *high_fraction)
         }
         Measurement::Delay { from, to, after } => {
             ascending(Quantity::Time)?;
@@ -183,6 +186,11 @@ fn check_line(signal: &Signal, at: &[f64], values: &[f64]) -> Result<()> {
         signal.name, at[0], at[1]
     );
     Err(Refusal::unsupported(WHAT, reason))
+}
+
+/// The same for every step of the sweep.
+fn check_lines(signal: &Signal, sweep: &[f64], values: &[f64]) -> Result<()> {
+    sweep.windows(2).zip(values.windows(2)).try_for_each(|(at, value)| check_line(signal, at, value))
 }
 
 fn ends(sweep: &[f64]) -> Result<(f64, f64)> {
@@ -242,7 +250,7 @@ fn average(sweep: &[f64], (signal, values): (&Signal, &[f64])) -> Result<f64> {
     if extent == 0.0 || !extent.is_finite() {
         return Err(Refusal::invalid(WHAT, "an average needs a sweep over a finite, nonzero extent"));
     }
-    sweep.windows(2).zip(values.windows(2)).try_for_each(|(at, value)| check_line(signal, at, value))?;
+    check_lines(signal, sweep, values)?;
     let mean: f64 = sweep.windows(2).zip(values.windows(2)).map(|(at, value)| (at[1] - at[0]) / extent * (value[0] / 2.0 + value[1] / 2.0)).sum();
     // The weights add up to 1, so only rounding can carry the mean past the extremes.
     let (min, max) = extremes(values);

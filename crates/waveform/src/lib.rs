@@ -71,9 +71,11 @@
 //! of different units is refused. A number says nothing about its unit: in `v(out) - 0.5` it is in volts, but in
 //! `i(vdd)*1.8` it can be a voltage or a factor. So a product or a quotient with a number has the [`Quantity`] of
 //! ngspice's `notype`, and no unit is shown. None is shown either for what is no product of whole powers, such as
-//! `sqrt(v(out))`, which is [`Quantity::Untracked`]. `exp`, `ln` and `log10` take the number in the SI unit and give a
+//! `sqrt(v(out))`, which is [`Quantity::Untracked`]. Two of those are not told apart, so a sum of the roots of a voltage and
+//! of a current is not refused. `exp`, `ln` and `log10` take the number in the SI unit and give a
 //! number. In an AC analysis the product of a voltage and a current is refused, with a number as a factor too, because it is
-//! not their power. That cannot be seen if one of the two is an earlier derived signal without a known unit.
+//! not their power. A factor in an earlier derivation of the same list is seen too, but not one in a signal that was in the
+//! result before.
 //!
 //! **Between the samples** a derived signal is a straight line like any other, and that is not the calculation on the lines
 //! of its operands. In the middle of a step the line of a product `a*b` is off by a quarter of the step of `a` times the step of
@@ -101,7 +103,7 @@ mod vcd;
 pub use compare::{Difference, Run, Tolerance, compare};
 pub use csv::write_csv;
 pub use decimate::{DisplayPoint, decimate};
-pub use derive::{Derivation, add_derived, check_derivations, derive};
+pub use derive::{Derivation, add_derived, check_derivations, check_for_analysis, derive};
 pub use expression::Expression;
 pub use measure::{Crossing, Edge, Measurement, measure};
 pub use quantity::{Quantity, Unit};

@@ -256,6 +256,18 @@ fn a_phase_that_goes_around_can_arrive_at_a_sample() {
     assert_eq!(crossing(&falling, 160.0, Edge::Falling, None), Ok(2.5));
 }
 
+/// This phase only falls. Its samples are -170, 170, 150 and 130, and the first step looks like a rise.
+#[test]
+fn a_phase_that_goes_around_does_not_rise() {
+    let mut set = phase(&[-170.0, -190.0, -210.0, -230.0]);
+    set.sweep.as_mut().unwrap().quantity = Quantity::Time;
+    let rise = |set: &WaveformSet| measure(set, &Measurement::RiseTime { signal: "ph".into(), low_fraction: 0.1, high_fraction: 0.9 });
+    assert!(rise(&set).unwrap_err().to_string().contains("the phase \"ph\" jumps by 340 degrees between 1 and 2"));
+    let mut rising = phase(&[0.0, 100.0]);
+    rising.sweep.as_mut().unwrap().quantity = Quantity::Time;
+    assert!((rise(&rising).unwrap() - 0.8).abs() < 1e-12);
+}
+
 /// `points` per decade from 1 Hz over `decades`.
 fn decades(points: i32, decades: i32) -> Vec<f64> {
     (0..=points * decades).map(|index| 10_f64.powf(f64::from(index) / f64::from(points))).collect()

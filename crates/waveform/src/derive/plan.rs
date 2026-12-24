@@ -1,5 +1,7 @@
 //! From an expression and a result to a calculation in which every type and unit is known, and that calculation.
 
+use std::collections::HashMap;
+
 use super::arithmetic::{call, complex_operation, is_finite, real, real_operation};
 use super::samplewise::{Sample, differentiate, integrate, unwrap};
 use crate::expression::{Expression, Function, Operator, Step, WHAT};
@@ -58,17 +60,22 @@ fn unit_of(quantity: &Quantity) -> String {
 }
 
 impl<'a> Plan<'a> {
-    pub(super) fn new(expression: &'a Expression, set: &'a WaveformSet) -> Result<Self> {
+    /// `apparent` has the apparent quantities of signals that have been derived, by name.
+    pub(super) fn new(expression: &'a Expression, set: &'a WaveformSet, apparent: &HashMap<&str, Quantity>) -> Result<Self> {
         let points = set.sweep.as_ref().map_or(1, |sweep| sweep.values.len());
         if points == 0 {
             return Err(Refusal::invalid(WHAT, "the sweep has no points"));
+        }
+        // Even if nothing uses it, because each value belongs to a point of it.
+        if let Some(sweep) = &set.sweep {
+            check_finite(WHAT, "the sweep", &sweep.values)?;
         }
         // First, because `out-1` can be a signal of a result that has no `out`.
         check_names(expression, set)?;
         let signals = expression.names().iter().map(|name| find(set, name, points)).collect::<Result<Vec<_>>>()?;
         let mut planner = Planner { expression, sweep: set.sweep.as_ref(), actions: Vec::new(), operands: Vec::new(), stages: Vec::new() };
         for placed in expression.steps() {
-            planner.add(placed.step, placed.at, &signals)?;
+            planner.add(placed.step, placed.at, &signals, apparent)?;
         }
         let Planner { actions, mut operands, mut stages, .. } = planner;
         let result = operands.pop().ok_or_else(|| Refusal::invalid(WHAT, "the expression is empty"))?;
@@ -80,7 +87,25 @@ impl<'a> Plan<'a> {
         &self.result.quantity
     }
 
-    pub(super) fn run(&self) -> Result<Values> {
+    pub(super) fn apparent(&self) -> &Quantity {
+        &self.result.apparent
+    }
+
+    pub(super) fn is_complex(&self) -> bool {
+        self.result.complex
+    }
+
+    /// How many numbers the result has, where a complex number counts as two.
+    pub(super) fn numbers(&self) -> usize {
+        self.points.saturating_mul(if self.result.complex { 2 } else { 1 })
+    }
+
+    /// Calculate the signal and give it a name.
+    pub(super) fn signal(&self, name: &str) -> Result<Signal> {
+        Ok(Signal { name: name.to_owned(), quantity: self.result.quantity.clone(), attributes: Vec::new(), values: self.run()? })
+    }
+
+    fn run(&self) -> Result<Values> {
         let mut arrays: Vec<Values> = Vec::with_capacity(self.stages.len());
         for stage in &self.stages {
             let values = self.run_stage(stage, &arrays)?;
@@ -188,7 +213,7 @@ enum Named<'a> {
     Sweep(&'a Sweep),
 }
 
-/// The one signal with a name, or the sweep, with a finite sample for every point.
+/// The one signal with a name, with a finite sample for every point, or the sweep.
 fn find<'a>(set: &'a WaveformSet, name: &str, points: usize) -> Result<Named<'a>> {
     let invalid = |reason: String| Refusal::invalid(WHAT, reason);
     let signals = set.signals.iter().filter(|signal| signal.name == name).map(Named::Signal);
@@ -202,10 +227,7 @@ fn find<'a>(set: &'a WaveformSet, name: &str, points: usize) -> Result<Named<'a>
             check_signal(WHAT, signal, points)?;
             Ok(Named::Signal(signal))
         }
-        Some(Named::Sweep(sweep)) => {
-            check_finite(WHAT, "the sweep", &sweep.values)?;
-            Ok(Named::Sweep(sweep))
-        }
+        Some(sweep) => Ok(sweep),
         None => Err(invalid(format!("there is no signal {}{}", crate::excerpt(name), alternatives(set, name)))),
     }
 }
@@ -265,7 +287,7 @@ struct Planner<'a> {
 }
 
 impl<'a> Planner<'a> {
-    fn add(&mut self, step: Step, at: usize, signals: &[Named<'a>]) -> Result<()> {
+    fn add(&mut self, step: Step, at: usize, signals: &[Named<'a>], apparent: &HashMap<&str, Quantity>) -> Result<()> {
         let start = self.actions.len();
         let (action, operand) = match step {
             Step::Number(value) => {
@@ -281,7 +303,8 @@ impl<'a> Planner<'a> {
                     },
                 };
                 let quantity = quantity.settled();
-                (action, Operand { start, complex, apparent: quantity.clone(), quantity, number: None })
+                let apparent = apparent.get(self.expression.names()[index].as_str()).unwrap_or(&quantity).clone();
+                (action, Operand { start, complex, quantity, apparent, number: None })
             }
             Step::Negate => {
                 let operand = self.operand()?;
@@ -303,7 +326,8 @@ impl<'a> Planner<'a> {
                 if function.needs_all_samples() {
                     let mut actions = self.actions.split_off(start);
                     if function == Function::UnwrappedPhaseDeg {
-                        actions.push((Action::Call(Function::PhaseDeg), at));
+                        // For one sample it is the phase that is unwrapped later.
+                        actions.push((Action::Call(function), at));
                     }
                     self.stages.push(Stage { actions, complex, then: Some((function, at)) });
                     (Action::Stage(self.stages.len() - 1), Operand { start, complex, quantity, apparent, number: None })

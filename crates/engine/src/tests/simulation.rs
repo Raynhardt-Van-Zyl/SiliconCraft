@@ -378,6 +378,41 @@ fn derivations_have_the_names_of_ngspice() -> TestResult {
     Ok(())
 }
 
+/// A mistake that no result can mend is found before a simulation that may take hours.
+#[test]
+fn derivations_are_checked_against_the_analysis() -> TestResult {
+    let lab = Lab::new()?;
+    let check = |analysis: &str, texts: &[&str]| {
+        let bench = TESTBENCH.replace(".dc VA 0 1.8 1m", analysis).replace("VA a 0 0", "VA a 0 0 AC 1");
+        lab.prepare(&bench)?.check_derivations(&read_derivations(texts.iter().copied())?)
+    };
+    let refused = |analysis: &str, text: &str, expected: &str| {
+        let reason = reason_of(check(analysis, &["first = v(y)", text]));
+        assert!(reason.contains(" cannot come from this analysis: ") && reason.contains(expected), "{analysis}, {text}: {reason}");
+    };
+    let (op, dc, ac, tran) = (".op", ".dc VA 0 1.8 1m", ".ac dec 10 1 1meg", ".tran 1n 1u");
+    for analysis in [op, dc, tran] {
+        refused(analysis, "ph = phase_deg(first)", "at character 1 of the expression, \"phase_deg(first)\": phase_deg needs complex values");
+        check(analysis, &["power = v(y)*i(vdd)", "level = db10(power/1m)", "r = v(y)/i(vdd)", "first = v(y)^2"])?;
+    }
+    for analysis in [op, dc, ac, tran] {
+        refused(analysis, "sum = v(a)-i(vdd)", "this puts V and A together");
+        refused(analysis, "y = v(y)*2", "the result has \"v(y)\", so the name \"y\" could mean that");
+        // The unit of these is not known before the run, and a signal may not be there.
+        check(analysis, &["sum = v(a)+@m1[vth]", "gain = i(vdd)+'v(@m1[gm])'", "x = v(none)+none", "z = 1/(v(a)-v(a))"])?;
+    }
+    refused(op, "slope = deriv(v(y))", "deriv needs a sweep, and this result has none");
+    refused(ac, "power = v(y)*i(vdd)", "the product of a complex voltage and a complex current is not their power");
+    refused(ac, "low = min(v(y), 1)", "min needs real values, and these are complex");
+    refused(ac, "twice = 2*phase_deg(first)", "phase_deg jumps by 360 where it passes 180");
+    refused(tran, "sum = time+v(y)", "this puts s and V together");
+    check(ac, &["ph = phase_deg(v(y)/v(a))", "delay = 0-deriv(unwrapped_phase_deg(v(y)))/360", "level = db20(v(y))+db20(frequency)"])?;
+    // The voltage that is swept has a name of ngspice, and its slope against the sweep can have any unit.
+    check(dc, &["off = v(y)-'v(v-sweep)'", "slope = deriv(v(y))+1", "gm = deriv(i(vdd))+@m1[gm]"])?;
+    check(tran, &["edge = deriv(v(y))*time+v(a)", "charge = integ(i(vdd))"])?;
+    Ok(())
+}
+
 #[test]
 fn waveforms_go_to_a_new_file_only() -> TestResult {
     let lab = Lab::new()?;

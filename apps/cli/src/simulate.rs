@@ -285,6 +285,7 @@ fn simulate(request: &SimulateRequest) -> Result<(String, bool)> {
     let view = session.find_schematic(&request.library, &request.cell).map_err(bounded_refusal)?;
     let job = SimulationJob { view, testbench: &request.testbench, corner: request.corner.as_deref() };
     let prepared = session.prepare_simulation(&job).map_err(bounded_refusal)?;
+    prepared.check_derivations(&request.derivations).map_err(|refusal| invalid(format!("--derive {}", reason_of(refusal))))?;
 
     let tool = find_ngspice(request.ngspice.as_deref())?;
     let options = RunOptions { timeout: request.timeout, max_output_bytes: MOST_RESULT_BYTES, ..RunOptions::default() };

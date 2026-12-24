@@ -246,6 +246,8 @@ fn a_calculation_with_the_name_of_a_signal_is_found() {
         ("about-1", "out-1"),
         ("a*1.0", "1"),
         ("a*11", "1"),
+        ("a-bc", "a-b"),
+        ("a-b", "a-b-c"),
         ("'pi'*2", "pi"),
         ("out-1", "out"),
         ("v(a)", "v(a)"),
@@ -263,6 +265,8 @@ fn long_and_deep_expressions_are_refused_and_not_followed() {
     assert!(Expression::parse(&nested(MOST_NESTED)).is_ok());
     assert!(reason(&nested(MOST_NESTED + 1)).contains("nested more than 64 deep"));
     assert!(reason(&"abs(".repeat(1000)).contains("nested more than 64 deep"));
+    // Those that are closed do not count.
+    assert!(Expression::parse(&format!("abs(a){}", "+(a)*abs(a)".repeat(MOST_NESTED))).is_ok());
     assert!(reason(&"1+".repeat(MOST_BYTES)).contains("has 8192 bytes, and at most 4096 are read"));
     assert_eq!(Expression::parse(&format!("{}a", "-".repeat(MOST_BYTES - 1))).unwrap().steps.len(), MOST_BYTES);
     assert!(Expression::parse(&format!("1{}", "+1".repeat(2000))).is_ok());

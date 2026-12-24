@@ -217,7 +217,8 @@ fn a_result_has_a_unit_only_if_the_expression_settles_it() {
 
 #[test]
 fn sums_and_decibels_of_the_wrong_units_are_refused() {
-    let set = transient();
+    let mut set = transient();
+    set.signals.push(signal("@r1[p]", Quantity::Other("power".into()), Values::Real(vec![1.0; 3])));
     for (text, expected) in [
         ("v(a)+i(v1)", "at character 5 of the expression, \"+i(v1)\": this puts V and A together. Multiply one of them"),
         ("v(a)-v(a)/v(b)", "this puts V and ratio together"),
@@ -231,6 +232,8 @@ fn sums_and_decibels_of_the_wrong_units_are_refused() {
         ("db10(v(a))", "db10 of a value in V, for which decibels are db20"),
         ("db20(v(a)*i(v1))", "db20 of a value in W, for which decibels are db10"),
         ("db20(db20(v(a)))", "db20 of a value in dB"),
+        // What ngspice calls a power is one.
+        ("db20(@r1[p])", "db20 of a value in W, for which decibels are db10"),
         ("phase_deg(v(a))", "phase_deg needs complex values, as those of an AC analysis, and these are real"),
         ("im(v(a))", "im needs complex values"),
     ] {
@@ -245,6 +248,8 @@ fn sums_and_decibels_of_the_wrong_units_are_refused() {
         ("max(1, v(out))", "max needs real values"),
         ("db10(v(out))", "db10 needs real values"),
         ("re(abs(v(out)))", "re needs complex values"),
+        ("db20(unwrapped_phase_deg(v(out)))", "db20 of a value in deg"),
+        ("db10(unwrapped_phase_deg(v(out))-180)", "db10 of a value in deg"),
     ] {
         assert!(reason(&set, text).contains(expected), "{text}: {}", reason(&set, text));
     }
@@ -261,12 +266,32 @@ fn a_factor_does_not_hide_the_product_of_a_complex_voltage_and_current() {
         "(1+1)*v(out)*i(v1)",
         "max(1,2)^2*i(v1)*v(out)",
         "(2*v(out)-1)*i(v1)",
+        "(v(out)/2+v(in)/2)*i(v1)",
         "integ(2*v(out))*deriv(i(v1))",
         "v(out)/(1/i(v1))",
         "v(out)*v(out)/(v(out)/i(v1))",
     ] {
         assert!(reason(&set, text).contains("the product of a complex voltage and a complex current is not their power"), "{text}");
     }
+    // In the steps that a designer takes: the effective values first, and then their product.
+    for texts in [
+        &["vp = v(out)/sqrt(2)", "ip = i(v1)/sqrt(2)", "p = vp*ip"][..],
+        &["half = v(out)/2", "same = half-0", "p = re(same*i(v1))"],
+        &["y = i(v1)/(2*v(out))", "p = 0.5*v(out)*v(out)*y"],
+    ] {
+        let list = derivations(texts);
+        let answers = add_derived(&mut set.clone(), &list);
+        let (last, others) = answers.split_last().unwrap();
+        assert!(others.iter().all(Result::is_ok), "{texts:?}");
+        assert!(
+            last.as_ref().unwrap_err().to_string().contains("the product of a complex voltage and a complex current is not their power"),
+            "{texts:?}"
+        );
+        let before = check_for_analysis(&list, Some(("frequency", Quantity::Frequency)), true);
+        assert!(before.unwrap_err().to_string().contains("\"p\" cannot come from this analysis"), "{texts:?}");
+    }
+    let gain = derivations(&["twice = 2*v(out)", "gain = twice/v(in)", "drop = twice*(i(v1)/i(v1))", "current = i(v1)*gain"]);
+    assert!(add_derived(&mut set.clone(), &gain).iter().all(Result::is_ok));
     // The power as the refusal writes it, products that are none, and a power times a gain.
     assert_eq!(reals(&set, "(re(v(out))*re(i(v1)) + im(v(out))*im(i(v1)))/2"), [0.5; 2]);
     assert_eq!(complexes(&set, "0.5*v(out)*v(in)"), [z(1.0, 1.0); 2]);
@@ -353,8 +378,13 @@ fn what_has_no_finite_value_is_refused_with_its_place() {
     assert!(reason(&set, "deriv(v(a)*1e10)").contains("deriv is not a finite number at point 0"));
     let set = response(&[1.0, 2.0], &[("v(a)", &[z(1.0, 0.0), z(0.0, -0.0)]), ("v(b)", &[z(1.0, 1.0); 2])]);
     assert!(reason(&set, "phase_deg(v(a))").contains("phase_deg(0.0) is not a finite number at point 1, where \"frequency\" is 2.0 Hz"));
-    assert!(reason(&set, "unwrapped_phase_deg(v(a))").contains("phase_deg(0.0) is not"));
+    assert!(
+        reason(&set, "unwrapped_phase_deg(v(a))").contains(": unwrapped_phase_deg(0.0) is not a finite number at point 1"),
+        "the name that was written"
+    );
     assert!(reason(&set, "v(b)/v(a)").contains("(1.0+1.0j) / (0.0-0.0j) is not a finite number"));
+    let set = response(&[1.0, 10.0], &[("v(a)", &[z(0.0, 1e308); 2])]);
+    assert!(reason(&set, "integ(v(a))").contains("integ is not a finite number at point 1, where \"frequency\" is 10.0 Hz"));
 
     // The same for what a simulator wrote, as in the other operations.
     let mut broken = transient();
@@ -362,7 +392,9 @@ fn what_has_no_finite_value_is_refused_with_its_place() {
     assert!(reason(&broken, "2*v(a)").contains("signal \"v(a)\" is NaN at point 1"));
     assert!(derive(&broken, "2*v(b)").is_ok(), "it is not used");
     broken.sweep = sweep("time", Quantity::Time, &[0.0, f64::INFINITY, 1.0]);
-    assert!(reason(&broken, "time").contains("the sweep is inf at point 1"));
+    for text in ["time", "2*v(b)", "1"] {
+        assert!(reason(&broken, text).contains("the sweep is inf at point 1"), "{text}: a sample without a place");
+    }
 }
 
 #[test]
@@ -389,6 +421,11 @@ fn a_result_that_does_not_fit_is_refused() {
     back.sweep = sweep("time", Quantity::Time, &[0.0, 1.0, 0.5]);
     assert!(reason(&back, "deriv(v(a))").contains("not strictly monotonic"));
     assert_eq!(reals(&back, "v(a)*2"), [2.0, 4.0, 8.0]);
+    let turning = [z(1.0, 0.0), z(0.0, 1.0), z(-1.0, 0.0)];
+    let mut back = response(&[1.0, 2.0, 1.5], &[("v(a)", &turning)]);
+    assert!(reason(&back, "unwrapped_phase_deg(v(a))").contains("not strictly monotonic"));
+    back.sweep = sweep("frequency", Quantity::Frequency, &[1.0, 2.0, 3.0]);
+    assert_eq!(reals(&back, "unwrapped_phase_deg(v(a))"), [0.0, 90.0, 180.0]);
     let mut none = transient();
     none.sweep = None;
     none.signals.iter_mut().for_each(|signal| signal.values = Values::Real(vec![2.0]));
@@ -400,6 +437,28 @@ fn a_result_that_does_not_fit_is_refused() {
     let one = WaveformSet { sweep: sweep("time", Quantity::Time, &[1.0]), ..none };
     assert!(reason(&one, "deriv(v(a))").contains("a derivative needs two points"));
     assert_eq!(reals(&one, "integ(v(a))"), [0.0]);
+}
+
+/// ngspice has the name `temp-sweep` for a temperature that `.dc` steps through.
+#[test]
+fn the_name_of_the_sweep_is_not_mistaken_or_hidden() {
+    let mut set = transient();
+    set.sweep = sweep("temp-sweep", Quantity::Other("temperature".into()), &[0.0, 25.0, 50.0]);
+    assert!(reason(&set, "2*temp-sweep").contains("the result has a signal with the name \"temp-sweep\". Write it in single quotes"));
+    assert_eq!(reals(&set, "2*'temp-sweep'"), [0.0, 50.0, 100.0]);
+    set.sweep = sweep("step", Quantity::unknown(), &[0.0, 1.0, 2.0]);
+    let answers = add_derived(&mut set, &derivations(&["step = 1"]));
+    assert!(answers[0].as_ref().unwrap_err().to_string().contains("the result has \"step\", so the name \"step\" could mean that"));
+}
+
+/// The largest and the smallest numbers that there are, which leave the range as soon as they are squared.
+#[test]
+fn magnitudes_and_quotients_do_not_leave_the_range_on_the_way() {
+    let (large, small) = (f64::MAX / 2.0, f64::from_bits(4));
+    let set = response(&[1.0, 2.0, 3.0], &[("v(a)", &[z(large, -large), z(small, small), z(3e200, 4e200)])]);
+    assert_eq!(complexes(&set, "v(a)/v(a)"), [z(1.0, 0.0); 3]);
+    let magnitudes = reals(&set, "abs(v(a))");
+    assert!(magnitudes[0] > f64::MAX / 1.5 && magnitudes[1] == f64::from_bits(6) && near(magnitudes[2] / 1e200, 5.0), "{magnitudes:?}");
 }
 
 /// The text is a calculation and the name of a signal, so neither is chosen.
@@ -464,6 +523,31 @@ fn a_list_of_derivations_is_checked_without_a_result() {
 }
 
 #[test]
+fn a_list_of_derivations_is_checked_for_an_analysis() {
+    let check = |texts: &[&str], sweep: Option<(&str, Quantity)>, complex: bool| {
+        check_for_analysis(&derivations(texts), sweep, complex).map_err(|refusal| refusal.to_string())
+    };
+    let (time, frequency) = (|| Some(("time", Quantity::Time)), || Some(("frequency", Quantity::Frequency)));
+    let response = ["gain = v(out)/v(in)", "ph = phase_deg(gain)", "level = db20(gain)", "slope = deriv(level)/frequency"];
+    assert_eq!(check(&response, frequency(), true), Ok(()));
+    // The real part of a gain that is real.
+    let refused = check(&["gain = v(out)/v(in)", "part = re(gain)"], time(), false).unwrap_err();
+    assert!(
+        refused.contains("\"part\" cannot come from this analysis: at character 1 of the expression, \"re(gain)\": re needs complex"),
+        "{refused}"
+    );
+    assert!(check(&["sum = v(a)+i(b)"], None, false).unwrap_err().contains("puts V and A together"));
+    assert!(check(&["sum = v(a)+time"], time(), false).unwrap_err().contains("puts V and s together"));
+    assert!(check(&["z = v(a)/i(b)", "sum = z+v(a)"], time(), false).unwrap_err().contains("puts ohm and V together"));
+    assert!(check(&["area = integ(v(a))"], None, false).unwrap_err().contains("needs a sweep"));
+    assert!(check(&["b = 1", "p = i(b)*v(a)"], time(), false).unwrap_err().contains("\"b\" cannot come from this analysis: the result has \"i(b)\""));
+    // What is not known is not refused.
+    for unknown in ["x = v(a)+@m1[id]", "x = i(b)+'v(@m1[gm])'", "x = v(a)+v1#branch", "x = 1/(v(a)-v(a))"] {
+        assert_eq!(check(&[unknown], time(), false), Ok(()), "{unknown}");
+    }
+}
+
+#[test]
 fn derived_signals_are_beside_the_others_and_hide_none() -> Result<()> {
     let mut set = transient();
     set.signals.push(signal("i(load)", Quantity::Current, Values::Real(vec![0.0; 3])));
@@ -493,10 +577,22 @@ fn derived_signals_are_beside_the_others_and_hide_none() -> Result<()> {
 #[test]
 fn the_room_for_derived_signals_has_a_limit() {
     let set = response(&[1.0, 2.0], &[("v(a)", &[z(1.0, 0.0); 2])]);
-    let one = &derivations(&["a2 = v(a)*2"])[0];
-    assert!(derive_named(&set, one, &HashSet::new(), 4).is_ok());
-    let refusal = derive_named(&set, one, &HashSet::new(), 3).unwrap_err().to_string();
-    assert!(refusal.contains("more than 16777216 numbers. Derive fewer"), "{refusal}");
+    // Two complex numbers, two real ones, and two that would be refused if they were calculated.
+    let list = derivations(&["a2 = v(a)*2", "b2 = abs(v(a))", "c2 = 1/0"]);
+    let answers = |room: usize| {
+        let mut set = set.clone();
+        let answers = add_within(&mut set, &list, room);
+        let short = |answer: &Result<()>| match answer {
+            Ok(()) => "fits",
+            Err(Refusal::Unsupported { reason, .. }) if reason.contains("more than 16777216 numbers. Derive fewer") => "too many",
+            Err(_) => "calculated",
+        };
+        (answers.iter().map(short).collect::<Vec<_>>(), set.signals.len())
+    };
+    assert_eq!(answers(8), (vec!["fits", "fits", "calculated"], 3));
+    assert_eq!(answers(7), (vec!["fits", "fits", "too many"], 3), "they are counted before they are calculated");
+    assert_eq!(answers(5), (vec!["fits", "too many", "too many"], 2));
+    assert_eq!(answers(3), (vec!["too many", "fits", "too many"], 2));
 }
 
 /// The transfer function of a low pass from an input that is neither 1 nor real, against `1/(1 + jwRC)`.

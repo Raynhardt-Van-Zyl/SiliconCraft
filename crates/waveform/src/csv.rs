@@ -31,7 +31,8 @@ fn write_within(set: &WaveformSet, limit: usize) -> Result<String> {
     let columns = set.signals.iter().map(|signal| if matches!(signal.values, Values::Real(_)) { 1 } else { 2 }).sum::<usize>();
     let columns = columns + usize::from(set.sweep.is_some());
     if columns.checked_mul(points).is_none_or(|values| values > limit) {
-        let reason = format!("{points} points of {columns} columns are more than {limit} values; save fewer signals or simulate fewer points");
+        let reason =
+            format!("{points} points of {columns} columns are more than {limit} values; save or derive fewer signals, or simulate fewer points");
         return Err(Refusal::unsupported(WHAT, reason));
     }
     let mut names = HashSet::new();

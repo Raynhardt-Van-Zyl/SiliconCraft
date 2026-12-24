@@ -384,11 +384,10 @@ fn a_gain_is_derived_measured_and_written() {
     assert!(csv.starts_with("frequency,re(v(in)),im(v(in)),re(v(out)),im(v(out)),re(i(vdd)),im(i(vdd)),re(gain),im(gain),level,ph\n1000.0,0.0,0.5,"));
 
     // What is wrong with one signal is no reason to lose the others.
-    let some =
-        "--derive \"power = v(in)*i(vdd)\" --derive \"z = v(in)/i(vdd)\" --derive \"half = z/2\" --derive \"none = v(x)\" --derive \"more = none+1\"";
+    let some = "--derive \"pole = 1/im(v(in)/v(in))\" --derive \"z = v(in)/i(vdd)\" --derive \"half = z/2\" --derive \"none = v(x)\" --derive \"more = none+1\"";
     let report = lab.simulate(&format!("{some} --measure \"max more\" --measure \"max z\" --waveforms some.csv"), 2);
     for expected in [
-        "  power = v(in)*i(vdd): not derived, at character 6 of the expression, \"*i(vdd)\": the product of a complex voltage and a complex current is not",
+        "  pole = 1/im(v(in)/v(in)): not derived, at character 2 of the expression, \"/im(v(in)/v(in))\": 1.0 / 0.0 is not a finite number at point 0",
         "  z = v(in)/i(vdd), complex, in ohm\n  half = z/2, complex, in a unit that the expression does not say\n",
         "  none = v(x): not derived, there is no signal \"v(x)\", only \"frequency\", \"v(in)\", \"v(out)\", \"i(vdd)\", \"z\", \"half\"\n",
         "  more = none+1: not derived, it uses \"none\", which could not be derived\n",
@@ -406,6 +405,14 @@ fn a_gain_is_derived_measured_and_written() {
     assert!(report["derived"][3]["reason"].as_str().unwrap().contains("no signal \"v(x)\"") && report["derived"][3]["unit"].is_null());
     assert_eq!(report["derived"][4]["unit_is_known"], json!(false));
     assert_eq!(report["signals"].as_array().unwrap().len(), 3, "only those of ngspice");
+
+    // What this analysis can never give is said before ngspice runs.
+    lab.write("tool 回路/ngspice.run", "write ran");
+    let refusal = lab.simulate("--derive \"power = v(in)*i(vdd)\"", 1);
+    assert!(
+        refusal.contains("--derive \"power\" cannot come from this analysis: at character 6 of the expression, \"*i(vdd)\": the product"),
+        "{refusal}"
+    );
 }
 
 #[test]
@@ -516,6 +523,17 @@ fn mistakes_are_reported_before_anything_runs() {
     let twice = refused("--testbench own.cir --corner slow --derive \"a = v(in)\" --derive \"a = v(out)\"");
     assert!(twice.contains("two derived signals have the name \"a\"") && !twice.contains("Install ngspice"), "{twice}");
     assert!(refused("--testbench own.cir --corner slow --derive \"a = -2^2\"").contains("Write -(a^b) or (-a)^b"));
+    for (derivation, expected) in [
+        (
+            "ph = phase_deg(v(out))",
+            "\"ph\" cannot come from this analysis: at character 1 of the expression, \"phase_deg(v(out))\": phase_deg needs complex",
+        ),
+        ("sum = v(out)+i(vdd)", "this puts V and A together"),
+        ("out = 2*v(out)", "the result has \"v(out)\", so the name \"out\" could mean that. Choose another name"),
+    ] {
+        let refusal = refused(&format!("--testbench tb.cir --corner slow --derive \"{derivation}\""));
+        assert!(refusal.contains(expected) && !refusal.contains("Install ngspice"), "{refusal}");
+    }
 
     lab.write("out.csv", "mine");
     assert!(refused("--testbench tb.cir --corner slow --waveforms out.csv").contains("out.csv already exists"));
