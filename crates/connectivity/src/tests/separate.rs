@@ -45,8 +45,9 @@ fn a_gate_leaves_source_and_drain_on_two_nets() -> Result<()> {
     // The whole shape is on both nets, so it has no one net.
     let text = refusal(extracted.net_of(&own(active, DIFFUSION)));
     assert!(text.contains(&format!("shape {} on layer 2 was cut into parts on 2 nets: 0, 1", active.0)), "{text}");
+    assert_eq!(extracted.nets_of(&own(active, DIFFUSION))?, [0, 1]);
     assert_eq!(extracted.rectangles_of(&own(active, DIFFUSION))?, [rect(0, 0, 100, 240), rect(200, 0, 300, 240)]);
-    assert_eq!(extracted.net_of(&own(gate, POLY))?, Some(2));
+    assert_eq!((extracted.net_of(&own(gate, POLY))?, extracted.nets_of(&own(gate, POLY))?), (Some(2), vec![2]));
     Ok(())
 }
 

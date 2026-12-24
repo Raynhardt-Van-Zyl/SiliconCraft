@@ -15,6 +15,10 @@
 //! transaction that connects only what was asked for. A `SchematicDraft` makes several edits one step. It checks
 //! the electrical rules of a schematic hierarchy and writes its netlist for ngspice.
 //!
+//! [`Session::cross_probe`] leads from an instance or net of a schematic to its place in a layout, and from a point or
+//! a shape of the layout back. The links come from one comparison and are stored nowhere. [`CrossProbe`] says when
+//! they are out of date.
+//!
 //! `Session::simulate` runs a drawn cell in a testbench with an installed ngspice and a corner of the verified PDK.
 //! It is not part of a build for the browser, which cannot start another program.
 //!
@@ -24,6 +28,7 @@
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use siliconcraft_commands::{AuditEntry, ChangeSet, History, LayoutDefinition, LayoutPlacement, Preview};
@@ -43,14 +48,14 @@ use siliconcraft_formats::{GdsOptions, ImportReport, encode_gds, read_gds};
 pub use siliconcraft_geometry::{Point, Rotation, Transform};
 use siliconcraft_layout::boolean_layers;
 pub use siliconcraft_layout::{AlignEdge, BooleanOp, HierarchySpatialIndex, PlacedShapeBounds, ViewSpatialIndex};
-pub use siliconcraft_lvs::{CompareOptions, Extraction, LvsReport, Source as LvsSource};
+pub use siliconcraft_lvs::{Basis, CompareOptions, Extraction, LvsReport, NetPlace, Source as LvsSource};
 pub use siliconcraft_netlist::{is_ground, net_key, parse_spice_number};
 use siliconcraft_pdk::{self as pdk, PdkLock, Technology};
 pub use siliconcraft_pdk::{GdsLayer, LayerId};
 pub use siliconcraft_refusal::{Refusal, Result};
 pub use siliconcraft_schematic::{
     Anchor, Device, ErcHierarchy, ErcObject, ErcReport, ErcRule, ErcStatus, ErcViolation, Item, Loose, NetName, Nets, PinRef, PlacedPin,
-    SchematicNet, Symbol, SymbolPin,
+    SchematicNet, SchematicNetPlace, Symbol, SymbolPin,
 };
 use siliconcraft_storage::{self as storage, ProjectIdentity, ProjectManifest, SavedDesign};
 pub use siliconcraft_waveform::{Crossing, Edge, Measurement, Quantity, Signal, Sweep, Values, WaveformSet, measure};
@@ -65,6 +70,7 @@ const NO_PACKAGE: &str = "the project has no PDK package. Add one with siliconcr
 
 const OPEN_WITH_PDK: &str = "engine::Session::open_with_pdk";
 
+mod cross_probe;
 mod lef;
 mod lvs;
 mod nets;
@@ -76,6 +82,10 @@ mod simulation;
 #[cfg(test)]
 mod tests;
 
+pub use cross_probe::{
+    CrossProbe, DeviceLink, DrawnDevice, InstanceAnswer, MAX_LISTED, MAX_PROBE_HITS, NetCounterpart, NetLink, NoLink, PlaceAnswer, PlacedDevice,
+    PlacedNet,
+};
 pub use lef::{LefExport, LefImport};
 pub use package::{CellName, OffGridLayout, PackageFit, UncheckedLayout, UsedLayer};
 pub use schematics::{PinTouch, Placement, SchematicDraft, SchematicErc, SchematicNetlist, SchematicObject};
@@ -146,6 +156,8 @@ pub struct Session {
     saved: SavedDesign,
     history: History,
     subscribers: Vec<Sender<Event>>,
+    /// Tells this session from every other one, for results that only hold in it.
+    identity: Arc<()>,
 }
 
 impl Session {
@@ -208,6 +220,7 @@ impl Session {
             database,
             history: History::default(),
             subscribers: Vec::new(),
+            identity: Arc::new(()),
         })
     }
 

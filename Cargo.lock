@@ -2708,6 +2708,7 @@ dependencies = [
  "siliconcraft-refusal",
  "siliconcraft-routing",
  "siliconcraft-schematic",
+ "siliconcraft-spatial",
  "siliconcraft-spice",
  "siliconcraft-storage",
  "siliconcraft-synthesis",

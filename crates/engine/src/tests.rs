@@ -9,6 +9,7 @@ use siliconcraft_pcell::{GeneratedCell, MosParams};
 
 use super::*;
 
+mod cross_probe;
 mod lef;
 mod lvs;
 mod nets;

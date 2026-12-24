@@ -509,6 +509,53 @@ Resistors, capacitors, diodes and bipolar devices are not recognised, and a draw
 gate that does not reach beyond the active still counts as a transistor, so run `drc` as well. The results have
 not been compared with a reference LVS tool, and a match is not a sign-off result.
 
+## Finding a transistor in the layout and back
+
+Ask where an instance or a net of a cell's schematic is in the layout of the same cell, or what a point of the
+layout belongs to in the schematic. The cell needs both. On this page they are in two projects, so the first
+commands import the layout `Amp` into the project of the inverter, and draw its schematic with `INV` as `X1`:
+
+```sh
+cargo run -p siliconcraft-cli -- import-gds ./inverter ./amplifier.gds --library work --layer-map 1=1/0 --layer-map 2=2/0 --layer-map 3=3/0 --layer-map 4=4/0 --layer-map 5=5/0 --layer-map 10=10/0 --layer-map 11=11/0
+cargo run -p siliconcraft-cli -- schematic create ./inverter Amp --library work --pdk ./pdks/example/1.0.0
+cargo run -p siliconcraft-cli -- schematic place ./inverter Amp X1 INV --at "0,0" --library work
+cargo run -p siliconcraft-cli -- schematic port ./inverter Amp A input X1.A --library work
+cargo run -p siliconcraft-cli -- schematic port ./inverter Amp Y output X1.Y --library work
+cargo run -p siliconcraft-cli -- schematic port ./inverter Amp VDD supply X1.VDD --library work
+cargo run -p siliconcraft-cli -- schematic port ./inverter Amp VSS ground X1.VSS --library work
+cargo run -p siliconcraft-cli -- probe ./inverter Amp --library work --pdk ./pdks/example/1.0.0 --instance X1/MN
+cargo run -p siliconcraft-cli -- probe ./inverter Amp --library work --pdk ./pdks/example/1.0.0 --net Y
+cargo run -p siliconcraft-cli -- probe ./inverter Amp --library work --pdk ./pdks/example/1.0.0 --at "60,500"
+```
+
+The first answer is the transistor `M_0_0`, with its channel from (0, 0) to (130, 1000) nm. The last one leads from
+a point in that channel back to `X1/MN`, and to the net `A` of the gate over it.
+
+`--instance X1/MN` and `--net X1/A` go down through placed cells, and `--instance X1` asks for a whole block.
+The points and boxes are in nanometres in the cell's own layout. An answer has the transistors and nets of both
+sides, the box of each channel, and the placed shapes that form it.
+
+Nothing in a project links the two sides. The command compares them as [`lvs`](#comparing-a-layout-with-a-netlist)
+does, and each answer says what it rests on:
+
+- **They match.** One transistor on each side is certain. Where the comparison cannot tell several apart, such as
+  equal ones in parallel, all of them are listed and none is picked.
+- **They differ, or the layout is not finished.** A transistor is still found if all its nets have the same names
+  on both sides and nothing contradicts them, so label the nets early. That answer isn't certain.
+- **There is no counterpart.** The answer says whether the transistor is not drawn or extra, whether others of its
+  model are drawn with other connections, or that this is not known.
+
+`--merge` combines parallel fingers first, as in `lvs`. The exit code is 0 when the answer is certain, 2 for every
+other answer, and 1 when the command could not run or there is no such instance or net. `--json` gives full lists.
+
+Resistors, capacitors and other devices that LVS does not recognise have no counterpart, and neither has a placed
+layout cell as a whole. No net of the schematic can be called `gnd` or `0`, because its netlist is refused then. A
+layout net with that label is still found if the connections agree.
+
+The shared Rust session answers the same questions for a design that is not saved yet and for a placed shape. It
+compares once for many questions, and refuses to use the result after an edit
+([ADR 0007](docs/adr/0007-cross-probing.md)).
+
 ## Reading a SPICE testbench
 
 `simulate` reads a testbench with the Rust crate `siliconcraft-netlist`, which other programs can use too. It is

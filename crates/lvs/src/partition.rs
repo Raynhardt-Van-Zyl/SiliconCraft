@@ -173,6 +173,11 @@ impl<'a> Partition<'a> {
         self.cell[side][vertex as usize]
     }
 
+    /// The cell of every vertex of each side.
+    pub(crate) fn cells(&self) -> [Vec<u32>; 2] {
+        self.cell.clone()
+    }
+
     /// The number of vertices a cell has on each side.
     pub(crate) fn size(&self, cell: u32) -> u32 {
         self.cells[cell as usize].1

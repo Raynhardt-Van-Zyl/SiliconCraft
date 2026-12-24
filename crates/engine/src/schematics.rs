@@ -387,7 +387,7 @@ impl Session {
         self.execute(transaction)
     }
 
-    fn check_schematic(&self, what: &'static str, view: ViewId) -> Result<()> {
+    pub(crate) fn check_schematic(&self, what: &'static str, view: ViewId) -> Result<()> {
         let kind = self.database.view(view)?.kind;
         if kind == ViewKind::Schematic { Ok(()) } else { Err(Refusal::invalid(what, format!("{view:?} is a {kind:?} view, expected a schematic"))) }
     }

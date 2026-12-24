@@ -148,4 +148,5 @@ cannot read, and removing it is always possible.
   bounding boxes of such a view are refused.
 - A PDK package gives no unit for a parameter, so values are written as they are given.
 - Still to be decided: buses and arrays, a marker for pins that are open on purpose, waivers for ERC
-  violations, global nets, sources for testbenches, and a link from schematic instances to layout shapes.
+  violations, global nets and sources for testbenches. What links a schematic instance to its place in the
+  layout is in [ADR 0007](0007-cross-probing.md).

@@ -9,7 +9,7 @@ fn untapped() -> Vec<(LayerId, Rect)> {
     NMOS[..3].to_vec()
 }
 
-fn tap(x: Coord, y: Coord) -> [(LayerId, Rect); 2] {
+pub(super) fn tap(x: Coord, y: Coord) -> [(LayerId, Rect); 2] {
     [(ACTIVE, rect(x, y, x + 100, y + 100)), (PPLUS, rect(x, y, x + 100, y + 100))]
 }
 
@@ -17,7 +17,7 @@ fn on(layer: LayerId, area: Rect) -> Place {
     Place { layer, area }
 }
 
-fn extract_all(technology: Technology, shapes: &[(LayerId, Rect)], labels: &[(LayerId, Point, &str)]) -> Result<Extraction> {
+pub(super) fn extract_all(technology: Technology, shapes: &[(LayerId, Rect)], labels: &[(LayerId, Point, &str)]) -> Result<Extraction> {
     let (bench, view) = drawn(technology, shapes, labels)?;
     bench.extract(view)
 }
@@ -139,6 +139,28 @@ fn a_well_takes_its_net_from_its_own_taps() -> Result<()> {
     Ok(())
 }
 
+/// Every net of a comparison is looked up by its name, so this may not be a search through all wells.
+#[test]
+fn each_of_many_wells_is_found_by_the_name_of_its_own_net() -> Result<()> {
+    // The names do not sort as the places do, and three wells of four are on the nets of their taps.
+    let well = |at: Coord| (NWELL, rect(at * 500, 3 * at, at * 500 + 400, 3 * at + 400));
+    let taps = || (-100..100).filter(|at| at % 4 != 0).map(|at| (at * 500 + 50, 3 * at + 50));
+    let shapes: Vec<_> = (-100..100).map(well).chain(taps().flat_map(|(x, y)| well_tap(x, y))).collect();
+    let supplies: Vec<_> = (0..taps().count()).map(|number| format!("VDD{number}")).collect();
+    let labels: Vec<_> = taps().zip(&supplies).map(|((x, y), name)| (ACTIVE, p(x + 50, y + 50), name.as_str())).collect();
+    let extraction = extract_all(documented(), &shapes, &labels)?;
+    let bodies = extraction.bodies();
+    let own: Vec<_> = (1..bodies.len()).filter(|&body| bodies[body].tap_nets.is_empty()).collect();
+    assert_eq!((bodies.len(), own.len()), (201, 50));
+    for body in own {
+        let name = &bodies[body].net;
+        assert_eq!((extraction.net(name), extraction.net(&name.to_uppercase())), (Some(NetPlace::Body(body)), Some(NetPlace::Body(body))));
+    }
+    assert!(matches!(extraction.net("vdd7"), Some(NetPlace::Conductors(_))));
+    assert_eq!((extraction.net("_well5_1_1"), extraction.net("")), (None, None));
+    Ok(())
+}
+
 #[test]
 fn a_tap_across_the_edge_of_a_well_is_in_neither_body() -> Result<()> {
     // The well ends at x = 1000. The tap reaches out by 1 nm, or ends at the edge.
@@ -222,7 +244,7 @@ fn wells_of_cells_that_abut_are_one_and_corners_do_not_join_them() -> Result<()>
 }
 
 /// The documented package with a second PMOS device in a deep well, and a second NMOS device in a p-well.
-fn more_wells() -> Technology {
+pub(super) fn more_wells() -> Technology {
     let mut technology = documented();
     declare(&mut technology, DEEP_NWELL, false);
     declare(&mut technology, PWELL, false);

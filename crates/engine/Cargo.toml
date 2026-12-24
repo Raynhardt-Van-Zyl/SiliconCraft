@@ -28,6 +28,7 @@ siliconcraft-netlist = { workspace = true }
 siliconcraft-drc = { workspace = true }
 siliconcraft-lvs = { workspace = true }
 siliconcraft-pex = { workspace = true }
+siliconcraft-spatial = { workspace = true }
 siliconcraft-spice = { workspace = true }
 siliconcraft-waveform = { workspace = true }
 siliconcraft-synthesis = { workspace = true }

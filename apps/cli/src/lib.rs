@@ -5,7 +5,8 @@
 //!
 //! Create, inspect, edit or check a native project folder using the shared engine, and add a PDK package to one that
 //! was made without. Draw a schematic, check it and write its netlist, one edit for each command, and simulate it with
-//! ngspice. Import and export layouts as GDSII and cell abstracts as LEF.
+//! ngspice. Ask where an instance or a net of the schematic is in the layout, and what a point of the layout belongs
+//! to. Import and export layouts as GDSII and cell abstracts as LEF.
 
 use siliconcraft_engine::{
     Command, DrcReport, DrcStatus, GdsImport, GdsLayer, GdsLimits, LayerId, Origin, ProjectSummary, Session, Transaction, UnsupportedRecord,
@@ -22,12 +23,14 @@ mod lef;
 mod lvs;
 mod nets;
 mod package;
+mod probe;
 mod schematic;
 mod shapes;
 mod simulate;
 
 pub use lef::LefCommand;
 pub use lvs::LvsArgs;
+pub use probe::{ProbeArgs, ProbeTarget};
 pub use schematic::{NamedAnchor, SchematicAction, SchematicCommand, SchematicRequest};
 pub use simulate::{AskedMeasurement, SimulateCommand, SimulateRequest};
 
@@ -53,6 +56,8 @@ Usage
   siliconcraft-cli nets <dir> <cell> --library <name> --pdk <dir> [--json]
   siliconcraft-cli lvs <dir> <cell> --library <name> --pdk <dir> --netlist <file> --top <name>
       [--merge <multipliers|widths>] [--json]
+  siliconcraft-cli probe <dir> <cell> --library <name> --pdk <dir>
+      (--instance <A/B/M1> | --net <A/B/net> | --at <x>,<y>) [--merge <multipliers|widths>] [--json]
   siliconcraft-cli shapes <dir> <cell> --library <name> [--layer <native-id>] [--json]
   siliconcraft-cli off-grid <dir> <cell> --library <name> --pdk <dir> [--json]
   siliconcraft-cli snap <dir> <cell> --library <name> --pdk <dir> [--shape <id>]... [--json]
@@ -107,6 +112,14 @@ sides, by adding their multipliers if they are equal or by adding their widths.
 lvs exits with 0 only for a match, 2 when the two differ, when it cannot decide, or when a part of the
 layout is not understood, such as a bent gate or a well without a tap, and 1 when it could not run.
 The report lists what the verdict depends on and what the layout does not say. It is not a sign-off result.
+probe compares the schematic of a cell with its layout and leads from one to the other. --instance A/M1 and
+--net A/n take the names of the instances from the cell's schematic down, and --at a point of its layout in nm.
+It lists the transistors and nets on both sides, with the box of each channel and the shapes that form it. Where
+the comparison cannot tell several apart, it lists all of them and picks none. A layout that is not finished
+has answers where its labels support them. Each answer says what it rests on.
+probe exits with 0 when the answer is certain: the layout matches, and only one counterpart is possible. It exits
+with 2 for every other answer, also when nothing is there, and with 1 when it could not run or the cell has
+no layout, instance or net of that name.
 shapes, off-grid and snap cover the cell's own shapes, not the cells placed in it.
 off-grid exits with 0 when no shape is off the manufacturing grid, 2 when one is, and 1 when the
 check could not run. It does not check labels.
@@ -205,6 +218,7 @@ pub enum CliCommand {
     Lef(LefCommand),
     Schematic(SchematicCommand),
     Lvs(LvsArgs),
+    Probe(ProbeArgs),
     Simulate(SimulateCommand),
     Tools,
 }
@@ -220,6 +234,7 @@ enum Subcommand {
     Drc,
     Nets,
     Lvs,
+    Probe,
     Shapes,
     OffGrid,
     Snap,
@@ -246,6 +261,7 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
         Some("drc") => Subcommand::Drc,
         Some("nets") => Subcommand::Nets,
         Some("lvs") => Subcommand::Lvs,
+        Some("probe") => Subcommand::Probe,
         Some("shapes") => Subcommand::Shapes,
         Some("off-grid") => Subcommand::OffGrid,
         Some("snap") => Subcommand::Snap,
@@ -269,12 +285,20 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
             | Subcommand::Drc
             | Subcommand::Nets
             | Subcommand::Lvs
+            | Subcommand::Probe
             | Subcommand::OffGrid
             | Subcommand::Snap
     );
     let takes_cell = matches!(
         subcommand,
-        Subcommand::ExportGds | Subcommand::Drc | Subcommand::Nets | Subcommand::Lvs | Subcommand::Shapes | Subcommand::OffGrid | Subcommand::Snap
+        Subcommand::ExportGds
+            | Subcommand::Drc
+            | Subcommand::Nets
+            | Subcommand::Lvs
+            | Subcommand::Probe
+            | Subcommand::Shapes
+            | Subcommand::OffGrid
+            | Subcommand::Snap
     );
     let takes_library = takes_cell || subcommand == Subcommand::ImportGds;
     let mut dir = None;
@@ -288,6 +312,7 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
     let mut netlist = None;
     let mut top = None;
     let mut merge = None;
+    let mut target = None;
     let mut layer = None;
     let mut selected = Vec::new();
     let mut dry_run = false;
@@ -328,8 +353,14 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
                 netlist = Some(PathBuf::from(option_value(&mut args, "--netlist")?));
             }
             Some("--top") if subcommand == Subcommand::Lvs && top.is_none() => top = Some(text_option(&mut args, "--top")?.to_owned()),
-            Some("--merge") if subcommand == Subcommand::Lvs && merge.is_none() => {
+            Some("--merge") if matches!(subcommand, Subcommand::Lvs | Subcommand::Probe) && merge.is_none() => {
                 merge = Some(lvs::parse_merge(text_option(&mut args, "--merge")?)?);
+            }
+            Some(option @ ("--instance" | "--net" | "--at")) if subcommand == Subcommand::Probe => {
+                let value = probe::parse_target(option, text_option(&mut args, option)?)?;
+                if target.replace(value).is_some() {
+                    return Err(Refusal::invalid(WHAT, "only one of --instance, --net and --at can be given, and only once"));
+                }
             }
             Some("--layer") if subcommand == Subcommand::Shapes && layer.is_none() => {
                 layer = Some(shapes::parse_layer(text_option(&mut args, "--layer")?)?);
@@ -407,6 +438,13 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
             let netlist = netlist.ok_or_else(|| Refusal::invalid(WHAT, "--netlist is required to select the netlist file"))?;
             let top = top.ok_or_else(|| Refusal::invalid(WHAT, "--top is required to select a subcircuit of the netlist"))?;
             Ok(CliCommand::Lvs(LvsArgs { dir, cell, library, pdk, netlist, top, merge: merge.unwrap_or_default(), json }))
+        }
+        Subcommand::Probe => {
+            let cell = name.ok_or_else(|| Refusal::invalid(WHAT, "a cell name is required. Use --help for usage."))?;
+            let library = library.ok_or_else(|| Refusal::invalid(WHAT, "--library is required to select a cell's library"))?;
+            let pdk = pdk.ok_or_else(|| Refusal::invalid(WHAT, "--pdk is required to load the project's devices"))?;
+            let target = target.ok_or_else(|| Refusal::invalid(WHAT, "one of --instance, --net and --at is required to say what to look for"))?;
+            Ok(CliCommand::Probe(ProbeArgs { dir, cell, library, pdk, target, merge: merge.unwrap_or_default(), json }))
         }
         Subcommand::Shapes | Subcommand::OffGrid | Subcommand::Snap => {
             let cell = name.ok_or_else(|| Refusal::invalid(WHAT, "a cell name is required. Use --help for usage."))?;
@@ -688,6 +726,13 @@ pub fn execute(command: &CliCommand) -> Result<ExitCode> {
         CliCommand::Lvs(args) => {
             let (report, matched) = lvs::check(args)?;
             if !matched {
+                exit = ExitCode::from(2);
+            }
+            report
+        }
+        CliCommand::Probe(args) => {
+            let (report, is_certain) = probe::run(args)?;
+            if !is_certain {
                 exit = ExitCode::from(2);
             }
             report
