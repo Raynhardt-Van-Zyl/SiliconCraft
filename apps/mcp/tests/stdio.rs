@@ -7,6 +7,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use siliconcraft_engine::Session;
@@ -224,14 +226,23 @@ fn hostile_input_is_answered_and_the_server_goes_on() {
     assert_eq!(agent.disconnect(), "");
 }
 
-/// The version is no part of the protocol, so the program ends without a look at what a client sends.
+/// The version is no part of the protocol, so the program ends without waiting for what a client sends.
 #[test]
 fn the_version_is_printed_in_place_of_serving() {
     let sandbox = Sandbox::new();
     for args in [&["--version"][..], &["chip", "--edit", "--version"], &["nowhere", "--version", "--help", "--bogus"]] {
         let mut program = sandbox.command(args).spawn().unwrap();
-        // A server would answer this. The program can have ended before it is written.
-        let _ = program.stdin.take().unwrap().write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n");
+        // Open and empty, as in a terminal. A program that reads it does not end.
+        let input = program.stdin.take();
+        let started = Instant::now();
+        while program.try_wait().unwrap().is_none() {
+            if started.elapsed() > Duration::from_secs(60) {
+                program.kill().unwrap();
+                panic!("{args:?}: the program waits for its input");
+            }
+            sleep(Duration::from_millis(10));
+        }
+        drop(input);
         let output = program.wait_with_output().unwrap();
         assert_eq!(output.status.code(), Some(0), "{args:?}");
         assert_eq!(String::from_utf8(output.stdout).unwrap(), concat!("siliconcraft-mcp ", env!("CARGO_PKG_VERSION"), "\n"), "{args:?}");
@@ -258,7 +269,7 @@ fn a_package_that_the_project_was_not_made_with_is_refused_before_serving() {
                    later. To work with a package, make a new project with it: siliconcraft-cli new <new folder> --pdk <package folder>\n";
     for (args, reason) in [
         (["chip", "--pdk", "kit"], without),
-        (["bound", "--pdk", "newer"], "and newer holds another one, \"kit 1.1\" (SHA-256 "),
+        (["bound", "--pdk", "newer"], "and newer holds another one, \"kit\" version \"1.1\" (SHA-256 "),
         (["bound", "--pdk", "out"], "out has no pdk.toml"),
     ] {
         let output = sandbox.run(&args);

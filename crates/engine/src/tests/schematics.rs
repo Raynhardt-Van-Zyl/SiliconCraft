@@ -434,7 +434,7 @@ fn a_check_or_a_netlist_needs_the_verified_package() -> TestResult {
         without.set_device_parameters(view, id, &values("m=2"), base, origin()).map(drop),
         without.create_schematic(LIBRARY, "NEW", base, origin()).map(drop),
     ] {
-        assert!(reason_of(refused).contains("open the project with its installed PDK package, --pdk <folder> of \"example 1.0.0\""));
+        assert!(reason_of(refused).contains("open the project with its installed PDK package, --pdk <folder> of \"example\" version \"1.0.0\""));
     }
     let named = reason_of(without.create_schematic(LIBRARY, "NEW", base, origin()));
     let start = "the name \"NEW\" cannot be checked against the devices of the PDK, because the technology of the project is not loaded";

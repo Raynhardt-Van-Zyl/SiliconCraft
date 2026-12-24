@@ -79,7 +79,7 @@ fn a_command_without_the_package_of_its_project_asks_for_that_one() {
     // Whether this one needs the package depends on the project, so it can say which it is.
     let expected = "engine::Session::create_schematic does not support this: the name \"NEW\" cannot be checked against the devices of the PDK, \
                     because the technology of the project is not loaded: open the project with its installed PDK package, --pdk <folder> of \
-                    \"example 1.0.0\"\n";
+                    \"example\" version \"1.0.0\"\n";
     assert_eq!(run(&sandbox, "schematic create chip NEW --library work", 1), expected);
 }
 
@@ -89,8 +89,9 @@ fn another_package_is_refused_with_both_names() {
     let digest = |project: &str| siliconcraft_storage::read_lock(&sandbox.0.join(project)).unwrap().sha256;
     let expected = |found: &str, sha256: &str| {
         format!(
-            "engine::Session::open_with_pdk refused invalid input: the project was made with the PDK package \"example 1.0.0\" (SHA-256 {}), and \
-             {found} (SHA-256 {sha256}). Open the project with the package that it was made with, unchanged. It cannot change to another one\n",
+            "engine::Session::open_with_pdk refused invalid input: the project was made with the PDK package \"example\" version \"1.0.0\" \
+             (SHA-256 {}), and {found} (SHA-256 {sha256}). Open the project with the package that it was made with, unchanged. It cannot change \
+             to another one\n",
             digest("chip")
         )
     };
@@ -105,6 +106,6 @@ fn another_package_is_refused_with_both_names() {
 
     fs::write(&manifest, text.replace("version = \"1.0.0\"", "version = \"1.1.0\"")).unwrap();
     run(&sandbox, &format!("new newer --pdk {PDK}"), 0);
-    let newer = expected(&format!("{PDK} holds another one, \"example 1.1.0\""), &digest("newer"));
+    let newer = expected(&format!("{PDK} holds another one, \"example\" version \"1.1.0\""), &digest("newer"));
     assert_eq!(run(&sandbox, &format!("info chip --pdk {PDK}"), 1), newer);
 }

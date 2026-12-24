@@ -266,7 +266,7 @@ fn a_package_that_is_not_the_one_of_the_project_is_refused_with_what_differs() -
         Err(Refusal::Invalid { what: "engine::Session::open_with_pdk", reason }) => reason,
         other => panic!("{other:?}"),
     };
-    let start = format!("the project was made with the PDK package \"example 1\" (SHA-256 {}), and ", lock.sha256);
+    let start = format!("the project was made with the PDK package \"example\" version \"1\" (SHA-256 {}), and ", lock.sha256);
     let end = "Open the project with the package that it was made with, unchanged. It cannot change to another one";
 
     let model = package.join("models.spice");
@@ -278,16 +278,34 @@ fn a_package_that_is_not_the_one_of_the_project_is_refused_with_what_differs() -
 
     fs::write(&model, "synthetic test model\n")?;
     let manifest = fs::read_to_string(package.join("pdk.toml"))?;
-    fs::write(package.join("pdk.toml"), manifest.replace("version = '1'", "version = '1.1'"))?;
-    let changed = siliconcraft_pdk::load(&package)?.lock.sha256;
-    assert_eq!(refusal(), format!("{start}{folder} holds another one, \"example 1.1\" (SHA-256 {changed}). {end}"));
+    let [name, version] = ["name = 'example'", "version = '1'"];
+    // The last two read the same if the name and the version are not kept apart.
+    for (new_name, new_version, found) in [
+        (name, "version = '1.1'", r#""example" version "1.1""#),
+        ("name = 'other'", version, r#""other" version "1""#),
+        ("name = 'kit 2'", "version = '0'", r#""kit 2" version "0""#),
+        ("name = 'kit'", "version = '2 0'", r#""kit" version "2 0""#),
+    ] {
+        fs::write(package.join("pdk.toml"), manifest.replace(name, new_name).replace(version, new_version))?;
+        let changed = siliconcraft_pdk::load(&package)?.lock.sha256;
+        assert_eq!(refusal(), format!("{start}{folder} holds another one, {found} (SHA-256 {changed}). {end}"));
+    }
+
+    // The case of the digits is no difference.
+    fs::write(package.join("pdk.toml"), &manifest)?;
+    storage::write_lock(&project, &PdkLock { sha256: lock.sha256.to_uppercase(), ..lock })?;
+    Session::open_with_pdk(&project, &package)?;
 
     // The lock comes with the project, from anyone. What it holds cannot act on a terminal or look like more text.
     storage::write_lock(&project, &PdkLock { name: "a\n\u{1b}[2J".into(), version: "\"1".into(), sha256: "\u{7}\n".into() })?;
-    assert!(refusal().starts_with(r#"the project was made with the PDK package "a\n\u{1b}[2J \"1" (SHA-256 \u{7}\n), and "#), "{}", refusal());
+    assert!(
+        refusal().starts_with(r#"the project was made with the PDK package "a\n\u{1b}[2J" version "\"1" (SHA-256 \u{7}\n), and "#),
+        "{}",
+        refusal()
+    );
     let Refusal::Unsupported { reason, .. } = Session::open(&project)?.technology().unwrap_err() else { return Err("another refusal".into()) };
     let expected = "the technology of the project is not loaded: open the project with its installed PDK package, --pdk <folder> of ";
-    assert_eq!(reason, format!(r#"{expected}"a\n\u{{1b}}[2J \"1""#));
+    assert_eq!(reason, format!(r#"{expected}"a\n\u{{1b}}[2J" version "\"1""#));
     Ok(())
 }
 

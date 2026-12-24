@@ -531,9 +531,10 @@ fn decode_layouts<R: Read>(input: R, layer_map: &BTreeMap<GdsLayer, LayerId>) ->
     Ok((layouts, report))
 }
 
-/// The name and version of a package in quotes. A lock is a file of the project, so they can hold anything.
+/// The name and the version of a package, each in quotes, because both can have spaces. A lock is a file of the project,
+/// so they can hold anything.
 fn package_name(lock: &PdkLock) -> String {
-    format!("{:?}", format!("{} {}", lock.name, lock.version))
+    format!("{:?} version {:?}", lock.name, lock.version)
 }
 
 fn absolute_dir(what: &'static str, dir: &Path) -> Result<PathBuf> {

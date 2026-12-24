@@ -325,7 +325,7 @@ fn tools_that_need_the_pdk_say_so() {
     };
     check(
         &client,
-        "the technology of the project is not loaded: open the project with its installed PDK package, --pdk <folder> of \"example 1\"",
+        "the technology of the project is not loaded: open the project with its installed PDK package, --pdk <folder> of \"example\" version \"1\"",
         "with --pdk",
     );
 
