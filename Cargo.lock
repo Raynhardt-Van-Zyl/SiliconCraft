@@ -2687,6 +2687,7 @@ dependencies = [
 name = "siliconcraft-engine"
 version = "0.1.0"
 dependencies = [
+ "proptest",
  "siliconcraft-adapters",
  "siliconcraft-commands",
  "siliconcraft-connectivity",

@@ -154,7 +154,11 @@ fn layers_have_their_names_and_keep_their_colours_and_visibility() -> Result<()>
     viewer.open(first)?;
     assert_eq!(viewer.layers()[0].name, "Layer 77");
     assert!(viewer.pdk_note().is_some_and(|note| note.contains("--pdk <folder> of example 1.0.0")));
-    assert!(Viewer::new(builder.design, None, None, 5, 5)?.pdk_note().is_some_and(|note| note.contains("no PDK")));
+    assert!(
+        Viewer::new(builder.design, None, None, 5, 5)?
+            .pdk_note()
+            .is_some_and(|note| note.contains("no PDK") && note.contains("siliconcraft-cli add-package"))
+    );
     Ok(())
 }
 

@@ -10,6 +10,8 @@ use siliconcraft_database::{ArraySpec, Database, Geometry, ViewKind};
 use siliconcraft_engine::{LayerId, ShapeId};
 use siliconcraft_geometry::{Path as WirePath, PathEnd, Point, Polygon, Rect, Rotation, Transform};
 
+#[path = "project/add_package.rs"]
+mod add_package;
 #[path = "project/labels.rs"]
 mod labels;
 #[path = "project/lef.rs"]
@@ -1276,6 +1278,7 @@ fn shows_help_and_refuses_invalid_usage() {
     let help = sandbox.cli().args(["--help"]).output().unwrap();
     assert!(stdout(&help).contains("siliconcraft-cli new <dir>"));
     assert!(stdout(&help).contains("siliconcraft-cli info <dir>"));
+    assert!(stdout(&help).contains("siliconcraft-cli add-package <dir> --pdk <dir> [--dry-run]"));
     assert!(stdout(&help).contains("siliconcraft-cli add-library <dir> <name>"));
     assert!(stdout(&help).contains("siliconcraft-cli import-gds <dir> <file> --library <name>"));
     assert!(stdout(&help).contains("siliconcraft-cli export-gds <dir> <cell> <file> --library <name>"));

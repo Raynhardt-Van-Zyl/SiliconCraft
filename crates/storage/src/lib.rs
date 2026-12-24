@@ -24,6 +24,9 @@
 //! `.siliconcraft-save-retired-*`, `.siliconcraft-stage-*` and `*.siliconcraft-tmp` are reserved
 //! for project creation and saving.
 //!
+//! [`add_technology`] adds the PDK lock to a project that was made without one. It changes no other file, and after a
+//! crash or a power loss the project has the whole lock or none.
+//!
 //! After a crash or a power loss at any moment the project opens with the whole old or the whole new design.
 //! `journal.rs` states the steps of a save and which flush each of them rests on. Windows cannot flush a
 //! folder, so there a power loss can undo the last save, and the rest relies on NTFS to keep changes to names
@@ -115,6 +118,11 @@ impl ProjectIdentity {
     /// The manifest as read when opening the project.
     pub fn manifest(&self) -> &ProjectManifest {
         &self.manifest
+    }
+
+    /// The technology lock that the project had when it was opened, or that [`add_technology`] has added since.
+    pub fn technology(&self) -> Option<&PdkLock> {
+        self.technology.as_ref()
     }
 
     fn from_locked_file(manifest: ProjectManifest, technology: Option<PdkLock>, file: File) -> std::io::Result<Self> {
@@ -460,17 +468,26 @@ fn save_with(
 fn lock_opened(what: &'static str, dir: &Path, project: Option<&ProjectIdentity>, patience: &mut Patience) -> Result<File> {
     let (lock, manifest) = lock_project(what, dir, ProjectLock::Exclusive, patience)?;
     if let Some(project) = project {
-        let path = dir.join(PROJECT_FILE);
-        let same_file = project.matches_file(&lock).map_err(|e| folder::io_error(what, &path, e))?;
-        if !same_file || manifest != *project.manifest() {
-            return Err(Refusal::conflict(what, format!("the project manifest at {} changed or was replaced since opening", path.display())));
-        }
+        check_manifest(what, dir, project, &lock, &manifest)?;
         if read_technology_lock(what, dir, patience)? != project.technology {
-            let path = dir.join(TECHNOLOGY_LOCK);
-            return Err(Refusal::conflict(what, format!("the technology lock at {} changed since opening", path.display())));
+            return Err(technology_changed(what, dir));
         }
     }
     Ok(lock)
+}
+
+/// Whether the locked project is the one that was opened.
+fn check_manifest(what: &'static str, dir: &Path, project: &ProjectIdentity, lock: &File, manifest: &ProjectManifest) -> Result<()> {
+    let path = dir.join(PROJECT_FILE);
+    let same_file = project.matches_file(lock).map_err(|e| folder::io_error(what, &path, e))?;
+    if !same_file || manifest != project.manifest() {
+        return Err(Refusal::conflict(what, format!("the project manifest at {} changed or was replaced since opening", path.display())));
+    }
+    Ok(())
+}
+
+fn technology_changed(what: &'static str, dir: &Path) -> Refusal {
+    Refusal::conflict(what, format!("the technology lock at {} changed since opening", dir.join(TECHNOLOGY_LOCK).display()))
 }
 
 /// What a file error before the commit means. That is `otherwise`, unless the project may have this very design
@@ -536,6 +553,11 @@ fn plan<'a>(what: &'static str, dir: &Path, saved: Option<&mut SavedDesign>, dat
             }
         }
     };
+    // Only [`add_technology`] writes this one, and it can be cut off too.
+    let lock_sibling = folder::temporary_path(&dir.join(TECHNOLOGY_LOCK));
+    if lock_sibling.exists() {
+        siblings.push(lock_sibling);
+    }
     Ok(Plan { edits, siblings, folders: folder::abandoned_folders(dir, patience) })
 }
 
@@ -570,6 +592,116 @@ fn edits_between<'a>(opened: &BTreeMap<String, Document<'_>>, requested: BTreeMa
     let changed = |(path, document): &(String, Document<'_>)| opened.get(path).is_none_or(|earlier| !earlier.same(document));
     edits.extend(requested.into_iter().filter(changed).map(|(path, document)| (path, Some(document))));
     edits.into_iter().map(|(path, after)| Edit { before: on_disk.get(&path).copied(), path, after }).collect()
+}
+
+/// Add a technology lock to a project that has none. If the project has a lock of the same package already, nothing
+/// changes, and a lock of another package or version is a conflict.
+///
+/// The project must be as this session knows it, as for [`save_checked`], and the folder must hold one of the designs of
+/// [`SavedDesign::known`]. So a caller can compare them with the package before this call. An interrupted save is
+/// finished first.
+///
+/// The lock is one file, and a rename puts it in place. After a crash or a power loss at any moment the project has the
+/// package or it has none, with the same design. A session that opened the project without the lock can't save to it
+/// afterwards, because [`save_checked`] compares the lock.
+///
+/// [`ProjectIdentity::technology`] is up to date afterwards, whether this succeeds or not. The message of a file error
+/// says whether the package was added.
+pub fn add_technology(dir: &Path, project: &mut ProjectIdentity, saved: &mut SavedDesign, lock: &PdkLock) -> Result<()> {
+    add_technology_with(dir, project, saved, lock, &mut Patience::new(), &at_step())
+}
+
+const NOTHING_ADDED: &str = "nothing was added. Add the package again once this is solved";
+const ADDED_ALL_THE_SAME: &str = "the project has the package all the same, but a power loss can still take it away again";
+const PERHAPS_ADDED: &str = "it is not known whether the package was added. Add it again to make sure";
+
+fn add_technology_with(
+    dir: &Path,
+    project: &mut ProjectIdentity,
+    saved: &mut SavedDesign,
+    lock: &PdkLock,
+    patience: &mut Patience,
+    checkpoint: journal::Checkpoint<'_>,
+) -> Result<()> {
+    const WHAT: &str = "storage::add_technology";
+    let explain = |refusal, outcome: &str| match refusal {
+        Refusal::Io { reason, .. } => Refusal::io(WHAT, format!("{reason}; {outcome}.")),
+        other => other,
+    };
+    let nothing_added = |refusal| explain(refusal, NOTHING_ADDED);
+
+    let (file, manifest) = lock_project(WHAT, dir, ProjectLock::Exclusive, patience).map_err(nothing_added)?;
+    check_manifest(WHAT, dir, project, &file, &manifest).map_err(nothing_added)?;
+    let found = read_technology_lock(WHAT, dir, patience).map_err(nothing_added)?;
+    if project.technology.is_some() && found != project.technology {
+        return Err(technology_changed(WHAT, dir));
+    }
+    if let Some(found) = found.as_ref().filter(|found| !found.is_same_package(lock)) {
+        let since = if project.technology.is_none() { ". Another program has added it since this session opened the project" } else { "" };
+        let reason = format!(
+            "the project has the PDK package {:?} version {:?} (SHA-256 {}) already{since}",
+            found.name,
+            found.version,
+            found.sha256.escape_debug()
+        );
+        return Err(Refusal::conflict(WHAT, reason));
+    }
+    if project.technology.is_none() {
+        if let Err(refusal) = journal::recover(dir, patience, checkpoint) {
+            if !matches!(refusal, Refusal::Io { .. }) {
+                saved.doubt();
+            }
+            return Err(nothing_added(refusal));
+        }
+        // Only to find out which design is there.
+        let design = saved.design().clone();
+        plan(WHAT, dir, Some(saved), &design, patience).map_err(nothing_added)?;
+    }
+    if found.is_some() {
+        project.technology = found;
+        // The program that added it may have been cut off before it did this.
+        return folder::sync_folder(dir).map_err(|refusal| explain(refusal, ADDED_ALL_THE_SAME));
+    }
+
+    let result = checkpoint("package-checked").and_then(|()| publish_technology_lock(WHAT, dir, lock, patience));
+    let Err(refusal) = result.and_then(|()| checkpoint("package-added")) else {
+        project.technology = Some(lock.clone());
+        return Ok(());
+    };
+    // Whatever failed, the file itself says what became of it.
+    let outcome = match read_technology_lock(WHAT, dir, &mut Patience::single_try()) {
+        Ok(Some(found)) if found == *lock => {
+            project.technology = Some(found);
+            ADDED_ALL_THE_SAME
+        }
+        Ok(_) => NOTHING_ADDED,
+        Err(_) => PERHAPS_ADDED,
+    };
+    let sibling = folder::temporary_path(&dir.join(TECHNOLOGY_LOCK));
+    patience.discard(&sibling, || disk::remove_file(&sibling));
+    Err(explain(refusal, outcome))
+}
+
+/// Write `technology.lock` where there is none. One that another program puts there meanwhile is left alone.
+fn publish_technology_lock(what: &'static str, dir: &Path, lock: &PdkLock, patience: &mut Patience) -> Result<()> {
+    let text = toml::to_string(lock).map_err(|e| Refusal::invalid(what, e.to_string()))?;
+    let path = dir.join(TECHNOLOGY_LOCK);
+    let sibling = folder::temporary_path(&path);
+    folder::write_sibling(what, &sibling, patience, |output| output.write_all(text.as_bytes()))?;
+    let look = || {
+        Ok(match folder::read_regular(&path)? {
+            None => Look::Ready,
+            // A denied rename took effect.
+            Some(bytes) if bytes == text.as_bytes() => Look::Done(()),
+            Some(_) => Look::Refuse(technology_changed(what, dir)),
+        })
+    };
+    // Reading the design took time in which a program that ignores the lock on the project may have been at work.
+    if let Look::Refuse(refusal) = patience.retry(Step::Read, &path, look).map_err(|e| folder::io_error(what, &path, e))? {
+        return Err(refusal);
+    }
+    let since = patience.waits();
+    folder::publish_file(what, &sibling, &path, patience, since, look)
 }
 
 /// Write `technology.lock`.

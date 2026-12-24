@@ -17,6 +17,9 @@
 //!
 //! `Session::simulate` runs a drawn cell in a testbench with an installed ngspice and a corner of the verified PDK.
 //! It is not part of a build for the browser, which cannot start another program.
+//!
+//! A project that was made without a PDK package can get one later, if its design fits: `package.rs` says what is
+//! compared.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -57,16 +60,15 @@ pub use siliconcraft_waveform::{Crossing, Edge, Measurement, Quantity, Signal, S
 const MAX_BOOLEAN_SHAPES: usize = 1 << 20;
 
 /// What to tell someone who needs the technology of a project that has none. All programs show this. It names the
-/// command line because no other program makes projects. From Rust, [`Session::create`] does. Adding a package to a
-/// project is issue #133.
-const NO_PACKAGE: &str = "the project was made without a PDK package, and one cannot be added later. To work with a package, make a new \
-                          project with it: siliconcraft-cli new <new folder> --pdk <package folder>";
+/// command line because no other program adds one. From Rust, [`Session::add_package`] does.
+const NO_PACKAGE: &str = "the project has no PDK package. Add one with siliconcraft-cli add-package <project folder> --pdk <package folder>";
 
 const OPEN_WITH_PDK: &str = "engine::Session::open_with_pdk";
 
 mod lef;
 mod lvs;
 mod nets;
+mod package;
 mod schematics;
 mod shapes;
 #[cfg(not(target_family = "wasm"))]
@@ -75,6 +77,7 @@ mod simulation;
 mod tests;
 
 pub use lef::{LefExport, LefImport};
+pub use package::{CellName, OffGridLayout, PackageFit, UncheckedLayout, UsedLayer};
 pub use schematics::{PinTouch, Placement, SchematicDraft, SchematicErc, SchematicNetlist, SchematicObject};
 #[cfg(not(target_family = "wasm"))]
 pub use simulation::{PreparedSimulation, Simulation, SimulationJob};
@@ -87,6 +90,11 @@ pub enum Event {
     /// save that fails after its commit also sends this, because its design is saved all the same.
     Saved {
         revision: Revision,
+    },
+    /// The project has this package from now on, and the session has its technology loaded. The design is the same, so
+    /// results that need no package stay right.
+    PackageAdded {
+        lock: PdkLock,
     },
     /// Cells directly touched by a change. Consumers can also use the revision in [`Event::Changed`]
     /// to invalidate results that depend on other cells in the design.
@@ -129,7 +137,6 @@ pub struct LayerBooleanEdit {
 pub struct Session {
     dir: PathBuf,
     project: ProjectIdentity,
-    technology_lock: Option<PdkLock>,
     technology: Option<Technology>,
     /// The folder of the package that `technology` was loaded from.
     #[cfg_attr(target_family = "wasm", allow(dead_code))]
@@ -168,8 +175,8 @@ impl Session {
         Self::open_project(absolute_dir("engine::Session::open", dir)?)
     }
 
-    /// Open the project and load the supplied package if it matches the recorded lock. A project that was made without
-    /// a package is refused before the package is read, because no package fits it.
+    /// Open the project and load the supplied package if it matches the recorded lock. A project that has no package is
+    /// refused before this one is read: [`Self::add_package`] adds one.
     pub fn open_with_pdk(dir: &Path, package: &Path) -> Result<Session> {
         let session = Self::open(dir)?;
         session.recorded_lock()?;
@@ -177,22 +184,8 @@ impl Session {
     }
 
     fn with_technology(mut self, technology: Technology, package: &Path) -> Result<Self> {
-        let (expected, actual) = (self.recorded_lock()?, &technology.lock);
-        let same_name = expected.name == actual.name && expected.version == actual.version;
-        if !same_name || !expected.sha256.eq_ignore_ascii_case(&actual.sha256) {
-            let folder = package.display();
-            let found = if same_name {
-                format!("the package in {folder} has the same name and version, but not the same files")
-            } else {
-                format!("{folder} holds another one, {}", package_name(actual))
-            };
-            let reason = format!(
-                "the project was made with the PDK package {} (SHA-256 {}), and {found} (SHA-256 {}). Open the project with the package that it was \
-                 made with, unchanged. It cannot change to another one",
-                package_name(expected),
-                expected.sha256.escape_debug(),
-                actual.sha256
-            );
+        if let Some(difference) = package::other_package(self.recorded_lock()?, &technology.lock, package) {
+            let reason = format!("{difference}. Open the project with its own package, unchanged. It cannot change to another one");
             return Err(Refusal::invalid(OPEN_WITH_PDK, reason));
         }
         self.package = Some(absolute_dir(OPEN_WITH_PDK, package)?);
@@ -201,15 +194,14 @@ impl Session {
     }
 
     fn recorded_lock(&self) -> Result<&PdkLock> {
-        self.technology_lock.as_ref().ok_or_else(|| Refusal::unsupported(OPEN_WITH_PDK, NO_PACKAGE))
+        self.project.technology().ok_or_else(|| Refusal::unsupported(OPEN_WITH_PDK, NO_PACKAGE))
     }
 
     fn open_project(dir: PathBuf) -> Result<Session> {
-        let (project, database, technology_lock) = storage::load_with_technology(&dir)?;
+        let (project, database, _) = storage::load_with_technology(&dir)?;
         Ok(Self {
             dir,
             project,
-            technology_lock,
             technology: None,
             package: None,
             saved: SavedDesign::new(database.clone()),
@@ -337,7 +329,7 @@ impl Session {
 
     /// Why a session has no technology, and what to do about it.
     fn why_no_technology(&self) -> String {
-        match &self.technology_lock {
+        match self.project.technology() {
             Some(lock) => {
                 let name = package_name(lock);
                 format!("the technology of the project is not loaded: open the project with its installed PDK package, --pdk <folder> of {name}")
@@ -373,7 +365,7 @@ impl Session {
         Ok(ProjectSummary {
             name: self.project.manifest().name.clone(),
             revision: self.database.revision()?,
-            technology: self.technology_lock.clone(),
+            technology: self.project.technology().cloned(),
             libraries: self.database.libraries().map(|library| library.name.clone()).collect(),
         })
     }

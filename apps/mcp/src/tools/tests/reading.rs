@@ -318,7 +318,7 @@ fn tools_that_need_the_pdk_say_so() {
     // which the client can take.
     let check = |client: &Client, reason: &str, how: &str| {
         let reason = format!("engine::Session::technology does not support this: {reason}");
-        let whole = format!("{reason}. Only the person who runs this server can start it {how}");
+        let whole = format!("{reason}. Only the person who runs this server can {how}");
         for (tool, arguments) in calls.clone() {
             assert_eq!(client.refused(tool, arguments), ("unsupported".to_owned(), whole.clone()), "{tool}");
         }
@@ -329,7 +329,7 @@ fn tools_that_need_the_pdk_say_so() {
     check(
         &client,
         "the technology of the project is not loaded: open the project with its installed PDK package, --pdk <folder> of \"example\" version \"1\"",
-        "with --pdk",
+        "start it with --pdk",
     );
 
     // A schematic can be drawn and listed without the PDK, except for its devices. The name of a new one cannot
@@ -349,7 +349,7 @@ fn tools_that_need_the_pdk_say_so() {
         assert!(client.refused(tool, arguments).1.contains("installed PDK"), "{tool}");
     }
 
-    // A project that was made without a package has none to load, and the server would refuse --pdk for it.
+    // The server would refuse --pdk for a project without a package, and it doesn't add one.
     let bare = scratch.0.join("bare");
     drop(Session::create(&bare, "Bare", None).unwrap());
     storage::save(&bare, &sample.database).unwrap();
@@ -357,9 +357,8 @@ fn tools_that_need_the_pdk_say_so() {
     assert_eq!(client.call("project.inspect", json!({}))["technology"], Value::Null);
     check(
         &client,
-        "the project was made without a PDK package, and one cannot be added later. To work with a package, make a new project with it: \
-         siliconcraft-cli new <new folder> --pdk <package folder>",
-        "with another project",
+        "the project has no PDK package. Add one with siliconcraft-cli add-package <project folder> --pdk <package folder>",
+        "do that, and then start it with --pdk",
     );
     // Any other refusal is not about a package.
     assert!(!client.refused("cell.inspect", json!({"cell_id": 999})).1.contains("--pdk"));

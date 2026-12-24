@@ -48,6 +48,18 @@ pub enum LayerPurpose {
 }
 
 impl LayerPurpose {
+    /// The word for it in `layers.toml`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Drawing => "drawing",
+            Self::Pin => "pin",
+            Self::Label => "label",
+            Self::Blockage => "blockage",
+            Self::Fill => "fill",
+            Self::Marker => "marker",
+        }
+    }
+
     /// Whether layers of this purpose hold pin shapes or names, which describe the conductor of another layer.
     pub fn annotates(self) -> bool {
         matches!(self, Self::Pin | Self::Label)
@@ -279,6 +291,13 @@ pub struct PdkLock {
     pub name: String,
     pub version: String,
     pub sha256: String,
+}
+
+impl PdkLock {
+    /// Whether both name the same package with the same files. The case of the digits is no difference.
+    pub fn is_same_package(&self, other: &Self) -> bool {
+        self.name == other.name && self.version == other.version && self.sha256.eq_ignore_ascii_case(&other.sha256)
+    }
 }
 
 /// A loaded technology.

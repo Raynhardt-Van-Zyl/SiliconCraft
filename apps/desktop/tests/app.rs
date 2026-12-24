@@ -140,8 +140,8 @@ fn nothing_opens_when_the_request_is_wrong() {
     fs::create_dir(sandbox.0.join("folder")).unwrap();
     Session::create(&sandbox.0.join("bound"), "Bound", Some(&sandbox.package("kit", "1.0"))).unwrap();
     sandbox.package("newer", "1.1");
-    let without = "engine::Session::open_with_pdk does not support this: the project was made without a PDK package, and one cannot be added \
-                   later. To work with a package, make a new project with it: siliconcraft-cli new <new folder> --pdk <package folder>\n";
+    let without = "engine::Session::open_with_pdk does not support this: the project has no PDK package. Add one with siliconcraft-cli \
+                   add-package <project folder> --pdk <package folder>\n";
     for (args, reason) in [
         (&["chip", "--zoom", "2"][..], "unknown option \"--zoom\""),
         (&["nowhere"], "nowhere"),
@@ -151,7 +151,7 @@ fn nothing_opens_when_the_request_is_wrong() {
         (&["chip", "--pdk", "kit"], without),
         (&["chip", "--pdk", "folder"], without),
         (&["bound", "--pdk", "folder"], "folder has no pdk.toml"),
-        (&["bound", "--pdk", "newer"], "made with the PDK package \"kit\" version \"1.0\" (SHA-256 "),
+        (&["bound", "--pdk", "newer"], "the project has the PDK package \"kit\" version \"1.0\" (SHA-256 "),
         (&["bound", "--pdk", "newer"], "and newer holds another one, \"kit\" version \"1.1\" (SHA-256 "),
         (&["chip"], "no-such-font.ttf"),
         (&["none", "--picture", "none.png"], "This project has no layout."),
@@ -173,7 +173,7 @@ fn a_picture_shows_the_layout_and_leaves_the_project_alone() {
     let output = sandbox.run(&["chip", "--picture", "chip.png", "--size", "100x80", "--area", "0,0,400,320"]);
     let said = answer(&output, 0);
     assert!(said.contains("chip.png") && said.contains("library \"lib\", cell \"top\"") && said.contains("100 x 80 pixels"), "{said}");
-    assert!(said.contains("no PDK"), "{said}");
+    assert!(said.contains("no PDK") && said.contains("siliconcraft-cli add-package"), "{said}");
     assert_eq!(files(&project), before);
 
     let bytes = fs::read(sandbox.0.join("chip.png")).unwrap();

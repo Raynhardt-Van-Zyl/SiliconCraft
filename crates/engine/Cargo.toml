@@ -43,3 +43,4 @@ siliconcraft-adapters = { workspace = true }
 
 [dev-dependencies]
 siliconcraft-storage = { workspace = true, features = ["fault-injection"] }
+proptest = { version = "1.12", default-features = false, features = ["std"] }
