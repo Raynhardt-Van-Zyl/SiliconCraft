@@ -90,6 +90,34 @@ pub enum Problem {
 }
 
 impl Problem {
+    /// Whether it can stand for a transistor that is not in the netlist: one of the first seven.
+    pub(crate) fn may_hide_transistor(&self) -> bool {
+        match self {
+            Self::ChannelNotRectangle
+            | Self::SeveralGates { .. }
+            | Self::ChannelSides { .. }
+            | Self::DiffusionLayersMeet { .. }
+            | Self::PartlyCovered { .. }
+            | Self::NoSuchDevice { .. }
+            | Self::SeveralDevices { .. } => true,
+            Self::OutsideLimits { .. }
+            | Self::SizeNotInNetlist { .. }
+            | Self::UnexplainedDiffusion { .. }
+            | Self::BodyWithoutTap { .. }
+            | Self::TapsDisagree { .. }
+            | Self::BodiesNotIsolated { .. }
+            | Self::Short { .. }
+            | Self::NameOnSeveralNets { .. }
+            | Self::GroundOnSeveralNets { .. }
+            | Self::UnusableName { .. }
+            | Self::PortWithoutNet { .. }
+            | Self::LooseLabel { .. }
+            | Self::DanglingCut
+            | Self::WithoutArea
+            | Self::UncoveredPin { .. } => false,
+        }
+    }
+
     /// The number of names and layers it lists, and the length of the names. One that stands for a label or a port
     /// is there once, so it counts as nothing.
     pub(super) fn size(&self) -> (usize, usize) {

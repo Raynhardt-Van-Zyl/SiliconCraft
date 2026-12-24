@@ -13,7 +13,8 @@ fn outcome(nets: usize, left: &[(u32, u32)], right: &[(u32, u32)], limit: u64) -
     let names = vec![None; left.len() + nets];
     let guide = Guide { same_name: &names, prefer: None, loose: None };
     let found = Partition::new(&graphs, &colours).map(|partition| search(partition, &guide, limit));
-    if let Some(Outcome::Found { image, .. }) = &found {
+    if let Some(Outcome::Found { image, cells, .. }) = &found {
+        assert!(image.iter().zip(&cells[0]).all(|(&image, &cell)| cells[1][image as usize] == cell), "a vertex left its cell");
         let first_net = left.len() as u32;
         for (device, &(a, b)) in left.iter().enumerate() {
             let (x, y) = right[image[device] as usize];

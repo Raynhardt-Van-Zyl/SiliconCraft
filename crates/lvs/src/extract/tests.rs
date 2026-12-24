@@ -10,13 +10,14 @@ use siliconcraft_netlist::{Dialect, parse, write};
 use siliconcraft_pdk::{LayerDef, MosLayout};
 
 use super::*;
-use crate::{CompareOptions, LvsReport, Mismatch, Source, Verdict, compare_layout};
+use crate::{CompareOptions, LvsReport, Mismatch, Source, Verdict, compare_layout, correspond};
 
 mod bodies;
 mod definitions;
 mod generated;
 mod limits;
 mod linked;
+mod links;
 mod matches;
 mod model;
 mod names;
@@ -169,10 +170,13 @@ fn netlist(text: &str) -> Netlist {
     parse(text, Dialect::Ngspice).unwrap()
 }
 
-/// Compare with the first subcircuit of a netlist.
+/// Compare with the first subcircuit of a netlist. The report that comes with the correspondence is the same one.
 fn compared(extraction: &Extraction, schematic: &str, options: &CompareOptions) -> Result<LvsReport> {
     let schematic = netlist(schematic);
-    compare_layout(extraction, Source { netlist: &schematic, top: &schematic.subcircuits[0].name }, options)
+    let schematic = Source { netlist: &schematic, top: &schematic.subcircuits[0].name };
+    let report = compare_layout(extraction, schematic, options);
+    assert_eq!(correspond(extraction, schematic, options).map(|(report, _)| report), report);
+    report
 }
 
 fn matched(extraction: &Extraction, schematic: &str) -> bool {

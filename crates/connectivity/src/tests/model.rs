@@ -282,10 +282,12 @@ fn check_separated(design: &Design, view: ViewId, separations: &[Separation]) ->
             }
             (net, _) => prop_assert!(false, "{:?} instead of {:?}", net, nets),
         }
+        prop_assert_eq!(extracted.nets_of(placed)?, nets.into_iter().collect::<Vec<_>>());
         prop_assert_eq!(filled(extracted.rectangles_of(placed)?), Some(squares));
     }
     for placed in &model.covered {
         prop_assert_eq!(extracted.net_of(placed), Ok(None));
+        prop_assert_eq!(extracted.nets_of(placed), Ok(vec![]));
         prop_assert_eq!(extracted.rectangles_of(placed)?, &[]);
     }
     for (net, covered) in covered.iter().enumerate() {
@@ -348,6 +350,7 @@ fn check_separated(design: &Design, view: ViewId, separations: &[Separation]) ->
             let island = model.islands.get(&(layer, (x, y)));
             prop_assert_eq!(extracted.net_on_square(layer, p(x, y)), Ok(island.map(|island| numbers[island])));
             let islands: Vec<_> = model.islands_at(layer, p(x, y)).into_iter().map(|island| numbers[&island]).collect();
+            prop_assert_eq!(extracted.nets_at(layer, p(x, y))?, islands.iter().copied().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>());
             match (extracted.net_at(layer, p(x, y)), &islands[..]) {
                 (found, []) => prop_assert_eq!(found, Ok(None)),
                 (found, [net]) => prop_assert_eq!(found, Ok(Some(*net))),

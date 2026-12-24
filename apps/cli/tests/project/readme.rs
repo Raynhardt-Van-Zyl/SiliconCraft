@@ -227,7 +227,7 @@ fn the_page_works_from_start_to_finish() {
 
     let info = json("info ");
     assert_eq!((&info["name"], &info["libraries"], &info["technology"]["name"]), (&json!("Amplifier"), &json!(["analog"]), &json!("example")));
-    let import = json("import-gds ");
+    let import = json("import-gds ./amplifier ");
     assert_eq!((&import["cells"][0]["name"], &import["not_kept"], &import["warnings"]), (&json!("Amp"), &json!(null), &json!(null)));
     assert_eq!(json("drc ")["unsupported_rules"], json!(["contact.landing"]));
     let (_, nets) = one("nets ");
@@ -257,6 +257,24 @@ fn the_page_works_from_start_to_finish() {
     for (device, (model, w)) in flat.devices.iter().zip([("nmos_core_model", "1u"), ("pmos_core_model", "2u")]) {
         assert_eq!((device.model.as_deref(), &device.parameters), (Some(model), &sizes(w)));
     }
+
+    // The page says what the first and the last answer are, and all of them are certain.
+    let (_, import) = one("import-gds ./inverter ");
+    assert!(import.contains("Amp"), "{import}");
+    let probes = all("probe ");
+    let channel = "from (0, 0) to (130, 1000) nm";
+    assert!(PAGE.split_whitespace().collect::<Vec<_>>().join(" ").contains(&format!("the transistor `M_0_0`, with its channel {channel}")));
+    let found = format!("  layout: M_0_0 (\"nmos_core\"), channel {}, formed by ", &channel["from ".len()..]);
+    for ((command, report), (asked, lines)) in probes.iter().zip([
+        ("--instance X1/MN", vec!["Certain: 1 transistor(s) of the layout are this instance and nothing else", "  schematic: X1/MN (\"nmos_core\")"]),
+        ("--net Y", vec!["Certain: this is the only net that it can be"]),
+        ("--at \"60,500\"", vec!["Certain: everything here has one counterpart", "  schematic: X1/MN (\"nmos_core\")", "  schematic: A"]),
+    ]) {
+        assert!(command.ends_with(asked), "{command}");
+        assert!(lines.iter().all(|line| report.lines().any(|found| found == *line)), "{report}");
+        assert!(asked == "--net Y" || report.lines().any(|line| line.starts_with(&found)), "{report}");
+    }
+    assert_eq!(probes.len(), 3);
 
     // The stand-in for ngspice gives other values than those of the page, for the same measurements in the same units.
     let simulations = all("simulate ");

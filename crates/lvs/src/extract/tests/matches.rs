@@ -156,7 +156,7 @@ fn an_inverter_and_a_gate_match_their_schematics() -> Result<()> {
 }
 
 /// The inverter without a port for the ground, with these names for it at the source and the bulk of the NMOS.
-fn grounded_netlist(port: &str, source: &str, bulk: &str) -> String {
+pub(super) fn grounded_netlist(port: &str, source: &str, bulk: &str) -> String {
     format!(
         "grounded\n.subckt inv in out vdd {port}\nXP out in vdd vdd pmos_low_vt w=0.3u l=150n\nMN out in {source} {bulk} nmos_core_model l=0.1u w=0.24u\n.ends\n"
     )

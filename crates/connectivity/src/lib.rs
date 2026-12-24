@@ -363,16 +363,26 @@ impl Connectivity {
     /// a cut's net is found through the conductors it joins.
     pub fn net_at(&self, layer: LayerId, at: Point) -> Result<Option<usize>> {
         const WHAT: &str = "connectivity::Connectivity::net_at";
-        if !self.graph.conducts(layer) {
-            return Err(Refusal::invalid(WHAT, format!("the technology declares no conducting layer {}", layer.0)));
-        }
-        match self.graph.nets_at(&self.members.net_of, (layer, at))[..] {
+        match self.nets_on_point(WHAT, layer, at)?[..] {
             [] => Ok(None),
             [net] => Ok(Some(net)),
             [first, second, ..] => {
                 Err(Refusal::unsupported(WHAT, format!("nets {first} and {second} meet at {at:?} on layer {} without connecting", layer.0)))
             }
         }
+    }
+
+    /// Every net with a conductor on `layer` that covers the point, boundary included, in ascending order: at most two.
+    /// Unlike [`Self::net_at`], this answers where two nets meet at the point. A layer that does not conduct is refused.
+    pub fn nets_at(&self, layer: LayerId, at: Point) -> Result<Vec<usize>> {
+        self.nets_on_point("connectivity::Connectivity::nets_at", layer, at)
+    }
+
+    fn nets_on_point(&self, what: &'static str, layer: LayerId, at: Point) -> Result<Vec<usize>> {
+        if !self.graph.conducts(layer) {
+            return Err(Refusal::invalid(what, format!("the technology declares no conducting layer {}", layer.0)));
+        }
+        Ok(self.graph.nets_at(&self.members.net_of, (layer, at)))
     }
 
     /// The net whose conductor on `layer` covers the unit square with its lower left corner at

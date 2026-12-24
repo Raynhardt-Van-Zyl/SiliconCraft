@@ -38,8 +38,8 @@ fn act_json(sandbox: &Sandbox, action: &str, cell: &str, rest: &str, code: i32) 
     serde_json::from_str(&act(sandbox, action, cell, &format!("{rest} --json"), code)).unwrap()
 }
 
-const WORK: &str = "--library work";
-const WORK_PDK: &str = "--library work --pdk pdks/example/1.0.0";
+pub(super) const WORK: &str = "--library work";
+pub(super) const WORK_PDK: &str = "--library work --pdk pdks/example/1.0.0";
 
 /// The project `chip` with the empty library `work`.
 pub(super) fn project() -> Sandbox {
@@ -50,7 +50,7 @@ pub(super) fn project() -> Sandbox {
     sandbox
 }
 
-fn load(sandbox: &Sandbox) -> Database {
+pub(super) fn load(sandbox: &Sandbox) -> Database {
     siliconcraft_storage::load(&sandbox.0.join("chip")).unwrap().1
 }
 
@@ -77,8 +77,8 @@ fn read_netlist(sandbox: &Sandbox, file: &str) -> Netlist {
     parse(&fs::read_to_string(sandbox.0.join(file)).unwrap(), Dialect::Ngspice).unwrap()
 }
 
-#[test]
-fn a_drawn_schematic_matches_the_layout_of_its_cell_until_one_changes() {
+/// The cell INV of `chip` with the schematic of the inverter in [`lvs::inverter`], and without a layout.
+pub(super) fn schematic_of_the_drawn_inverter() -> Sandbox {
     let sandbox = project();
     act(&sandbox, "create", "INV", WORK_PDK, 0);
     act(&sandbox, "device", "INV", &format!("MN nmos_core --at 0,0 --set w=240n --set l=100n {WORK_PDK}"), 0);
@@ -90,15 +90,29 @@ fn a_drawn_schematic_matches_the_layout_of_its_cell_until_one_changes() {
     for port in ["IN input MN.g", "OUT output MN.d", "VDD supply MP.s", "VSS ground MN.s"] {
         act(&sandbox, "port", "INV", &format!("{port} {WORK}"), 0);
     }
-    let mut database = load(&sandbox);
-    let cell = database.view(view_of(&database, "INV")).unwrap().cell;
+    sandbox
+}
+
+/// Add the layout of a cell of `chip` that has a schematic, with other cells placed in it by name.
+pub(super) fn add_layout(sandbox: &Sandbox, cell: &str, (shapes, labels): (lvs::Shapes, lvs::Labels), placed: &[(&str, &str, Transform)]) {
+    let mut database = load(sandbox);
+    let cell = database.view(view_of(&database, cell)).unwrap().cell;
     let layout = database.add_view(cell, ViewKind::Layout).unwrap();
-    let (shapes, labels) = lvs::inverter();
     lvs::draw(&mut database, layout, &shapes);
     for (layer, [x, y], text) in labels {
         database.insert_shape(layout, LayerId(layer), Geometry::Label { at: Point { x, y }, text: text.into() }).unwrap();
     }
+    for &(name, master, transform) in placed {
+        let master = database.view(view_of(&database, master)).unwrap().cell;
+        database.place_instance(layout, master, name, transform).unwrap();
+    }
     siliconcraft_storage::save(&sandbox.0.join("chip"), &database).unwrap();
+}
+
+#[test]
+fn a_drawn_schematic_matches_the_layout_of_its_cell_until_one_changes() {
+    let sandbox = schematic_of_the_drawn_inverter();
+    add_layout(&sandbox, "INV", lvs::inverter(), &[]);
 
     let compare = |file: &str, code: i32| {
         act(&sandbox, "netlist", "INV", &format!("{file} {WORK_PDK}"), 0);

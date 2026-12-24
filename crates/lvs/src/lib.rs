@@ -4,7 +4,7 @@
 //! - Milestones: M3 and M5
 //!
 //! **Status: partly implemented.** Working, with tests: [`compare`], [`reduce`], [`extract_netlist`] for MOS
-//! transistors, and [`compare_layout`]. Resistors, capacitors, diodes, bipolar devices and inductors are not
+//! transistors, [`compare_layout`] and [`correspond`]. Resistors, capacitors, diodes, bipolar devices and inductors are not
 //! recognised, and every result lists the declared devices that it did not look for. Results have not been
 //! compared with a reference tool, and a match is not a sign-off result.
 //!
@@ -63,6 +63,10 @@
 //! every device under that mapping before it is reported. The [`LvsReport`] holds the options and default
 //! parameters it depends on. A match of [`compare`] covers what two netlists say. Only [`compare_layout`] knows
 //! what the layout netlist leaves out.
+//!
+//! The mapping is one of the possible ones: two equal transistors side by side are paired in some order. To lead from
+//! one side to the other, use [`correspond`]. It gives groups of devices and nets that the comparison cannot tell
+//! apart, also for circuits that do not match, and says what they rest on ([`Basis`]).
 //!
 //! # What corresponds
 //!
@@ -143,6 +147,7 @@
 mod align;
 mod circuit;
 mod compare;
+mod correspond;
 mod explain;
 mod extract;
 mod flat;
@@ -158,6 +163,7 @@ mod verify;
 use siliconcraft_netlist::Netlist;
 
 pub use compare::compare;
+pub use correspond::{Basis, Correspondence, DeviceGroup, Linked, NetGroup, Unlinked, correspond};
 pub use extract::{
     Body, BodyKind, ExtractedDevice, Extraction, Finding, LayoutScope, LinkedNames, NetPlace, Place, PortSource, Problem, Unrecognised,
     extract_netlist,
