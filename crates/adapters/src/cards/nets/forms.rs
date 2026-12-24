@@ -147,6 +147,8 @@ pub const FOUNDRY: &str = "\
 .if (mm_sw > 0)
 .model nch.1 nmos (lmin=0.1u lmax=1u wmin=0.1u wmax=9u level=14 version=4.8.2 vth0='0.4 + skew'
 * with a note between the lines
+$ another one (it's not closed
+  // and a third
 + toxe=4n)
 .else
 .model nch.1 nmos (lmin=0.1u lmax=1u wmin=0.1u wmax=9u level=14 version=4.8.2 vth0=0.4 toxe=4n)
@@ -197,6 +199,8 @@ R1 gnd! gnd 1
 .if (mm_sw > 0)
 .model nch.1 nmos (lmin=0.1u lmax=1u wmin=0.1u wmax=9u level=14 version=4.8.2 vth0='0.4 + skew'
 * with a note between the lines
+$ another one (it's not closed
+  // and a third
 + toxe=4n)
 .else
 .model nch.1 nmos (lmin=0.1u lmax=1u wmin=0.1u wmax=9u level=14 version=4.8.2 vth0=0.4 toxe=4n)

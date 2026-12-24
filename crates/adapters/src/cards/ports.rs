@@ -10,7 +10,9 @@
 //!
 //! The cell can be in a file of models and its instance in the netlist, so all texts of a run are followed together. A cell that
 //! is defined inside another one is known only there, and there it comes before one with that name outside. Of two definitions
-//! in one place, ngspice 42 uses the first, also if that is in a branch of an `.if` that does not count.
+//! in one place, ngspice 42 uses the first, also if that is in a branch of an `.if` that does not count, so a cell that is placed
+//! may have only one. It replaces a cell that places itself some twenty times by its content. Then it stops, or uses a cell of
+//! that name from outside.
 
 use std::collections::{HashMap, HashSet};
 
@@ -77,13 +79,13 @@ enum Card<'a> {
     Instance(Names<'a>),
 }
 
-/// Refuse an instance that has another number of nets than its subcircuit has ports, and one that connects a port with the name
-/// of a global net to another net. A net is the global one if it has its name, or if it is a port that all instances of its
-/// subcircuit connect to the global one.
+/// Refuse a subcircuit that is defined twice in one place, an instance that places a subcircuit inside itself, one that has
+/// another number of nets than its subcircuit has ports, and one that connects a port with the name of a global net to another
+/// net. A net is the global one if it has its name, or if it is a port that all instances of its subcircuit connect to the
+/// global one.
 ///
-/// The texts have passed [`check`](super::check) and stand in the order in which ngspice reads them, as far as they define a
-/// subcircuit twice in one place. A subcircuit that nothing places does not count, and one that no text defines is left to
-/// ngspice, which stops. An instance in a branch of an `.if` counts, whether or not the condition holds.
+/// The texts have passed [`check`](super::check). A subcircuit that nothing places does not count, and one that no text defines
+/// is left to ngspice, which stops. An instance in a branch of an `.if` counts, whether or not the condition holds.
 pub(crate) fn refuse_misconnected(texts: &[Text<'_>]) -> Result<()> {
     refuse_within(texts, MAX_WORDS)
 }
@@ -91,9 +93,25 @@ pub(crate) fn refuse_misconnected(texts: &[Text<'_>]) -> Result<()> {
 fn refuse_within(texts: &[Text<'_>], limit: usize) -> Result<()> {
     let globals = Globals::read(texts, limit)?;
     let outline = Outline::read(texts, &globals, limit)?;
-    let is_placed = outline.placed();
+    let (is_placed, inside_itself) = outline.placed();
+    if let Some(second) = outline.second_definition(&is_placed) {
+        return Err(refusal_of(texts, Place::Subcircuit(second), |line, card| {
+            format!(
+                "{}: {} is defined twice, and ngspice 42 uses the one that it reads first, also if that is in a branch of an .if that does not \
+                 count; leave only one of them",
+                quoted(line),
+                quoted(card.subcircuit)
+            )
+        }));
+    }
+    if let Some(instance) = inside_itself {
+        return Err(refusal_of(texts, Place::Instance(instance), |line, card| {
+            let (line, subcircuit) = (quoted(line), quoted(card.subcircuit));
+            format!("{line} places {subcircuit} inside itself, directly or by way of others, so the circuit has no end; place another subcircuit")
+        }));
+    }
     if let Some((instance, ports)) = outline.wrong_count(&is_placed) {
-        return Err(refusal_of(texts, instance, |line, card| {
+        return Err(refusal_of(texts, Place::Instance(instance), |line, card| {
             let (line, nets, subcircuit) = (quoted(line), card.count, quoted(card.subcircuit));
             format!(
                 "{line}: the number of nets is {nets}, but the number of ports of {subcircuit} is {ports}. ngspice 42 does not compare them; \
@@ -108,7 +126,7 @@ fn refuse_within(texts: &[Text<'_>], limit: usize) -> Result<()> {
     let Some(found) = Connections::read(texts, &globals, &outline, limit)?.on_other_nets(&is_placed) else {
         return Ok(());
     };
-    Err(refusal_of(texts, found.instance, |line, card| {
+    Err(refusal_of(texts, Place::Instance(found.instance), |line, card| {
         let net = card.nets().nth(found.port as usize).unwrap_or_default();
         let (line, net, port, subcircuit) = (quoted(line), quoted(net), quoted(globals.name(found.global)), quoted(card.subcircuit));
         let place = format!("{line} connects {net} to the port {port} of {subcircuit}, but");
@@ -120,14 +138,30 @@ fn refuse_within(texts: &[Text<'_>], limit: usize) -> Result<()> {
     }))
 }
 
-/// The refusal of the instance with this number, counted over all texts. They are read again to name it.
-fn refusal_of(texts: &[Text<'_>], instance: usize, reason: impl Fn(&str, &Names<'_>) -> String) -> Refusal {
-    let mut instances = 0;
+/// The card that a refusal is about, by its number over all texts: an instance, or a subcircuit as in [`Outline`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Instance(usize),
+    Subcircuit(u32),
+}
+
+/// The refusal of a card. The texts are read again to name it.
+fn refusal_of(texts: &[Text<'_>], place: Place, reason: impl Fn(&str, &Names<'_>) -> String) -> Refusal {
+    let (mut instances, mut subcircuits) = (0, 0);
     for text in texts {
         let read = each_connection(text, |line, card| {
-            let Card::Instance(names) = card else { return Ok(()) };
-            instances += 1;
-            if instances <= instance { Ok(()) } else { Err(reason(line, &names)) }
+            let (this, names) = match card {
+                Card::Instance(names) => {
+                    instances += 1;
+                    (Place::Instance(instances - 1), names)
+                }
+                Card::Start(names) => {
+                    subcircuits += 1;
+                    (Place::Subcircuit(subcircuits), names)
+                }
+                Card::End => return Ok(()),
+            };
+            if this == place { Err(reason(line, &names)) } else { Ok(()) }
         });
         if let Err(refusal) = read {
             return refusal;
@@ -222,6 +256,8 @@ struct Outline {
     circuits: Vec<Circuit>,
     /// The first subcircuit with a name in the circuit that it is defined in.
     defined: HashMap<(u32, u32), u32>,
+    /// Those of them that are defined again in the same circuit, and the first card that does so.
+    defined_again: HashMap<u32, u32>,
     /// The circuit around an instance, the name of its subcircuit and the number of its nets, and the first instance like that.
     /// However often a subcircuit places another one, that is here only once.
     instances: HashMap<(u32, u32, usize), usize>,
@@ -232,7 +268,14 @@ struct Outline {
 impl Outline {
     fn read(texts: &[Text<'_>], globals: &Globals, limit: usize) -> Result<Self> {
         let circuits = vec![Circuit { around: 0, ports: 0 }];
-        let mut found = Self { names: HashMap::new(), circuits, defined: HashMap::new(), instances: HashMap::new(), has_global_port: false };
+        let mut found = Self {
+            names: HashMap::new(),
+            circuits,
+            defined: HashMap::new(),
+            defined_again: HashMap::new(),
+            instances: HashMap::new(),
+            has_global_port: false,
+        };
         let mut instances = 0;
         for text in texts {
             let mut around = Vec::new();
@@ -246,7 +289,10 @@ impl Outline {
                         let circuit = found.circuits.len() as u32;
                         found.circuits.push(Circuit { around: outer, ports: names.count });
                         let name = found.number_of(names.subcircuit);
-                        found.defined.entry((outer, name)).or_insert(circuit);
+                        let first = *found.defined.entry((outer, name)).or_insert(circuit);
+                        if first != circuit {
+                            found.defined_again.entry(first).or_insert(circuit);
+                        }
                         found.has_global_port |= names.nets().any(|port| globals.0.contains_key(port));
                         around.push(circuit);
                     }
@@ -288,17 +334,37 @@ impl Outline {
         }
     }
 
-    /// The circuits under the main circuit, which is one of them.
-    fn placed(&self) -> HashSet<u32> {
-        let below = self.instances.keys().filter_map(|&(circuit, name, _)| Some((circuit, self.find(circuit, name)?)));
-        let mut below: Vec<(u32, u32)> = below.collect();
+    /// The circuits under the main circuit, which is one of them, and the first instance there that places a circuit inside itself.
+    fn placed(&self) -> (HashSet<u32>, Option<usize>) {
+        let below = self.instances.iter().filter_map(|(&(circuit, name, _), &instance)| Some((circuit, self.find(circuit, name)?, instance)));
+        let mut below: Vec<(u32, u32, usize)> = below.collect();
         below.sort_unstable();
+        let first = |circuit: u32| below.partition_point(|(other, ..)| *other < circuit);
         let mut found = HashSet::from([0]);
-        let mut pending = vec![0];
-        while let Some(circuit) = pending.pop() {
-            pending.extend(after(&below, circuit).filter(|subcircuit| found.insert(*subcircuit)));
+        let mut inside_itself: Option<usize> = None;
+        // The way from the main circuit to the one that is looked at, and for each what it places next.
+        let mut way = vec![(0, first(0))];
+        let mut is_on_way = HashSet::from([0]);
+        while let Some((circuit, next)) = way.last_mut() {
+            let Some(&(_, subcircuit, instance)) = below.get(*next).filter(|(other, ..)| other == circuit) else {
+                is_on_way.remove(circuit);
+                way.pop();
+                continue;
+            };
+            *next += 1;
+            if is_on_way.contains(&subcircuit) {
+                inside_itself = Some(inside_itself.map_or(instance, |known| known.min(instance)));
+            } else if found.insert(subcircuit) {
+                is_on_way.insert(subcircuit);
+                way.push((subcircuit, first(subcircuit)));
+            }
         }
-        found
+        (found, inside_itself)
+    }
+
+    /// The first card that defines a subcircuit again that is placed under the main circuit.
+    fn second_definition(&self, is_placed: &HashSet<u32>) -> Option<u32> {
+        self.defined_again.iter().filter(|(first, _)| is_placed.contains(first)).map(|(_, second)| *second).min()
     }
 
     /// The first instance that has another number of nets than its subcircuit has ports, and the number of ports.
@@ -439,7 +505,7 @@ impl Connections {
             nets.find_map(|(port, net)| {
                 let global = *self.global_ports.get(&(instance.subcircuit, port))?;
                 let net = match net {
-                    // Without anything that is connected to it, the subcircuit is only placed by itself.
+                    // Something is connected to each port of what is placed.
                     Net::Port(outer) => *connected.get(&(instance.circuit, outer))?,
                     net => net,
                 };

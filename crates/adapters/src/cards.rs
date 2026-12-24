@@ -172,6 +172,13 @@ fn each_card_of(text: &[u8], place: &str, read: impl Fn(&str) -> &str, mut each:
                  starts or ends on another line, put the comment on a line of its own",
             );
         }
+        // Between a card and its + lines, ngspice 42 skips a line that is a comment behind $ or // as it does one with *.
+        if line.starts_with(';') {
+            return refuse("it starts with ; and ngspice 42 would lose the lines with + behind it; start the comment with *");
+        }
+        if line.starts_with('$') || line.starts_with("//") {
+            continue;
+        }
         let loose = std::mem::replace(&mut loose, line.is_empty());
         if line.is_empty() {
             continue;
@@ -413,6 +420,9 @@ fn check_card(card: &str, role: Role) -> std::result::Result<Vec<String>, String
         (".lib", Role::Models) => {
             return match (words.next(), words.next()) {
                 (Some(section), None) if is_plain(section) => Ok(vec![section.to_owned()]),
+                _ if without_comment(&card).len() < card.len() => {
+                    Err("another reader could take the comment for a file or a section; put it on a line of its own".to_owned())
+                }
                 _ => Err("it reads another file; pass every file of models by itself".to_owned()),
             };
         }
@@ -491,8 +501,8 @@ fn check_options(text: &str) -> std::result::Result<Vec<String>, String> {
         names.push(name.to_owned());
         if words.next_if_eq(&"=").is_some() {
             let value = words.next().unwrap_or_default();
-            let number = value.starts_with(|c: char| c.is_ascii_digit() || "+-.".contains(c))
-                && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"+-.".contains(&byte));
+            // Of `27-2`, ngspice 42 reads 27.
+            let number = value.starts_with(|c: char| c.is_ascii_digit() || "+-.".contains(c)) && nets::number_length(value) == value.len();
             let expression = [('{', '}'), ('\'', '\'')].iter().any(|&(open, close)| {
                 value.strip_prefix(open).and_then(|rest| rest.strip_suffix(close)).is_some_and(|inside| !inside.contains([open, close]))
             });

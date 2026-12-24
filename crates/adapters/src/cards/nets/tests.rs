@@ -295,6 +295,10 @@ fn a_net_that_would_not_be_global_and_a_voltage_that_would_be_lost_are_refused()
             assert!(refused.contains("has no value, and ngspice 42 goes on without it; write v(net)=value for each net"), "{refused}");
             assert!(refused.contains(&format!(": v({}) ", net.trim())), "{refused}");
         }
+        // ngspice takes the 2 for the net, and `b` gets nothing.
+        for text in [format!("{card} v()=2 v(b)=3"), format!("{card} v(a)=1, V( )=2")] {
+            assert!(refusal(&text).contains("v() has no net, and ngspice 42 takes the next word for one"), "{text}");
+        }
         for text in [format!("{card} v(a)=2 v(b"), format!("{card} v(a = 2")] {
             assert!(refusal(&text).contains("a bracket is not closed; write v(net)=value for each net"), "{text}");
         }
@@ -316,24 +320,77 @@ fn a_sum_of_which_only_one_number_counts_is_refused() {
         ("R1 a 0 1k+1k", "1k+1k"),
         ("R1 (a 0) 3-1", "3-1"),
         ("R1 a 0 r = 1+1", "1+1"),
+        ("R1 a 0 r=1-3", "1-3"),
+        (".model d1 d n=w - 1", "w - 1"),
         ("C1 a 0 {1u}+1u", "{1u}+1u"),
         ("l1 a 0 '1u'-1u ic=0", "'1u'-1u"),
+        (".model d1 d(n=4/2 is=1e-16)", "4/2"),
+        (".model d1 d n={2}*3", "{2}*3"),
+        (".model d1 d n=2^3 is=1e-16", "2^3"),
+        (".model d1 d n=3%", "3%"),
+        (".model d1 d n=3 - 1 is=1e-16", "3 - 1"),
+        (".model d1 d n=3 -1 is=1e-16", "3 -1"),
+        (".model d1 d n=2\t*  {3}", "2\t*  {3}"),
+        (".model d1 d n=3 *max(1,2)", "3 *max(1"),
+        (".model d1 d n=2 + dn is=1e-16", "2 + dn"),
+        (".model d1 d n=\"4\"/2", "\"4\"/2"),
+        (".model d1 d n=\"4\" - {2}", "\"4\" - {2}"),
+        ("R1 a 0 2 * 3", "2 * 3"),
+        (".model d1 d n=(2) * 3", "(2) * 3"),
+        (".model d1 d n=max(1, 2)*2 - k is=1e-16", "max(1, 2)*2 - k"),
+        // ngspice takes the last one of these.
+        ("R1 a 0 3 -1", "3 -1"),
+        ("R1 a 0 tc=1m -2u r=3 -1", "3 -1"),
     ] {
         let refused = refusal(card);
-        assert!(refused.contains(&format!("{value:?}: ngspice 42 reads only one number of this; put the sum in braces")), "{card}: {refused}");
+        let value = value.replace('\t', " ");
+        assert!(refused.contains(&format!("{value:?}: ngspice 42 reads only one number of this; put all of it in braces")), "{card}: {refused}");
     }
     for card in [
         ".model d1 d(is=1e-14 n=+2, tnom=-2.7e+1 eg = 1.1V)",
         ".model d1 d n={1+1} is='1e-14 + 1e-15' bv=(1+1) cjo=max(1+1, 2) m=k+1 vj=x-1",
         ".model d1 d n='k==1+1 ? 2 : 1' is={k >= 1+1}",
         ".model d1 d n 1 is 1e-14",
+        ".model d1 d n={{1}+1} is=1e-14",
+        // There is only a word too many, and ngspice warns of it.
+        ".model d1 d is=1e-14 + n=2",
+        ".model d1 d is=1e-14 * n = 2",
+        ".model d1 d is=1e-14 *",
         ".model n-1+2 nmos level=1",
         "R1 a+1 1-2 1k tc=1e-3,-2e-6",
         "R1 a 0 {1+1}",
         "R1 a 0 r='1+1' tc1=-1e-3",
+        "R1 a 0 1k tc=1e-3 -2e-6",
+        "R1 a 0 rmod tc = 1e-3 -2e-6 l=1u",
+        ".model d1 d n=(1+1)*2-max(1, 2)/3 is=1e-14",
         "R1 1+1 2-1 rmod l=1e-6 w=1u",
         "C1 a 0 c='x+1'",
         "C1 a 0 1e-12",
+    ] {
+        accepted(card);
+    }
+}
+
+/// `E1 p 0 q 0 {3}-1` is 3 - v(q) in ngspice 42, because it reads the coefficients 3 and -1 of a polynomial.
+#[test]
+fn a_gain_that_ngspice_takes_for_two_numbers_is_refused() {
+    for (card, value) in [
+        ("E1 p 0 q 0 {3}-1", "{3}-1"),
+        ("F1 p 0 V1 '3'+1 m=2", "'3'+1"),
+        ("G1 p 0 (q 0) {k == 1 ? {2} : 3}-1", "{k == 1 ? {2} : 3}-1"),
+        ("H1 p 0 V1 {1} {3}-1", "{3}-1"),
+        ("E1 p 0 q 0 {3}* 2", "{3}*"),
+    ] {
+        let refused = refusal(card);
+        assert!(refused.contains(&format!("{value:?}: ngspice 42 reads two numbers here, the coefficients of a polynomial")), "{card}: {refused}");
+    }
+    for card in [
+        "E1 p 0 q 0 {3-1}",
+        "E1 p 0 POLY(1) q 0 {3} -1",
+        // ngspice reads all of this expression.
+        "E1 p 0 value={v(q)}-1",
+        "E1 p 0 vol = 'v(q)'-1",
+        "E1 p 0 vol='v(q)*{3}-1'",
     ] {
         accepted(card);
     }
@@ -427,6 +484,14 @@ fn long_cards_are_read_in_time() {
     accepted(&format!(".subckt s {}a", ",".repeat(COUNT)));
     accepted(&format!("X1 {} s", "a(0) ".repeat(COUNT)));
     accepted(&format!(".model d1 d {}", "n=1 (= '".repeat(COUNT)));
+    // No brace is closed here, and there is an equal sign behind each.
+    accepted(&format!(".model d1 d {}", "n={{}=".repeat(COUNT)));
+    accepted(&format!("R1 a 0 {}", "{{}=".repeat(COUNT)));
+    accepted(&format!("E1 a 0 b 0 {}", "{{}'".repeat(COUNT)));
+    for unit in ["n={{} ", "{{} n=", "n={{},", "n={{}\""] {
+        accepted(&format!(".model d1 d {}", unit.repeat(COUNT)));
+        accepted(&format!("R1 a 0 {}", unit.repeat(COUNT)));
+    }
     for text in [
         format!(".subckt s a w=1 {}", "b".repeat(COUNT)),
         format!("X{} s", "(".repeat(COUNT)),

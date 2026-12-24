@@ -42,9 +42,11 @@
 //! | `.global a,b`, `.global a, b`, `.global (a b)` | a net `a,b`, `a,` or `(a` is global | refused |
 //! | `.ic v(a)=1,v(b)=2`, `.ic v(a) 1`, and `.nodeset` | all voltages | passes |
 //! | `.ic v(a),v(b)=2`, `.ic v(a) v(b)=2`, and `.nodeset` | nothing for `a` | refused |
-//! | `.ic v(a)=2 v(b` and `.nodeset` | nothing for `b` | refused |
-//! | `.model d1 d n=4-2`, `n={1}+1`, `n="1+1"` | an `n` of 4, or of 1 | refused |
+//! | `.ic v(a)=2 v(b`, `.ic v()=2 v(b)=3` and `.nodeset` | nothing for `b` | refused |
+//! | `.model d1 d n=4-2`, `n=4/2`, `n=4 - 2`, `n=4 -2`, `n={1}+1`, `n="1+1"` | an `n` of 4, or of 1 | refused |
 //! | `R1 a 0 3-1`, `R1 a 0 1+1`, and the same for `C` and `L` | -1 ohm, and 1 ohm | refused |
+//! | `E1 p 0 q 0 {3}-1`, and the same for `F`, `G` and `H` | 3 - v(q), and not twice v(q) | refused |
+//! | `E1 p 0 value={v(q)}-1` | v(q) - 1 | passes |
 //! | `.ends t` at the end of a subcircuit `s` | the end of the innermost subcircuit, whatever the name is | passes |
 //!
 //! What ngspice does with several pairs of brackets depends on how many there are and what stands beside them. Some of these
@@ -70,6 +72,7 @@ type Check = std::result::Result<(), String>;
 const BLANKS: [char; 2] = [' ', '\t'];
 /// What an expression has around it.
 const DELIMITERS: [char; 3] = ['\'', '{', '}'];
+const OPERATORS: [char; 6] = ['+', '-', '*', '/', '^', '%'];
 const EXPRESSION: &str = "ngspice 42 reads an expression there, and not the name in it; write the name without quotes and braces";
 /// The most ports of a subcircuit. They are compared with each other, which takes up to 50 bytes for each.
 const MAX_PORTS: usize = 1 << 20;
@@ -126,7 +129,7 @@ fn refuse_lower(card: &str) -> Check {
             }
             ".global" => refuse_global(rest),
             ".ic" | ".nodeset" => refuse_missing_voltage(rest),
-            ".model" => next_value(rest).map_or(Ok(()), refuse_sums),
+            ".model" => next_value(rest).map_or(Ok(()), |(_, values)| refuse_sums(values)),
             _ => Ok(()),
         },
         Some(b'v' | b'i' | b'r' | b'c' | b'l' | b'x') if head.contains(['(', ')']) => refuse_head(head),
@@ -135,6 +138,10 @@ fn refuse_lower(card: &str) -> Check {
         Some(element @ (b'r' | b'c' | b'l')) => {
             refuse_nets(*element, rest)?;
             refuse_sums(behind_two_nets(rest))
+        }
+        Some(element @ (b'e' | b'f' | b'g' | b'h')) => {
+            refuse_nets(*element, rest)?;
+            refuse_split_gain(rest)
         }
         Some(element) => refuse_nets(*element, rest),
         None => Ok(()),
@@ -173,27 +180,75 @@ fn behind_two_nets(mut rest: &str) -> &str {
     rest.trim_start_matches([' ', '\t', ',', ')'])
 }
 
-/// Refuse a value such as `1+1`, first in a text or behind an equal sign. On a `.model` card, and for a resistor, capacitor or
-/// inductor, ngspice 42 takes one of the numbers and says nothing.
+/// Refuse a value such as `1+1` or `4 / 2`, first in a text or behind an equal sign. On a `.model` card, and for a resistor,
+/// capacitor or inductor, ngspice 42 takes one of the numbers. Often it says nothing, and otherwise only that it ignores a word.
 fn refuse_sums(values: &str) -> Check {
     let mut rest = values.trim_start_matches(BLANKS);
+    // Only behind `tc` is `3 -1` two values.
+    let mut has_list = false;
     loop {
-        let length = number_length(rest);
-        if length > 0 && rest[length..].starts_with(['+', '-']) {
-            let end = rest[length..].find([' ', '\t', ',']).map_or(rest.len(), |end| length + end);
-            return Err(format!("{}: ngspice 42 reads only one number of this; put the sum in braces", quoted(&rest[..end])));
+        let mut length = number_length(rest);
+        if length == 0 {
+            // ngspice stops at an expression that is not closed. To look for the next value in it would take too long.
+            if rest.starts_with(['{', '\'']) {
+                return Ok(());
+            }
+            let name = rest.find([' ', '\t', ',', '=', '(', '"']).unwrap_or(rest.len());
+            length = match rest[name..].chars().next() {
+                // What is attached to a bracket belongs to the value. ngspice stops at one that is not closed.
+                Some('(') => match value_length(rest) {
+                    Ok(length) => length,
+                    Err(_) => return Ok(()),
+                },
+                Some('=') => 0,
+                _ => name,
+            };
+        }
+        let after = rest[length..].trim_start_matches(BLANKS);
+        if length > 0 && after.starts_with(OPERATORS) {
+            let operand = after[1..].trim_start_matches(BLANKS);
+            let end = operand.find([' ', '\t', ',', '=']).unwrap_or(operand.len());
+            let is_attached = length + after.len() == rest.len();
+            let is_list = has_list && operand.len() + 1 == after.len();
+            // In `n=1 + is=2` there is only a sign too many.
+            let is_value = end > 0 && !operand[end..].trim_start_matches(BLANKS).starts_with('=');
+            if is_attached || is_value && !is_list {
+                let end = rest.len() - operand.len() + end;
+                return Err(format!("{}: ngspice 42 reads only one number of this; put all of it in braces", quoted(&rest[..end])));
+            }
         }
         match next_value(&rest[length..]) {
-            Some(next) => rest = next,
+            Some((before, next)) => {
+                has_list = before.trim_end_matches(BLANKS).ends_with("tc");
+                rest = next;
+            }
             None => return Ok(()),
         }
     }
 }
 
+/// Refuse the gain `{3}-1` of a controlled source, which ngspice 42 takes for the coefficients 3 and -1 of a polynomial. Behind
+/// an equal sign it reads the whole expression.
+fn refuse_split_gain(rest: &str) -> Check {
+    let mut at = 0;
+    while let Some(next) = rest[at..].find(['{', '\'', '=']) {
+        at += next;
+        let Some(length) = enclosed_length(&rest[at..]) else { break };
+        let after = &rest[at + length..];
+        if after.starts_with(OPERATORS) {
+            let end = rest.len() - after.len() + after.find([' ', '\t', ',']).unwrap_or(after.len());
+            let reason = "ngspice 42 reads two numbers here, the coefficients of a polynomial; put all of it in braces";
+            return Err(format!("{}: {reason}", quoted(&rest[at..end])));
+        }
+        at += length;
+    }
+    Ok(())
+}
+
 /// The length of the number, or of the expression in braces or quotes, that a text starts with. 0 if there is none.
-fn number_length(text: &str) -> usize {
+pub(super) fn number_length(text: &str) -> usize {
     if text.starts_with(['{', '\'']) {
-        return value_length(text).unwrap_or(0);
+        return enclosed_length(text).unwrap_or(0);
     }
     let is_digit = |c: char| c.is_ascii_digit() || c == '.';
     // ngspice takes double quotes away before it reads the number.
@@ -205,26 +260,38 @@ fn number_length(text: &str) -> usize {
     let exponent = after.strip_prefix('e').map(|exponent| exponent.strip_prefix(['+', '-']).unwrap_or(exponent));
     let after = exponent.filter(|exponent| exponent.starts_with(|c: char| c.is_ascii_digit())).unwrap_or(after);
     // A unit can follow.
-    text.len() - after.trim_start_matches(is_digit).trim_start_matches(|c: char| c.is_ascii_alphabetic()).len()
+    let after = after.trim_start_matches(is_digit).trim_start_matches(|c: char| c.is_ascii_alphabetic());
+    text.len() - after.strip_prefix('"').filter(|_| text.starts_with('"')).unwrap_or(after).len()
 }
 
-/// The text behind the next equal sign that sets something: not one in an expression, and not that of a comparison.
-fn next_value(text: &str) -> Option<&str> {
-    let mut closing = None;
+/// The text before and behind the next equal sign that sets something: not one in an expression, and not that of a comparison.
+fn next_value(text: &str) -> Option<(&str, &str)> {
     let mut before = ' ';
-    for (at, c) in text.char_indices() {
-        match (closing, c) {
-            (Some(close), _) => closing = closing.filter(|_| c != close),
-            (None, '\'' | '"') => closing = Some(c),
-            (None, '{') => closing = Some('}'),
-            (None, '=') if !matches!(before, '<' | '>' | '!' | '=') && !text[at + 1..].starts_with('=') => {
-                return Some(text[at + 1..].trim_start_matches(BLANKS));
-            }
-            _ => {}
+    let mut at = 0;
+    while let Some(c) = text[at..].chars().next() {
+        let after = &text[at + c.len_utf8()..];
+        if c == '=' && !matches!(before, '<' | '>' | '!' | '=') && !after.starts_with('=') {
+            return Some((&text[..at], after.trim_start_matches(BLANKS)));
         }
+        // Without its end, everything behind it is in the expression.
+        at += if matches!(c, '{' | '\'' | '"') { enclosed_length(&text[at..])? } else { c.len_utf8() };
         before = c;
     }
     None
+}
+
+/// The length of what a text starts with in braces or quotes, with these. It is none if they are not closed, or if there are none.
+fn enclosed_length(text: &str) -> Option<usize> {
+    let mut depth = 0_usize;
+    let end = match text.chars().next()? {
+        '{' => text.char_indices().find(|&(_, c)| {
+            depth = if c == '{' { depth + 1 } else { depth - usize::from(c == '}') };
+            depth == 0
+        }),
+        quote @ ('\'' | '"') => text.char_indices().skip(1).find(|&(_, c)| c == quote),
+        _ => None,
+    };
+    end.map(|(end, _)| end + 1)
 }
 
 fn refuse_head(head: &str) -> Check {
@@ -416,16 +483,11 @@ fn refuse_parameters(parameters: &str, is_instance: bool, mut has_keyword: bool)
 
 /// How long the value is that a text starts with, as ngspice reads it.
 fn value_length(text: &str) -> std::result::Result<usize, &'static str> {
-    let mut depth = 0_usize;
-    let end = match text.chars().next() {
+    match text.chars().next() {
         None | Some('=' | ',') => return Err("has no value"),
-        // Whatever is attached to the closing brace or quote is not part of the value.
-        Some('{') => text.char_indices().find(|&(_, c)| {
-            depth = if c == '{' { depth + 1 } else { depth - usize::from(c == '}') };
-            depth == 0
-        }),
-        Some(quote @ ('\'' | '"')) => text.char_indices().skip(1).find(|&(_, c)| c == quote),
+        Some('{' | '\'' | '"') => {}
         Some(_) => {
+            let mut depth = 0_usize;
             let end = text.find(|c: char| {
                 depth = if c == '(' { depth + 1 } else { depth.saturating_sub(usize::from(c == ')')) };
                 c == '"' || depth == 0 && [' ', '\t', ','].contains(&c)
@@ -436,12 +498,13 @@ fn value_length(text: &str) -> std::result::Result<usize, &'static str> {
             let is_whole = !value.ends_with('=') && value.match_indices('=').all(|(at, _)| is_comparison(at));
             return if is_whole { Ok(value.len()) } else { Err("has no value") };
         }
-    };
-    let Some((end, _)) = end else { return Err("has a value that is not closed") };
-    if text.starts_with('"') && text[1..end].contains([' ', '\t', ',']) {
+    }
+    // Whatever is attached to the closing brace or quote is not part of the value.
+    let length = enclosed_length(text).ok_or("has a value that is not closed")?;
+    if text.starts_with('"') && text[..length].contains([' ', '\t', ',']) {
         return Err("has a value in double quotes, of which ngspice 42 reads only the start; put it in braces");
     }
-    Ok(end + 1)
+    Ok(length)
 }
 
 fn refuse_global(rest: &str) -> Check {
@@ -470,6 +533,9 @@ fn refuse_missing_voltage(voltages: &str) -> Check {
         };
         // The net can be in quotes, with or without the `v`.
         let value = after.trim_start_matches([' ', '\t', '"']);
+        if net.trim_matches(BLANKS).is_empty() {
+            return Err("v() has no net, and ngspice 42 takes the next word for one; write v(net)=value for each net".to_owned());
+        }
         let is_next = value.strip_prefix('v').is_some_and(|value| value.trim_start_matches(BLANKS).starts_with('('));
         if value.is_empty() || value.starts_with(',') || is_next {
             return Err(format!("v({}) has no value, and ngspice 42 goes on without it; write v(net)=value for each net", crate::log::shown(net)));

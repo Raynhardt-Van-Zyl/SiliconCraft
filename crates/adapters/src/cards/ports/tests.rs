@@ -52,9 +52,8 @@ fn only_a_ground_port_on_another_net_is_refused() {
         // What stands between the last port and the first parameter is not part of either.
         (".subckt load p gnd ,w=1\nR1 p gnd 1\n.ends\nX1 p vss load", 7, "connects \"vss\" to the port \"gnd\" of \"load\""),
         (".subckt load (p gnd)params: w = 1\nR1 p gnd 1\n.ends\nX1 p vss load", 7, "connects \"vss\" to the port \"gnd\" of \"load\""),
-        // One subcircuit inside another, and one that places itself.
+        // One subcircuit inside another.
         (".subckt two a y vdd vss\n.subckt in a gnd\nR1 a gnd 1\n.ends\nX1 a vss in\n.ends\nX1 a y vdd vss two", 8, "of \"in\""),
-        (".subckt loop a gnd\nX1 a b loop\n.ends\nX1 a 0 loop", 5, "connects \"b\""),
     ] {
         let found = refusal(&[text(&format!("{INVERTER}{cards}"), "the netlist")]).expect(cards);
         assert!(found.starts_with("adapters::run_ngspice ") && found.contains(&format!(": line {line} of the netlist: ")), "{found}");
@@ -105,12 +104,6 @@ fn an_instance_has_one_net_for_each_port() {
         // Under the main circuit, and not in the subcircuit that nothing places.
         (".subckt unused a\nX1 a inv\n.ends\n.subckt top\nX1 a inv\n.ends\nX1 top", 11, "the number of nets is 1"),
         (".if (0)\nX1 a b c 0 inv\n.else\nX1 a b c inv\n.endif", 10, "the number of nets is 3"),
-        // ngspice 42 uses the first of two, whether or not the condition of its branch holds.
-        (
-            ".if (0)\n.subckt res a b\n.ends\n.else\n.subckt res a b c\n.ends\n.endif\nX1 a b res\nX2 a b c res",
-            15,
-            "the number of nets is 3, but the number of ports of \"res\" is 2",
-        ),
     ] {
         let found = refusal(&[text(&format!("{INVERTER}{two}{cards}"), "the netlist")]).expect(cards);
         assert!(found.contains(&format!(": line {line} of the netlist: ")) && found.contains(reason), "{found}");
@@ -123,14 +116,85 @@ fn an_instance_has_one_net_for_each_port() {
         ".subckt none\n.ends\nX1 none",
         // ngspice stops, because it does not know the subcircuit.
         "X1 a b inv2",
-        // The second one is not used, so what is in it does not count.
-        ".subckt res a b\n.ends\n.subckt res a b c\nX1 a inv\n.ends\nX1 a b res",
     ] {
         assert_eq!(refusal(&[text(&format!("{INVERTER}{two}{cards}"), "the netlist")]), None, "{cards}");
     }
     let found =
         refusal(&[text("X1 a b two", "the netlist"), text(".subckt two a b\nX1 a cell\n.ends", "x.lib"), text(".subckt cell\n.ends", "y.lib")]);
     assert!(found.is_some_and(|found| found.contains("line 2 of x.lib: \"X1 a cell\": the number of nets is 1")));
+}
+
+/// ngspice 42 uses the first of two subcircuits with one name, also if it is in a branch of an `.if` that does not count, and
+/// only a warning says so.
+#[test]
+fn a_subcircuit_that_is_placed_is_defined_once() {
+    let branches = ".if (0)\n.subckt res a b\nR1 a b 1\n.ends\n.else\n.subckt Res a b\nR1 a b 2\n.ends\n.endif\n";
+    let reason = "\"res\" is defined twice, and ngspice 42 uses the one that it reads first, also if that is in a branch of an .if that does not \
+                  count; leave only one of them";
+    for (cards, line) in [
+        (format!("{branches}X1 a b res"), 6),
+        (".subckt res a\n.ends\n.subckt res a b\n.ends\nX1 a b res".to_owned(), 3),
+        (format!(".subckt top a b\n{branches}X1 a b res\n.ends\nX1 a b top"), 7),
+    ] {
+        let found = refusal(&[text(&cards, "the netlist")]).expect(&cards);
+        assert!(found.contains(&format!(": line {line} of the netlist: \".subckt")) && found.ends_with(reason), "{found}");
+    }
+    // In two texts of a run, whichever of them has the wrong number of ports for the instance.
+    for own in [".subckt res a\n.ends", ".subckt res a b\n.ends"] {
+        let library = ".subckt res a b\n.ends\n.subckt load a b\nX1 a b res\n.ends";
+        let found = refusal(&[text(&format!("{own}\nX1 a b load"), "the netlist"), text(library, "x.lib")]);
+        assert!(found.is_some_and(|found| found.contains("line 1 of x.lib: \".subckt res a b\"") && found.ends_with(reason)));
+    }
+    for cards in [
+        // Nothing places it, and each of two cells has its own.
+        format!("{branches}X1 a b other"),
+        ".subckt one a\n.subckt in a\n.ends\nX1 a in\n.ends\n.subckt two a\n.subckt in a\n.ends\nX1 a in\n.ends\nX1 a one\nX2 a two".to_owned(),
+    ] {
+        assert_eq!(refusal(&[text(&cards, "the netlist")]), None, "{cards}");
+    }
+}
+
+/// ngspice 42 stops at such a circuit, unless there is another subcircuit of that name outside. Then it uses that one after some
+/// twenty rounds.
+#[test]
+fn a_subcircuit_that_places_itself_is_refused() {
+    let with_other = ".subckt b x\nX1 x c\n.subckt c y\nX1 y d\n.ends\n.subckt d y\nX2 y c\n.ends\n.ends\n.subckt c z\nR1 z 0 1\n.ends\nX1 p b";
+    for (cards, line, card) in [
+        (".subckt loop a gnd\nX1 a b loop\n.ends\nX1 a 0 loop", 2, "\"X1 a b loop\" places \"loop\""),
+        (with_other, 7, "\"X2 y c\" places \"c\""),
+        // Not the way there, and not another instance of the same subcircuit.
+        (".subckt leaf a\n.ends\n.subckt a p\nX1 p leaf\nX2 p leaf\nX3 p a\n.ends\nX1 p leaf\nX2 p a\nX3 p a", 6, "\"X3 p a\" places \"a\""),
+    ] {
+        let found = refusal(&[text(cards, "the netlist")]).expect(cards);
+        assert!(found.contains(&format!(": line {line} of the netlist: {card} inside itself")), "{found}");
+    }
+    for cards in [
+        // Nothing places the one that does.
+        ".subckt loop a\nX1 a loop\n.ends\nR1 a 0 1",
+        // One subcircuit on two ways.
+        ".subckt leaf a\n.ends\n.subckt one a\nX1 a leaf\n.ends\n.subckt two a\nX1 a one\nX2 a leaf\n.ends\nX1 a two\nX2 a one\nX3 a leaf",
+        // The one that is placed is the one outside.
+        ".subckt in a\n.ends\n.subckt mid a\nX1 a in\n.ends\nX1 a mid",
+    ] {
+        assert_eq!(refusal(&[text(cards, "the netlist")]), None, "{cards}");
+    }
+}
+
+/// The same text gives the same refusal each time, for the card that comes first.
+#[test]
+fn of_several_faults_the_first_is_named() {
+    let each = |card: fn(usize) -> String| (0..20).map(card).collect::<String>();
+    let cells = each(|at| format!(".subckt s{at} a\n.ends\n"));
+    let placed = each(|at| format!("X{at} p s{at}\n"));
+    for (cards, line, card) in [
+        (format!("{cells}{cells}{placed}"), 41, "\".subckt s0 a\": \"s0\" is defined twice"),
+        (each(|at| format!(".subckt s{at} a\nX1 a s{at}\n.ends\n")) + &placed, 2, "\"X1 a s0\" places \"s0\" inside itself"),
+        (cells + &each(|at| format!("X{at} p q s{at}\n")), 41, "\"X0 p q s0\": the number of nets is 2"),
+        (each(|at| format!(".subckt s{at} gnd\n.ends\n")) + &placed, 41, "\"X0 p s0\" connects \"p\" to the port \"gnd\""),
+    ] {
+        let found = refusal(&[text(&cards, "the netlist")]).expect(&cards);
+        assert!(found.contains(&format!(": line {line} of the netlist: {card}")), "{found}");
+    }
 }
 
 /// A subcircuit that is defined in another one is known only there, and there it comes before one of that name outside, also
