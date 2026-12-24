@@ -179,6 +179,14 @@ fn an_odd_width_halves_the_grid_of_the_file() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_name_can_be_longer_than_a_record_of_gdsii() -> Result<()> {
+    let (mut database, options, view) = design(&"N".repeat(70_000))?;
+    database.insert_shape(view, METAL, rect(0, 0, 10, 20))?;
+    check_round_trip(&database, &options).unwrap();
+    Ok(())
+}
+
 /// The number of `CBLOCK` records, for files that have them only where a cell has its content.
 fn is_compressed(bytes: &[u8]) -> bool {
     // After the magic, START, one name of one letter and the CELL record.

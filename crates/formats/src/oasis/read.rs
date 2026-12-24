@@ -448,7 +448,7 @@ impl<R: Read> Reader<'_, R> {
 }
 
 fn read_cell_name<R: Read>(source: &mut Source<R>) -> Result<String> {
-    source.text("a cell name", is_wide_name, "printable ASCII characters and no spaces")
+    source.text("a cell name", is_name, "printable ASCII characters and no spaces")
 }
 
 fn described(cell: &str) -> String {

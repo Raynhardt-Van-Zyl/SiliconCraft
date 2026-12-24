@@ -52,6 +52,9 @@ fn small_files_cannot_take_much_memory() -> Result<()> {
     // Two triangles that touch, drawn many times. The shapes that they become would not be too many.
     let triangles = [&[21, 0b0010_0011, 5, 0, 4, 5, 64, 42, 40, 68, 46][..], &[21, 0].repeat(6000)].concat();
     refused(&cell(&triangles), "the import would need more than 16 MiB")?;
+    // A square with 200 spikes that are removed again at each use, so that the design keeps only four points of it.
+    let spikes = [&[21, 0b0010_0011, 5, 0, 2][..], &number(403), &[4, 6].repeat(200), &[16, 17, 18], &[21, 0].repeat(1000)].concat();
+    refused(&cell(&spikes), "404 more points: the import would")?;
     // A long text, copied many times.
     let long = [&[5][..], &number(1000), &[b'x'; 1000], &[14, 1, b'A', 19, 0b0110_0111, 0, 5, 7, 2], &number(19_998), &[1]].concat();
     refused(&file(&long), "20000000 more characters in labels")?;

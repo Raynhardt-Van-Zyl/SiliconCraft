@@ -10,7 +10,6 @@ use siliconcraft_database::{CellId, Database, Geometry, Shape};
 use siliconcraft_pdk::{GdsLayer, LayerId};
 
 use crate::export::{self, Used};
-use crate::gds::is_wide_name;
 use crate::{Refusal, Result};
 
 mod check;
@@ -102,6 +101,11 @@ fn record_name(record: u64) -> Option<&'static str> {
     })
 }
 
+/// Whether these bytes can be the name of a cell. It has no greatest length.
+fn is_name(bytes: &[u8]) -> bool {
+    !bytes.is_empty() && bytes.iter().all(u8::is_ascii_graphic)
+}
+
 /// The characters that a text can have, which are those of a cell name and the space.
 fn is_printable(bytes: &[u8]) -> bool {
     bytes.iter().all(|byte| matches!(byte, b' '..=b'~'))
@@ -127,11 +131,15 @@ pub fn write_oasis<W: Write>(database: &Database, options: &OasisOptions, mut ou
 ///
 /// The rules are those of [`crate::encode_gds`]: one top cell, an explicit layer for every shape, and a refusal for nets,
 /// ports and instance parameters, which the format has no place for. Cell names need printable ASCII characters without
-/// spaces, and labels can also have spaces. There is no limit on the number of points or on the size of coordinates.
+/// spaces, and labels can also have spaces. There is no limit on the length of a name or on the number of points, and
+/// coordinates can have the full 64 bits. Only a polygon is refused if it is so large that twice its area does not fit in
+/// 128 bits.
 ///
 /// The grid is 1 nm. If a wire has an odd width, it is half a nanometre for the whole file, because the format
 /// has half the width of a path. Round ends, which the format does not have, are written as a
-/// circle at each end of the path. An array of one row or one column keeps only the distance that it uses.
+/// circle at each end of the path. An array of one row or one column keeps only the distance that it uses. The
+/// format has a single column only straight up, so any other one is written as a single row with the same placements. An
+/// array of one placement is written as a plain placement.
 ///
 /// Coordinates are relative, repeated values are left out, arrays are repetitions, and the content of each cell is
 /// compressed if that makes it smaller. The file ends with a CRC-32. The same design always gives the same bytes.
@@ -159,7 +167,7 @@ pub fn encode_oasis(database: &Database, options: &OasisOptions) -> Result<Vec<u
     let cell_names = file.bytes.len();
     for (name, view) in &cells {
         used.cell("OASIS cell", name, view)?;
-        if !is_wide_name(name.as_bytes()) {
+        if !is_name(name.as_bytes()) {
             return Err(Refusal::unsupported(WHAT, format!("cell name {name:?} must have printable ASCII characters and no spaces")));
         }
         file.unsigned(CELLNAME);
@@ -260,7 +268,8 @@ impl Allowance {
 fn shape_bytes(points: usize) -> u64 {
     256 + POINT_BYTES * points as u64
 }
-/// The same for a point, with the check that an outline does not cross itself.
+/// The same for a point, with the check that an outline does not cross itself. The points of an outline that loses some
+/// are counted once more. A list can be used again in two bytes, and what is removed each time takes time but no memory.
 const POINT_BYTES: u64 = 96;
 /// The same for a placement, a cell and a name, the last two without their characters.
 const PLACEMENT_BYTES: u64 = 512;

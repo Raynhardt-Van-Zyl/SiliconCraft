@@ -500,14 +500,14 @@ impl<R: Read> Reader<'_, R> {
     }
 
     fn note_change(&mut self, change: Change, points: usize) -> Result<()> {
-        if change != Change::Cleaned {
-            self.source.hold(points as u64, DIVIDED_BYTES, "points in an outline that touches itself")?;
-        }
-        self.note(match change {
-            Change::Cleaned => CLEANED,
-            Change::Split => SPLIT,
-            Change::SplitSloped => SPLIT_SLOPED,
-        });
+        const DIVIDED: &str = "points in an outline that touches itself";
+        let (finding, bytes, what) = match change {
+            Change::Cleaned => (CLEANED, POINT_BYTES, "points"),
+            Change::Split => (SPLIT, DIVIDED_BYTES, DIVIDED),
+            Change::SplitSloped => (SPLIT_SLOPED, DIVIDED_BYTES, DIVIDED),
+        };
+        self.source.hold(points as u64, bytes, what)?;
+        self.note(finding);
         Ok(())
     }
 
