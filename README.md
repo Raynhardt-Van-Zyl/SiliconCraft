@@ -76,9 +76,10 @@ cargo run -p siliconcraft-cli -- new ./sketch
 cargo run -p siliconcraft-cli -- add-package ./sketch --pdk ./pdks/example/1.0.0
 ```
 
-`add-package` refuses a package that doesn't have every layer that the design uses. Otherwise it lists these
-layers with the names that the package gives them. Check the names, because it can't tell if a layer with the
-same number means something else, and a package can't be taken away or replaced. `--dry-run` only shows the list.
+`add-package` refuses a package that doesn't have every layer that the design uses, or that has a device with
+the name of a drawn cell. Otherwise it lists these layers with the names that the package gives them. Check the
+names, because it can't tell if a layer with the same number means something else, and a package can't be taken
+away or replaced. `--dry-run` only shows the list.
 
 A project is a folder of text files, and a finished command can't be undone. So keep the folder in Git to go
 back. Don't merge two branches that both changed the project: Git can report a clean merge although both gave

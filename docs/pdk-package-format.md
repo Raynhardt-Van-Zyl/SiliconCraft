@@ -924,6 +924,6 @@ The same holds for the saved design if there are unsaved edits, and for the desi
 
 Some things are only reported, for a person to look at: the layers that the design uses, with the names, purposes and
 GDSII numbers that the package gives them; layouts with shapes off the grid, which `snap` can move; and cells that now
-stand for a device. The positions of placed cells are not compared with the grid. A layer that has the same number in
-the package but was drawn with another meaning can't be detected. An instance in a schematic that doesn't fit the
-devices is refused when the schematic is netlisted, as in any project.
+stand for a device. The positions of placed cells and the shapes of abstracts are not compared with the grid. A layer
+that has the same number in the package but was drawn with another meaning can't be detected. An instance in a
+schematic that doesn't fit the devices is refused when the schematic is netlisted, as in any project.

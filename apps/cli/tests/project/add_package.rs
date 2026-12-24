@@ -217,6 +217,9 @@ fn a_report_says_what_the_grid_check_leaves_out() {
         // One nanometre off a grid of five.
         design.place_instance(in_top, leaf, "X1", Transform { offset: Point { x: 1, y: 0 }, ..Transform::default() }).unwrap();
         design.insert_shape(in_wire, LayerId(11), vertical_wire(0, 7, PathEnd::Flush)).unwrap();
+        // The parts of a schematic are not on the grid of the package, so they are not counted.
+        let schematic = design.add_view(top, ViewKind::Schematic).unwrap();
+        design.place_instance(schematic, leaf, "X1", Transform::default()).unwrap();
     });
     let text = run(&sandbox, &format!("add-package chip --pdk {FOLDER} --dry-run"), 0);
     let end = "\nOff the manufacturing grid of the package. snap moves them to it, or says which one it can't move:\n\
@@ -246,7 +249,8 @@ fn a_refusal_leaves_every_byte_of_the_project_as_it_was() {
                     nothing was added. It does not have every layer that the design uses: layer 68 in cell \"TOP\" of library \"work\". The numbers \
                     have to be those of the package, so import the layout into a new project that is made with the package and map them there. Cells \
                     have names that the package uses: cell \"PMOS_CORE\" of library \"work\" (\"PMOS_CORE\" is the name of the PDK device \
-                    \"pmos_core\", so give the cell another name)\n";
+                    \"pmos_core\", so give the cell another name). No command renames a cell, so draw it with another name in a new project \
+                    that is made with the package\n";
     let newer = format!(
         "engine::Session::add_package refused invalid input: the project has the PDK package \"example\" version \"1.0.0\" (SHA-256 {digest}), and \
          newer holds another one, \"example\" version \"1.1.0\" (SHA-256 "

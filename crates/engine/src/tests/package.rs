@@ -9,6 +9,8 @@ use siliconcraft_storage::faults::during_saves;
 
 use super::schematics::inverter;
 use super::*;
+use crate::SimulationJob;
+use crate::package::describe;
 
 type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 
@@ -151,6 +153,11 @@ fn an_imported_layout_and_a_drawn_schematic_get_a_package_and_are_checked_with_i
         assert_eq!(session.run_erc(view)?.found.status(), ErcStatus::PassedCheckedRules);
         assert_eq!(session.schematic_netlist(view)?.text, made.schematic_netlist(view)?.text);
     }
+    // The models of a simulation come from the folder of the package that was added.
+    let testbench = scratch.0.join("tb.cir");
+    fs::write(&testbench, "Transfer curve\nVDD vdd 0 1.8\nVA a 0 0\nX1 a y vdd 0 INV\n.dc VA 0 1.8 1m\n.end\n")?;
+    let job = SimulationJob { view: later.find_schematic("work", "INV")?, testbench: &testbench, corner: Some("typical") };
+    assert_eq!(later.prepare_simulation(&job)?.corner().name, "typical");
     let mut expected = files(&scratch.0.join("made"))?;
     expected.insert(storage::PROJECT_FILE.into(), fs::read(dir.join(storage::PROJECT_FILE))?);
     assert_eq!(files(&dir)?, expected);
@@ -281,6 +288,18 @@ fn a_refusal_lists_ten_layers_and_ten_cells_of_each() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn a_refusal_lists_ten_cells_that_have_the_name_of_a_device() -> TestResult {
+    let scratch = Scratch::new()?;
+    let libraries: Vec<_> = (0..12).map(|index| format!("L{index}")).collect();
+    let cells: Vec<_> = libraries.iter().map(|library| (library.as_str(), "NMOS_CORE", &[ViewKind::Schematic][..])).collect();
+    let (mut session, package) = bare(&scratch, &design_of(&cells)?)?;
+    let reason = refused(&mut session, &package)?;
+    assert_eq!(reason.matches("is the name of the PDK device").count(), 10, "{reason}");
+    assert!(reason.contains("cell \"NMOS_CORE\" of library \"L9\" (") && reason.contains("); and 2 more cells. No command renames"), "{reason}");
+    Ok(())
+}
+
 /// A library, a cell in it, the views and pins of that, and what is wrong with it.
 type Named<'a> = (&'a str, &'a str, &'a [ViewKind], &'a [String], Option<&'a str>);
 
@@ -373,10 +392,92 @@ fn a_library_that_cannot_change_and_a_subcircuit_of_the_model_library_are_in_the
     let reason = refused(&mut other, &package)?;
     assert!(reason.contains("\"LOW_VT_SUB\" is the subcircuit \"low_vt_sub\" of the model library"), "{reason}");
 
+    // Another library that can't change gets no devices, so it is not in the way.
+    let mut design = design_of(&[("ip", "MINE", &[ViewKind::Layout])])?;
+    let library = design.libraries().next().ok_or("no library")?.id;
+    design.set_read_only(library, true)?;
+    let dir = scratch.0.join("ip");
+    drop(Session::create(&dir, "Ip", None)?);
+    storage::save(&dir, &design)?;
+    assert!(Session::open(&dir)?.add_package(&package)?.is_some());
+
     // A package without devices puts nothing there.
     let plain = scratch.0.join("plain");
     write_installed_pdk(&plain)?;
     assert!(session.compare_package(&plain)?.is_some());
+    Ok(())
+}
+
+/// Nothing limits the length of a name in a project, so a list that repeats one for each layer must not grow with it.
+#[test]
+fn a_refusal_stays_short_however_long_the_names_are() -> TestResult {
+    let scratch = Scratch::new()?;
+    let (library, cell) = ("l".repeat(20_000), "c".repeat(20_000));
+    let mut design = design_of(&[(&library, &cell, &[ViewKind::Layout])])?;
+    for layer in 100..300 {
+        design.insert_shape(view_of(&design, &cell, ViewKind::Layout), LayerId(layer), Geometry::Rect(rect(0, 0, 5, 5)))?;
+    }
+    // The library of the devices has a symbol with other pins than the device.
+    let device = design.create_library("example")?;
+    let device = design.create_cell(device, "nmos_core")?;
+    let symbol = design.add_view(device, ViewKind::Symbol)?;
+    for index in 0..500 {
+        let name = format!("pin{index}");
+        let net = design.create_net(symbol, &name)?;
+        design.create_port(symbol, &name, net, PortDirection::InOut)?;
+        let (layer, geometry) = Item::Pin { at: Point { x: 200 * index, y: 0 }, name }.to_shape()?;
+        design.insert_shape(symbol, layer, geometry)?;
+    }
+    let (mut session, package) = bare(&scratch, &design)?;
+    let reason = refused(&mut session, &package)?;
+    assert!(reason.len() < 4_000, "{} bytes", reason.len());
+    let start = format!("layer 100 in cell \"{}\"... of library \"{}\"...; layer 101 in ", "c".repeat(60), "l".repeat(60));
+    assert!(reason.contains(&start) && reason.contains("and 190 more layers") && reason.contains("pins too many [\"pin0\", "), "{reason}");
+    Ok(())
+}
+
+/// The report has every cell by its full name, so the size of all of them is counted before they are copied.
+#[test]
+fn a_report_with_too_many_bytes_of_names_is_refused() -> TestResult {
+    let scratch = Scratch::new()?;
+    let cells = ["ON", "OFF", "ROUND", "nmos_core"];
+    let mut design = design_of(&cells.map(|cell| ("work", cell, &[ViewKind::Layout, ViewKind::Symbol][..])))?;
+    let round = WirePath { points: vec![Point { x: 0, y: 0 }, Point { x: 100, y: 0 }], width: 10, end: PathEnd::Round };
+    for (cell, geometry) in [("ON", Geometry::Rect(rect(0, 0, 5, 5))), ("OFF", Geometry::Rect(rect(0, 0, 7, 7))), ("ROUND", Geometry::Path(round))] {
+        design.insert_shape(view_of(&design, cell, ViewKind::Layout), LayerId(11), geometry)?;
+    }
+    let package = scratch.0.join("package");
+    write_documented_pdk(&package)?;
+    let technology = pdk::load(&package)?;
+    // Each of the three has the name of the library too, and the one that is on the grid is not in the report.
+    let needed = 3 * "work".len() + "OFF".len() + "ROUND".len() + "nmos_core".len();
+    let fit = describe(&design, &technology, needed)?;
+    assert_eq!((fit.off_grid.len(), fit.grid_unknown.len(), fit.device_cells.len()), (1, 1, 1));
+    let refusal = describe(&design, &technology, needed - 1).unwrap_err();
+    assert!(matches!(&refusal, Refusal::Unsupported { reason, .. } if reason.contains("more than 28 bytes. Nothing was added")), "{refusal}");
+    Ok(())
+}
+
+/// What a refusal advises has to be possible: no command renames a cell, and a design that is only in the history or only
+/// on the disk is not put right by a new project.
+#[test]
+fn a_refusal_advises_what_can_be_done() -> TestResult {
+    let scratch = Scratch::new()?;
+    let (mut session, package) = bare(&scratch, &design_of(&[("work", "NMOS_CORE", &[ViewKind::Schematic]), ("work", "TOP", &[ViewKind::Layout])])?)?;
+    let names = refused(&mut session, &package)?;
+    assert!(names.ends_with(". No command renames a cell, so draw it with another name in a new project that is made with the package"), "{names}");
+
+    let mut session = Session::create(&scratch.0.join("other"), "Other", None)?;
+    storage::save(&session.dir, &design_of(&[("work", "TOP", &[ViewKind::Layout])])?)?;
+    session = Session::open(&session.dir)?;
+    draw(&mut session, 99)?;
+    session.save()?;
+    session.undo()?.ok_or("nothing to undo")?;
+    let on_disk = refused(&mut session, &package)?;
+    assert!(on_disk.contains("the design that is saved") && !on_disk.contains("new project"), "{on_disk}");
+    session.save()?;
+    let undone = refused(&mut session, &package)?;
+    assert!(undone.contains("undo or redo can bring back") && !undone.contains("new project"), "{undone}");
     Ok(())
 }
 
@@ -555,7 +656,11 @@ fn sessions_from_before_cannot_save_and_late_ones_add_nothing_over_other_work() 
 fn a_session_follows_an_addition_that_failed() -> TestResult {
     for (failing, added, message) in [
         ("package-checked", false, "; nothing was added. Add the package again once this is solved."),
-        ("package-added", true, "; the project has the package all the same, but a power loss can still take it away again."),
+        (
+            "package-added",
+            true,
+            "; the project has the package all the same, but a power loss can still take it away again. Add it again to make sure.",
+        ),
     ] {
         let scratch = Scratch::new()?;
         let (mut session, package) = bare(&scratch, &design_of(&[("work", "TOP", &[ViewKind::Layout])])?)?;
@@ -606,6 +711,33 @@ fn an_addition_tells_that_a_committed_save_was_undone() -> TestResult {
     assert_eq!((session.saved_revision()?, Session::open(&dir)?.summary()?.revision), (earlier, earlier));
     assert_eq!(events.try_iter().collect::<Vec<_>>(), [Event::Saved { revision: earlier }, Event::PackageAdded { lock }]);
     assert_eq!(session.save()?, edited);
+    assert_eq!(Session::open_with_pdk(&dir, &package)?.database()?, session.database()?);
+    Ok(())
+}
+
+/// Another program changes a file before a committed save is finished. The project does not open then, so nobody may hear
+/// that it holds the earlier design.
+#[test]
+fn an_addition_does_not_call_a_design_saved_that_may_not_open() -> TestResult {
+    let scratch = Scratch::new()?;
+    let (mut session, package) = bare(&scratch, &design_of(&[("work", "TOP", &[ViewKind::Layout])])?)?;
+    let (dir, earlier) = (session.dir.clone(), session.saved_revision()?);
+    let edited = draw(&mut session, 11)?.revision;
+    let is_committed = |step: &str| if step == "committed" { Err(Refusal::io("test", "disk removed")) } else { Ok(()) };
+    assert!(during_saves(is_committed, || session.save()).is_err());
+    let events = session.subscribe()?;
+
+    let target = dir.join("design.json");
+    let contents = fs::read(&target)?;
+    fs::write(&target, "written by another program")?;
+    for _ in 0..2 {
+        assert!(matches!(session.add_package(&package), Err(Refusal::Conflict { reason, .. }) if reason.contains("design.json")));
+        assert_eq!((session.saved_revision()?, session.summary()?.technology, events.try_recv()), (earlier, None, Err(TryRecvError::Empty)));
+    }
+
+    fs::write(&target, contents)?;
+    let lock = session.add_package(&package)?.ok_or("the project had a package")?.lock;
+    assert_eq!(events.try_iter().collect::<Vec<_>>(), [Event::Saved { revision: edited }, Event::PackageAdded { lock }]);
     assert_eq!(Session::open_with_pdk(&dir, &package)?.database()?, session.database()?);
     Ok(())
 }

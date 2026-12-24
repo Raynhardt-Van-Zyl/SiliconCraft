@@ -530,6 +530,14 @@ fn package_name(lock: &PdkLock) -> String {
     format!("{:?} version {:?}", lock.name, lock.version)
 }
 
+/// Text from a design, a package or a testbench, cut if it is long.
+fn quoted(text: &str) -> String {
+    match text.char_indices().nth(60) {
+        Some((end, _)) => format!("{:?}...", &text[..end]),
+        None => format!("{text:?}"),
+    }
+}
+
 fn absolute_dir(what: &'static str, dir: &Path) -> Result<PathBuf> {
     std::path::absolute(dir).map_err(|error| Refusal::io(what, format!("{}: {error}", dir.display())))
 }

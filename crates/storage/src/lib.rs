@@ -553,7 +553,7 @@ fn plan<'a>(what: &'static str, dir: &Path, saved: Option<&mut SavedDesign>, dat
             }
         }
     };
-    // Only [`add_technology`] writes this one, and it can be cut off too.
+    // Writing the technology lock can be cut off too, and no journal lists its sibling.
     let lock_sibling = folder::temporary_path(&dir.join(TECHNOLOGY_LOCK));
     if lock_sibling.exists() {
         siblings.push(lock_sibling);
@@ -612,7 +612,7 @@ pub fn add_technology(dir: &Path, project: &mut ProjectIdentity, saved: &mut Sav
 }
 
 const NOTHING_ADDED: &str = "nothing was added. Add the package again once this is solved";
-const ADDED_ALL_THE_SAME: &str = "the project has the package all the same, but a power loss can still take it away again";
+const ADDED_ALL_THE_SAME: &str = "the project has the package all the same, but a power loss can still take it away again. Add it again to make sure";
 const PERHAPS_ADDED: &str = "it is not known whether the package was added. Add it again to make sure";
 
 fn add_technology_with(

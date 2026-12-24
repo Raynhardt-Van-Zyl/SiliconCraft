@@ -5,7 +5,7 @@ use super::*;
 use crate::retry::Fault;
 
 const NOTHING: &str = "; nothing was added. Add the package again once this is solved.";
-const ALL_THE_SAME: &str = "; the project has the package all the same, but a power loss can still take it away again.";
+const ALL_THE_SAME: &str = "; the project has the package all the same, but a power loss can still take it away again. Add it again to make sure.";
 const UNKNOWN: &str = "; it is not known whether the package was added. Add it again to make sure.";
 
 /// A program that has the project open.

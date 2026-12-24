@@ -261,6 +261,9 @@ impl Tools for Project {
                     let has_package = self.session.summary().is_ok_and(|summary| summary.technology.is_some());
                     let how = if has_package { "start it with --pdk" } else { "do that, and then start it with --pdk" };
                     message.push_str(&format!(". Only the person who runs this server can {how}"));
+                    if !has_package && self.has_unsaved_changes().unwrap_or(true) {
+                        message.push_str(". Save the project first: once it has a package, this server can't save its edits any more");
+                    }
                 }
                 let mut error = json!({"error": {"kind": kind(&refusal), "message": message}});
                 if let Ok(revision) = self.session.database().and_then(Database::revision) {
