@@ -41,7 +41,7 @@ pub use siliconcraft_geometry::{Point, Rotation, Transform};
 use siliconcraft_layout::boolean_layers;
 pub use siliconcraft_layout::{AlignEdge, BooleanOp, HierarchySpatialIndex, PlacedShapeBounds, ViewSpatialIndex};
 pub use siliconcraft_lvs::{CompareOptions, Extraction, LvsReport, Source as LvsSource};
-pub use siliconcraft_netlist::{is_ground, parse_spice_number};
+pub use siliconcraft_netlist::{is_ground, net_key, parse_spice_number};
 use siliconcraft_pdk::{self as pdk, PdkLock, Technology};
 pub use siliconcraft_pdk::{GdsLayer, LayerId};
 pub use siliconcraft_refusal::{Refusal, Result};

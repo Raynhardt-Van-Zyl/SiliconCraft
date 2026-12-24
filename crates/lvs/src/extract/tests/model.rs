@@ -503,7 +503,9 @@ fn check(case: &Case, technology: &Technology, seen: &mut BTreeMap<String, usize
     // It lists the names that no label on another conductor gives the same net.
     let mut names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for net in extraction.connectivity().nets() {
-        let elsewhere = |name: &str| net.labels.iter().any(|label| label.placed.layer != METAL1 && label.text.eq_ignore_ascii_case(name));
+        // With `gnd` the net keeps the ground and its port. With `0` it keeps the ground alone.
+        let keeps = |own: &str, name: &str| own.eq_ignore_ascii_case(name) || (name == "0" && own.eq_ignore_ascii_case("gnd"));
+        let elsewhere = |name: &str| net.labels.iter().any(|label| label.placed.layer != METAL1 && keeps(&label.text, name));
         for label in net.labels.iter().filter(|label| !elsewhere(&label.text)) {
             names.entry(label.text.to_lowercase()).or_default().insert(label.text.to_string());
         }

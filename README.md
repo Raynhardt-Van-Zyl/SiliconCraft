@@ -251,9 +251,10 @@ cargo run -p siliconcraft-cli -- nets ./amplifier Amp --library analog --pdk ./p
 
 The package's conducting layers and vias decide what connects. Each of the cell's own labels names the
 net of the conductor under it. That conductor is on the label's layer, or on the layer that the package
-[gives as its conductor](docs/pdk-package-format.md#labels-and-pins-on-their-own-layers). Names are
-compared exactly, and a name that no label on the conductor's own layer gives is listed with the layer it
-comes from. The command reports:
+[gives as its conductor](docs/pdk-package-format.md#labels-and-pins-on-their-own-layers). Names that
+differ only in the case of the letters A to Z are one name, and so are `gnd` and `0`, the ground, as in a
+netlist. The report shows them as the labels write them. A name that no label on the conductor's own layer
+gives is listed with the layer it comes from. The command reports:
 
 - a short, which is a net with several names, with the shortest chain of shapes between its first name
   and the nearest other one;
@@ -464,8 +465,8 @@ cargo run -p siliconcraft-cli -- lvs ./amplifier Amp --library analog --pdk ./pd
 The package's devices say which layers make a transistor. Its channel has to be a rectangle with diffusion
 along two opposite sides, under exactly the implants, wells and markers of one device. The net of its bulk
 comes from the taps in its well or in the substrate. The cell's own labels name the nets, by the same rule as
-for [`nets`](#finding-nets-shorts-and-opens) but without regard to case. The ports are those of the layout
-view, or every labelled net if it has none.
+for [`nets`](#finding-nets-shorts-and-opens). The ports are those of the layout view, or every labelled net if
+it has none.
 
 `gnd` and `0` are two names of one net, the ground, in the netlist and on labels. Pieces of metal with these
 labels that do not connect are reported. A cell of the netlist with a port `gnd` on a supply such as `vss` is

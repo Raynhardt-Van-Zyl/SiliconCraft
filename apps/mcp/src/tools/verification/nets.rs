@@ -180,10 +180,7 @@ fn put_layers<'a>(entry: &mut Map<String, Value>, key: &str, budget: usize, laye
 /// One of the nets with the name of an open: where its first label is, and the layers of its labels if none is on
 /// the conductor's own. A net can be a piece of very many opens, so only its labels of this name are looked at.
 fn show_piece(found: &Connectivity, name: &str, number: usize) -> Value {
-    let labels = found.nets().get(number).map(|net| net.labels.as_slice()).unwrap_or_default();
-    // The labels of placed cells give no name and come after the others. A small design can have a million of them.
-    let naming = labels.partition_point(|label| label.placed.path.is_empty());
-    let labels: Vec<&PlacedLabel> = labels.iter().take(naming).filter(|label| *label.text == *name).collect();
+    let labels: Vec<&PlacedLabel> = found.nets().get(number).into_iter().flat_map(|net| net.labels_named(name)).collect();
     let mut entry = Map::new();
     entry.insert("net".into(), json!(number));
     entry.insert("label_at_nm".into(), labels.first().map(|label| point(label.at)).unwrap_or_default());
