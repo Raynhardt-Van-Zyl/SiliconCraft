@@ -909,3 +909,145 @@ fn a_symbol_is_replaced_only_on_request_and_never_under_a_part() -> TestResult {
     assert!(session.schematic_nets(parent).is_ok());
     Ok(())
 }
+
+/// The inverter of the README in one draft, by the names of its parts.
+fn draw_inverter(draft: &mut SchematicDraft<'_>) -> Result<()> {
+    use PortDirection::{Ground, Input, Output, Supply};
+    draft.add_device("nmos_core", &values("w=1u l=130n"), &placement("MN", 0, 0))?;
+    draft.add_device("pmos_core", &values("l=130n w=2u"), &placement("MP", 0, 600))?;
+    let pin = |draft: &SchematicDraft<'_>, name: &str| -> Result<Anchor> {
+        let (instance, pin) = name.split_once('.').unwrap();
+        let instance = draft.view()?.instances.values().find(|placed| placed.name == instance).unwrap().id;
+        Ok(Anchor::Pin(PinRef { instance, pin: pin.to_owned() }))
+    };
+    for (from, to) in [("MN.d", "MP.d"), ("MN.g", "MP.g"), ("MP.s", "MP.b"), ("MN.s", "MN.b")] {
+        let (from, to) = (pin(draft, from)?, pin(draft, to)?);
+        draft.draw_wire(&from, &to)?;
+    }
+    draft.draw_wire(&free(0, 300), &free(400, 300))?;
+    draft.draw_wire(&free(-200, 300), &free(-400, 300))?;
+    let (vdd, vss) = (pin(draft, "MP.s")?, pin(draft, "MN.s")?);
+    for (name, direction, at) in [("A", Input, &free(-400, 300)), ("Y", Output, &free(400, 300)), ("VDD", Supply, &vdd), ("VSS", Ground, &vss)] {
+        draft.add_port(name, direction, at)?;
+    }
+    draft.generate_symbol(false)
+}
+
+#[test]
+fn a_draft_draws_what_the_single_edits_draw_and_is_one_step() -> TestResult {
+    let (one, many) = (Scratch::new()?, Scratch::new()?);
+    let (mut drafted, _) = project(&one)?;
+    let (mut single, _) = project(&many)?;
+    inverter(&mut single)?;
+
+    drafted.create_schematic(LIBRARY, "INV", Revision(1), origin())?;
+    let view = drafted.find_schematic(LIBRARY, "INV")?;
+    let (empty, entries, base) = (content(&drafted), drafted.audit_log()?.len(), drafted.database.revision()?);
+    assert!(matches!(drafted.draft_schematic(view, Revision(1)), Err(Refusal::Conflict { .. })));
+    let mut draft = drafted.draft_schematic(view, base)?;
+    draw_inverter(&mut draft)?;
+    let transaction = draft.into_transaction(Some("Draw an inverter".into()), origin())?;
+    assert_eq!(content(&drafted), empty, "a draft changes nothing");
+    drafted.execute(transaction)?;
+    assert_eq!(drafted.database, single.database);
+    let log = drafted.audit_log()?;
+    assert_eq!((log.len(), log[entries].label.as_str()), (entries + 1, "Draw an inverter"));
+    drafted.undo()?.ok_or("nothing to undo")?;
+    assert_eq!(content(&drafted), empty);
+    Ok(())
+}
+
+fn transaction_of_a_layout(database: &Database, view: ViewId) -> Result<Transaction> {
+    Ok(transaction(database.revision()?, vec![Command::AddView { cell: database.view(view)?.cell, kind: ViewKind::Layout }]))
+}
+
+#[test]
+fn a_draft_goes_on_after_a_refused_edit_as_if_it_had_not_been_asked() -> TestResult {
+    let scratch = Scratch::new()?;
+    let (mut session, _) = project(&scratch)?;
+    session.create_schematic(LIBRARY, "INV", Revision(1), origin())?;
+    let view = session.find_schematic(LIBRARY, "INV")?;
+    let base = session.database.revision()?;
+    let mut clean = session.draft_schematic(view, base)?;
+    let nmos = clean.add_device("nmos_core", &[], &placement("M1", 0, 0))?;
+    let mut tried = clean.clone();
+    // Each of these has run some of its commands when it is refused.
+    assert!(reason_of(tried.add_device("nmos_core", &values("w=1u"), &placement("M2", 0, 0))).contains("would be connected to"));
+    assert!(reason_of(tried.add_port("d[0]", PortDirection::Input, &free(0, 200))).contains("buses are not supported"));
+    assert!(reason_of(tried.remove_from_schematic(&[SchematicObject::Instance(nmos), SchematicObject::Instance(nmos)])).contains("named twice"));
+    assert!(reason_of(tried.draw_wire(&free(0, 200), &free(0, 200))).contains("both ends"));
+    assert!(reason_of(tried.generate_symbol(false)).contains("no ports"));
+    for draft in [&mut clean, &mut tried] {
+        draft.draw_wire(&free(0, 200), &free(0, 400))?;
+        draft.add_port("D", PortDirection::InOut, &free(0, 400))?;
+    }
+    assert_eq!(tried.design(), clean.design());
+    assert_eq!(tried.view()?.instances.len(), 1);
+    let transaction = tried.into_transaction(None, origin())?;
+    assert_eq!((transaction.base, transaction.label.as_str()), (base, "Make 3 edits of a schematic"));
+    assert_eq!(transaction, clean.into_transaction(None, origin())?);
+
+    let mut single = session.draft_schematic(view, base)?;
+    single.add_device("nmos_core", &[], &placement("M1", 0, 0))?;
+    assert_eq!(single.into_transaction(None, origin())?.label, "Place device \"M1\" of \"nmos_core\"");
+
+    let empty = session.draft_schematic(view, base)?.into_transaction(None, origin())?;
+    assert_eq!(session.execute(empty)?.revision, base, "a draft without edits is no step");
+    let layout = session.execute(transaction_of_a_layout(&session.database, view)?)?;
+    let [Created::View(layout)] = layout.created[..] else { return Err("no view".into()) };
+    let kind = reason_of(session.draft_schematic(layout, session.database.revision()?).map(drop));
+    assert!(kind.contains("is a Layout view, expected a schematic"), "{kind}");
+    Ok(())
+}
+
+#[test]
+fn the_pins_of_a_device_are_known_before_its_first_use_and_follow_its_cell() -> TestResult {
+    let scratch = Scratch::new()?;
+    let (mut session, _) = project(&scratch)?;
+    let places = |session: &Session| -> Result<Vec<(String, Point)>> {
+        Ok(session.device_pins("nmos_core")?.into_iter().map(|pin| (pin.name, pin.at)).collect())
+    };
+    let generated: Vec<_> = [("d", p(0, 200)), ("g", p(-200, 0)), ("s", p(0, -200)), ("b", p(200, 0))].map(|(name, at)| (name.to_owned(), at)).into();
+    assert_eq!(places(&session)?, generated);
+    assert!(session.device_pins("nch").is_err());
+    let mut sheet = sheet(&mut session, "TOP")?;
+    sheet.device("M1", "nmos_core", 0, 0, "")?;
+    assert_eq!(places(&session)?, generated);
+
+    // Its symbol can be redrawn, and the next part has the new pins.
+    let library = session.database.libraries().find(|library| library.name == "example").ok_or("no library")?.id;
+    let cell = session.database.find_cell(library, "nmos_core")?;
+    let symbol = session.database.find_view(cell, ViewKind::Symbol)?.ok_or("no symbol")?;
+    let is_gate = |shape: &&siliconcraft_database::Shape| matches!(&shape.geometry, Geometry::Label { text, .. } if text == "g");
+    let gate = session.database.view(symbol)?.shapes.values().find(is_gate).ok_or("no gate")?.id;
+    let moved = Command::SetShapeGeometry { view: symbol, shape: gate, geometry: Geometry::Label { at: p(-400, 0), text: "g".into() } };
+    session.execute(transaction(session.database.revision()?, vec![moved]))?;
+    assert_eq!(places(&session)?[1], ("g".to_owned(), p(-400, 0)));
+
+    let locked = Session::open(&session.dir)?;
+    assert!(reason_of(locked.device_pins("nmos_core")).contains("installed PDK"));
+    Ok(())
+}
+
+#[test]
+fn only_faults_that_stop_a_netlist_are_named_as_such() -> TestResult {
+    let scratch = Scratch::new()?;
+    let (mut session, _) = project(&scratch)?;
+    let mut sheet = inverter(&mut session)?;
+    // A wire to nowhere breaks a rule, and the netlist is written all the same.
+    sheet.wire(&free(5000, 0), &free(5200, 0))?;
+    assert_eq!(sheet.session.netlist_faults(sheet.view)?, []);
+    assert!(sheet.session.schematic_netlist(sheet.view).is_ok());
+    let label = sheet.raw_item(&Item::Label { at: p(7000, 7000), name: "lost".into() })?;
+    let faults = sheet.session.netlist_faults(sheet.view)?;
+    assert_eq!(
+        faults.iter().map(|fault| (fault.rule, &fault.objects[..])).collect::<Vec<_>>(),
+        [(ErcRule::LooseLabel, &[ErcObject::Shape(label)][..])]
+    );
+    assert!(sheet.session.schematic_netlist(sheet.view).is_err());
+    // No package is needed.
+    let view = sheet.view;
+    session.save()?;
+    assert_eq!(Session::open(&session.dir)?.netlist_faults(view)?, faults);
+    Ok(())
+}

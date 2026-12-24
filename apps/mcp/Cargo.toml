@@ -24,8 +24,11 @@ siliconcraft-commands = { workspace = true }
 siliconcraft-database = { workspace = true }
 siliconcraft-geometry = { workspace = true }
 siliconcraft-layout = { workspace = true }
+siliconcraft-lvs = { workspace = true }
+siliconcraft-netlist = { workspace = true }
 siliconcraft-pdk = { workspace = true }
 
 [dev-dependencies]
 proptest = { version = "1.12", default-features = false, features = ["std"] }
+siliconcraft-cli = { path = "../cli" }
 siliconcraft-storage = { workspace = true, features = ["fault-injection"] }
