@@ -6,7 +6,7 @@
 //! Create, inspect, edit or check a native project folder using the shared engine, and add a PDK package to one that
 //! was made without. Draw a schematic, check it and write its netlist, one edit for each command, and simulate it with
 //! ngspice. Ask where an instance or a net of the schematic is in the layout, and what a point of the layout belongs
-//! to. Import and export layouts as GDSII and cell abstracts as LEF.
+//! to. Import and export layouts as GDSII or OASIS, and cell abstracts as LEF.
 
 use siliconcraft_engine::{
     Command, DrcReport, DrcStatus, GdsLayer, GdsLimits, LayerId, LayoutImport, Origin, ProjectSummary, Session, Transaction, UnsupportedRecord,
@@ -22,6 +22,7 @@ use std::process::ExitCode;
 mod lef;
 mod lvs;
 mod nets;
+mod oasis;
 mod package;
 mod probe;
 mod schematic;
@@ -30,6 +31,7 @@ mod simulate;
 
 pub use lef::LefCommand;
 pub use lvs::LvsArgs;
+pub use oasis::OasisCommand;
 pub use probe::{ProbeArgs, ProbeTarget};
 pub use schematic::{NamedAnchor, SchematicAction, SchematicCommand, SchematicRequest};
 pub use simulate::{AskedMeasurement, SimulateCommand, SimulateRequest};
@@ -47,6 +49,10 @@ Usage
       [--layer-map <native-id>=<layer>/<datatype>]... [--json]
   siliconcraft-cli export-gds <dir> <cell> <file> --library <name>
       [--gds-library <name>] [--gds-limits <release-6|current|long-records>]
+      [--layer-map <native-id>=<layer>/<datatype>]... [--json]
+  siliconcraft-cli import-oasis <dir> <file> --library <name>
+      [--layer-map <native-id>=<layer>/<datatype>]... [--json]
+  siliconcraft-cli export-oasis <dir> <cell> <file> --library <name>
       [--layer-map <native-id>=<layer>/<datatype>]... [--json]
   siliconcraft-cli import-lef <dir> <file> --library <name>
       [--layer-map <native-id>=<lef-layer>]... [--skip-layer <lef-layer>]... [--json]
@@ -83,6 +89,8 @@ library name and the dates, which every file has.
 The GDSII library name defaults to the selected native library name.
 --gds-limits release-6 keeps to the manual's names, layers up to 63 and 200 points. The default
 allows current names and layers up to 65535. long-records also allows 8191 points per shape.
+import-oasis and export-oasis do the same with OASIS files. That format has no library name and no such
+limits. Shapes that a file repeats become copies, and only evenly spaced placements stay an array.
 import-lef adds the outline, pins and blocked areas of each MACRO to the cell of that name, or creates
 the cell. Import layouts first. Every LEF layer that the cells use needs --layer-map or --skip-layer.
 The technology part of a LEF file is counted and not used. It lists every kind of statement that the
@@ -216,6 +224,7 @@ pub enum CliCommand {
         json: bool,
     },
     Lef(LefCommand),
+    Oasis(OasisCommand),
     Schematic(SchematicCommand),
     Lvs(LvsArgs),
     Probe(ProbeArgs),
@@ -266,6 +275,7 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
         Some("off-grid") => Subcommand::OffGrid,
         Some("snap") => Subcommand::Snap,
         Some(name @ ("import-lef" | "export-lef")) => return lef::parse(name, args),
+        Some(name @ ("import-oasis" | "export-oasis")) => return oasis::parse(name, args),
         Some("schematic") => return schematic::parse(args).map(CliCommand::Schematic),
         Some("help" | "--help" | "-h") => return Ok(CliCommand::Help),
         Some("--version") => return Ok(CliCommand::Version),
@@ -759,6 +769,7 @@ pub fn execute(command: &CliCommand) -> Result<ExitCode> {
         }
         CliCommand::Snap { dir, cell, library, pdk, selected, json } => shapes::snap(dir, library, cell, pdk, selected, *json)?,
         CliCommand::Lef(command) => lef::run(command)?,
+        CliCommand::Oasis(command) => oasis::run(command)?,
         CliCommand::Schematic(command) => {
             let (report, passed) = schematic::run(command)?;
             if !passed {

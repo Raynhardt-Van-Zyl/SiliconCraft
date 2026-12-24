@@ -20,20 +20,14 @@ pub(crate) enum Change {
 }
 
 /// The shapes that cover what a boundary encloses: one counter-clockwise polygon that starts at the same point, or
-/// several shapes if the boundary touches itself. `name` is what the format calls the boundary, `invalid` makes a
-/// refusal of a reason, and `note` hears what was changed.
-pub(crate) fn shapes(
-    what: &'static str,
-    name: &str,
-    points: &[Point],
-    invalid: impl Fn(String) -> Refusal,
-    mut note: impl FnMut(Change),
-) -> Result<Vec<Geometry>> {
+/// several shapes if the boundary touches itself. `name` is what the format calls the boundary. A refusal does not say
+/// where in the file it is. `note` hears what changes, before the work of dividing a boundary, and can refuse it.
+pub(crate) fn shapes(what: &'static str, name: &str, points: &[Point], mut note: impl FnMut(Change) -> Result<()>) -> Result<Vec<Geometry>> {
     let ring = cleaned(what, points)?;
     if ring.len() != points.len() {
-        note(Change::Cleaned);
+        note(Change::Cleaned)?;
     }
-    let degenerate = || invalid(format!("{name} is a degenerate or non-simple polygon"));
+    let degenerate = || Refusal::invalid(what, format!("{name} is a degenerate or non-simple polygon"));
     let mut polygon = Polygon { points: ring };
     if polygon.is_simple()? {
         if polygon.signed_area2()? < 0 {
@@ -41,20 +35,20 @@ pub(crate) fn shapes(
         }
         return Ok(vec![Geometry::Polygon(polygon)]);
     }
-    let (change, pieces): (_, Vec<_>) = if is_manhattan(&polygon.points) {
-        let rectangles = rectangles(&polygon.points).ok_or_else(degenerate)?;
-        (Change::Split, rectangles.into_iter().map(Geometry::Rect).collect())
+    let pieces: Vec<_> = if is_manhattan(&polygon.points) {
+        note(Change::Split)?;
+        rectangles(&polygon.points).ok_or_else(degenerate)?.into_iter().map(Geometry::Rect).collect()
     } else {
+        note(Change::SplitSloped)?;
         let polygons = decompose_contour(&polygon.points).map_err(|refusal| match refusal {
-            Refusal::Invalid { reason, .. } => invalid(format!("{name} with sloped edges: {reason}, in nanometres")),
+            Refusal::Invalid { reason, .. } => Refusal::invalid(what, format!("{name} with sloped edges: {reason}, in nanometres")),
             other => other,
         })?;
-        (Change::SplitSloped, polygons.into_iter().map(Geometry::Polygon).collect())
+        polygons.into_iter().map(Geometry::Polygon).collect()
     };
     if pieces.is_empty() {
         return Err(degenerate());
     }
-    note(change);
     Ok(pieces)
 }
 

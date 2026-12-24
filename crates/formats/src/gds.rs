@@ -274,7 +274,7 @@ fn encode_name(name: &str, kind: &str, limits: GdsLimits, punctuation: &[u8]) ->
 }
 
 /// The names current tools write: printable ASCII without spaces, as long as one record holds.
-fn is_wide_name(name: &[u8]) -> bool {
+pub(crate) fn is_wide_name(name: &[u8]) -> bool {
     (1..=MAX_PAYLOAD).contains(&name.len()) && name.iter().all(u8::is_ascii_graphic)
 }
 

@@ -9,7 +9,7 @@
 //! layers, align shapes and snap them to the manufacturing grid, each as one undoable transaction.
 //! It runs the native design rule checks, extracts the nets and the transistors of a layout, and compares them
 //! with a netlist, all with the verified PDK.
-//! It imports and exports layouts as GDSII and the abstracts of cells as LEF.
+//! It imports and exports layouts as GDSII and OASIS, and the abstracts of cells as LEF.
 //!
 //! It draws schematics too: devices of the PDK, wires, labels, ports and symbols, each edit as one undoable
 //! transaction that connects only what was asked for. A `SchematicDraft` makes several edits one step. It checks
@@ -74,6 +74,7 @@ mod cross_probe;
 mod lef;
 mod lvs;
 mod nets;
+mod oasis;
 mod package;
 mod schematics;
 mod shapes;

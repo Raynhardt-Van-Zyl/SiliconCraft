@@ -20,6 +20,8 @@ mod lef;
 mod lvs;
 #[path = "project/nets.rs"]
 mod nets;
+#[path = "project/oasis.rs"]
+mod oasis;
 #[path = "project/packages.rs"]
 mod packages;
 #[path = "project/probe.rs"]

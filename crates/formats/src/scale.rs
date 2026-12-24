@@ -43,15 +43,17 @@ impl Scale {
         None
     }
 
-    /// The length of a number of steps in whole nanometres.
+    /// The length of a number of steps in whole nanometres, as a coordinate.
     pub(crate) fn nanometres(self, steps: i128) -> Result<i64, Unfit> {
+        i64::try_from(self.exact(steps)?).map_err(|_| Unfit::TooLarge)
+    }
+
+    /// The same for a distance, which can be larger than any coordinate.
+    pub(crate) fn exact(self, steps: i128) -> Result<i128, Unfit> {
         // At most one of the two factors is not 1, so a product beyond 128 bits is a length beyond 64 bits.
         let scaled = steps.checked_mul(self.multiply.into()).ok_or(Unfit::TooLarge)?;
         let divide = i128::from(self.divide);
-        if scaled % divide != 0 {
-            return Err(Unfit::Fraction);
-        }
-        i64::try_from(scaled / divide).map_err(|_| Unfit::TooLarge)
+        if scaled % divide == 0 { Ok(scaled / divide) } else { Err(Unfit::Fraction) }
     }
 
     pub(crate) fn is_one(self) -> bool {
@@ -75,6 +77,7 @@ mod tests {
         assert_eq!(metre.nanometres(i32::MIN.into()), Ok(-2_147_483_648_000_000_000));
         assert_eq!(metre.nanometres(i64::MAX.into()), Err(Unfit::TooLarge));
         assert_eq!([i128::MIN, i128::MAX].map(|steps| metre.nanometres(steps)), [Err(Unfit::TooLarge); 2]);
+        assert_eq!(metre.exact(i64::MAX.into()), Ok(i128::from(i64::MAX) * 1_000_000_000));
         let tenth = Scale { multiply: 1, divide: 10 };
         let expected = [Ok(-2), Err(Unfit::Fraction), Ok(0), Err(Unfit::Fraction), Ok(1)];
         assert_eq!([-20, -15, 0, 9, 10].map(|steps| tenth.nanometres(steps)), expected);

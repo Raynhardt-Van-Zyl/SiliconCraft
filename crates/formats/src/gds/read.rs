@@ -253,20 +253,16 @@ impl<R: Read> Elements<'_, R> {
         }
         points.truncate(points.len() - 1);
         // In the range of the format, twice the area is below 2^126.
-        outline::shapes(
-            WHAT,
-            "BOUNDARY",
-            &points,
-            |reason| xy.invalid(reason),
-            |change| {
-                let finding = match change {
-                    Change::Cleaned => CLEANED,
-                    Change::Split => SPLIT,
-                    Change::SplitSloped => SPLIT_SLOPED,
-                };
-                self.note(finding, element.offset);
-            },
-        )
+        let shapes = outline::shapes(WHAT, "BOUNDARY", &points, |change| {
+            let finding = match change {
+                Change::Cleaned => CLEANED,
+                Change::Split => SPLIT,
+                Change::SplitSloped => SPLIT_SLOPED,
+            };
+            self.note(finding, element.offset);
+            Ok(())
+        });
+        shapes.map_err(|error| with_offset(xy.offset, error))
     }
 
     fn read_path(&mut self, element: &Record) -> Result<Geometry> {

@@ -13,17 +13,22 @@ const SHOWN_NAME_BYTES: usize = 200;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Place {
     pub(crate) byte: u64,
+    /// The byte in the data that a compressed record at `byte` expands to, if it is in one.
+    pub(crate) inside: Option<u64>,
 }
 
 impl From<u64> for Place {
     fn from(byte: u64) -> Self {
-        Self { byte }
+        Self { byte, inside: None }
     }
 }
 
 impl Display for Place {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "at byte {}", self.byte)
+        match self.inside {
+            Some(inside) => write!(f, "at byte {inside} of the data in the CBLOCK at byte {}", self.byte),
+            None => write!(f, "at byte {}", self.byte),
+        }
     }
 }
 

@@ -13,6 +13,7 @@ mod cross_probe;
 mod lef;
 mod lvs;
 mod nets;
+mod oasis;
 mod package;
 mod saves;
 mod schematics;
