@@ -50,7 +50,7 @@ END FILL
 END LIBRARY
 ";
 
-fn gds_layers() -> BTreeMap<GdsLayer, LayerId> {
+pub(super) fn gds_layers() -> BTreeMap<GdsLayer, LayerId> {
     BTreeMap::from([(GdsLayer { layer: 5, datatype: 0 }, M1), (GdsLayer { layer: 6, datatype: 0 }, M2)])
 }
 
@@ -78,7 +78,7 @@ fn gds_inverter() -> Result<Vec<u8>> {
 }
 
 /// A session with the library `cells` that has the layouts of [`gds_inverter`].
-fn with_layouts(scratch: &Scratch) -> Result<Session> {
+pub(super) fn with_layouts(scratch: &Scratch) -> Result<Session> {
     let mut session = Session::create(&scratch.0, "Cells", None)?;
     let base = session.execute(transaction(Revision(0), vec![create_library("cells")]))?.revision;
     session.import_gds("cells", gds_inverter()?.as_slice(), &gds_layers(), base, Origin::Person)?;

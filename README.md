@@ -211,6 +211,22 @@ with sloped edges that cross.
 The file may end with null bytes, which some tools use to fill the last block. The import accepts up to
 64 MiB of them and refuses anything else after the end of the library.
 
+### OASIS
+
+`export-oasis` and `import-oasis` do the same with OASIS files, which are smaller, and take the same `--layer-map` or
+`--pdk`. `--gds-library` and `--gds-limits` have no counterpart, because the format has no library name and no such
+limits:
+
+```sh
+cargo run -p siliconcraft-cli -- export-oasis ./amplifier Amp ./amplifier.oas --library analog --layer-map 1=1/0 --layer-map 2=2/0 --layer-map 3=3/0 --layer-map 4=4/0 --layer-map 5=5/0 --layer-map 10=10/0 --layer-map 11=11/0
+cargo run -p siliconcraft-cli -- add-library ./amplifier oasis
+cargo run -p siliconcraft-cli -- import-oasis ./amplifier ./amplifier.oas --library oasis --layer-map 1=1/0 --layer-map 2=2/0 --layer-map 3=3/0 --layer-map 4=4/0 --layer-map 5=5/0 --layer-map 10=10/0 --layer-map 11=11/0 --json
+```
+
+Shapes that a file repeats become copies. Placements that a file repeats at even distances stay an array. The
+format has no round wire ends, so the export writes a circle at each end, and the import reads those back. It
+refuses any other circle, and instances with a magnification or an angle other than a quarter turn.
+
 ## Importing and exporting cell abstracts
 
 A LEF file has the abstracts of cells: the area of each, its pins and the areas it blocks. Save the example of
