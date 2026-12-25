@@ -1,15 +1,13 @@
 //! GDSII Stream Format Release 6, from the public Calma manual translation:
 //! <https://github.com/nescirem/GDSII_Stream_Format/blob/9b181ad6b57037acca16f6f69e23407fa06d74e4/README.md>
 
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::io::Write;
 
-use siliconcraft_database::{CellId, CellView, Database, Geometry, Instance, Shape, ShapeId, ViewKind};
+use siliconcraft_database::{Database, Geometry, Instance, Shape, ShapeId};
 use siliconcraft_geometry::{Path, PathEnd, Point, Polygon, Rotation};
-use siliconcraft_pdk::{GdsLayer, LayerId};
 
+use crate::export::{self, Used};
 use crate::{GdsLimits, GdsOptions, Refusal, Result};
 
 mod read;
@@ -119,14 +117,8 @@ pub fn encode_gds(database: &Database, options: &GdsOptions) -> Result<Vec<u8>> 
     }
     let limits = options.limits;
     let library_name = encode_name(&options.library_name, "library", limits, LIBRARY_PUNCTUATION)?;
-    let top = layout(database, *cell_id)?;
-    let mut structures = database
-        .hierarchy(top.id)?
-        .into_iter()
-        .map(|(cell, depth)| Ok((depth, database.cell(cell)?.name.as_str(), layout(database, cell)?)))
-        .collect::<Result<Vec<_>>>()?;
-    // Emit masters before placements and choose a stable order for otherwise unrelated cells.
-    structures.sort_unstable_by_key(|&(depth, name, _)| (Reverse(depth), name));
+    let top = export::layout(WHAT, database, *cell_id)?;
+    let structures = export::reachable(WHAT, database, top)?;
 
     let mut bytes = Vec::new();
     record(&mut bytes, HEADER, &RELEASE_6.to_be_bytes())?;
@@ -134,20 +126,14 @@ pub fn encode_gds(database: &Database, options: &GdsOptions) -> Result<Vec<u8>> 
     record(&mut bytes, LIBNAME, &library_name)?;
     record(&mut bytes, UNITS, &ONE_NM_UNITS)?;
 
-    let mut names = BTreeSet::new();
-    let mut used_layers = BTreeMap::new();
-    for (_, name, view) in structures {
-        if !names.insert(name) {
-            return Err(Refusal::invalid(WHAT, format!("reachable cells share the GDSII structure name {name:?}")));
-        }
-        if !view.nets.is_empty() || !view.ports.is_empty() {
-            return Err(Refusal::unsupported(WHAT, format!("layout {name:?} contains nets or ports")));
-        }
+    let mut used = Used::new(WHAT, &options.layer_map);
+    for (name, view) in structures {
+        used.cell("GDSII structure", name, view)?;
         let structure_name = encode_name(name, "structure", limits, STRUCTURE_PUNCTUATION)?;
         record(&mut bytes, BGNSTR, &DATES)?;
         record(&mut bytes, STRNAME, &structure_name)?;
         for shape in view.shapes.values() {
-            write_shape(&mut bytes, shape, options, &mut used_layers)?;
+            write_shape(&mut bytes, shape, limits, &mut used)?;
         }
         for instance in view.instances.values() {
             write_reference(&mut bytes, instance, &database.cell(instance.master)?.name, limits)?;
@@ -159,30 +145,15 @@ pub fn encode_gds(database: &Database, options: &GdsOptions) -> Result<Vec<u8>> 
     Ok(bytes)
 }
 
-fn layout(database: &Database, cell: CellId) -> Result<&CellView> {
-    let view = database.find_view(cell, ViewKind::Layout)?.ok_or_else(|| {
-        let name = database.cell(cell).map(|cell| cell.name.as_str()).unwrap_or_default();
-        Refusal::invalid(WHAT, format!("cell {name:?} has no layout view"))
-    })?;
-    database.view(view)
-}
-
-fn write_shape(bytes: &mut Vec<u8>, shape: &Shape, options: &GdsOptions, used: &mut BTreeMap<GdsLayer, LayerId>) -> Result<()> {
-    let &layer = options
-        .layer_map
-        .get(&shape.layer)
-        .ok_or_else(|| Refusal::invalid(WHAT, format!("shape {:?} uses unmapped layer {:?}", shape.id, shape.layer)))?;
-    if options.limits == GdsLimits::Release6 && (layer.layer > RELEASE_6_LAYER || layer.datatype > RELEASE_6_LAYER) {
+fn write_shape(bytes: &mut Vec<u8>, shape: &Shape, limits: GdsLimits, used: &mut Used) -> Result<()> {
+    let layer = used.mapped(shape)?;
+    if limits == GdsLimits::Release6 && (layer.layer > RELEASE_6_LAYER || layer.datatype > RELEASE_6_LAYER) {
         return Err(Refusal::invalid(
             WHAT,
             format!("native layer {:?} maps to {layer:?}; Release 6 layers and datatypes must be in 0..={RELEASE_6_LAYER}", shape.layer),
         ));
     }
-    if let Some(previous) = used.insert(layer, shape.layer)
-        && previous != shape.layer
-    {
-        return Err(Refusal::invalid(WHAT, format!("native layers {previous:?} and {:?} both map to {layer:?}", shape.layer)));
-    }
+    used.layer(shape, layer)?;
     let (element, kind) = match &shape.geometry {
         Geometry::Rect(_) | Geometry::Polygon(_) => (BOUNDARY, DATATYPE),
         Geometry::Path(_) => (PATH, DATATYPE),
@@ -194,34 +165,28 @@ fn write_shape(bytes: &mut Vec<u8>, shape: &Shape, options: &GdsOptions, used: &
     record(bytes, kind, &layer.datatype.to_be_bytes())?;
     match &shape.geometry {
         Geometry::Rect(rect) => {
+            export::check_rectangle(WHAT, shape.id, *rect)?;
             let (min, max) = (rect.min, rect.max);
-            if min.x >= max.x || min.y >= max.y {
-                return Err(Refusal::invalid(WHAT, format!("shape {:?} has a rectangle without positive area", shape.id)));
-            }
             let corners = [min, Point { x: max.x, y: min.y }, max, Point { x: min.x, y: max.y }];
             record(bytes, XY, &closed_xy(shape.id, &corners)?)?;
         }
-        Geometry::Polygon(polygon) => record(bytes, XY, &polygon_xy(shape.id, polygon, options.limits)?)?,
-        Geometry::Path(path) => write_path_body(bytes, shape.id, path, options.limits)?,
+        Geometry::Polygon(polygon) => record(bytes, XY, &polygon_xy(shape.id, polygon, limits)?)?,
+        Geometry::Path(path) => write_path_body(bytes, shape.id, path, limits)?,
         Geometry::Label { at, text } => {
             record(bytes, XY, &open_xy(shape.id, &[*at])?)?;
-            record(bytes, STRING, &encode_label(shape.id, text, options.limits)?)?;
+            record(bytes, STRING, &encode_label(shape.id, text, limits)?)?;
         }
     }
     record(bytes, ENDEL, &[])
 }
 
 fn write_path_body(bytes: &mut Vec<u8>, id: ShapeId, path: &Path, limits: GdsLimits) -> Result<()> {
-    if path.points.len() < 2 {
-        return Err(Refusal::unsupported(WHAT, format!("shape {id:?} is a path with fewer than two points")));
-    }
+    export::check_length(WHAT, id, path)?;
     let max = max_pairs(limits);
     if path.points.len() > max {
         return Err(too_long(id, "points", path.points.len(), max, MAX_PAIRS));
     }
-    if path.width < 0 {
-        return Err(Refusal::invalid(WHAT, format!("shape {id:?} is a path of negative width {}", path.width)));
-    }
+    export::check_width(WHAT, id, path)?;
     let (path_type, extensions) = match path.end {
         PathEnd::Flush => (0i16, None),
         PathEnd::Round => (1, None),
@@ -243,9 +208,7 @@ fn write_path_body(bytes: &mut Vec<u8>, id: ShapeId, path: &Path, limits: GdsLim
 }
 
 fn write_reference(bytes: &mut Vec<u8>, instance: &Instance, master: &str, limits: GdsLimits) -> Result<()> {
-    if !instance.parameters.is_empty() {
-        return Err(Refusal::unsupported(WHAT, format!("instance {:?} has parameters", instance.id)));
-    }
+    export::check_instance(WHAT, instance)?;
     let transform = instance.transform;
     let kind = if instance.array.is_some() { AREF } else { SREF };
     record(bytes, kind, &[])?;
@@ -359,15 +322,11 @@ fn polygon_xy(id: ShapeId, polygon: &Polygon, limits: GdsLimits) -> Result<Vec<u
     if points.len() > max {
         return Err(too_long(id, "vertices", points.len(), max, MAX_PAIRS - 1));
     }
-    if points.len() < 3 || points.first() == points.last() || points.windows(2).any(|edge| edge[0] == edge[1]) {
-        return Err(Refusal::invalid(WHAT, format!("shape {id:?} must have at least three vertices and no zero-length polygon edges")));
-    }
+    export::check_vertices(WHAT, id, polygon)?;
     // Check coordinate bounds before calling the polygon predicates. Their i128 intermediates
     // fit for the full GDSII i32 range and this vertex limit.
     let xy = closed_xy(id, points)?;
-    if polygon.signed_area2()? == 0 || !polygon.is_simple()? {
-        return Err(Refusal::invalid(WHAT, format!("shape {id:?} is a degenerate or non-simple polygon")));
-    }
+    export::check_boundary(WHAT, id, polygon)?;
     Ok(xy)
 }
 

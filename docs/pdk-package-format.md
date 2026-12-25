@@ -921,6 +921,10 @@ package preserves its digest.
 The loader checks the file list and metadata again after reading a package and refuses observed
 changes during the read.
 
+The digest is of the exact bytes. Git on Windows often changes the line ends of text files at checkout, and the package
+is then refused as another one. If you keep packages in Git, put a file `.gitattributes` with the line `* -text` in the
+folder above them, and not in a package.
+
 ## Binding a project to a package
 
 `siliconcraft-cli new --pdk` makes a project with the lock of a package. `add-package` gives the lock to a project

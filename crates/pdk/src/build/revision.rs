@@ -25,9 +25,10 @@ pub(super) fn find(source: &Path, stated: Option<&str>) -> Result<(String, Revis
         }
         (Ok(found), _) => Ok((found, RevisionSource::Git)),
         (Err(_), Some(stated)) => Ok((stated.to_owned(), RevisionSource::Stated)),
-        (Err(reason), None) => {
-            Err(Refusal::invalid(WHAT, format!("{} does not say its revision: {reason}. State the commit that you downloaded", source.display())))
-        }
+        (Err(reason), None) => Err(Refusal::invalid(
+            WHAT,
+            format!("{} does not say its revision: {reason}. State the commit that you downloaded with --revision <commit>", source.display()),
+        )),
     }
 }
 

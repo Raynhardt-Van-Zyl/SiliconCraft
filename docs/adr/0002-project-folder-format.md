@@ -150,7 +150,8 @@ as it was before a merge. It is a project of its own, and nothing else reads it.
 - **A technology lock can be added later.** Amended on 2026-12-24: a project that was made without a PDK package can
   get one, once. The engine compares the design with the package and refuses one that the design can't be used with.
   Then storage adds `technology.lock` and changes no other file. The format stays the same and so does the schema, so
-  version 0.1.0 opens the project with its package.
+  version 0.1.0 opens the project. It also loads the package, unless that has a field that 0.1.0 does not know, such as
+  `finger_count` or `abutted_min_nm` in the package for IHP SG13G2. Then it opens the project only without the package.
   - It is added under the lock on `project.toml`, after an interrupted save is finished, and only if the folder holds
     the design that was compared. The contents are flushed in `technology.lock.siliconcraft-tmp`, which is then
     renamed, and on Unix the folder is flushed. After a crash or a power loss at any moment the project has the whole

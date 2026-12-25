@@ -14,6 +14,7 @@ mod lef;
 mod lvs;
 mod merging;
 mod nets;
+mod oasis;
 mod package;
 mod saves;
 mod schematics;
