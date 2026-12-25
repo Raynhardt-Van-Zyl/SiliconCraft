@@ -215,6 +215,14 @@ impl Database {
         Ok(out)
     }
 
+    /// How many shapes and placed cells are under a view, its own included and each array element counted. Nothing is
+    /// expanded for this, so it can be asked before something that is. A placed cell without the view that is drawn counts as
+    /// empty.
+    pub fn placed_count(&self, view: ViewId) -> Result<u128> {
+        let size = self.flat_size(self.view(view)?)?;
+        Ok(size.shapes.saturating_add(size.placements))
+    }
+
     /// How large the result of flattening a view is. A master without the view that it needs counts as
     /// empty: flattening refuses it when it gets there.
     fn flat_size(&self, top: &CellView) -> Result<FlatSize> {

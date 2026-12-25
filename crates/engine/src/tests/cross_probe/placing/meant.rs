@@ -206,6 +206,24 @@ fn records_are_followed_through_placed_blocks() -> TestResult {
         assert_eq!(meant(&chip, &probe, &block.name)?.bounds, Some(block.bounds));
     }
 
+    // The same in a block that is turned, and in one of those that is turned once more.
+    let (one, two) = (
+        Transform { offset: p(100_000, -5000), rotation: Rotation::R90, mirror_x: true },
+        Transform { offset: p(-3000, 70_000), rotation: Rotation::R270, mirror_x: false },
+    );
+    let middle = chip.schematic("MIDDLE", ports, &[("X1", "INV", "", ports)])?;
+    let which = placed_at(&chip, middle, "X1", one);
+    place(&mut chip, middle, which)?;
+    let outer = chip.schematic("OUTER", ports, &[("X1", "MIDDLE", "", ports)])?;
+    let which = placed_at(&chip, outer, "X1", two);
+    let layout = place(&mut chip, outer, which)?.layout.ok_or("no layout")?;
+    let probe = chip.probe(layout, outer)?;
+    for cell in &cells.placed {
+        let place = meant(&chip, &probe, &format!("X1/X1/{}", cell.name))?;
+        assert_eq!(place.bounds, Some(moved(&two, moved(&one, cell.bounds))));
+        assert!(matches!(place.check, LinkCheck::Agrees(_)), "{:?}", place.check);
+    }
+
     // One block alone, with the names of the nets on its own tracks.
     let one = chip.schematic("ONE", ports, &[("X1", "INV", "", ports)])?;
     let report = place(&mut chip, one, MISSING)?;

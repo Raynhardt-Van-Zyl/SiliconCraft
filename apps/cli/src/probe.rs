@@ -385,7 +385,7 @@ impl Printer<'_> {
     /// The cell that was placed for the asked instance, and what that is worth.
     fn meant_text(&self, lines: &mut Vec<String>, MeantPlace { path, bounds, check }: &MeantPlace, links: &[DeviceLink]) -> Result<()> {
         let names = cut(&self.layout_names(path)?.join("/"));
-        let within = bounds.as_ref().map_or_else(|| "with nothing in it".to_owned(), |bounds| format!("within {}", box_text(bounds)));
+        let within = bounds.as_ref().map_or_else(|| "with no known box".to_owned(), |bounds| format!("within {}", box_text(bounds)));
         lines.push(format!("The cell that was placed for it is {}, {within}", quoted(&names)));
         lines.push(format!("  {}", check_text(check, |path| self.path_text(path))?));
         let is_one_of_several = links.iter().any(|link| link.layout.len() > 1 || link.schematic.len() > 1);

@@ -3,18 +3,21 @@
 use std::collections::BTreeSet;
 
 use siliconcraft_database::{DatabaseParts, LayoutLink};
-use siliconcraft_pdk::Technology;
+use siliconcraft_pdk::{DesignRule, LayerDef, Permission, Technology};
 
 use super::*;
 use crate::placing::Limits as PlacingLimits;
-use crate::{CellFrom, Contradiction, LinkCheck, PinMetal, PlaceReport, PlaceRequest, PlacedLayout, PresentState, Which};
+use crate::{CellFrom, CellName, Contradiction, LinkCheck, PinMetal, PlaceReport, PlaceRequest, PlacedLayout, PresentState, Which};
 
+mod limits;
 mod meant;
 mod random;
 
 const MISSING: Which = Which::Missing { distance: None };
 const PACKAGE: &str = "example";
 const NETS: &str = "Y A VSS VSS";
+/// More than any test here takes.
+const ENOUGH: PlacingLimits = PlacingLimits { placed: 3, shapes: 100, islands: 100, compared: 1000, steps: 100_000 };
 
 fn request(schematic: ViewId, which: Which) -> PlaceRequest {
     PlaceRequest { schematic, which, bulk_contact: true, ignore: vec![] }
@@ -179,7 +182,7 @@ fn an_empty_layout_gets_a_row_and_one_undo_takes_it_all_away() -> TestResult {
     let expected = PlacedLayout {
         instance: chip.instance(schematic, "M1"),
         name: "M1".into(),
-        master: (PACKAGE.into(), first.master.1.clone()),
+        master: CellName { library: PACKAGE.into(), cell: first.master.cell.clone() },
         source: CellFrom::Generated,
         params: Some(MosParams { device: "nmos_core".into(), finger_width: 300, length: 100, fingers: 1, multiplier: 1, bulk_contact: true }),
         transform: at(170, 250),
@@ -226,7 +229,7 @@ fn equal_transistors_share_a_cell_and_a_second_call_changes_nothing() -> TestRes
     let schematic = chip.schematic("CELL", "Y A VSS", &parts)?;
     let report = place(&mut chip, schematic, MISSING)?;
     let layout = report.layout.ok_or("no layout")?;
-    let cells: Vec<_> = report.placed.iter().map(|placed| placed.master.1.as_str()).collect();
+    let cells: Vec<_> = report.placed.iter().map(|placed| &*placed.master.cell).collect();
     assert_eq!((cells[0], cells[0]), (cells[1], cells[2]));
     assert_eq!(cells.iter().collect::<BTreeSet<_>>().len(), 3);
     assert_eq!(report.placed.iter().map(|placed| &placed.source).filter(|source| **source == CellFrom::Generated).count(), 5);
@@ -255,7 +258,7 @@ fn equal_transistors_share_a_cell_and_a_second_call_changes_nothing() -> TestRes
     let right = chip.session.database.bounding_box(layout)?.max.x;
     let more = place(&mut chip, schematic, MISSING)?;
     let [only] = &more.placed[..] else { return Err("not one cell".into()) };
-    assert_eq!((only.name.as_str(), &only.source, only.master.1.as_str()), ("M6", &CellFrom::Reused, cells[0]));
+    assert_eq!((only.name.as_str(), &only.source, &*only.master.cell), ("M6", &CellFrom::Reused, cells[0]));
     assert_eq!((only.bounds.min.x, more.present.len()), (right + 120, 5));
     Ok(())
 }
@@ -381,7 +384,7 @@ fn a_position_is_where_the_origin_of_the_cell_goes() -> TestResult {
     let turned = Transform { offset: p(5000, 0), rotation: Rotation::R90, mirror_x: true };
     let which = placed_at(&chip, schematic, "M2", turned);
     let report = place(&mut chip, schematic, which)?;
-    let cell = chip.session.database.find_cell(chip.session.database.libraries().last().ok_or("none")?.id, &report.placed[0].master.1)?;
+    let cell = chip.session.database.find_cell(chip.session.database.libraries().last().ok_or("none")?.id, &report.placed[0].master.cell)?;
     let view = chip.session.database.find_view(cell, ViewKind::Layout)?.ok_or("no view")?;
     assert_eq!((report.placed[0].transform, report.placed[0].bounds), (turned, moved(&turned, chip.session.database.bounding_box(view)?)));
     let layout = report.layout.ok_or("no layout")?;
@@ -402,9 +405,9 @@ fn blocks_are_placed_with_their_own_layout_and_devices_are_generated() -> TestRe
     chip.run(vec![Command::AddShape { view, layer: ACTIVE, geometry: boxed(0, 0, 100, 100) }])?;
 
     let report = place(&mut chip, schematic, MISSING)?;
-    let masters: Vec<_> = report.placed.iter().map(|placed| (placed.name.as_str(), placed.master.0.as_str(), &placed.source)).collect();
+    let masters: Vec<_> = report.placed.iter().map(|placed| (placed.name.as_str(), &*placed.master.library, &placed.source)).collect();
     assert_eq!(masters, [("X1", LIBRARY, &CellFrom::DesignCell), ("M1", PACKAGE, &CellFrom::Generated), ("X2", LIBRARY, &CellFrom::DesignCell)]);
-    assert_eq!((report.placed[0].master.1.as_str(), &report.placed[0].params, report.placed[0].pins.len()), ("INV", &None, 0));
+    assert_eq!((&*report.placed[0].master.cell, &report.placed[0].params, report.placed[0].pins.len()), ("INV", &None, 0));
     assert_eq!(report.placed[0].bounds.min, p(0, 0));
     let layout = report.layout.ok_or("no layout")?;
     assert_eq!(transistors(&chip, layout)?.len(), 5);
@@ -507,7 +510,7 @@ fn a_cell_that_is_there_already_is_compared_with_what_is_asked_now() -> TestResu
     let edited = chip.session.database.cell(master)?.name.clone();
     let [one, two] = &report.placed[..] else { return Err("not two cells".into()) };
     assert_eq!((one.transform, one.replaced, two.replaced, report.distance), (away, Some(first), Some(second), None));
-    assert_eq!(one.master.1, format!("{edited}_2"));
+    assert_eq!(*one.master.cell, format!("{edited}_2"));
     assert_eq!((&one.source, &two.master), (&CellFrom::BesideEdited { edited: edited.clone() }, &one.master));
     assert_eq!(states(&report), [("M3", &PresentState::Current)]);
     assert_eq!(links(&chip, layout, schematic), [to("M1", "M1"), to("M2", "M2"), to("M3", "M3")]);
@@ -518,7 +521,10 @@ fn a_cell_that_is_there_already_is_compared_with_what_is_asked_now() -> TestResu
     let which = named(&chip, schematic, "M1");
     chip.run(vec![Command::RemoveInstance { view: layout, instance: report.present[0].placed }])?;
     let report = chip.session.preview_layouts(&request(schematic, which.clone()), chip.base())?;
-    assert_eq!((&report.placed[0].master.1, &report.placed[0].source), (&format!("{edited}_2"), &CellFrom::BesideEdited { edited: edited.clone() }));
+    assert_eq!(
+        (&*report.placed[0].master.cell, &report.placed[0].source),
+        (format!("{edited}_2").as_str(), &CellFrom::BesideEdited { edited: edited.clone() })
+    );
     let home = chip.session.database.cell(master)?.library;
     let beside = chip.session.database.find_cell(home, &format!("{edited}_2"))?;
     let view = chip.session.database.find_view(beside, ViewKind::Layout)?.ok_or("no view")?;
@@ -574,6 +580,11 @@ fn only_a_cell_that_is_to_be_replaced_gives_way() -> TestResult {
     take_away(&mut chip, schematic, "M2")?;
     let report = place(&mut chip, schematic, MISSING)?;
     assert_eq!((report.gone.as_slice(), report.needs_attention(), report.changes.is_some()), (&["M2".to_owned()][..], true, false));
+    // Its transistor could be that of a new instance, and the refusal says which cell it is in.
+    let placement = Placement { name: "M3".into(), transform: at(50_000, 0), touch: PinTouch::Refuse };
+    let values = [("w".to_owned(), "300n".to_owned()), ("l".to_owned(), "150n".to_owned())];
+    chip.session.add_device(schematic, "pmos_low_vt", &values, placement, chip.base(), Origin::Person)?;
+    assert_refused(&mut chip, &request(schematic, MISSING), &["in the cell \"M2\", whose instance is gone from the schematic. Name the instances"]);
     Ok(())
 }
 
@@ -651,20 +662,19 @@ fn limits_are_checked_before_anything_is_placed() -> TestResult {
     let parts = [("M1", "nmos_core", "w=300n l=100n", NETS), ("M2", "nmos_core", "w=300n l=105n", NETS), ("M3", "nmos_core", "w=300n l=105n", NETS)];
     let schematic = chip.schematic("CELL", "Y A VSS", &parts)?;
     let plan = |which, limits| chip.session.plan_layouts(&request(schematic, which), chip.base(), limits).map(|(report, _)| report.placed.len());
-    let few = PlacingLimits { placed: 2, shapes: 100, islands: 100 };
+    let few = PlacingLimits { placed: 2, ..ENOUGH };
     let refusal = plan(MISSING, few).unwrap_err().to_string();
     assert!(refusal.contains("3 instances are above the limit of 2 in one call"), "{refusal}");
     assert!(plan(named(&chip, schematic, "M1 M2 M3"), few).is_err());
     assert_eq!(plan(named(&chip, schematic, "M1 M2"), few), Ok(2));
     // Each different transistor has 18 shapes, and the third is like the second.
-    let enough = PlacingLimits { placed: 3, shapes: 100, islands: 100 };
-    let refusal = plan(MISSING, PlacingLimits { shapes: 35, ..enough }).unwrap_err().to_string();
+    let refusal = plan(MISSING, PlacingLimits { shapes: 35, ..ENOUGH }).unwrap_err().to_string();
     assert!(refusal.contains("the different transistors have 36 shapes or more, above the limit of 35 in one call"), "{refusal}");
-    assert_eq!(plan(MISSING, PlacingLimits { shapes: 36, ..enough }), Ok(3));
+    assert_eq!(plan(MISSING, PlacingLimits { shapes: 36, ..ENOUGH }), Ok(3));
     // Each placed cell has four pins of one piece in the report, and two of them share a cell.
-    let refusal = plan(MISSING, PlacingLimits { islands: 11, ..enough }).unwrap_err().to_string();
+    let refusal = plan(MISSING, PlacingLimits { islands: 11, ..ENOUGH }).unwrap_err().to_string();
     assert!(refusal.contains("the pins of the placed cells have 12 pieces of metal, above the limit of 11 in one call"), "{refusal}");
-    assert_eq!(plan(MISSING, PlacingLimits { islands: 12, ..enough }), Ok(3));
+    assert_eq!(plan(MISSING, PlacingLimits { islands: 12, ..ENOUGH }), Ok(3));
     // A single transistor of more shapes than a generator makes is refused by the generator.
     set(&mut chip, schematic, "M1", &[("m", "4294967295")])?;
     let which = named(&chip, schematic, "M1");
@@ -696,6 +706,120 @@ fn replacing_adds_or_leaves_out_the_bulk_contact() -> TestResult {
     Ok(())
 }
 
+/// Both cells have a record, and the transistor where they cross is in neither of them.
+#[test]
+fn a_transistor_of_two_placed_cells_together_can_be_what_is_missing() -> TestResult {
+    let mut chip = Chip::new()?;
+    let (gate, rest): (Shapes, Shapes) = N.shapes().into_iter().partition(|(layer, _)| *layer == GATE);
+    for (name, shapes) in [("GATE", gate), ("REST", rest)] {
+        chip.schematic(name, "A", &[])?;
+        chip.layout(name, shapes, &[])?;
+    }
+    let parts = [("X1", "GATE", "", "A"), ("X2", "REST", "", "A"), ("M1", "nmos_core", "w=240n l=100n", "A A A A")];
+    let schematic = chip.schematic("TOP", "A", &parts)?;
+    for name in ["X1", "X2"] {
+        let which = placed_at(&chip, schematic, name, at(0, 0));
+        place(&mut chip, schematic, which)?;
+    }
+    assert_eq!(transistors(&chip, chip.session.find_layout(LIBRARY, "TOP")?)?.len(), 1);
+    assert_refused(&mut chip, &request(schematic, MISSING), &["in no cell placed for an instance, or not wholly"]);
+    Ok(())
+}
+
+/// The cell of M1 is replaced by a wider one, and M2 is placed in the same call.
+#[test]
+fn a_row_begins_right_of_the_cells_that_replace_others() -> TestResult {
+    let (mut chip, schematic) = pair()?;
+    let which = named(&chip, schematic, "M1");
+    let old = place(&mut chip, schematic, which)?.placed[0].bounds;
+    set(&mut chip, schematic, "M1", &[("m", "3")])?;
+    let which = replaced(&chip, schematic, "M1 M2");
+    let report = place(&mut chip, schematic, which)?;
+    let [new, next] = &report.placed[..] else { return Err("not two cells".into()) };
+    assert!(new.replaced.is_some() && new.bounds.max.x > old.max.x + 120, "{old:?} {new:?}");
+    assert_eq!((next.bounds.min.x, report.distance), (new.bounds.max.x + 120, Some(120)));
+    Ok(())
+}
+
+/// The spacing of a cut is part of its via, and a rule between two layers counts for a cell that has only the second one.
+#[test]
+fn a_distance_comes_from_every_rule_that_names_a_layer() -> TestResult {
+    let mut chip = Chip::new()?;
+    chip.schematic("BLOCK", "A", &[])?;
+    chip.layout("BLOCK", vec![(VIA1, boxed(0, 0, 20, 20)), (METAL2, boxed(0, 0, 200, 200))], &[])?;
+    let schematic = chip.schematic("TOP", "A", &[("X1", "BLOCK", "", "A")])?;
+    let distance = |chip: &Chip| -> Result<Option<i64>> { Ok(chip.session.preview_layouts(&request(schematic, MISSING), chip.base())?.distance) };
+    let before = distance(&chip)?.ok_or("no row")?;
+    let technology = chip.session.technology.as_mut().ok_or("no technology")?;
+    let mut rule = technology.rules.first().ok_or("no rule")?.clone();
+    let of_cut = before + 400;
+    technology.vias.iter_mut().filter(|via| via.cut == VIA1).for_each(|via| via.cut_spacing = of_cut);
+    assert_eq!(distance(&chip)?, Some(of_cut));
+    rule.rule = DesignRule::MinSpacing { layer: NWELL, other: Some(METAL2), overlap: Permission::Forbidden, spacing: of_cut + 100 };
+    chip.session.technology.as_mut().ok_or("no technology")?.rules.push(rule);
+    assert_eq!(distance(&chip)?, Some(of_cut + 100));
+    let small = Which::Missing { distance: Some(of_cut) };
+    assert_refused(&mut chip, &request(schematic, small), &["is too small", &format!("asks for {} nm", of_cut + 100)]);
+    Ok(())
+}
+
+/// Every shape is as it was generated, and the cell would still give M2 something that nobody asked for.
+#[test]
+fn a_shared_cell_with_a_net_or_a_placed_cell_in_it_is_an_edited_one() -> TestResult {
+    for is_net in [true, false] {
+        let mut chip = Chip::new()?;
+        let parts = [("M1", "nmos_core", "w=300n l=100n", NETS), ("M2", "nmos_core", "w=300n l=100n", NETS)];
+        let schematic = chip.schematic("CELL", "Y A VSS", &parts)?;
+        chip.layout("LEAF", vec![(METAL2, boxed(0, 0, 200, 200))], &[])?;
+        let which = named(&chip, schematic, "M1");
+        let report = place(&mut chip, schematic, which)?;
+        let first = chip.session.database.view(report.layout.ok_or("no layout")?)?.instances.values().next().ok_or("no cell")?.master;
+        let view = chip.session.database.find_view(first, ViewKind::Layout)?.ok_or("no view")?;
+        let leaf = chip.cell("LEAF")?;
+        chip.run(vec![if is_net {
+            Command::CreateNet { view, name: "extra".into() }
+        } else {
+            Command::PlaceInstance { view, master: leaf, name: "extra".into(), transform: at(0, 0) }
+        }])?;
+        let which = named(&chip, schematic, "M2");
+        let report = place(&mut chip, schematic, which)?;
+        assert!(matches!(report.placed[0].source, CellFrom::BesideEdited { .. }), "{is_net}: {:?}", report.placed[0]);
+    }
+    Ok(())
+}
+
+/// A library that nobody may change can still give the cell that it has.
+#[test]
+fn a_read_only_library_gets_no_new_cell() -> TestResult {
+    let mut chip = Chip::new()?;
+    let parts = [("M1", "nmos_core", "w=300n l=100n", NETS), ("M2", "nmos_core", "w=300n l=100n", NETS), ("M3", "nmos_core", "w=600n l=100n", NETS)];
+    let schematic = chip.schematic("CELL", "Y A VSS", &parts)?;
+    let which = named(&chip, schematic, "M1");
+    place(&mut chip, schematic, which)?;
+    let mut parts = chip.session.database.to_parts();
+    parts.libraries.iter_mut().filter(|library| library.name == PACKAGE).for_each(|library| library.read_only = true);
+    chip.session.database = Database::from_parts(parts)?;
+    let which = named(&chip, schematic, "M2 M3");
+    let expected = ["\"M3\": library \"example\" is read-only, so the cell of the transistor cannot be added"];
+    assert_refused(&mut chip, &request(schematic, which), &expected);
+    let which = named(&chip, schematic, "M2");
+    assert_eq!(place(&mut chip, schematic, which)?.placed[0].source, CellFrom::Reused);
+    Ok(())
+}
+
+/// Somebody can draw a circuit of that name. It is not the transistor of the package.
+#[test]
+fn a_cell_with_the_name_of_a_device_and_a_schematic_is_not_generated() -> TestResult {
+    let (mut chip, schematic) = pair()?;
+    let instance = chip.instance(schematic, "M1");
+    let cell = chip.session.database.view(schematic)?.instances.get(&instance).ok_or("no M1")?.master;
+    chip.run(vec![Command::AddView { cell, kind: ViewKind::Schematic }])?;
+    let which = named(&chip, schematic, "M1");
+    let expected = ["\"M1\": cell \"nmos_core\" has a schematic, so it is not the PDK device of that name"];
+    assert_refused(&mut chip, &request(schematic, which), &expected);
+    Ok(())
+}
+
 /// A design can have a cell for one device in two libraries, and both ask for the same transistor.
 #[test]
 fn two_libraries_with_a_cell_for_the_device_share_the_transistor() -> TestResult {
@@ -721,9 +845,17 @@ fn a_row_does_not_begin_beside_a_cell_of_unknown_size() -> TestResult {
     let master = chip.cell("MACRO")?;
     chip.run(vec![Command::PlaceInstance { view: layout, master, name: "X1".into(), transform: at(0, 0) }])?;
     let which = named(&chip, schematic, "M1");
-    assert_refused(&mut chip, &request(schematic, which), &["cell \"MACRO\" is placed but has no Layout view"]);
+    let expected = ["no place beside the layout, because cell \"MACRO\" is placed but has no Layout view. Give each instance a position"];
+    assert_refused(&mut chip, &request(schematic, which), &expected);
     let which = placed_at(&chip, schematic, "M1", at(4000, 0));
     assert_eq!(place(&mut chip, schematic, which)?.placed.len(), 1);
+    // A cell that takes the place of another one has a position.
+    set(&mut chip, schematic, "M1", &[("w", "600n")])?;
+    let which = replaced(&chip, schematic, "M1");
+    let report = place(&mut chip, schematic, which)?;
+    assert_eq!((report.placed.len(), report.placed[0].transform, report.distance), (1, at(4000, 0), None));
+    let which = replaced(&chip, schematic, "M1 M2");
+    assert_refused(&mut chip, &request(schematic, which), &expected);
     Ok(())
 }
 

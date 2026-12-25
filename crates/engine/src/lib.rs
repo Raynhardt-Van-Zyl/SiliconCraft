@@ -88,8 +88,8 @@ mod simulation;
 mod tests;
 
 pub use cross_probe::{
-    Contradiction, CrossProbe, DeviceLink, DrawnDevice, InstanceAnswer, LinkCheck, MAX_LISTED, MAX_PROBE_HITS, MeantPlace, NetCounterpart, NetLink,
-    NoLink, PlaceAnswer, PlacedDevice, PlacedNet,
+    Contradiction, CrossProbe, DeviceLink, DrawnDevice, InstanceAnswer, LinkCheck, MAX_CHECK_STEPS, MAX_LISTED, MAX_PROBE_HITS, MeantPlace,
+    NetCounterpart, NetLink, NoLink, PlaceAnswer, PlacedDevice, PlacedNet,
 };
 pub use lef::{LefExport, LefImport};
 pub use merging::{
@@ -98,8 +98,8 @@ pub use merging::{
 };
 pub use package::{OffGridLayout, PackageFit, UncheckedLayout, UsedLayer};
 pub use placing::{
-    CellFrom, MAX_GENERATED_SHAPES, MAX_PIN_ISLANDS, MAX_PLACED, PinMetal, PlaceReport, PlaceRequest, PlacedLayout, PresentLayout, PresentState,
-    Which,
+    CellFrom, MAX_COMPARED, MAX_GENERATED_SHAPES, MAX_PIN_ISLANDS, MAX_PLACED, PinMetal, PlaceReport, PlaceRequest, PlacedLayout, PresentLayout,
+    PresentState, Which,
 };
 pub use schematics::{PinTouch, Placement, SchematicDraft, SchematicErc, SchematicNetlist, SchematicObject};
 #[cfg(not(target_family = "wasm"))]
@@ -562,6 +562,19 @@ fn quoted(text: &str) -> String {
         Some((end, _)) => format!("{:?}...", &text[..end]),
         None => format!("{text:?}"),
     }
+}
+
+/// The most characters of a reason that a report has beside very many objects.
+const REASON: usize = 1000;
+
+/// Why something was refused. A reason can quote names of any length, and this one is kept for each of many objects.
+fn short_reason(refusal: Refusal) -> String {
+    let mut reason = schematics::reason(refusal);
+    if let Some((end, _)) = reason.char_indices().nth(REASON) {
+        reason.truncate(end);
+        reason.push_str("...");
+    }
+    reason
 }
 
 fn absolute_dir(what: &'static str, dir: &Path) -> Result<PathBuf> {

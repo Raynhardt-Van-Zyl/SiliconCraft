@@ -50,16 +50,17 @@ impl ShapeIndex {
         Ok(Self { groups: LayoutGroups::build(database, layout, cover)?, pieces })
     }
 
-    /// The placed shapes on these layers that share area with a rectangle, by path and then by shape. `None` if that takes
-    /// more than `most` steps: one for each group, shape and piece whose box is looked at.
-    pub(super) fn sharing_area(&self, area: &Rect, layers: [LayerId; 2], most: usize) -> Result<Option<Vec<PlacedShape>>> {
+    /// The placed shapes on these layers that share area with a rectangle, by path and then by shape. Each group, shape and
+    /// piece whose box is looked at takes one of the steps that are `left`. `None` if there are too few.
+    pub(super) fn sharing_area(&self, area: &Rect, layers: [LayerId; 2], left: &mut usize) -> Result<Option<Vec<PlacedShape>>> {
         let mut words = vec![0; self.groups.layers().len().div_ceil(64)];
         for position in layers.iter().filter_map(|layer| self.groups.layers().binary_search(layer).ok()) {
             words[position / 64] |= 1 << (position % 64);
         }
-        let mut finder = Finder { index: self, area: (*area).into(), layers: words, left: most, found: Vec::new(), is_complete: true };
+        let mut finder = Finder { index: self, area: (*area).into(), layers: words, left: *left, found: Vec::new(), is_complete: true };
         self.groups.walk(&WideBox::from(*area), &mut finder)?;
-        let Finder { mut found, is_complete, .. } = finder;
+        let Finder { mut found, is_complete, left: rest, .. } = finder;
+        *left = rest;
         found.sort_unstable();
         Ok(is_complete.then_some(found))
     }

@@ -6,8 +6,8 @@ use std::path::PathBuf;
 
 use serde_json::json;
 use siliconcraft_engine::{
-    CellFrom, InstanceId, LayerId, Origin, PathStep, PinMetal, PlaceReport, PlaceRequest, PlacedLayout, Point, PresentLayout, PresentState, Rotation,
-    Session, Transform, ViewId, Which,
+    CellFrom, CellName, InstanceId, LayerId, Origin, PathStep, PinMetal, PlaceReport, PlaceRequest, PlacedLayout, Point, PresentLayout, PresentState,
+    Rotation, Session, Transform, ViewId, Which,
 };
 use siliconcraft_geometry::Coord;
 
@@ -323,7 +323,7 @@ impl Printer<'_> {
     }
 
     fn placed_text(&self, placed: &PlacedLayout) -> String {
-        let (library, cell) = &placed.master;
+        let CellName { library, cell } = &placed.master;
         let source = match &placed.source {
             CellFrom::DesignCell => "of the design".to_owned(),
             CellFrom::Generated => "generated now".to_owned(),
@@ -401,8 +401,8 @@ impl Printer<'_> {
             let members = json!({
                 "instance": placed.name,
                 "instance_id": placed.instance.0,
-                "library": placed.master.0,
-                "cell": placed.master.1,
+                "library": &*placed.master.library,
+                "cell": &*placed.master.cell,
                 "source": source_name(&placed.source),
                 "edited_cell": edited,
                 "transistor": params,

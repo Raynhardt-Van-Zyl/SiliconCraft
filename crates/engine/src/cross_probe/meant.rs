@@ -3,10 +3,10 @@
 //! The link in the layout says what was meant. It is no evidence, so nothing here changes what a comparison says about an
 //! instance. It is the other way round: the comparison says what the link is worth.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
-use super::{CrossProbe, ExtractedDevice, Linked, MAX_PROBE_HITS, NoLink, ShapeIndex, Side};
-use crate::{Basis, Extraction, InstanceId, PlacedShape, Refusal, Result, Session, Transform, ViewKind, quoted, schematics::reason};
+use super::{CrossProbe, ExtractedDevice, Linked, NoLink, ShapeIndex, Side};
+use crate::{Basis, Extraction, InstanceId, PlacedShape, Refusal, Result, Session, Transform, ViewId, ViewKind, quoted, short_reason};
 use siliconcraft_geometry::Rect;
 
 /// The most instances that a contradicted link names. All of them are counted.
@@ -50,33 +50,86 @@ pub struct MeantPlace {
     /// The placed cells from the top layout down. It is shorter than the asked path if one on the way is
     /// [another cell](Contradiction::OtherCell).
     pub path: Vec<InstanceId>,
-    /// Around everything in the cell, in the coordinates of the top layout. `None` if nothing is drawn in it.
+    /// Around everything in the cell, in the coordinates of the top layout. `None` if nothing is drawn in it, or if a layer that
+    /// the comparison does not read reaches out of the range of coordinates.
     pub bounds: Option<Rect>,
     pub check: LinkCheck,
+}
+
+/// What the checks of one call have found out and may still take. Many placed cells can lie on each other or have one large
+/// cell in them, so each by itself being small says little about all of them.
+pub(crate) struct Checks {
+    /// The steps that are left.
+    left: usize,
+    /// Whether they were too few for a check.
+    is_spent: bool,
+    /// Why the first check that could not be made was not. It says that it is undecided, which is not the same as a drawing that
+    /// does not decide it.
+    pub unmade: Option<String>,
+    /// Around what is drawn in each layout, in its own coordinates. A refusal is one of the coordinates.
+    bounds: HashMap<ViewId, Result<Option<Rect>>>,
+}
+
+impl Checks {
+    pub fn new(steps: usize) -> Self {
+        Self { left: steps, is_spent: false, unmade: None, bounds: HashMap::new() }
+    }
+
+    fn spend(&mut self, steps: usize) -> Result<()> {
+        self.left = self.left.checked_sub(steps).ok_or_else(|| self.give_up())?;
+        Ok(())
+    }
+
+    fn give_up(&mut self) -> Refusal {
+        (self.left, self.is_spent) = (0, true);
+        let reason = "too much is drawn around the transistors of the placed cells to compare them all in one call";
+        Refusal::unsupported("engine::Session::meant_place", reason)
+    }
+
+    /// The placed shapes that form a channel.
+    fn shapes_of(&mut self, shapes: &ShapeIndex, device: &ExtractedDevice) -> Result<Vec<PlacedShape>> {
+        let found = shapes.sharing_area(&device.channel, [device.active, device.gate], &mut self.left)?;
+        found.ok_or_else(|| self.give_up())
+    }
+
+    fn bounds_of(&mut self, session: &Session, layout: ViewId) -> Result<Option<Rect>> {
+        // The whole layout was extracted, so every cell in it has one, and what else is refused is empty.
+        let around = || match session.database.bounding_box(layout) {
+            Ok(bounds) => Ok(Some(bounds)),
+            Err(refusal @ Refusal::Overflow { .. }) => Err(refusal),
+            Err(_) => Ok(None),
+        };
+        self.bounds.entry(layout).or_insert_with(around).clone()
+    }
 }
 
 /// What the links of a path lead to.
 struct Followed {
     path: Vec<InstanceId>,
-    bounds: Option<Rect>,
+    bounds: Result<Option<Rect>>,
     is_other_cell: bool,
 }
 
 impl Session {
     /// The cell that was placed for the instance at this path of the schematic, with what the comparison says about it. `None`
     /// if a step has no cell with a link, or if the layout and the schematic are those of two cells.
-    pub(crate) fn meant_place(&self, probe: &CrossProbe, asked: &[InstanceId]) -> Result<Option<MeantPlace>> {
-        let Some(Followed { path, bounds, is_other_cell }) = self.follow_links(probe, asked)? else { return Ok(None) };
+    pub(crate) fn meant_place(&self, probe: &CrossProbe, asked: &[InstanceId], checks: &mut Checks) -> Result<Option<MeantPlace>> {
+        let Some(Followed { path, bounds, is_other_cell }) = self.follow_links(probe, asked, checks)? else { return Ok(None) };
         let check = if is_other_cell {
             LinkCheck::Contradicted { basis: probe.basis(), why: Contradiction::OtherCell, instead: Vec::new(), count: 0 }
         } else {
             // What is asked has an answer without the link, so a check that cannot be made does not take it away.
-            check(probe, asked, &path, bounds).unwrap_or_else(|refusal| LinkCheck::Undecided(reason(refusal)))
+            let check = bounds.clone().and_then(|bounds| check(probe, asked, &path, bounds, checks));
+            check.unwrap_or_else(|refusal| {
+                let reason = short_reason(refusal);
+                checks.unmade.get_or_insert_with(|| reason.clone());
+                LinkCheck::Undecided(reason)
+            })
         };
-        Ok(Some(MeantPlace { path, bounds, check }))
+        Ok(Some(MeantPlace { path, bounds: bounds.unwrap_or(None), check }))
     }
 
-    fn follow_links(&self, probe: &CrossProbe, asked: &[InstanceId]) -> Result<Option<Followed>> {
+    fn follow_links(&self, probe: &CrossProbe, asked: &[InstanceId], checks: &mut Checks) -> Result<Option<Followed>> {
         let design = &self.database;
         let (mut layout, mut schematic) = (probe.layout, probe.schematic);
         if design.view(layout)?.cell != design.view(schematic)?.cell {
@@ -96,9 +149,9 @@ impl Session {
             let is_other_cell = inner.is_some() && placed.master != step.master;
             let drawn = design.find_view(placed.master, ViewKind::Layout)?;
             if is_other_cell || at + 1 == asked.len() {
-                // The whole layout was extracted, so this can only be a cell in which nothing is drawn.
-                let bounds = drawn.and_then(|view| design.bounding_box(view).ok());
-                let bounds = bounds.map(|inner| Ok(Rect::from_corners(to_top.apply(inner.min)?, to_top.apply(inner.max)?))).transpose()?;
+                let moved = |inner: Rect| Ok(Rect::from_corners(to_top.apply(inner.min)?, to_top.apply(inner.max)?));
+                let inner = drawn.map_or(Ok(None), |view| checks.bounds_of(self, view));
+                let bounds = inner.and_then(|inner| inner.map(moved).transpose());
                 return Ok(Some(Followed { path, bounds, is_other_cell }));
             }
             let (Some(drawn), Some(inner)) = (drawn, inner) else { return Ok(None) };
@@ -107,31 +160,32 @@ impl Session {
         Ok(None)
     }
 
-    /// The first transistor of a layout that is not drawn wholly by one of these placed cells.
-    pub(crate) fn channel_outside(&self, extraction: &Extraction, cells: &BTreeSet<InstanceId>) -> Result<Option<ExtractedDevice>> {
+    /// The first transistor of a layout that is not drawn wholly by one of these placed cells, and what else has a part in it:
+    /// another placed cell, or `None` for the layout itself.
+    pub(crate) fn channel_outside(
+        &self,
+        extraction: &Extraction,
+        cells: &BTreeSet<InstanceId>,
+        steps: usize,
+    ) -> Result<Option<(ExtractedDevice, Option<InstanceId>)>> {
         let layers = extraction.devices().iter().flat_map(|device| [device.active, device.gate]).collect();
         let shapes = ShapeIndex::build(&self.database, extraction.view(), &layers)?;
+        let mut checks = Checks::new(steps);
         for device in extraction.devices() {
-            let shapes = shapes_of(&shapes, device, MAX_PROBE_HITS)?;
-            let mut owners = shapes.iter().map(|shape| shape.path.first().map(|step| step.instance));
-            let first = owners.next().flatten();
-            if !(first.is_some_and(|first| cells.contains(&first)) && owners.all(|owner| owner == first)) {
-                return Ok(Some(device.clone()));
+            let shapes = checks.shapes_of(&shapes, device)?;
+            let owners: BTreeSet<_> = shapes.iter().map(|shape| shape.path.first().map(|step| step.instance)).collect();
+            let is_known = |owner: &Option<InstanceId>| owner.is_some_and(|owner| cells.contains(&owner));
+            if owners.len() != 1 || !owners.iter().all(is_known) {
+                let other = owners.iter().find(|owner| !is_known(owner)).copied().flatten();
+                return Ok(Some((device.clone(), other)));
             }
         }
         Ok(None)
     }
 }
 
-/// The placed shapes that form a channel.
-fn shapes_of(shapes: &ShapeIndex, device: &ExtractedDevice, most: usize) -> Result<Vec<PlacedShape>> {
-    let found = shapes.sharing_area(&device.channel, [device.active, device.gate], most)?;
-    found.ok_or_else(|| Refusal::unsupported("engine::Session::meant_place", format!("too much is around the channel of {}", quoted(&device.name))))
-}
-
 /// What the comparison says about the transistors under a placed cell and those under the asked instance.
-fn check(probe: &CrossProbe, asked: &[InstanceId], placed: &[InstanceId], bounds: Option<Rect>) -> Result<LinkCheck> {
-    const WHAT: &str = "engine::Session::meant_place";
+fn check(probe: &CrossProbe, asked: &[InstanceId], placed: &[InstanceId], bounds: Option<Rect>, checks: &mut Checks) -> Result<LinkCheck> {
     // Every device and every channel in a group is in one only, so two sets of groups say who has whom.
     let (mut of_instance, mut of_cell) = (BTreeSet::new(), BTreeSet::new());
     let mut silent = None;
@@ -144,11 +198,14 @@ fn check(probe: &CrossProbe, asked: &[InstanceId], placed: &[InstanceId], bounds
         }
     }
 
+    if checks.is_spent {
+        return Err(checks.give_up());
+    }
     let near = bounds.map(|bounds| probe.channels.query(&bounds)).transpose()?.unwrap_or_default();
-    probe.check_hits(WHAT, near.len())?;
+    checks.spend(near.len())?;
     let mut has_channel = false;
     for device in near.into_iter().filter_map(|at| probe.extraction.devices().get(at)) {
-        let shapes = shapes_of(&probe.shapes, device, probe.limits.hits)?;
+        let shapes = checks.shapes_of(&probe.shapes, device)?;
         let is_inside =
             |shape: &&PlacedShape| shape.path.len() >= placed.len() && shape.path.iter().zip(placed).all(|(step, placed)| step.instance == *placed);
         match shapes.iter().filter(is_inside).count() {
@@ -177,7 +234,10 @@ fn check(probe: &CrossProbe, asked: &[InstanceId], placed: &[InstanceId], bounds
         for name in others.flat_map(|group| group.schematic.iter().flatten()) {
             count += 1;
             if instead.len() < INSTEAD_LISTED {
-                instead.extend(probe.names.device_path(name));
+                let path = probe.names.device_path(name);
+                // Of a deeply nested design, the paths can be much longer than what is drawn in the cell.
+                checks.spend(path.as_ref().map_or(0, Vec::len))?;
+                instead.extend(path);
             }
         }
         return Ok(LinkCheck::Contradicted { basis, why: Contradiction::OtherInstance, instead, count });

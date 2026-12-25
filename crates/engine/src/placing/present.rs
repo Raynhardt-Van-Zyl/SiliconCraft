@@ -6,8 +6,8 @@ use siliconcraft_pcell::MosParams;
 use siliconcraft_pdk::DeviceDef;
 
 use super::parameters::{mos_params, sizes};
-use super::{asked_cell, generate, holds, reason};
-use crate::{CellId, Instance, Result, Session, ViewKind};
+use super::{Limits, asked_cell, generate, holds};
+use crate::{CellId, Instance, Refusal, Result, Session, ViewKind, quoted, short_reason};
 
 /// How a placed cell compares with what its instance asks for now.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,12 +35,19 @@ type Question = (CellId, CellId, Vec<(String, String)>);
 /// Compares placed cells, each kind of question once.
 pub(super) struct States<'a> {
     session: &'a Session,
+    limits: Limits,
     known: BTreeMap<Question, (PresentState, Option<bool>)>,
+    /// The transistors in each cell that was looked into, or why they are not known.
+    drawn: BTreeMap<CellId, std::result::Result<Transistors, String>>,
+    /// How many shapes were generated.
+    shapes: usize,
+    /// How many shapes and placed cells are in the cells of `drawn`.
+    compared: u128,
 }
 
 impl<'a> States<'a> {
-    pub fn new(session: &'a Session) -> Self {
-        Self { session, known: BTreeMap::new() }
+    pub fn new(session: &'a Session, limits: Limits) -> Self {
+        Self { session, limits, known: BTreeMap::new(), drawn: BTreeMap::new(), shapes: 0, compared: 0 }
     }
 
     /// The state of `placed` in a layout for `asked` in the schematic, and whether a generated cell that is
@@ -50,15 +57,15 @@ impl<'a> States<'a> {
         if let Some(state) = self.known.get(&key) {
             return state.clone();
         }
-        let state = self.compare(asked, placed.master).unwrap_or_else(|refusal| (PresentState::Unknown { reason: reason(refusal) }, None));
+        let state = self.compare(asked, placed.master).unwrap_or_else(|refusal| (PresentState::Unknown { reason: short_reason(refusal) }, None));
         self.known.insert(key, state.clone());
         state
     }
 
-    fn compare(&self, asked: &Instance, drawn: CellId) -> Result<(PresentState, Option<bool>)> {
+    fn compare(&mut self, asked: &Instance, drawn: CellId) -> Result<(PresentState, Option<bool>)> {
         let design = &self.session.database;
         let Some(device) = asked_cell(self.session, asked)? else {
-            let name = |cell: CellId| -> Result<String> { Ok(format!("cell {:?}", design.cell(cell)?.name)) };
+            let name = |cell: CellId| -> Result<String> { Ok(format!("cell {}", cell_name(&design.cell(cell)?.name))) };
             let state =
                 if asked.master == drawn { PresentState::Current } else { PresentState::Changed { asked: name(asked.master)?, drawn: name(drawn)? } };
             return Ok((state, None));
@@ -70,44 +77,66 @@ impl<'a> States<'a> {
             return Ok((PresentState::Current, Some(bulk_contact)));
         }
         let asked = asked_transistors(&params);
-        let drawn = match self.transistors(drawn)? {
-            Ok(drawn) => drawn,
-            Err(reason) => return Ok((PresentState::Unknown { reason }, None)),
+        let found = self.drawn.remove(&drawn).unwrap_or_else(|| self.transistors(drawn).map_err(short_reason));
+        let state = match &found {
+            Ok(found) if *found == asked => PresentState::SameTransistors,
+            Ok(found) => PresentState::Changed { asked: text(&asked), drawn: text(found) },
+            Err(reason) => PresentState::Unknown { reason: reason.clone() },
         };
-        let state = if asked == drawn { PresentState::SameTransistors } else { PresentState::Changed { asked: text(&asked), drawn: text(&drawn) } };
+        self.drawn.insert(drawn, found);
         Ok((state, None))
     }
 
     /// If the cell holds what the generator makes now, whether that is with a bulk contact. One that the generator refuses is not
     /// generated.
-    fn generated(&self, device: &DeviceDef, params: &MosParams, drawn: CellId) -> Result<Option<bool>> {
+    fn generated(&mut self, device: &DeviceDef, params: &MosParams, drawn: CellId) -> Result<Option<bool>> {
         let technology = self.session.technology()?;
         for bulk_contact in [true, false] {
-            if let Ok(cell) = generate(technology, device, &MosParams { bulk_contact, ..params.clone() })
-                && holds(&self.session.database, drawn, &cell.shapes)?
-            {
+            if self.shapes > self.limits.shapes {
+                return Err(too_many(format!("the transistors that they ask for have more than {} shapes", self.limits.shapes)));
+            }
+            let Ok(cell) = generate(technology, device, &MosParams { bulk_contact, ..params.clone() }) else { continue };
+            self.shapes += cell.shapes.len();
+            if holds(&self.session.database, drawn, &cell.shapes)? {
                 return Ok(Some(bulk_contact));
             }
         }
         Ok(None)
     }
 
-    /// The transistors in a cell by itself, or why they are not known.
-    fn transistors(&self, cell: CellId) -> Result<std::result::Result<Transistors, String>> {
+    /// The transistors in a cell by itself.
+    fn transistors(&mut self, cell: CellId) -> Result<Transistors> {
+        const WHAT: &str = "engine::Session::place_layouts";
         let design = &self.session.database;
-        let Some(layout) = design.find_view(cell, ViewKind::Layout)? else {
-            return Ok(Err(format!("cell {:?} has no layout", design.cell(cell)?.name)));
-        };
+        let name = cell_name(&design.cell(cell)?.name);
+        let layout = design.find_view(cell, ViewKind::Layout)?.ok_or_else(|| Refusal::invalid(WHAT, format!("cell {name} has no layout")))?;
+        // Each of many cells can place one large cell in an array, which is little in a file and takes seconds to look into.
+        let most = self.limits.compared as u128;
+        if self.compared <= most {
+            self.compared = self.compared.saturating_add(design.placed_count(layout)?);
+        }
+        if self.compared > most {
+            return Err(too_many(format!("the cells that are there have more than {most} shapes and placed cells")));
+        }
         let extraction = self.session.extract_layout_netlist(layout)?;
         if let Some(finding) = extraction.findings().iter().find(|finding| finding.problem.may_hide_transistor()) {
-            return Ok(Err(format!("a channel in cell {:?} is not understood: {}", design.cell(cell)?.name, finding.problem)));
+            return Err(Refusal::unsupported(WHAT, format!("a channel in cell {name} is not understood: {}", finding.problem)));
         }
         let mut found = Transistors::new();
         for device in extraction.devices() {
             *found.entry((device.device.clone(), device.width, device.length)).or_default() += 1;
         }
-        Ok(Ok(found))
+        Ok(found)
     }
+}
+
+fn too_many(why: String) -> Refusal {
+    Refusal::unsupported("engine::Session::place_layouts", format!("{why}, too many to compare all in one call; name fewer instances"))
+}
+
+/// A name in quotes. One that no schematic could use is cut, because many cells can have the same one in their report.
+fn cell_name(name: &str) -> String {
+    if name.len() <= siliconcraft_schematic::MAX_NAME { format!("{name:?}") } else { quoted(name) }
 }
 
 fn asked_transistors(params: &MosParams) -> Transistors {

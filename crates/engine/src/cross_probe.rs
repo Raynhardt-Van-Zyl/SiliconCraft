@@ -24,10 +24,14 @@ use crate::{
 pub const MAX_LISTED: usize = 1 << 18;
 /// The most channels, shapes and groups of shapes whose bounding boxes one lookup looks at.
 pub const MAX_PROBE_HITS: usize = 1 << 22;
+/// The most channels, shapes and groups of shapes that one call looks at to compare placed cells with their records, all cells
+/// together.
+pub const MAX_CHECK_STEPS: usize = 1 << 26;
 
 mod meant;
 mod shapes;
 
+pub(crate) use meant::Checks;
 pub use meant::{Contradiction, LinkCheck, MeantPlace};
 use shapes::ShapeIndex;
 
@@ -591,7 +595,7 @@ impl Session {
             }
             answer.links.push(link);
         }
-        answer.meant = self.meant_place(probe, path)?;
+        answer.meant = self.meant_place(probe, path, &mut Checks::new(MAX_CHECK_STEPS))?;
         Ok(answer)
     }
 
@@ -672,7 +676,7 @@ impl Session {
         const WHAT: &str = "engine::Session::channel_shapes";
         self.check_current(WHAT, probe)?;
         let device = probe.transistor(WHAT, transistor)?;
-        let found = probe.shapes.sharing_area(&device.channel, [device.active, device.gate], probe.limits.hits)?;
+        let found = probe.shapes.sharing_area(&device.channel, [device.active, device.gate], &mut probe.limits.hits.clone())?;
         found.ok_or_else(|| {
             let most = probe.limits.hits;
             Refusal::unsupported(WHAT, format!("too much is around the channel of {transistor:?} for one lookup, which takes {most} steps at most"))

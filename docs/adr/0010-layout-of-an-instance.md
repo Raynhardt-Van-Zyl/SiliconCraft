@@ -92,7 +92,8 @@ that the generator makes now. An edited one is never used, changed or replaced: 
 ### Where it is placed
 
 The origin of a generated cell is the lower left corner of its first channel. `--at` gives the position of that point,
-which has to be on the grid. Nothing checks what is around it.
+which has to be on the grid. Nothing checks what is around it. This and `--replace` need no free place, so they work in
+a layout whose box is not known because a cell in it has no layout. A row is refused there.
 
 Without a position, cells go in a row right of everything in the layout, in the order of the instances. The distance
 is the largest spacing of all rules and vias that name a layer of the new cells, rounded up to the grid. Boxes this
@@ -130,6 +131,12 @@ Sizes do not count for the second one: a transistor whose `w` was changed in the
 placed for it. Each answer names what the comparison rests on (ADR 0007), because off a match a wrong label can cause
 a contradiction too.
 
+A small file can ask for a lot here, for example with many different sizes, or many placed cells that lie on each
+other. So one call compares up to three limits: 2^20 shapes that are generated for it, 2^22 shapes and placed cells in
+the cells that somebody edited, and 2^26 looks at a channel or a shape near the placed cells. Beyond them the answers
+are `Unknown` and `Undecided` with that reason, and the exit code is 2 for an `Unknown`. Fewer instances in one call
+stay below them.
+
 A placed cell with the name of the instance that was not placed for it is not taken for its layout. The call is
 refused. With `--replace` the named instances get the right cell where the old one was, with its orientation. A
 `Current` cell stays, unless the call asks for the bulk contact that it lacks, or with `--no-tap` for none. The
@@ -139,7 +146,9 @@ wires stay as they are.
 imported. So this is refused if the layout has a transistor that is not wholly in a cell with a record, or a channel
 that is not understood, or if it cannot be extracted. It is refused as well if a cell that is recorded for one
 instance is that of another one which has none, by its wires or because it is that block. Placing that one too would
-follow a record that the drawing contradicts. Then the person names the instances.
+follow a record that the drawing contradicts. It is refused too if that could not be checked for one of them. A
+transistor in a cell whose instance is gone from the schematic can be that of a new instance, so the refusal names that
+cell. Then the person names the instances.
 
 ### One step
 
@@ -171,7 +180,9 @@ is a difference.
 
 `probe` finds transistors by the comparison alone, as before. For an instance whose path has a record at each level,
 the answer also has the placed cell, its box and the check. This is shown apart from the links and changes none of
-them. If the record is contradicted, the exit code is 2. `lvs` does not read records and does not mention them.
+them. If the record is contradicted, the exit code is 2. A shape on a layer that the comparison does not read can put
+the box out of the range of coordinates. Then there is no box, and the check is `Undecided`. `lvs` does not read
+records and does not mention them.
 
 ## Examples
 

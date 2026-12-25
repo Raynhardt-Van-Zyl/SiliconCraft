@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use siliconcraft_commands::{Created, Draft};
-use siliconcraft_database::{CellView, LayoutLink};
+use siliconcraft_database::{CellView, LayoutLink, merge::CellName};
 use siliconcraft_geometry::{Coord, Rect};
 use siliconcraft_lvs::{ParallelTransistors, Reduction};
 use siliconcraft_pcell::{self as pcell, GeneratedCell, MosParams};
@@ -24,8 +24,11 @@ use siliconcraft_schematic as schematic;
 
 use crate::{
     CellId, ChangeSet, Command, CompareOptions, CrossProbe, Database, Geometry, Instance, InstanceId, LayerId, LayoutDefinition, LibraryId,
-    LinkCheck, Origin, Refusal, Result, Revision, Session, Technology, Transform, UnsupportedRule, ViewId, ViewKind, quoted,
+    LinkCheck, MAX_CHECK_STEPS, Origin, Refusal, Result, Revision, Session, Technology, Transform, UnsupportedRule, ViewId, ViewKind,
+    cross_probe::Checks,
+    quoted,
     schematics::{created, reason},
+    short_reason,
 };
 
 mod parameters;
@@ -42,8 +45,11 @@ const WHAT: &str = "engine::Session::place_layouts";
 /// The most instances that one call places or looks at.
 pub const MAX_PLACED: usize = 1 << 16;
 /// The most shapes that all different transistors of one call have together. They are counted after each is generated, so one
-/// cell more than this can be in memory.
+/// cell more than this can be in memory. Those that are generated to compare them with what is there are counted apart.
 pub const MAX_GENERATED_SHAPES: usize = 1 << 20;
+/// The most shapes and placed cells that the edited cells have together whose transistors one call compares with what their
+/// instances ask for. Each different cell counts once.
+pub const MAX_COMPARED: usize = 1 << 22;
 /// The most pieces of pin metal that one report has. Each placed cell lists its own, also where many share one cell.
 pub const MAX_PIN_ISLANDS: usize = 1 << 21;
 /// The most instances that a refusal lists with their reasons.
@@ -123,8 +129,8 @@ pub struct PlacedLayout {
     pub instance: InstanceId,
     /// The name of the instance, and of the placed cell too.
     pub name: String,
-    /// The library and the name of the cell.
-    pub master: (String, String),
+    /// The cell. Its names are shared, because one cell can stand for very many instances.
+    pub master: CellName,
     pub source: CellFrom,
     /// What was drawn. `None` for a cell of the design.
     pub params: Option<MosParams>,
@@ -179,9 +185,12 @@ pub(crate) struct Limits {
     pub placed: usize,
     pub shapes: usize,
     pub islands: usize,
+    pub compared: usize,
+    pub steps: usize,
 }
 
-const LIMITS: Limits = Limits { placed: MAX_PLACED, shapes: MAX_GENERATED_SHAPES, islands: MAX_PIN_ISLANDS };
+const LIMITS: Limits =
+    Limits { placed: MAX_PLACED, shapes: MAX_GENERATED_SHAPES, islands: MAX_PIN_ISLANDS, compared: MAX_COMPARED, steps: MAX_CHECK_STEPS };
 
 impl Session {
     /// What [`Self::place_layouts`] would do. It refuses the same and changes nothing.
@@ -214,6 +223,9 @@ impl Session {
     ///   missing here.
     /// - More than [`MAX_PLACED`] instances, transistors of more than [`MAX_GENERATED_SHAPES`] shapes, and placed cells with more
     ///   than [`MAX_PIN_ISLANDS`] pieces of pin metal.
+    ///
+    /// What is there already is compared up to [`MAX_GENERATED_SHAPES`], [`MAX_COMPARED`] and [`MAX_CHECK_STEPS`]. The report says
+    /// of the rest that it was not, and [`Which::Missing`] is refused if it had to know it.
     pub fn place_layouts(&mut self, request: &PlaceRequest, base: Revision, origin: Origin) -> Result<PlaceReport> {
         self.place_layouts_within(request, base, origin, LIMITS)
     }
@@ -243,7 +255,7 @@ impl Session {
         let replace = matches!(request.which, Which::Named { replace: true, .. });
 
         // What is there, and what is to be placed.
-        let mut states = States::new(self);
+        let mut states = States::new(self, limits);
         let (mut present, mut jobs, mut problems) = (Vec::new(), Vec::new(), Problems::default());
         for &instance in asked.values() {
             let linked = there.linked.get(&instance.id).copied();
@@ -267,6 +279,11 @@ impl Session {
         }
         let mut cells = Cells::new(self, request, limits);
         for job in &mut jobs {
+            if problems.is_full() {
+                // The call is refused with those, and to generate all others could take hours.
+                problems.unseen += 1;
+                continue;
+            }
             match cells.find(job.instance)? {
                 Ok(cell) => job.cell = cell,
                 Err(reason) => problems.add(job.instance, reason),
@@ -282,12 +299,14 @@ impl Session {
         let probe = layout.filter(|_| !present.is_empty()).map(|layout| self.cross_probe(layout, request.schematic, &options));
         let is_search = matches!(request.which, Which::Missing { .. }) && !jobs.is_empty();
         if let (true, Some(layout)) = (is_search, layout) {
-            self.check_nothing_else_drawn(layout, &there, probe.as_ref().and_then(|probe| probe.as_ref().ok()))?;
+            self.check_nothing_else_drawn(layout, &there, probe.as_ref().and_then(|probe| probe.as_ref().ok()), limits.steps)?;
         }
+        let mut checks = Checks::new(limits.steps);
+        let probe = probe.map(|probe| probe.map_err(short_reason));
         let present = present.into_iter().map(|(instance, placed, state)| {
             let check = match &probe {
-                Some(Ok(probe)) => self.meant_place(probe, &[instance.id])?.map(|place| place.check),
-                Some(Err(refusal)) => Some(LinkCheck::Undecided(reason(refusal.clone()))),
+                Some(Ok(probe)) => self.meant_place(probe, &[instance.id], &mut checks)?.map(|place| place.check),
+                Some(Err(reason)) => Some(LinkCheck::Undecided(reason.clone())),
                 None => None,
             };
             let check = check.unwrap_or_else(|| LinkCheck::Undecided("no comparison was made".to_owned()));
@@ -295,6 +314,9 @@ impl Session {
         });
         let present = present.collect::<Result<Vec<_>>>()?;
         if is_search {
+            if let Some(reason) = checks.unmade {
+                return Err(not_known(format!("one of the placed cells can be that of another instance, and that could not be checked: {reason}")));
+            }
             check_none_is_another(&present, &there, &jobs)?;
         }
         let replaced: BTreeSet<InstanceId> = jobs.iter().filter_map(|job| job.replaced).map(|placed| placed.id).collect();
@@ -332,7 +354,7 @@ impl Session {
     }
 
     /// Refuse to place what is missing in a layout that may have it, drawn by hand or imported.
-    fn check_nothing_else_drawn(&self, layout: ViewId, there: &Placed<'_>, probe: Option<&CrossProbe>) -> Result<()> {
+    fn check_nothing_else_drawn(&self, layout: ViewId, there: &Placed<'_>, probe: Option<&CrossProbe>, steps: usize) -> Result<()> {
         let view = self.database.view(layout)?;
         if view.shapes.is_empty() && view.instances.is_empty() {
             return Ok(());
@@ -352,12 +374,17 @@ impl Session {
             return Err(not_known(format!("the layout may have a transistor{at} that is not understood: {}", finding.problem)));
         }
         let cells = there.linked.values().map(|placed| placed.id).collect();
-        if let Some(device) = self.channel_outside(extraction, &cells)? {
-            let at = place_text(&device.channel);
-            let reason = format!("the layout has a transistor {:?} at {at} that is in no cell placed for an instance, or not wholly", device.device);
-            return Err(not_known(reason));
-        }
-        Ok(())
+        let Some((device, other)) = self.channel_outside(extraction, &cells, steps).map_err(|refusal| not_known(reason(refusal)))? else {
+            return Ok(());
+        };
+        let (kind, at) = (&device.device, place_text(&device.channel));
+        Err(not_known(match there.gone.iter().find(|placed| Some(placed.id) == other) {
+            Some(gone) => {
+                let gone = quoted(&gone.name);
+                format!("the layout has a transistor {kind:?} at {at} in the cell {gone}, whose instance is gone from the schematic")
+            }
+            None => format!("the layout has a transistor {kind:?} at {at} that is in no cell placed for an instance, or not wholly"),
+        }))
     }
 
     /// Where each cell goes.
@@ -374,8 +401,10 @@ impl Session {
         if let Which::Named { at: Some(at), .. } = &request.which {
             return Ok(vec![*at; jobs.len()]);
         }
-        let mut around = match layout {
-            Some(layout) if self.has_shapes(layout)? => Some(self.database.bounding_box(layout)?),
+        // A cell that takes the place of another one needs no free place.
+        let has_row = jobs.iter().any(|job| job.replaced.is_none());
+        let mut around = match layout.filter(|_| has_row) {
+            Some(layout) if self.has_shapes(layout)? => Some(self.database.bounding_box(layout).map_err(no_free_place)?),
             _ => None,
         };
         let mut transforms = Vec::with_capacity(jobs.len());
@@ -472,6 +501,11 @@ fn not_known(reason: String) -> Refusal {
     Refusal::unsupported(WHAT, format!("{reason}. Name the instances to place, so that none gets a second layout"))
 }
 
+/// Where the layout ends is not known, so neither is what is beside it.
+fn no_free_place(refusal: Refusal) -> Refusal {
+    Refusal::unsupported(WHAT, format!("the row has no place beside the layout, because {}. Give each instance a position", reason(refusal)))
+}
+
 /// Refuse to place what is missing if a cell that was placed for one instance is one of these, by its wires or by what it is.
 fn check_none_is_another(present: &[PresentLayout], there: &Placed<'_>, jobs: &[Job<'_>]) -> Result<()> {
     let missing: BTreeMap<InstanceId, &Instance> = jobs.iter().map(|job| (job.instance.id, job.instance)).collect();
@@ -559,6 +593,8 @@ fn place_text(area: &Rect) -> String {
 struct Problems {
     listed: Vec<String>,
     count: usize,
+    /// The instances that nobody looked at, because enough was wrong already.
+    unseen: usize,
 }
 
 impl Problems {
@@ -569,11 +605,18 @@ impl Problems {
         }
     }
 
+    fn is_full(&self) -> bool {
+        self.listed.len() >= LISTED
+    }
+
     fn check(self) -> Result<()> {
         if self.count == 0 {
             return Ok(());
         }
-        let more = if self.count > self.listed.len() { format!("; and {} more", self.count - self.listed.len()) } else { String::new() };
+        let mut more = if self.count > self.listed.len() { format!("; and {} more", self.count - self.listed.len()) } else { String::new() };
+        if self.unseen > 0 {
+            more.push_str(&format!("; {} other instances were not looked at", self.unseen));
+        }
         Err(Refusal::unsupported(WHAT, format!("nothing was placed. {}{more}", self.listed.join("; "))))
     }
 }
@@ -632,7 +675,7 @@ enum Where {
 /// A cell that instances get.
 struct Found {
     id: Where,
-    name: (String, String),
+    name: CellName,
     source: CellFrom,
     params: Option<MosParams>,
     bounds: Rect,
@@ -752,7 +795,7 @@ impl<'a> Cells<'a> {
                 format!("the different transistors have {} shapes or more, above the limit of {} in one call", self.shapes, self.limits.shapes);
             return Err(Refusal::unsupported(WHAT, reason));
         }
-        let library = technology.lock.name.clone();
+        let library = technology.lock.name.as_str().into();
         let (id, name, source) = match self.name(&generated, &params)? {
             Ok(found) => found,
             Err(reason) => return Ok(Err(reason)),
@@ -768,7 +811,8 @@ impl<'a> Cells<'a> {
         if matches!(id, Where::New(_)) {
             self.new.push(LayoutDefinition { name: name.clone(), shapes: generated.shapes, placements: Vec::new() });
         }
-        Ok(Ok(Found { id, name: (library, name), source, params: Some(params), bounds, pins, layers }))
+        let name = CellName { library, cell: name.into() };
+        Ok(Ok(Found { id, name, source, params: Some(params), bounds, pins, layers }))
     }
 
     /// The name for a generated cell, with the cell that has these shapes already. A cell with other shapes is never used or
@@ -833,7 +877,7 @@ fn design_cell(design: &Database, id: CellId) -> Result<Found> {
             layers.extend(shapes.map(|shape| shape.layer));
         }
     }
-    let name = (design.library(cell.library)?.name.clone(), cell.name.clone());
+    let name = CellName { library: design.library(cell.library)?.name.as_str().into(), cell: cell.name.as_str().into() };
     Ok(Found { id: Where::Cell(id), name, source: CellFrom::DesignCell, params: None, bounds, pins: Vec::new(), layers })
 }
 

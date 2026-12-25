@@ -190,6 +190,7 @@ proptest! {
             let steps: usize = flat.iter().map(|shape| shape.path.len()).sum();
             prop_assert_eq!((size.shapes, size.steps), (flat.len() as u128, steps as u128));
             prop_assert_eq!(size.placements, placements_recursively(&db, top)?);
+            prop_assert_eq!(db.placed_count(top)?, flat.len() as u128 + size.placements);
             let contents: usize = flat.iter().map(|shape| match &shape.shape.geometry {
                 Geometry::Rect(_) => 0,
                 Geometry::Polygon(polygon) => 16 * polygon.points.len(),
@@ -274,6 +275,7 @@ fn a_result_beyond_the_limits_is_refused_before_it_is_expanded() -> Result<()> {
     }
     db.insert_shape(cells[199].1, METAL, rect(0, 0, 1, 1))?;
     assert_eq!(db.flat_size(db.view(cells[2].1)?)?.placements, u128::MAX);
+    assert_eq!(db.placed_count(cells[2].1)?, u128::MAX);
     assert_eq!(db.flatten(cells[190].1)?.len(), 1 << 9);
     limit(db.flatten_within(cells[190].1, 50_000, 1 << 24), "more than 50000 bytes");
     Ok(())
