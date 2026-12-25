@@ -4,8 +4,8 @@
 //! - Milestone: M2
 //! - Reuse: PDK content comes from the open PDK repositories (IHP SG13G2 first) under their own licences; never commit it here (AGENTS.md).
 //!
-//! Local packages supply process metadata, a manufacturing grid, layers, rules, vias, devices and
-//! process corners. A content hash identifies the installed revision. `siliconcraft-drc` checks the rules
+//! Local packages supply process metadata, a manufacturing grid, layers, rules, vias, devices,
+//! process corners and the capacitance of wires. A content hash identifies the installed revision. `siliconcraft-drc` checks the rules
 //! and says which of them it covers.
 //!
 //! [`build_ihp_sg13g2`] makes such a package from a downloaded copy of the IHP Open PDK. Nothing downloads a PDK.
@@ -21,10 +21,12 @@ mod declarations;
 mod devices;
 mod fingerprint;
 mod package;
+mod parasitics;
 
 pub use build::{BuildReport, BuildRequest, LeftOutLayer, NotChecked, RevisionSource, build_ihp_sg13g2};
 pub use conductors::check_conductors;
 pub use package::{LockedFile, list_installed, load, locked_file, read_layer_map, verify};
+pub use parasitics::{Millionths, WireCapacitance, WireParasitics};
 
 /// A layer of the active technology.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -323,6 +325,8 @@ pub struct Technology {
     pub rules: Vec<Rule>,
     pub devices: Vec<DeviceDef>,
     pub corners: Vec<Corner>,
+    /// What wires add to a circuit. `None` if the package does not say, which is not the same as nothing.
+    pub parasitics: Option<WireParasitics>,
 }
 
 impl Technology {

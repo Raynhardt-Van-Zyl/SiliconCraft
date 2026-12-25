@@ -156,7 +156,7 @@ fn an_imported_layout_and_a_drawn_schematic_get_a_package_and_are_checked_with_i
     // The models of a simulation come from the folder of the package that was added.
     let testbench = scratch.0.join("tb.cir");
     fs::write(&testbench, "Transfer curve\nVDD vdd 0 1.8\nVA a 0 0\nX1 a y vdd 0 INV\n.dc VA 0 1.8 1m\n.end\n")?;
-    let job = SimulationJob { view: later.find_schematic("work", "INV")?, testbench: &testbench, corner: Some("typical") };
+    let job = SimulationJob { view: later.find_schematic("work", "INV")?, testbench: &testbench, corner: Some("typical"), parasitics: None };
     assert_eq!(later.prepare_simulation(&job)?.corner().name, "typical");
     let mut expected = files(&scratch.0.join("made"))?;
     expected.insert(storage::PROJECT_FILE.into(), fs::read(dir.join(storage::PROJECT_FILE))?);

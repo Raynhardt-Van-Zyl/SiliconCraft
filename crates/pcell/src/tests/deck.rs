@@ -109,6 +109,7 @@ fn technology(grid: Coord, rules: Vec<Rule>, vias: Vec<ViaDef>, devices: Vec<Dev
         rules,
         devices,
         corners: Vec::new(),
+        parasitics: None,
     }
 }
 

@@ -50,6 +50,7 @@ fn technology(grid: Coord) -> Technology {
         rules: vec![],
         devices: vec![],
         corners: vec![],
+        parasitics: None,
     }
 }
 

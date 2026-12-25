@@ -6,7 +6,7 @@ use std::fs::File;
 use siliconcraft_netlist::{Dialect, flatten, parse};
 
 use super::schematic::{PDK, write_documented_package};
-use super::simulate::{Lab, words};
+use super::simulate::{Lab, step, words};
 use super::*;
 
 const PAGE: &str = include_str!("../../../../README.md");
@@ -55,6 +55,8 @@ enum Step<'a> {
     Holds { file: &'a str, text: &'a str },
     /// The measured values of the simulations above.
     Values(&'a str),
+    /// Lines of the report of `pex` above.
+    Lines(&'a str),
     /// The settings of an MCP client.
     Settings(&'a str),
     /// Rust code that uses `siliconcraft-netlist`.
@@ -133,6 +135,7 @@ fn steps(page: &str) -> Result<Vec<Step<'_>>, String> {
             ("spice", Some(file), _) => Step::Save { file, text },
             ("spice", None, Some((file, _))) => Step::Holds { file, text },
             ("text", None, None) if before.ends_with("the reports have these values:") => Step::Values(text),
+            ("text", None, None) if before == "These are some lines of the report of `pex`:" => Step::Lines(text),
             ("json", None, None) if before.contains("your client's list of servers") => Step::Settings(text),
             ("rust", None, None) if before.contains("`siliconcraft-netlist`") => Step::Code(text),
             _ => return Err(format!("a block that this test does not know, after {before:?}")),
@@ -142,15 +145,15 @@ fn steps(page: &str) -> Result<Vec<Step<'_>>, String> {
     Ok(steps)
 }
 
-/// Do what the page says with the program that `cli` returns. Returns the commands with their reports.
-pub(super) fn follow(lab: &Lab, cli: impl Fn() -> Command) -> Vec<(&'static str, String)> {
+/// Do what the page says with the program that `cli` returns for each command. Returns the commands with their reports.
+pub(super) fn follow(lab: &Lab, cli: impl Fn(&str) -> Command) -> Vec<(&'static str, String)> {
     let mut reports = Vec::new();
     let save = |file: &str, text: &str| fs::write(lab.path(file), text).unwrap();
     for step in steps(PAGE).unwrap() {
         match step {
             Step::Cli(command) => {
                 let code = if FINDS.iter().any(|(name, _)| command.starts_with(name)) { 2 } else { 0 };
-                reports.push((command, lab.run(&mut cli(), command, code)));
+                reports.push((command, lab.run(&mut cli(command), command, code)));
             }
             Step::Messages { file, args } => serve(lab, file, args),
             Step::Package(folder) => {
@@ -164,16 +167,21 @@ pub(super) fn follow(lab: &Lab, cli: impl Fn() -> Command) -> Vec<(&'static str,
             }
             Step::Save { file, text } => save(file, text),
             Step::Holds { file, text } => assert!(lab.read(file).contains(text), "{file} holds {}", lab.read(file)),
+            Step::Lines(text) => {
+                let (_, report) = reports.iter().rfind(|(command, _)| command.starts_with("pex ")).unwrap();
+                let mut found = report.lines();
+                assert!(text.lines().all(|line| found.any(|found| found == line)), "{report}\ndoes not have in this order:\n{text}");
+            }
             Step::Values(_) | Step::Settings(_) | Step::Code(_) => {}
         }
     }
     reports
 }
 
-/// The values that the page shows for its simulations.
-pub(super) fn shown_values() -> &'static str {
-    let mut values = steps(PAGE).unwrap().into_iter().filter_map(|step| if let Step::Values(text) = step { Some(text) } else { None });
-    values.next().unwrap()
+/// The values that the page shows for its simulations: those of the inverter alone, and those with the wires of its layout.
+pub(super) fn shown_values() -> [&'static str; 2] {
+    let values = steps(PAGE).unwrap().into_iter().filter_map(|step| if let Step::Values(text) = step { Some(text) } else { None });
+    values.collect::<Vec<_>>().try_into().unwrap()
 }
 
 /// Pass the messages in a file of the repository on to `siliconcraft-mcp`, and expect that it does all of them and
@@ -220,7 +228,10 @@ fn serve_messages() {
 fn the_page_works_from_start_to_finish() {
     let lab = Lab(Sandbox::new());
     lab.install("copy result.raw");
-    let reports = follow(&lab, || {
+    let reports = follow(&lab, |line| {
+        if line.contains("amp_step.cir") {
+            lab.write("tool 回路/result.raw", &step());
+        }
         let mut command = lab.cli();
         command.env("SILICONCRAFT_NGSPICE", lab.ngspice());
         command
@@ -290,8 +301,9 @@ fn the_page_works_from_start_to_finish() {
 
     // The stand-in for ngspice gives other values than those of the page, for the same measurements in the same units.
     let simulations = all("simulate ");
-    let mut shown = shown_values().lines();
-    assert_eq!(simulations.len(), 2);
+    let [shown, shown_with_wires] = shown_values();
+    let mut shown = shown.lines();
+    assert_eq!(simulations.len(), 4);
     for ((command, report), (corner, section)) in simulations.iter().zip([("typical", "tt"), ("slow", "ss")]) {
         assert!(report.contains(&format!("Corner \"{corner}\": section \"{section}\"")), "{report}");
         assert!(lab.read(&format!("inverter_{corner}.csv")).starts_with("v(v-sweep),v(in),v(out),i(vdd)\n0.0,0.0,1.8,"));
@@ -305,6 +317,27 @@ fn the_page_works_from_start_to_finish() {
         }
     }
     assert_eq!(shown.next(), None);
+
+    // The wires of the layout, whose values are calculated by hand. The gate has 70,200 nm2 and 1,400 nm beside active, and the
+    // metal on it 20,560 nm2 and 674 nm. The output has 140,000 nm2 and 4,140 nm, and the supply 371,450 nm2 and 8,170 nm.
+    let mut shown = shown_with_wires.lines();
+    for ((command, report), (name, says)) in
+        simulations[2..].iter().zip([("without wires", "Without the capacitance of wires"), ("with wires", "With wire capacitance to the substrate")])
+    {
+        assert_eq!(shown.next(), Some(name));
+        let ((measure, _), (_, asked)) = (shown.next().unwrap().split_once(" = ").unwrap(), command.split_once("--measure ").unwrap());
+        assert!(asked.starts_with(&format!("\"{}\"", measure.trim())), "{command}");
+        assert!(report.lines().any(|line| line.starts_with(says)) && report.contains(&format!("\n{measure} = ")), "{report}");
+    }
+    assert_eq!(shown.next(), None);
+    lab.run(lab.cli().env("SILICONCRAFT_NGSPICE", lab.ngspice()), &format!("{} --run-folder wires", simulations[3].0), 0);
+    let circuit = lab.read("wires/circuit.cir");
+    let mut capacitors: Vec<_> = circuit.lines().filter(|line| line.starts_with('C')).collect();
+    capacitors.sort_unstable();
+    assert_eq!(capacitors, ["C.A.1 A VSS 0.1048024f", "C.VDD.1 VDD VSS 0.341658f", "C.Y.1 Y VSS 0.1712f", "CL out 0 1f"]);
+    let (_, pex) = one("pex ");
+    assert!(pex.contains("\nAdded to the circuit: 3 capacitor(s) with 0.618 fF together"), "{pex}");
+    assert!(lab.read("amp.spef").contains("\n*D_NET *2 0.1048024\n"), "{}", lab.read("amp.spef"));
 }
 
 #[test]

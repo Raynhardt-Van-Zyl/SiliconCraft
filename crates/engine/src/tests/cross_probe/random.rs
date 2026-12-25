@@ -173,6 +173,7 @@ fn check(chip: &Chip, layout: ViewId, schematic: ViewId, flat: &[Flat], truth: &
     let probe = chip.probe(layout, schematic)?;
     prop_assert!(probe.report().matched(), "{:?} {:?}", probe.report().verdict, probe.extraction().findings());
     prop_assert_eq!(probe.basis(), Basis::Match);
+    super::super::parasitics::check_the_layout_circuit(chip, layout, schematic, &CompareOptions::default());
     let path = |names: &str| chip.path(schematic, names);
 
     for one in flat {

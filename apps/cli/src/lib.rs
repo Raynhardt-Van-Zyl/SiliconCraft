@@ -6,8 +6,9 @@
 //! Create, inspect, edit or check a native project folder using the shared engine, and add a PDK package to one that
 //! was made without. Combine the designs of two Git branches. Draw a schematic, check it and write its netlist, one
 //! edit for each command, and simulate it with ngspice. Generate and place the layout of its transistors. Ask where an
-//! instance or a net of the schematic is in the layout, and what a point of the layout belongs to. Import and export
-//! layouts as GDSII or OASIS, and cell abstracts as LEF. Build a PDK package from a downloaded copy of a public PDK.
+//! instance or a net of the schematic is in the layout, and what a point of the layout belongs to. List the capacitance
+//! of the wires of a layout, and add it to a simulation. Import and export layouts as GDSII or OASIS, and cell abstracts
+//! as LEF. Build a PDK package from a downloaded copy of a public PDK.
 
 use siliconcraft_engine::{
     Command, DrcReport, DrcStatus, GdsLayer, GdsLimits, LayerId, LayoutImport, Origin, ProjectSummary, Session, Transaction, UnsupportedRecord,
@@ -27,6 +28,7 @@ mod merge;
 mod nets;
 mod oasis;
 mod package;
+mod pex;
 mod place;
 mod probe;
 mod schematic;
@@ -38,10 +40,11 @@ pub use lef::LefCommand;
 pub use lvs::LvsArgs;
 pub use merge::MergeCommand;
 pub use oasis::OasisCommand;
+pub use pex::PexArgs;
 pub use place::{PlaceArgs, PlaceCommand};
 pub use probe::{ProbeArgs, ProbeTarget};
 pub use schematic::{NamedAnchor, SchematicAction, SchematicCommand, SchematicRequest};
-pub use simulate::{AskedMeasurement, SimulateCommand, SimulateRequest};
+pub use simulate::{AskedMeasurement, SimulateCommand, SimulateRequest, Wires};
 
 /// The name and version, for a report about the program.
 const VERSION: &str = concat!("siliconcraft-cli ", env!("CARGO_PKG_VERSION"));
@@ -74,6 +77,8 @@ Usage
       [--merge <multipliers|widths>] [--ignore <parameter>]... [--json]
   siliconcraft-cli place-layout <dir> <cell> --library <name> --pdk <dir>
       (--missing | --instance <name>...) [--dry-run] [--json], and more options in place-layout --help
+  siliconcraft-cli pex <dir> <cell> --library <name> --pdk <dir>
+      [--merge <multipliers|widths>] [--ignore <parameter>]... [--into <file>] [--json]
   siliconcraft-cli shapes <dir> <cell> --library <name> [--layer <native-id>] [--json]
   siliconcraft-cli off-grid <dir> <cell> --library <name> --pdk <dir> [--json]
   siliconcraft-cli snap <dir> <cell> --library <name> --pdk <dir> [--shape <id>]... [--json]
@@ -148,6 +153,19 @@ with --merge.
 probe exits with 0 when the answer is certain: the layout matches, and only one counterpart is possible. It exits
 with 2 for every other answer, also when nothing is there, and with 1 when it could not run or the cell has
 no layout, instance or net of that name.
+pex calculates the capacitance to the substrate of every wire of a layout, from the values for area and edge
+that the PDK package declares for each layer. It lists the nets with the most first. It compares the layout with
+the schematic of the same cell, because only that says which net of the circuit a wire is.
+A value is that of the wire alone above the substrate. It shows which nets have the most wire and roughly what
+the wires cost, and it is neither an upper nor a lower bound: wires near each other add coupling and take away
+capacitance to the substrate, and pex counts neither. It does not count contacts, vias, junctions and wells
+either, and there is no resistance. For each wire it says how much of it is under or over another layer.
+--into writes the values to a new SPEF file, one capacitor for each net. simulate --parasitics simulates with
+them. --merge and --ignore are those of lvs. A schematic that gives the sizes of junctions, which a simulation
+needs for their capacitance, matches with --ignore ad and --ignore pd.
+pex exits with 0 when the layout matches and every layer with wire on its nets has a value. It exits with 2 when
+one of these is not so, or when --into finds no wire to write. Then it still lists the values, says whose names
+they have, and writes no file. It exits with 1 when it could not run, or when the package declares no values.
 shapes, off-grid and snap cover the cell's own shapes, not the cells placed in it.
 off-grid exits with 0 when no shape is off the manufacturing grid, 2 when one is, and 1 when the
 check could not run. It does not check labels.
@@ -260,6 +278,7 @@ pub enum CliCommand {
     Lvs(LvsArgs),
     Probe(ProbeArgs),
     PlaceLayout(PlaceCommand),
+    Pex(PexArgs),
     Simulate(SimulateCommand),
     Merge(MergeCommand),
     Tools,
@@ -308,6 +327,7 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
         Some("off-grid") => Subcommand::OffGrid,
         Some("snap") => Subcommand::Snap,
         Some("build-pdk") => return build_pdk::parse(args),
+        Some("pex") => return pex::parse(args),
         Some(name @ ("import-lef" | "export-lef")) => return lef::parse(name, args),
         Some(name @ ("import-oasis" | "export-oasis")) => return oasis::parse(name, args),
         Some("schematic") => return schematic::parse(args).map(CliCommand::Schematic),
@@ -814,6 +834,13 @@ pub fn execute(command: &CliCommand) -> Result<ExitCode> {
         CliCommand::PlaceLayout(command) => {
             let (report, is_settled) = place::run(command)?;
             if !is_settled {
+                exit = ExitCode::from(2);
+            }
+            report
+        }
+        CliCommand::Pex(args) => {
+            let (report, is_complete) = pex::run(args)?;
+            if !is_complete {
                 exit = ExitCode::from(2);
             }
             report

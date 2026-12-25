@@ -9,9 +9,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use siliconcraft_adapters::{RunOptions, TemporaryFolder, Tool, ToolVersion, detect};
-use siliconcraft_engine::{Derivation, Refusal, Result, Session, Simulation, SimulationJob, add_derived, read_derivations};
+use siliconcraft_engine::{CompareOptions, Derivation, Refusal, Result, Session, Simulation, SimulationJob, add_derived, read_derivations};
+use siliconcraft_lvs::ParallelTransistors;
 
+use crate::lvs::{parse_ignored, parse_merge};
 use crate::nets::{listing, quoted};
+use crate::pex::{check_new_file, compare_options};
 use crate::schematic::report::bounded_refusal;
 use crate::{VERSION, option_value, pdk_required};
 
@@ -35,6 +38,7 @@ const USAGE: &str = "\
 Usage
   siliconcraft-cli simulate <dir> <cell> --library <name> --pdk <dir> --testbench <file>
       [--corner <name>] [--derive \"<name> = <expression>\"]... [--measure \"<measurement>\"]...
+      [--parasitics [--merge <multipliers|widths>] [--ignore <parameter>]...]
       [--waveforms <new file>] [--ngspice <program>] [--timeout <seconds>]
       [--run-folder <new folder>] [--json]
   siliconcraft-cli simulate --help
@@ -71,6 +75,14 @@ A name has letters, digits and _. It is in lower case, as the names of ngspice a
 number in the expression could have one of its own, as in v(out)/50. A derived signal is exact at the points of
 the sweep only. Between them it is a straight line, which is not the product or quotient of two lines: a smaller
 step of the sweep makes that error smaller.
+
+--parasitics adds the capacitance that the wires of the cell's layout have to the substrate, from the values
+that the PDK package declares for each layer. Without it all wires are ideal. There is no coupling between wires
+in it and no resistance, and the help of siliconcraft-cli says at pex what else is not. The layout has to match
+the schematic, or there is no simulation. --merge and --ignore are those of lvs, for this comparison. A
+schematic that gives ad, as, pd or ps needs --ignore ad and --ignore pd, because lvs does not get them from a
+layout. All nets keep their names. A device in a cell inside the cell gets a longer one: @m.x1.x2.mn[id] becomes
+@m.x1.m.x2.mn[id], and a .save card with the old name is refused.
 
 --waveforms writes the result to a new file as comma-separated values, one line for each point and every number
 as exact as ngspice wrote it, with the derived signals behind the others. It never replaces a file. A result can
@@ -115,7 +127,18 @@ pub struct SimulateRequest {
     pub timeout: Duration,
     /// A new or empty folder for the files of the run, or nothing for a temporary one.
     pub run_folder: Option<PathBuf>,
+    /// Add the wires of the layout, with these options for its comparison with the schematic.
+    pub parasitics: Option<Wires>,
     pub json: bool,
+}
+
+/// How the layout is compared with the schematic before its wires are added.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Wires {
+    /// Which parallel transistors to merge on both sides.
+    pub merge: ParallelTransistors,
+    /// Parameters of MOS transistors that are not compared.
+    pub ignore: Vec<String>,
 }
 
 fn invalid(reason: impl Into<String>) -> Refusal {
@@ -150,11 +173,25 @@ fn advised(mut refusal: Refusal, advice: &str) -> Refusal {
 
 /// Parse the arguments after `simulate`.
 pub(crate) fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<SimulateCommand> {
-    const OPTIONS: [&str; 10] =
-        ["--library", "--pdk", "--testbench", "--corner", "--derive", "--measure", "--waveforms", "--ngspice", "--timeout", "--run-folder"];
+    const OPTIONS: [&str; 12] = [
+        "--library",
+        "--pdk",
+        "--testbench",
+        "--corner",
+        "--derive",
+        "--measure",
+        "--merge",
+        "--ignore",
+        "--waveforms",
+        "--ngspice",
+        "--timeout",
+        "--run-folder",
+    ];
+    /// Those that can be repeated.
+    const LISTS: [&str; 3] = ["--derive", "--measure", "--ignore"];
     let mut options: BTreeMap<&str, Vec<&OsStr>> = BTreeMap::new();
     let mut positional: Vec<&OsStr> = Vec::new();
-    let (mut json, mut positional_only) = (false, false);
+    let (mut json, mut parasitics, mut positional_only) = (false, false, false);
     while let Some(arg) = args.next() {
         let text = if positional_only { None } else { arg.to_str() };
         match text {
@@ -162,6 +199,7 @@ pub(crate) fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<Sim
             Some("--help" | "-h") => return Ok(SimulateCommand::Help),
             Some("--version") => return Ok(SimulateCommand::Version),
             Some("--json") => json = true,
+            Some("--parasitics") => parasitics = true,
             Some(text) if text.starts_with("--library=") => {
                 options.entry("--library").or_default().push(OsStr::new(&text["--library=".len()..]));
             }
@@ -176,7 +214,7 @@ pub(crate) fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<Sim
     if positional.first().is_some_and(|word| *word == "help") {
         return Ok(SimulateCommand::Help);
     }
-    if let Some((option, _)) = options.iter().find(|(option, values)| values.len() > 1 && !["--derive", "--measure"].contains(option)) {
+    if let Some((option, _)) = options.iter().find(|(option, values)| values.len() > 1 && !LISTS.contains(option)) {
         return Err(invalid(format!("{option} is given more than once")));
     }
     let [dir, cell] = positional[..] else { return Err(invalid("simulate takes <dir> <cell>. Use --help for usage.")) };
@@ -196,6 +234,13 @@ pub(crate) fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<Sim
     let derivations =
         read_derivations(derivations.iter().map(String::as_str)).map_err(|refusal| invalid(format!("--derive {}", reason_of(refusal))))?;
     let measurements = options.get("--measure").into_iter().flatten().map(|value| AskedMeasurement::parse(&text_of(value, "--measure")?));
+    if let Some(option) = ["--merge", "--ignore"].into_iter().find(|option| !parasitics && options.contains_key(option)) {
+        return Err(invalid(format!("{option} says how the layout is compared with the schematic, so it needs --parasitics")));
+    }
+    let mut wires = Wires { merge: text("--merge")?.map(|value| parse_merge(&value)).transpose()?.unwrap_or_default(), ignore: Vec::new() };
+    for value in options.get("--ignore").into_iter().flatten() {
+        wires.ignore.push(parse_ignored(&text_of(value, "--ignore")?, &wires.ignore)?);
+    }
     Ok(SimulateCommand::Run(Box::new(SimulateRequest {
         dir: PathBuf::from(dir),
         cell: text_of(cell, "the cell name")?,
@@ -209,6 +254,7 @@ pub(crate) fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<Sim
         ngspice: one("--ngspice").map(PathBuf::from),
         timeout: Duration::from_secs(timeout),
         run_folder: one("--run-folder").map(PathBuf::from),
+        parasitics: parasitics.then_some(wires),
         json,
     })))
 }
@@ -261,6 +307,8 @@ struct Outcome<'a> {
     measured: Vec<(&'a AskedMeasurement, Measured)>,
     /// The folder of the run if it is still there.
     kept: Option<&'a Path>,
+    /// How the layout was compared with the schematic, if its wires were added.
+    options: Option<&'a CompareOptions>,
 }
 
 /// A signal that was asked for, and the reason if there is none.
@@ -270,7 +318,7 @@ fn simulate(request: &SimulateRequest) -> Result<(String, bool)> {
     let session = Session::open_with_pdk(&request.dir, &request.pdk)?;
     // What is wrong with the request is said before anything runs, and before ngspice has to be installed.
     if let Some(file) = &request.waveforms {
-        check_new_file(file)?;
+        check_new_file(WHAT, "--waveforms", file)?;
     }
     if let Some(folder) = &request.run_folder
         && folder.read_dir().is_ok_and(|mut entries| entries.next().is_some())
@@ -283,7 +331,9 @@ fn simulate(request: &SimulateRequest) -> Result<(String, bool)> {
         return Err(invalid(format!("the PDK package has several process corners. Name one with --corner: {names}")));
     }
     let view = session.find_schematic(&request.library, &request.cell).map_err(bounded_refusal)?;
-    let job = SimulationJob { view, testbench: &request.testbench, corner: request.corner.as_deref() };
+    let technology = session.technology()?;
+    let wires = request.parasitics.as_ref().map(|wires| compare_options(WHAT, wires.merge, &wires.ignore, technology)).transpose()?;
+    let job = SimulationJob { view, testbench: &request.testbench, corner: request.corner.as_deref(), parasitics: wires.as_ref() };
     let prepared = session.prepare_simulation(&job).map_err(bounded_refusal)?;
     prepared.check_derivations(&request.derivations).map_err(|refusal| invalid(format!("--derive {}", reason_of(refusal))))?;
 
@@ -305,16 +355,7 @@ fn simulate(request: &SimulateRequest) -> Result<(String, bool)> {
         return Err(advised(bounded_refusal(refusal), &advice));
     }
     let kept = request.run_folder.is_some().then(|| folder.path());
-    report::simulation(session.database()?, request, &Outcome { result: &result, written, derived, measured, kept })
-}
-
-/// Refuse a file that cannot be written later on. Writing it checks this again.
-fn check_new_file(file: &Path) -> Result<()> {
-    if file.symlink_metadata().is_ok() {
-        return Err(invalid(format!("{} already exists. Choose a new file for --waveforms.", file.display())));
-    }
-    let folder = file.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    if folder.is_dir() { Ok(()) } else { Err(invalid(format!("{} is not a folder. --waveforms needs one that exists.", folder.display()))) }
+    report::simulation(session.database()?, request, &Outcome { result: &result, written, derived, measured, kept, options: wires.as_ref() })
 }
 
 /// What to say on Windows whenever ngspice is not there or is not what was given.

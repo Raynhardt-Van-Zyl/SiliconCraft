@@ -5,8 +5,9 @@
 > **Status: early version.** On the command line you can draw a transistor circuit, check it, write its
 > netlist and simulate it with ngspice. You can import and export layouts, check their design rules, find
 > their nets, compare them with a netlist and look at them in a window. An AI agent can draw schematics and
-> layouts and compare them over MCP. You can't draw in a window yet, and there is no routing, placement,
-> synthesis or parasitic extraction. The checks have been tried on the standard cells of
+> layouts and compare them over MCP. A simulation can include the capacitance of wires to the substrate, but
+> no coupling and no resistance. You can't draw in a window yet, and there is no routing, placement or
+> synthesis. The checks have been tried on the standard cells of
 > [one real process](docs/ihp-sg13g2.md), but not compared with other tools, so don't rely on them for a
 > tapeout. [CAPABILITIES.md](CAPABILITIES.md) lists what works and its limits, and
 > [ARCHITECTURE.md](ARCHITECTURE.md) what is planned.
@@ -638,6 +639,73 @@ which instance the cell is connected and doesn't follow the record. `lvs` never 
 `place-layout --help` has the other options, such as `--at` for a position and `--dry-run`. It exits with 0 when every
 asked instance has its layout, 2 when something that was there before needs a look, and 1 when it refused and
 nothing changed.
+
+## Simulating a circuit with the wires of its layout
+
+The wires of a drawn circuit are ideal. `pex` calculates the capacitance that the wires of its layout have to the
+substrate, and `simulate --parasitics` adds it to the circuit. This shows how much slower the inverter gets with
+the wires in `Amp`. Its input steps up within 1 fs, and its output drives 1 fF. Save it as `./amp_step.cir`:
+
+```spice
+Step response of the inverter in Amp
+VDD vdd 0 1.8
+VIN in 0 PULSE(0 1.8 1p 1f 1f 1n 2n)
+X1 in out vdd 0 Amp
+CL out 0 1f
+.tran 1f 5p
+.save v(in) v(out) i(VDD)
+.end
+```
+
+The first command lists the values and writes them to a file. The others simulate without the wires and with them:
+
+```sh
+cargo run -p siliconcraft-cli -- pex ./inverter Amp --library work --pdk ./pdks/example/1.0.0 --into ./amp.spef
+cargo run -p siliconcraft-cli -- simulate ./inverter Amp --library work --pdk ./pdks/example/1.0.0 --testbench ./amp_step.cir --corner typical --measure "delay v(in) rising 0.9 to v(out) falling 0.9"
+cargo run -p siliconcraft-cli -- simulate ./inverter Amp --library work --pdk ./pdks/example/1.0.0 --testbench ./amp_step.cir --corner typical --measure "delay v(in) rising 0.9 to v(out) falling 0.9" --parasitics
+```
+
+These are some lines of the report of `pex`:
+
+```text
+  "VDD": 0.342 fF
+  "VSS": 0.234 fF, which adds nothing, because the substrate is on this net
+  "Y": 0.171 fF
+  "A": 0.105 fF
+Added to the circuit: 3 capacitor(s) with 0.618 fF together, each to "VSS", on which the substrate is
+```
+
+With ngspice 42 the reports have these values:
+
+```text
+without wires
+  delay v(in) rising 0.9 to v(out) falling 0.9 = 1.4054524644958649e-12 s
+with wires
+  delay v(in) rising 0.9 to v(out) falling 0.9 = 1.6460263052701009e-12 s
+```
+
+The transistors of the example package have no capacitance of their own, so the delay grows with the capacitance at
+the output alone. That is 1 fF without the wire and 1.171 fF with it, and the delay is 1.171 times as long.
+
+- **What a value is.** The capacitance of each wire as if it were alone above the substrate: its area and the length of
+  its outline, each times a value that the PDK package declares for the layer. It shows which nets have the most wire and
+  roughly what the wires cost. It is neither an upper nor a lower bound, because wires near each other add coupling
+  and take away capacitance to the substrate.
+- **What is not in it.** Coupling between wires, the resistance of wires, contacts, vias and wells. The report says how
+  much of each wire is under or over another layer, but not what is beside it. The values are the same at every corner.
+- **Junctions.** A simulation has the capacitance of a transistor's source and drain only if the schematic sets `ad`,
+  `as`, `pd` and `ps`, or if the model works them out. The report counts the transistors that lack one. Such a
+  schematic matches its layout only with `--ignore ad` and `--ignore pd`, because `lvs` does not extract them.
+- **Names.** The layout has to match the schematic, since only that says which net of the circuit a wire is. Without a
+  match `pex` still lists the values under the labels of the layout, and says so. It writes no file then, and
+  `simulate --parasitics` refuses.
+- **Package.** The package has to [declare the values](docs/pdk-package-format.md#capacitance-of-wires). Those of the
+  example are made up. The package that `build-pdk` makes for IHP SG13G2 has none, so `pex` refuses it.
+- **File.** `--into` writes one capacitor for each net to a new SPEF file.
+
+The exit code of `pex` is 0 when the layout matches and every layer with wire on its nets has a value, 2 when one of
+these is not so or when `--into` finds no wire to write, and 1 when there is no result.
+[ADR 0009](docs/adr/0009-parasitic-extraction.md) has the formula and the reasons.
 
 ## Reading a SPICE testbench
 

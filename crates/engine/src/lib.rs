@@ -25,6 +25,9 @@
 //! `Session::simulate` runs a drawn cell in a testbench with an installed ngspice and a corner of the verified PDK.
 //! It is not part of a build for the browser, which cannot start another program.
 //!
+//! [`Session::extract_wires`] gives the capacitance that each wire of a layout has to the substrate, with the net of the
+//! schematic that it is on. [`Session::export_spef_file`] writes the values, and a simulation can have them.
+//!
 //! A project that was made without a PDK package can get one later, if its design fits: `package.rs` says what is
 //! compared.
 
@@ -55,6 +58,7 @@ pub use siliconcraft_lvs::{Basis, CompareOptions, Extraction, LvsReport, NetPlac
 pub use siliconcraft_netlist::{is_ground, net_key, parse_spice_number};
 use siliconcraft_pdk::{self as pdk, PdkLock, Technology};
 pub use siliconcraft_pdk::{GdsLayer, LayerId};
+pub use siliconcraft_pex::{LayerWire, NetWires, Wires};
 pub use siliconcraft_refusal::{Refusal, Result};
 pub use siliconcraft_schematic::{
     Anchor, Device, ErcHierarchy, ErcObject, ErcReport, ErcRule, ErcStatus, ErcViolation, Item, Loose, NetName, Nets, PinRef, PlacedPin,
@@ -80,6 +84,7 @@ mod merging;
 mod nets;
 mod oasis;
 mod package;
+mod parasitics;
 mod placing;
 mod schematics;
 mod shapes;
@@ -98,6 +103,9 @@ pub use merging::{
     ViewName, merge_projects,
 };
 pub use package::{OffGridLayout, PackageFit, UncheckedLayout, UsedLayer};
+#[cfg(not(target_family = "wasm"))]
+pub use parasitics::SimulatedWires;
+pub use parasitics::{Annotation, Blocker, LayoutWires, NOT_IN_WIRE_CAPACITANCE, WIRE_CAPACITANCE, alike_text, junctions_text, not_compared_text};
 pub use placing::{
     CellFrom, MAX_COMPARED, MAX_GENERATED_SHAPES, MAX_PIN_ISLANDS, MAX_PLACED, PinMetal, PlaceReport, PlaceRequest, PlacedLayout, PresentLayout,
     PresentState, Which,

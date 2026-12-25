@@ -13,10 +13,12 @@ workspace = true
 
 [dependencies]
 siliconcraft-refusal = { workspace = true }
+siliconcraft-geometry = { workspace = true }
 siliconcraft-database = { workspace = true }
 siliconcraft-netlist = { workspace = true }
 siliconcraft-pdk = { workspace = true }
 siliconcraft-connectivity = { workspace = true }
+siliconcraft-layout = { workspace = true }
 siliconcraft-units = { workspace = true }
 
 [dev-dependencies]

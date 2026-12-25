@@ -11,7 +11,10 @@ use super::conductors::check_conductors;
 use super::corners::parse_corners;
 use super::declarations::{parse_rules, parse_vias, validate_rule_layers};
 use super::devices::parse_devices;
-use super::fingerprint::{CORNERS, DEVICES, HashedPackage, RULES, VIAS, read_package, read_package_and_file, read_package_with_declarations};
+use super::fingerprint::{
+    CORNERS, DEVICES, HashedPackage, PARASITICS, RULES, VIAS, read_package, read_package_and_file, read_package_with_declarations,
+};
+use super::parasitics::parse_parasitics;
 use super::{GdsLayer, LayerDef, LayerId, LayerPurpose, PdkLock, Qualification, Refusal, Result, Technology};
 
 #[cfg(test)]
@@ -31,16 +34,18 @@ struct Manifest {
     vias_file: Option<String>,
     devices_file: Option<String>,
     corners_file: Option<String>,
+    parasitics_file: Option<String>,
 }
 
 impl Manifest {
     /// Each optional declaration setting, its value and the one file name it may have.
-    fn declarations(&self) -> [(&'static str, Option<&str>, &'static str); 4] {
+    fn declarations(&self) -> [(&'static str, Option<&str>, &'static str); 5] {
         [
             ("rules_file", self.rules_file.as_deref(), RULES),
             ("vias_file", self.vias_file.as_deref(), VIAS),
             ("devices_file", self.devices_file.as_deref(), DEVICES),
             ("corners_file", self.corners_file.as_deref(), CORNERS),
+            ("parasitics_file", self.parasitics_file.as_deref(), PARASITICS),
         ]
     }
 
@@ -103,13 +108,15 @@ pub fn load(dir: &Path) -> Result<Technology> {
     let manifest = manifest.ok_or_else(|| Refusal::invalid(WHAT, "the package has no pdk.toml"))?;
     let layer_map = package.layer_map.as_deref().ok_or_else(|| Refusal::invalid(WHAT, "the package has no layers.toml"))?;
     let layers = parse_layer_map(WHAT, utf8(WHAT, "layers.toml", layer_map)?)?;
-    let rules = declared(WHAT, &package, manifest.rules_file.as_deref(), |text| parse_rules(WHAT, text))?;
+    let rules = declared(WHAT, &package, manifest.rules_file.as_deref(), |text| parse_rules(WHAT, text))?.unwrap_or_default();
     validate_rule_layers(WHAT, &rules, &layers)?;
-    let vias = declared(WHAT, &package, manifest.vias_file.as_deref(), |text| parse_vias(WHAT, text, &layers))?;
+    let vias = declared(WHAT, &package, manifest.vias_file.as_deref(), |text| parse_vias(WHAT, text, &layers))?.unwrap_or_default();
     // The layer map was checked without the vias.
     check_conductors(WHAT, &layers, &vias)?;
     let devices = declared(WHAT, &package, manifest.devices_file.as_deref(), |text| parse_devices(WHAT, text, manifest.grid_nm, &layers, &vias))?;
-    let corners = declared(WHAT, &package, manifest.corners_file.as_deref(), |text| parse_corners(WHAT, text, &package.members))?;
+    let devices = devices.unwrap_or_default();
+    let corners = declared(WHAT, &package, manifest.corners_file.as_deref(), |text| parse_corners(WHAT, text, &package.members))?.unwrap_or_default();
+    let parasitics = declared(WHAT, &package, manifest.parasitics_file.as_deref(), |text| parse_parasitics(WHAT, text, &layers, &vias, &devices))?;
     Ok(Technology {
         lock: PdkLock { name: manifest.name.clone(), version: manifest.version, sha256: package.sha256 },
         name: manifest.name,
@@ -121,17 +128,18 @@ pub fn load(dir: &Path) -> Result<Technology> {
         rules,
         devices,
         corners,
+        parasitics,
     })
 }
 
-/// Parse a declaration file from its hashed bytes. A package that doesn't name the file has no entries.
-fn declared<T>(what: &'static str, package: &HashedPackage, name: Option<&str>, parse: impl FnOnce(&str) -> Result<Vec<T>>) -> Result<Vec<T>> {
+/// Parse a declaration file from its hashed bytes. `None` if the package doesn't name the file.
+fn declared<T>(what: &'static str, package: &HashedPackage, name: Option<&str>, parse: impl FnOnce(&str) -> Result<T>) -> Result<Option<T>> {
     let Some(name) = name else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     let bytes =
         package.declarations.get(name).ok_or_else(|| Refusal::invalid(what, format!("the package declares {name} but the file is missing")))?;
-    parse(utf8(what, name, bytes)?)
+    parse(utf8(what, name, bytes)?).map(Some)
 }
 
 /// Verify the installed release name, version and content hash against a project lock.

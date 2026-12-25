@@ -5,15 +5,24 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 use siliconcraft_adapters::FileRecord;
-use siliconcraft_engine::{Database, ErcStatus, Quantity, Result, Signal, Simulation, Values};
+use siliconcraft_engine::{
+    CompareOptions, Database, ErcStatus, NOT_IN_WIRE_CAPACITANCE, Quantity, Result, Signal, SimulatedWires, Simulation, Values, WIRE_CAPACITANCE,
+    alike_text, junctions_text, not_compared_text,
+};
 
 use super::measurement::{AskedMeasurement, Measured, exact};
 use super::{Derived, Outcome, SimulateRequest};
-use crate::nets::{JSON_LISTS, Lists, listing, object, quoted, section};
+use crate::lvs::{merge_name, rules_json};
+use crate::nets::{JSON_LISTS, LISTED, Lists, listing, object, plain, quoted, section};
+use crate::pex::rounded;
 use crate::schematic::report::{erc_json, erc_lines};
 
 /// The version of ngspice that the project has been tried with.
 const TRIED: &str = "42";
+
+/// What the simulated wires are, in every report.
+const IDEAL_WIRES: &str = "Without the capacitance of wires";
+const WIRES: &str = "With wire capacitance to the substrate, no coupling and no wire resistance";
 
 /// The value of a signal in a result without a sweep.
 fn only_value(signal: &Signal) -> Option<f64> {
@@ -43,15 +52,77 @@ fn kind(signal: &Signal) -> String {
     if matches!(signal.values, Values::Complex(_)) { format!("complex, {unit}") } else { unit }
 }
 
+/// What the wires of the layout added, or that there is nothing of them. It stands behind the measurements, which depend on it.
+fn wires_text(wires: Option<&SimulatedWires>, options: Option<&CompareOptions>) -> Vec<String> {
+    let Some(wires) = wires else { return vec![IDEAL_WIRES.to_owned()] };
+    let SimulatedWires { source, capacitors, total_femtofarads, substrate, ideal_nets, ideal_cells, alike, without_junctions, unread_layers } = wires;
+    let names = |names: &[String]| listing(names.iter().map(|name| quoted(name)));
+    let to = match substrate {
+        Some(net) => format!("each to {}, on which the substrate is", quoted(net)),
+        None => "each to node 0, because no net of the schematic is that of the substrate".to_owned(),
+    };
+    let mut lines =
+        vec![format!("{WIRES}: {capacitors} capacitor(s) with {} fF together, {to}", rounded(total_femtofarads)), format!("  {WIRE_CAPACITANCE}")];
+    lines.push(format!("  Values of the package from: {source}"));
+    if !ideal_nets.is_empty() {
+        let why = "because the substrate is on them or they have only diffusion and gate over active";
+        lines.push(format!("  Nets without a capacitor, {why}: {}", names(ideal_nets)));
+    }
+    if !ideal_cells.is_empty() {
+        lines.push(format!("  The testbench places other drawn cells, which were simulated without their wires: {}", names(ideal_cells)));
+    }
+    if !unread_layers.is_empty() {
+        lines.push(format!("  Layers with shapes that took no part: {}", listing(unread_layers.iter().map(|name| plain(name)))));
+    }
+    lines.extend(alike.iter().take(LISTED).map(|group| format!("  {}", alike_text(group))));
+    if alike.len() > LISTED {
+        lines.push(format!("  {} more groups of nets are not told apart. Use --json to list them", alike.len() - LISTED));
+    }
+    lines.extend(options.and_then(not_compared_text).map(|text| format!("  {text}")));
+    let (without, all) = *without_junctions;
+    lines.push(match without {
+        0 => format!("  All of the {all} transistors give ad, as, pd and ps"),
+        _ => format!("  {}", junctions_text(without, all)),
+    });
+    lines.push(format!("  {NOT_IN_WIRE_CAPACITANCE}"));
+    lines
+}
+
+/// The same as a member of the JSON report.
+fn wires_json(lists: &mut Lists, wires: &SimulatedWires, options: Option<&CompareOptions>) -> Result<String> {
+    let SimulatedWires { source, capacitors, total_femtofarads, substrate, ideal_nets, ideal_cells, alike, without_junctions, unread_layers } = wires;
+    let name = |_: &mut Lists, name: &String| Ok(json!(name).to_string());
+    let arrays = [
+        ("ideal_nets", lists.array("ideal_nets", ideal_nets, name)?),
+        ("ideal_cells", lists.array("ideal_cells", ideal_cells, name)?),
+        ("nets_not_told_apart", lists.array("nets_not_told_apart", alike, |_, group| Ok(json!(group).to_string()))?),
+    ];
+    let members = json!({
+        "meaning": WIRE_CAPACITANCE,
+        "not_counted": NOT_IN_WIRE_CAPACITANCE,
+        "values_from": source,
+        "capacitors": capacitors,
+        "total_femtofarads": total_femtofarads,
+        "other_end": substrate.as_deref().unwrap_or("0"),
+        "transistors": { "count": without_junctions.1, "without_all_of_ad_as_pd_ps": without_junctions.0 },
+        "merge": options.map(|options| merge_name(options.reduction.parallel_transistors)),
+        "parameter_rules": options.map(|options| rules_json(&options.parameters)),
+        "not_compared": options.and_then(not_compared_text),
+        "unread_layers": unread_layers,
+    });
+    Ok(object(&members, &arrays))
+}
+
 fn in_text(database: &Database, request: &SimulateRequest, outcome: &Outcome) -> Result<String> {
-    let Outcome { result, written, derived, measured, kept } = outcome;
-    let Simulation { waveforms, run, corner, analysis, testbench, erc, provenance } = result;
+    let Outcome { result, written, derived, measured, kept, options } = outcome;
+    let Simulation { waveforms, run, corner, analysis, testbench, erc, parasitics, provenance } = result;
     let (cell, library) = (quoted(&request.cell), quoted(&request.library));
     let signals = &waveforms.signals[..*written];
+    let same_wires = if parasitics.is_some() { ". The wires have the same values at every corner" } else { "" };
     let mut lines = vec![
         format!("Simulated cell {cell} of library {library} at revision {} with ngspice {}", provenance.revision.0, provenance.tool_version),
         format!("Testbench {}: {}", request.testbench.display(), quoted(&waveforms.title)),
-        format!("Corner {}: section {} of {}", quoted(&corner.name), quoted(&corner.section), quoted(&corner.model_library)),
+        format!("Corner {}: section {} of {}{same_wires}", quoted(&corner.name), quoted(&corner.section), quoted(&corner.model_library)),
         format!("Analysis {}", printable(&analysis.to_string())),
     ];
     match &waveforms.sweep {
@@ -88,6 +159,7 @@ fn in_text(database: &Database, request: &SimulateRequest, outcome: &Outcome) ->
             Err(reason) => format!("  {}: not measured, {}", printable(&asked.text), printable(reason)),
         }));
     }
+    lines.extend(wires_text(parasitics.as_ref(), *options));
     section(&mut lines, "Warnings of ngspice", &run.warnings, |warning| Ok(quoted(warning)))?;
     if provenance.tool_version != TRIED {
         lines.push(format!("SiliconCraft has been tried with ngspice {TRIED} only, so look twice at what this version gives"));
@@ -122,8 +194,8 @@ fn printable(text: &str) -> String {
 }
 
 fn in_json(database: &Database, request: &SimulateRequest, outcome: &Outcome) -> Result<String> {
-    let Outcome { result, written, derived, measured, kept } = outcome;
-    let Simulation { waveforms, run, corner, analysis, testbench, erc, provenance } = result;
+    let Outcome { result, written, derived, measured, kept, options } = outcome;
+    let Simulation { waveforms, run, corner, analysis, testbench, erc, parasitics, provenance } = result;
     let mut lists = Lists { room: JSON_LISTS, left_out: BTreeMap::new() };
     let file = |file: &FileRecord| json!({ "path": file.path, "sha256": file.sha256 });
     let measurement = |_: &mut Lists, (asked, value): &(&AskedMeasurement, Measured)| {
@@ -157,7 +229,9 @@ fn in_json(database: &Database, request: &SimulateRequest, outcome: &Outcome) ->
         }
         Ok(entry.to_string())
     };
+    let wires = parasitics.as_ref().map(|wires| wires_json(&mut lists, wires, *options)).transpose()?;
     let arrays = [
+        ("parasitics", wires.unwrap_or_else(|| "null".to_owned())),
         ("derived", lists.array("derived", derived, derivation)?),
         ("measurements", lists.array("measurements", measured, measurement)?),
         ("signals", lists.array("signals", &waveforms.signals[..*written], signal)?),
@@ -183,6 +257,7 @@ fn in_json(database: &Database, request: &SimulateRequest, outcome: &Outcome) ->
         "corner": { "name": corner.name, "model_library": corner.model_library, "section": corner.section },
         "testbench": { "path": testbench.path, "sha256": testbench.sha256, "title": waveforms.title },
         "analysis": analysis.to_string(),
+        "wires": if parasitics.is_some() { WIRES } else { IDEAL_WIRES },
         "sweep": sweep,
         "inputs": run.inputs.iter().map(file).collect::<Vec<_>>(),
         "outputs": run.outputs.iter().map(file).collect::<Vec<_>>(),

@@ -217,7 +217,7 @@ fn once_per_name<'n, T: Clone>(mut find: impl FnMut(&'n Name) -> T) -> impl FnMu
 }
 
 /// The names of the terminals of a device, in the order the netlist has them.
-fn terminal_names(element: char) -> &'static [[&'static str; 2]] {
+pub(crate) fn terminal_names(element: char) -> &'static [[&'static str; 2]] {
     match element {
         'M' => &[["D", "DRAIN"], ["G", "GATE"], ["S", "SOURCE"], ["B", "BULK"]],
         'Q' => &[["C", "COLLECTOR"], ["B", "BASE"], ["E", "EMITTER"], ["S", "SUBSTRATE"]],

@@ -23,7 +23,7 @@ pub(crate) struct Decimal {
 }
 
 impl Decimal {
-    fn new(negative: bool, mut digits: u128, mut power: i64) -> Self {
+    pub(crate) fn new(negative: bool, mut digits: u128, mut power: i64) -> Self {
         if digits == 0 {
             return Self { negative: false, digits, power: 0 };
         }

@@ -37,6 +37,7 @@ fn technology(rules: Vec<Rule>) -> Technology {
         rules,
         devices: Vec::new(),
         corners: Vec::new(),
+        parasitics: None,
     }
 }
 
