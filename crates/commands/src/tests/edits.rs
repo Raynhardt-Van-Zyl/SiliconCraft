@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use proptest::prelude::*;
-use siliconcraft_database::{CellView, Instance, Port, Shape};
+use siliconcraft_database::{CellView, Instance, LayoutLink, Port, Shape};
 use siliconcraft_geometry::Rotation;
 
 use super::plain::{Plain, PlainView};
@@ -12,7 +12,7 @@ use super::*;
 const MISSING: u64 = u64::MAX;
 const TURNED: Transform = Transform { rotation: Rotation::R90, mirror_x: true, offset: Point { x: -3, y: 4 } };
 
-/// A layout `top` with two shapes, the first on a net, a placed `leaf`, and a port.
+/// A layout `top` with two shapes, the first on a net, a placed `leaf`, and a port. Its schematic has an instance `m0`.
 struct Design {
     database: Database,
     library: LibraryId,
@@ -23,6 +23,7 @@ struct Design {
     nets: [NetId; 2],
     instance: InstanceId,
     port: PortId,
+    meant: InstanceId,
 }
 
 fn design() -> Result<Design> {
@@ -37,7 +38,9 @@ fn design() -> Result<Design> {
     database.assign_net(view, shapes[0], Some(nets[0]))?;
     let instance = database.place_instance(view, leaf, "i0", Transform::default())?;
     let port = database.create_port(view, "p0", nets[0], PortDirection::Input)?;
-    Ok(Design { database, library, top, view, leaf, shapes, nets, instance, port })
+    let schematic = database.add_view(top, ViewKind::Schematic)?;
+    let meant = database.place_instance(schematic, leaf, "m0", Transform::default())?;
+    Ok(Design { database, library, top, view, leaf, shapes, nets, instance, port, meant })
 }
 
 fn array(columns: u32, rows: u32) -> ArraySpec {
@@ -50,12 +53,13 @@ fn content(database: &Database) -> Plain {
 }
 
 /// Every new command as a real change of `design`, with its tool name.
-fn changes_of(design: &Design) -> [(&'static str, Command); 7] {
-    let &Design { view, leaf, shapes: [shape, _], nets: [_, net], instance, port, .. } = design;
+fn changes_of(design: &Design) -> [(&'static str, Command); 8] {
+    let &Design { view, leaf, shapes: [shape, _], nets: [_, net], instance, port, meant, .. } = design;
     [
         ("layout.set_shape_geometry", Command::SetShapeGeometry { view, shape, geometry: rect(9, 9) }),
         ("layout.set_shape_layer", Command::SetShapeLayer { view, shape, layer: LayerId(2) }),
         ("cell.place_array", Command::PlaceArray { view, master: leaf, name: "a0".into(), transform: TURNED, array: array(3, 2) }),
+        ("cell.place_for", Command::PlaceFor { view, master: leaf, placed_for: meant, transform: TURNED }),
         ("cell.move_instance", Command::MoveInstance { view, instance, transform: TURNED }),
         ("cell.remove_instance", Command::RemoveInstance { view, instance }),
         ("port.create", Command::CreatePort { view, name: "p1".into(), net, direction: PortDirection::Output }),
@@ -65,7 +69,7 @@ fn changes_of(design: &Design) -> [(&'static str, Command); 7] {
 
 /// The edited view after the named command of [`changes_of`], with every value it was given.
 fn view_after(design: &Design, name: &str) -> Result<CellView> {
-    let &Design { leaf, shapes: [shape, _], nets: [_, net], instance, port, .. } = design;
+    let &Design { leaf, shapes: [shape, _], nets: [_, net], instance, port, meant, .. } = design;
     let new_id = design.database.to_parts().next_id;
     let mut view = design.database.view(design.view)?.clone();
     match name {
@@ -73,8 +77,12 @@ fn view_after(design: &Design, name: &str) -> Result<CellView> {
         "layout.set_shape_layer" => view.shapes.values_mut().filter(|entry| entry.id == shape).for_each(|entry| entry.layer = LayerId(2)),
         "cell.place_array" => {
             let id = InstanceId(new_id);
-            let placed = Instance { id, name: "a0".into(), master: leaf, transform: TURNED, array: Some(array(3, 2)), parameters: vec![] };
-            view.instances.insert(id, placed);
+            let (name, array) = ("a0".into(), Some(array(3, 2)));
+            view.instances.insert(id, Instance { id, name, master: leaf, transform: TURNED, array, parameters: vec![], placed_for: None });
+        }
+        "cell.place_for" => {
+            let (id, name, placed_for) = (InstanceId(new_id), "m0".into(), Some(meant));
+            view.instances.insert(id, Instance { id, name, master: leaf, transform: TURNED, array: None, parameters: vec![], placed_for });
         }
         "cell.move_instance" => view.instances.values_mut().filter(|entry| entry.id == instance).for_each(|entry| entry.transform = TURNED),
         "cell.remove_instance" => view.instances.retain(|&id, _| id != instance),
@@ -127,13 +135,15 @@ fn edits_report_what_they_created_and_keep_ids_and_nets() -> Result<()> {
     let (mut history, mut database) = (History::new()?, design.database.clone());
     let commands = changes_of(&design).map(|(_, command)| command).into();
     let changes = history.commit(&mut database, transaction(&design.database, "all of them", commands)?)?;
-    let [Created::Instance(placed), Created::Port(port)] = changes.created[..] else {
+    let [Created::Instance(placed), Created::Instance(linked), Created::Port(port)] = changes.created[..] else {
         return Err(Refusal::invalid("test", format!("unexpected creations {:?}", changes.created)));
     };
     let view = database.view(design.view)?;
     let shape = Shape { id: design.shapes[0], layer: LayerId(2), geometry: rect(9, 9), net: Some(design.nets[0]) };
     assert_eq!(view.shapes.get(&design.shapes[0]), Some(&shape));
-    assert_eq!(view.instances.keys().collect::<Vec<_>>(), [&placed]);
+    assert_eq!(view.instances.keys().collect::<Vec<_>>(), [&placed, &linked]);
+    assert_eq!(database.layout_link(design.view, linked)?, LayoutLink::To(design.meant));
+    assert_eq!(database.layout_link(design.view, placed)?, LayoutLink::None);
     assert_eq!(view.instances.get(&placed).unwrap().array, Some(array(3, 2)));
     assert_eq!(view.ports.values().map(|port| (port.id, port.net)).collect::<Vec<_>>(), [(port, design.nets[1])]);
     assert_eq!(view.nets.len(), 2, "removing a port keeps its net");
@@ -142,12 +152,47 @@ fn edits_report_what_they_created_and_keep_ids_and_nets() -> Result<()> {
     Ok(())
 }
 
+/// Undo takes back the placed cell and its record together, and redo brings back both with their numbers. What happens to the
+/// schematic afterwards never leads to another instance.
+#[test]
+fn the_record_of_a_placed_cell_follows_undo_and_redo() -> Result<()> {
+    let design = design()?;
+    let Design { top, view, leaf, meant, .. } = design;
+    let (mut history, mut database) = (History::new()?, design.database.clone());
+    let schematic = database.find_view(top, ViewKind::Schematic)?.ok_or_else(|| Refusal::invalid("test", "no schematic"))?;
+    let place = Command::PlaceFor { view, master: leaf, placed_for: meant, transform: TURNED };
+    let created = history.commit(&mut database, transaction(&design.database, "place", vec![place])?)?.created;
+    let [Created::Instance(placed)] = created[..] else { return Err(Refusal::invalid("test", "expected one instance")) };
+    assert_eq!(database.layout_link(view, placed)?, LayoutLink::To(meant));
+    history.undo(&mut database, Origin::Person)?;
+    assert!(database.layout_link(view, placed).is_err());
+    assert_eq!(database.placed_layout_of(view, meant)?, None);
+    history.redo(&mut database, Origin::Person)?;
+    assert_eq!(database.layout_link(view, placed)?, LayoutLink::To(meant));
+
+    let moved = Command::MoveInstance { view, instance: placed, transform: Transform::default() };
+    let remove = Command::RemoveInstance { view: schematic, instance: meant };
+    let again = Command::PlaceInstance { view: schematic, master: leaf, name: "m0".into(), transform: Transform::default() };
+    for (command, expected) in [(moved, LayoutLink::To(meant)), (remove, LayoutLink::Gone(meant)), (again, LayoutLink::Gone(meant))] {
+        let edit = transaction(&database, "edit", vec![command])?;
+        history.commit(&mut database, edit)?;
+        assert_eq!(database.layout_link(view, placed)?, expected);
+    }
+    for expected in [LayoutLink::Gone(meant), LayoutLink::To(meant), LayoutLink::To(meant)] {
+        history.undo(&mut database, Origin::Person)?;
+        assert_eq!(database.layout_link(view, placed)?, expected);
+    }
+    Ok(())
+}
+
 #[test]
 fn a_refused_edit_undoes_the_ones_before_it() -> Result<()> {
     let mut design = design()?;
-    let Design { view, leaf, shapes: [shape, _], nets: [net, _], .. } = design;
+    let Design { view, leaf, shapes: [shape, _], nets: [net, _], meant, .. } = design;
+    let schematic = design.database.find_view(design.top, ViewKind::Schematic)?.ok_or_else(|| Refusal::invalid("test", "no schematic"))?;
     let inverted = Geometry::Rect(Rect { min: Point { x: 1, y: 0 }, max: Point::default() });
     let place = |name: &str, array| Command::PlaceArray { view, master: leaf, name: name.into(), transform: Transform::default(), array };
+    let for_instance = |view, master, placed_for| Command::PlaceFor { view, master, placed_for, transform: Transform::default() };
     let port = |name: &str, net| Command::CreatePort { view, name: name.into(), net, direction: PortDirection::Input };
     let refused = [
         Command::SetShapeGeometry { view, shape, geometry: inverted },
@@ -158,6 +203,10 @@ fn a_refused_edit_undoes_the_ones_before_it() -> Result<()> {
         place("a0", array(1, 1)),
         Command::PlaceArray { view, master: design.top, name: "loop".into(), transform: Transform::default(), array: array(2, 2) },
         Command::RemoveInstance { view, instance: InstanceId(MISSING) },
+        for_instance(view, leaf, InstanceId(MISSING)),
+        // The good commands before it have placed one already.
+        for_instance(view, leaf, meant),
+        for_instance(schematic, leaf, meant),
         port("p1", net),
         port("p2", NetId(MISSING)),
         Command::RemovePort { view, port: PortId(MISSING) },
@@ -260,7 +309,7 @@ impl Model {
                 if allowed {
                     let id = InstanceId(self.new_id());
                     self.created.push(Created::Instance(id));
-                    self.instances.insert(id, Instance { id, name, master, transform, array: Some(array), parameters: vec![] });
+                    self.instances.insert(id, Instance { id, name, master, transform, array: Some(array), parameters: vec![], placed_for: None });
                 }
                 allowed
             }

@@ -8,6 +8,9 @@
 //! Every view of the result is the whole view of one version. If both sides changed a view in different ways, the
 //! merge stops, because two drawings that are each right can be a wrong one together. Ours keeps its identifiers.
 //! What comes from theirs keeps the ones that ours has for it too, and gets new ones for the rest.
+//!
+//! A layout can say for which instance of the schematic a cell was placed. If the two views come together from two sides, the
+//! layout goes on saying so only where the versions show that it is still that instance ([`LinkLoss`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -17,6 +20,10 @@ use crate::{
     AbstractInfo, AbstractPin, Cell, CellId, CellView, Database, DatabaseParts, Instance, InstanceId, LaterPort, Library, LibraryId, Net, NetId,
     Port, PortId, Refusal, Result, Shape, ShapeId, ViewId, ViewKind,
 };
+
+mod links;
+
+pub use links::{DroppedLink, LinkLoss};
 
 const WHAT: &str = "database::merge";
 
@@ -195,6 +202,9 @@ pub struct Merged {
     pub renumbered: Vec<IdRun>,
     /// In the order of their names.
     pub check_again: Vec<CheckAgain>,
+    /// The cells in layouts that no longer say for which instance of the schematic they were placed, by view and then by
+    /// name. What is drawn is as it was.
+    pub dropped_links: Vec<DroppedLink>,
 }
 
 /// What came of a merge.
@@ -363,7 +373,8 @@ pub fn merge(versions: Versions<'_>, take: &BTreeMap<ViewName, Side>, same_techn
     };
 
     let numbers = sides.numbers(&kept)?;
-    let database = Database::from_parts(sides.build(&kept, &numbers)?)?;
+    let (parts, dropped_links) = sides.build(&kept, &numbers)?;
+    let database = Database::from_parts(parts)?;
     Ok(MergeOutcome::Merged(Box::new(Merged {
         database,
         changes: sides.changes(&taken)?,
@@ -371,6 +382,7 @@ pub fn merge(versions: Versions<'_>, take: &BTreeMap<ViewName, Side>, same_techn
         made_twice: sides.made_twice()?,
         renumbered: runs(&numbers.merged),
         check_again: sides.check_again(&kept, &placements, &bottom_up, same_technology)?,
+        dropped_links,
     })))
 }
 
@@ -379,6 +391,9 @@ pub fn merge(versions: Versions<'_>, take: &BTreeMap<ViewName, Side>, same_techn
 /// Their nets, ports, instances and shapes are compared by position in the order of the identifiers, because that order
 /// has a meaning: the ports of a netlist follow it. `same_cell` says whether two placed cells have the same names. The
 /// order between two kinds of object does not count.
+///
+/// Of the instance that a cell was placed for, only that there is one counts. It is a number of its version, and one that
+/// leads nowhere since the schematic has changed is no change of the layout.
 fn same_contents(a: &CellView, b: &CellView, mut same_cell: impl FnMut(CellId, CellId) -> bool) -> bool {
     let lengths = |view: &CellView| [view.nets.len(), view.ports.len(), view.instances.len(), view.shapes.len()];
     if a.kind != b.kind || lengths(a) != lengths(b) {
@@ -399,8 +414,13 @@ fn same_contents(a: &CellView, b: &CellView, mut same_cell: impl FnMut(CellId, C
     };
     let mut same_instances = || {
         a.instances.values().zip(b.instances.values()).all(|(a, b)| {
-            let Instance { id: _, name, master, transform, array, parameters } = a;
-            *name == b.name && same_cell(*master, b.master) && *transform == b.transform && *array == b.array && *parameters == b.parameters
+            let Instance { id: _, name, master, transform, array, parameters, placed_for } = a;
+            *name == b.name
+                && same_cell(*master, b.master)
+                && *transform == b.transform
+                && *array == b.array
+                && *parameters == b.parameters
+                && placed_for.is_some() == b.placed_for.is_some()
         })
     };
     let same_shapes = || {
@@ -897,8 +917,8 @@ impl<'a> Sides<'a> {
         Ok(Numbers { merged, next_id })
     }
 
-    /// The result, not yet checked.
-    fn build(&self, kept: &Kept<'a>, numbers: &Numbers) -> Result<DatabaseParts> {
+    /// The result, not yet checked, and what its layouts no longer say.
+    fn build(&self, kept: &Kept<'a>, numbers: &Numbers) -> Result<(DatabaseParts, Vec<DroppedLink>)> {
         let library_id = |at: usize| match (self.ours.library(at), self.theirs.library(at)) {
             (Some(ours), _) => Ok(ours.id),
             (None, theirs) => numbers.of(theirs.ok_or_else(missing)?.id.0).map(LibraryId),
@@ -926,6 +946,7 @@ impl<'a> Sides<'a> {
                 Side::Theirs => renumbered(chosen.view, id, cell_id(at.0)?, numbers)?,
             });
         }
+        let dropped_links = self.settle_links(kept, &mut views)?;
         let mut cells = Vec::with_capacity(kept.cells.len());
         for &at in &kept.cells {
             let (library, name) = self.names.cells.get(at).ok_or_else(missing)?;
@@ -959,7 +980,7 @@ impl<'a> Sides<'a> {
         cells.sort_unstable_by_key(|cell| cell.id);
         views.sort_unstable_by_key(|view| view.id);
         let revision = self.ours.design.revision.max(self.theirs.design.revision).next(WHAT)?;
-        Ok(DatabaseParts { next_id: numbers.next_id, revision, libraries, cells, views })
+        Ok((DatabaseParts { next_id: numbers.next_id, revision, libraries, cells, views }, dropped_links))
     }
 
     /// What each side did that is in the result.
@@ -1117,7 +1138,8 @@ fn carried_on(theirs: &[u64], base: &[u64], ours: &[u64]) -> impl Iterator<Item 
     })
 }
 
-/// A view of theirs with the identifiers of the result. Every reference in it moves along.
+/// A view of theirs with the identifiers of the result. Every reference in it moves along, but for the instances that cells
+/// were placed for: [`Sides::settle_links`] sets those when all views are there.
 fn renumbered(view: &CellView, id: ViewId, cell: CellId, numbers: &Numbers) -> Result<CellView> {
     let CellView { id: _, cell: _, kind, shapes, instances, nets, ports, abstract_info } = view;
     let shape = |id: ShapeId| numbers.of(id.0).map(ShapeId);
@@ -1129,7 +1151,7 @@ fn renumbered(view: &CellView, id: ViewId, cell: CellId, numbers: &Numbers) -> R
     });
     let instances = instances.values().map(|old| {
         let id = InstanceId(numbers.of(old.id.0)?);
-        Ok((id, Instance { id, master: CellId(numbers.of(old.master.0)?), ..old.clone() }))
+        Ok((id, Instance { id, master: CellId(numbers.of(old.master.0)?), placed_for: None, ..old.clone() }))
     });
     let nets = nets.values().map(|old| {
         let id = net(old.id)?;

@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 use siliconcraft_engine::{
-    Basis, CompareOptions, CrossProbe, DeviceLink, DrawnDevice, InstanceAnswer, InstanceId, LayerId, NetCounterpart, NetPlace, NoLink, PathStep,
-    PlaceAnswer, PlacedDevice, PlacedNet, Point, SchematicNetPlace, Session, ViewId, ViewKind,
+    Basis, CompareOptions, Contradiction, CrossProbe, DeviceLink, DrawnDevice, InstanceAnswer, InstanceId, LayerId, LinkCheck, MeantPlace,
+    NetCounterpart, NetPlace, NoLink, PathStep, PlaceAnswer, PlacedDevice, PlacedNet, Point, SchematicNetPlace, Session, ViewId, ViewKind,
 };
 use siliconcraft_geometry::Rect;
 use siliconcraft_lvs::{ParallelTransistors, Reduction};
@@ -16,8 +16,9 @@ use crate::nets::{JSON_LISTS, LISTED, Lists, Names, listing, object, quoted, sec
 use crate::{Refusal, Result};
 
 const WHAT: &str = "cli::parse_args";
-const SCOPE: &str = "The links come from a comparison of the transistors and nets, made for this call. Nothing is stored in the project, so a \
-                     cell that was placed for an instance is not known as such. Boxes are around channels and not around whole devices.";
+const SCOPE: &str = "The links come from a comparison of the transistors and nets, made for this call. The record of place-layout which instance a \
+                     cell was placed for is no part of them. It is shown apart, with what the comparison says about it. Boxes are around channels \
+                     and not around whole devices, but that of a placed cell is around everything in it.";
 
 /// What `probe` looks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,9 +90,51 @@ impl Answer {
             Self::Place(answer) => answer.is_certain(),
         }
     }
+
+    /// Whether the asked instance has a placed cell that is drawn as something else.
+    fn is_contradicted(&self) -> bool {
+        let Self::Instance(InstanceAnswer { meant: Some(meant), .. }) = self else { return false };
+        matches!(meant.check, LinkCheck::Contradicted { .. })
+    }
 }
 
-/// A report of what was found, and whether it is certain.
+/// What a comparison says about a cell that was placed for an instance. `name` gives the names on a path of the schematic.
+pub(crate) fn check_text(check: &LinkCheck, name: impl Fn(&[InstanceId]) -> Result<String>) -> Result<String> {
+    let (basis, why, instead, count) = match check {
+        LinkCheck::Agrees(basis) => return Ok(format!("The drawing agrees that it is this instance: {}", basis_text(*basis))),
+        LinkCheck::Undecided(reason) => return Ok(format!("The drawing does not decide whether it is this instance: {}", cut(reason))),
+        LinkCheck::Contradicted { basis, why, instead, count } => (*basis, *why, instead, *count),
+    };
+    let what = match why {
+        Contradiction::OtherCell => "it is another cell than the one that the instance places".to_owned(),
+        Contradiction::OtherTransistors => format!("a transistor of the instance is drawn outside of it. This rests on: {}", basis_text(basis)),
+        Contradiction::OtherInstance => {
+            let names = instead.iter().map(|path| name(path)).collect::<Result<Vec<_>>>()?;
+            let more = if count > names.len() { format!(" and {} more", count - names.len()) } else { String::new() };
+            format!("a transistor in it is connected as {}{more}. This rests on: {}", names.join(", "), basis_text(basis))
+        }
+    };
+    Ok(format!("The drawing contradicts the record, so it is not followed: {what}"))
+}
+
+/// The same for `--json`.
+pub(crate) fn check_json(check: &LinkCheck, path: impl Fn(&[InstanceId]) -> Result<Value>) -> Result<Value> {
+    Ok(match check {
+        LinkCheck::Agrees(basis) => json!({ "check": "agrees", "basis": basis_name(*basis) }),
+        LinkCheck::Undecided(reason) => json!({ "check": "undecided", "reason": reason }),
+        LinkCheck::Contradicted { basis, why, instead, count } => {
+            let why = match why {
+                Contradiction::OtherInstance => "other_instance",
+                Contradiction::OtherTransistors => "other_transistors",
+                Contradiction::OtherCell => "other_cell",
+            };
+            let instead = instead.iter().map(|instance| path(instance)).collect::<Result<Vec<_>>>()?;
+            json!({ "check": "contradicted", "basis": basis_name(*basis), "why": why, "drawn_as": instead, "drawn_as_count": count })
+        }
+    })
+}
+
+/// A report of what was found, and whether it is certain and nothing contradicts a record.
 pub(crate) fn run(args: &ProbeArgs) -> Result<(String, bool)> {
     let session = Session::open_with_pdk(&args.dir, &args.pdk)?;
     let schematic = session.find_schematic(&args.library, &args.cell)?;
@@ -122,7 +165,7 @@ pub(crate) fn run(args: &ProbeArgs) -> Result<(String, bool)> {
     let names = Names { session: &session, view: layout, layers, library: &args.library, cell: &args.cell };
     let printer = Printer { args, session: &session, schematic, probe: &probe, names, answer: &answer };
     let output = if args.json { printer.json(JSON_LISTS)? } else { printer.text()? };
-    Ok((output, answer.is_certain()))
+    Ok((output, answer.is_certain() && !answer.is_contradicted()))
 }
 
 fn borrowed(names: &[String]) -> Vec<&str> {
@@ -138,11 +181,11 @@ struct Printer<'a> {
     answer: &'a Answer,
 }
 
-fn box_text(Rect { min, max }: &Rect) -> String {
+pub(crate) fn box_text(Rect { min, max }: &Rect) -> String {
     format!("({}, {}) to ({}, {}) nm", min.x, min.y, max.x, max.y)
 }
 
-fn box_json(Rect { min, max }: &Rect) -> Value {
+pub(crate) fn box_json(Rect { min, max }: &Rect) -> Value {
     json!([[min.x, min.y], [max.x, max.y]])
 }
 
@@ -269,13 +312,16 @@ impl Printer<'_> {
     fn text(&self) -> Result<String> {
         let mut lines = vec![self.title(), self.verdict()];
         match self.answer {
-            Answer::Instance(InstanceAnswer { links, unlinked, bounds, complete }) => {
+            Answer::Instance(InstanceAnswer { links, unlinked, bounds, complete, meant }) => {
                 match bounds {
                     Some(bounds) if *complete => lines.push(format!("Its channels are within {}", box_text(bounds))),
                     Some(bounds) => lines
                         .push(format!("The channels that belong to it alone are within {}. It is not known that these are all", box_text(bounds))),
                     None if links.is_empty() => {}
                     None => lines.push("None of these places belongs to it alone, so there is no box around it".to_owned()),
+                }
+                if let Some(meant) = meant {
+                    self.meant_text(&mut lines, meant, links)?;
                 }
                 self.links_text(&mut lines, links)?;
                 section(&mut lines, "Without a counterpart", unlinked, |(device, reason)| {
@@ -334,6 +380,26 @@ impl Printer<'_> {
             lines.push(format!("Tool {} {}", provenance.tool, provenance.tool_version));
         }
         Ok(lines.join("\n"))
+    }
+
+    /// The cell that was placed for the asked instance, and what that is worth.
+    fn meant_text(&self, lines: &mut Vec<String>, MeantPlace { path, bounds, check }: &MeantPlace, links: &[DeviceLink]) -> Result<()> {
+        let names = cut(&self.layout_names(path)?.join("/"));
+        let within = bounds.as_ref().map_or_else(|| "with no known box".to_owned(), |bounds| format!("within {}", box_text(bounds)));
+        lines.push(format!("The cell that was placed for it is {}, {within}", quoted(&names)));
+        lines.push(format!("  {}", check_text(check, |path| self.path_text(path))?));
+        let is_one_of_several = links.iter().any(|link| link.layout.len() > 1 || link.schematic.len() > 1);
+        if matches!(check, LinkCheck::Agrees(_)) && is_one_of_several {
+            lines.push("  The comparison alone does not tell it apart from the others of its group below".to_owned());
+        }
+        Ok(())
+    }
+
+    /// The names of the placed cells on a path of the layout.
+    fn layout_names(&self, path: &[InstanceId]) -> Result<Vec<&str>> {
+        let steps: Vec<_> = path.iter().map(|&instance| PathStep { instance, column: 0, row: 0 }).collect();
+        let instances = self.session.instances_on_path(self.names.view, &steps)?;
+        Ok(instances.into_iter().map(|instance| instance.name.as_str()).collect())
     }
 
     fn links_text(&self, lines: &mut Vec<String>, links: &[DeviceLink]) -> Result<()> {
@@ -515,6 +581,13 @@ impl Printer<'_> {
                 asked = json!({ "instance": names });
                 asked["bounds_nm"] = json!(answer.bounds.as_ref().map(box_json));
                 asked["complete"] = json!(answer.complete);
+                if let Some(MeantPlace { path, bounds, check }) = &answer.meant {
+                    asked["placed_cell"] = json!({
+                        "path": self.layout_names(path)?,
+                        "bounds_nm": bounds.as_ref().map(box_json),
+                        "drawing": check_json(check, |path| Ok(json!(self.path_names(path)?)))?,
+                    });
+                }
                 arrays.push(("links", links(&mut lists, &answer.links)?));
                 let entry = |_: &mut Lists, (device, reason): &(DrawnDevice, NoLink)| Ok(unlinked(self.drawn_json(device)?.to_string(), reason));
                 arrays.push(("unlinked", lists.array("unlinked", &answer.unlinked, entry)?));

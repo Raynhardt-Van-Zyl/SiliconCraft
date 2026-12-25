@@ -5,9 +5,9 @@
 //!
 //! Create, inspect, edit or check a native project folder using the shared engine, and add a PDK package to one that
 //! was made without. Combine the designs of two Git branches. Draw a schematic, check it and write its netlist, one
-//! edit for each command, and simulate it with ngspice. Ask where an instance or a net of the schematic is in the
-//! layout, and what a point of the layout belongs to. Import and export layouts as GDSII or OASIS, and cell abstracts
-//! as LEF. Build a PDK package from a downloaded copy of a public PDK.
+//! edit for each command, and simulate it with ngspice. Generate and place the layout of its transistors. Ask where an
+//! instance or a net of the schematic is in the layout, and what a point of the layout belongs to. Import and export
+//! layouts as GDSII or OASIS, and cell abstracts as LEF. Build a PDK package from a downloaded copy of a public PDK.
 
 use siliconcraft_engine::{
     Command, DrcReport, DrcStatus, GdsLayer, GdsLimits, LayerId, LayoutImport, Origin, ProjectSummary, Session, Transaction, UnsupportedRecord,
@@ -27,6 +27,7 @@ mod merge;
 mod nets;
 mod oasis;
 mod package;
+mod place;
 mod probe;
 mod schematic;
 mod shapes;
@@ -37,6 +38,7 @@ pub use lef::LefCommand;
 pub use lvs::LvsArgs;
 pub use merge::MergeCommand;
 pub use oasis::OasisCommand;
+pub use place::{PlaceArgs, PlaceCommand};
 pub use probe::{ProbeArgs, ProbeTarget};
 pub use schematic::{NamedAnchor, SchematicAction, SchematicCommand, SchematicRequest};
 pub use simulate::{AskedMeasurement, SimulateCommand, SimulateRequest};
@@ -70,6 +72,8 @@ Usage
   siliconcraft-cli probe <dir> <cell> --library <name> --pdk <dir>
       (--instance <A/B/M1> | --net <A/B/net> | --at <x>,<y>)
       [--merge <multipliers|widths>] [--ignore <parameter>]... [--json]
+  siliconcraft-cli place-layout <dir> <cell> --library <name> --pdk <dir>
+      (--missing | --instance <name>...) [--dry-run] [--json], and more options in place-layout --help
   siliconcraft-cli shapes <dir> <cell> --library <name> [--layer <native-id>] [--json]
   siliconcraft-cli off-grid <dir> <cell> --library <name> --pdk <dir> [--json]
   siliconcraft-cli snap <dir> <cell> --library <name> --pdk <dir> [--shape <id>]... [--json]
@@ -137,6 +141,8 @@ probe compares the schematic of a cell with its layout and leads from one to the
 It lists the transistors and nets on both sides, with the box of each channel and the shapes that form it. Where
 the comparison cannot tell several apart, it lists all of them and picks none. A layout that is not finished
 has answers where its labels support them. Each answer says what it rests on.
+For an instance with a cell from place-layout, it also gives that cell and whether the drawing agrees that it
+is this instance. If the drawing contradicts it, the cell is not followed and probe exits with 2.
 --merge and --ignore are those of lvs. An instance with several fingers, or with an m above 1, is certain only
 with --merge.
 probe exits with 0 when the answer is certain: the layout matches, and only one counterpart is possible. It exits
@@ -150,6 +156,8 @@ It changes nothing when one of the shapes cannot be snapped.
 build-pdk makes a package for --pdk from a copy of the public IHP Open PDK that you downloaded. It names the
 revision, the rules that nothing checks and the layers left out. A copy without .git needs --revision.
 schematic draws, checks and netlists the schematic of a cell. Its own help lists the actions.
+place-layout generates and places the layout of instances of the schematic, and records which instance each
+placed cell is for. Its own help has all the options.
 simulate runs the schematic of a cell in ngspice with a testbench of yours. Its own help says how.
 merge combines the designs of two Git branches. Run it after a Git merge of two branches that both changed the
 project, also when Git reports no conflict. Its own help has the commands.
@@ -251,6 +259,7 @@ pub enum CliCommand {
     Schematic(SchematicCommand),
     Lvs(LvsArgs),
     Probe(ProbeArgs),
+    PlaceLayout(PlaceCommand),
     Simulate(SimulateCommand),
     Merge(MergeCommand),
     Tools,
@@ -306,6 +315,7 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
         Some("--version") => return Ok(CliCommand::Version),
         Some("simulate") => return simulate::parse(args).map(CliCommand::Simulate),
         Some("merge") => return merge::parse(args).map(CliCommand::Merge),
+        Some("place-layout") => return place::parse(args).map(CliCommand::PlaceLayout),
         Some("tools") => {
             return Err(Refusal::unsupported(WHAT, format!("{command:?} is planned")));
         }
@@ -797,6 +807,13 @@ pub fn execute(command: &CliCommand) -> Result<ExitCode> {
         CliCommand::Probe(args) => {
             let (report, is_certain) = probe::run(args)?;
             if !is_certain {
+                exit = ExitCode::from(2);
+            }
+            report
+        }
+        CliCommand::PlaceLayout(command) => {
+            let (report, is_settled) = place::run(command)?;
+            if !is_settled {
                 exit = ExitCode::from(2);
             }
             report

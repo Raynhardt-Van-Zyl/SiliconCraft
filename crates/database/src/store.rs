@@ -39,6 +39,15 @@ pub(super) fn check_geometry(what: &'static str, geometry: &Geometry) -> Result<
     }
 }
 
+/// An instance to place, which has no identifier yet.
+pub(crate) struct NewInstance<'a> {
+    pub(crate) master: CellId,
+    pub(crate) name: &'a str,
+    pub(crate) transform: Transform,
+    pub(crate) array: Option<ArraySpec>,
+    pub(crate) placed_for: Option<InstanceId>,
+}
+
 impl Revision {
     pub(crate) fn next(self, what: &'static str) -> Result<Self> {
         self.0.checked_add(1).map(Self).ok_or(Refusal::overflow(what))
@@ -282,7 +291,7 @@ impl Database {
     /// Place an instance of a cell. Instance names are unique per view. A placement that would make
     /// the hierarchy cyclic (a cell containing itself, directly or not) is refused.
     pub fn place_instance(&mut self, view: ViewId, master: CellId, name: &str, transform: Transform) -> Result<InstanceId> {
-        self.place("database::Database::place_instance", view, master, name, transform, None)
+        self.place("database::Database::place_instance", view, NewInstance { master, name, transform, array: None, placed_for: None })
     }
 
     /// Place an array of instances with positive row and column counts. Pitches are expressed in
@@ -292,18 +301,11 @@ impl Database {
         if array.columns == 0 || array.rows == 0 {
             return Err(Refusal::invalid(WHAT, "an instance array needs positive row and column counts"));
         }
-        self.place(WHAT, view, master, name, transform, Some(array))
+        self.place(WHAT, view, NewInstance { master, name, transform, array: Some(array), placed_for: None })
     }
 
-    fn place(
-        &mut self,
-        what: &'static str,
-        view: ViewId,
-        master: CellId,
-        name: &str,
-        transform: Transform,
-        array: Option<ArraySpec>,
-    ) -> Result<InstanceId> {
+    pub(crate) fn place(&mut self, what: &'static str, view: ViewId, new: NewInstance<'_>) -> Result<InstanceId> {
+        let NewInstance { master, name, transform, array, placed_for } = new;
         check_name(what, name)?;
         self.cell(master)?;
         let parent = self.view(view)?.cell;
@@ -314,7 +316,7 @@ impl Database {
             return Err(Refusal::invalid(what, format!("an instance named {name:?} already exists in this view")));
         }
         let id = InstanceId(self.allocate(what)?);
-        let instance = Instance { id, name: name.to_string(), master, transform, array, parameters: Vec::new() };
+        let instance = Instance { id, name: name.to_string(), master, transform, array, parameters: Vec::new(), placed_for };
         self.tables.add_instance(view, instance, allowed);
         Ok(id)
     }

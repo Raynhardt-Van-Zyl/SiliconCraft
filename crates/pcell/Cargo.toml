@@ -17,6 +17,7 @@ siliconcraft-database = { workspace = true }
 siliconcraft-drc = { workspace = true }
 siliconcraft-geometry = { workspace = true }
 siliconcraft-pdk = { workspace = true }
+sha2 = { workspace = true }
 
 [dev-dependencies]
 proptest = { version = "1.12", default-features = false, features = ["std"] }

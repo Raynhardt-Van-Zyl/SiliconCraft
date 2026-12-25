@@ -10,7 +10,7 @@ use std::ops::ControlFlow;
 use crate::abstracts::check_record;
 use crate::store::{check_geometry, check_name};
 use crate::tables::Tables;
-use crate::{Cell, CellView, Database, InstanceId, Library, LibraryId, NetId, PortId, Refusal, Result, Revision, ShapeId};
+use crate::{Cell, CellView, Database, Instance, InstanceId, Library, LibraryId, NetId, PortId, Refusal, Result, Revision, ShapeId};
 
 fn with_record_context(error: Refusal, record: fmt::Arguments<'_>) -> Refusal {
     match error {
@@ -59,6 +59,22 @@ pub struct DatabaseParts {
     pub views: Vec<CellView>,
 }
 
+impl DatabaseParts {
+    /// Drop what a layout was placed for where the counter has not reached that number.
+    fn forget_unknown_links(&mut self) {
+        for view in &mut self.views {
+            let is_unknown = |instance: &&Instance| instance.placed_for.is_some_and(|target| target.0 >= self.next_id);
+            // First only read: a list that nothing changes stays shared.
+            let unknown: Vec<InstanceId> = view.instances.values().filter(is_unknown).map(|instance| instance.id).collect();
+            for id in unknown {
+                if let Some(instance) = view.instances.get_mut(&id) {
+                    instance.placed_for = None;
+                }
+            }
+        }
+    }
+}
+
 impl Database {
     /// The database as plain lists, each in id order, so the same design always gives the same parts.
     pub fn to_parts(&self) -> DatabaseParts {
@@ -72,7 +88,10 @@ impl Database {
     }
 
     /// Rebuild a database from its records, checking their contents and references.
-    pub fn from_parts(parts: DatabaseParts) -> Result<Database> {
+    ///
+    /// A layout can say that it was placed for an instance that is not there, so that never stops this. But a number that the
+    /// counter has not handed out yet is left out: the next object would get it, and then it would lead to that one.
+    pub fn from_parts(mut parts: DatabaseParts) -> Result<Database> {
         const WHAT: &str = "database::Database::from_parts";
         let invalid = |reason: String| Refusal::invalid(WHAT, reason);
 
@@ -120,6 +139,7 @@ impl Database {
             }
             check_record(WHAT, view)?;
         }
+        parts.forget_unknown_links();
 
         let database = Database::unchecked(parts);
         if let ControlFlow::Break(first) = database.visit_dangling_references(ControlFlow::Break) {
@@ -365,8 +385,15 @@ mod tests {
         // leaf places top, and top already places leaf.
         let mut parts = db.to_parts();
         let (top, leaf_view) = (parts.cells[1].id, parts.cells[0].views[0]);
-        let looping =
-            Instance { id: InstanceId(500), name: "t0".into(), master: top, transform: Transform::default(), array: None, parameters: Vec::new() };
+        let looping = Instance {
+            id: InstanceId(500),
+            name: "t0".into(),
+            master: top,
+            transform: Transform::default(),
+            array: None,
+            parameters: vec![],
+            placed_for: None,
+        };
         if let Some(view) = parts.views.iter_mut().find(|v| v.id == leaf_view) {
             view.instances.insert(looping.id, looping);
         }

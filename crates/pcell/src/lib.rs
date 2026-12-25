@@ -15,6 +15,9 @@
 //! [`GeneratedCell`] meets every declared width, spacing, enclosure, extension and area rule on its own
 //! shapes, as docs/pdk-package-format.md defines them. [`RuleReport`] names the rules nobody checked. Nothing
 //! here checks the distance between a cell and its neighbours.
+//!
+//! [`GeneratedCell::content_name`] gives a transistor a cell name that stands for all of its contents, so that equal ones can
+//! share one cell of a library.
 
 use siliconcraft_database::Geometry;
 use siliconcraft_geometry::{Coord, Rect};
@@ -24,6 +27,7 @@ pub use siliconcraft_refusal::{Refusal, Result};
 mod guard_ring;
 mod measure;
 mod mos;
+mod name;
 mod params;
 mod place;
 mod rules;

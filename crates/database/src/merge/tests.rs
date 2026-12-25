@@ -8,6 +8,7 @@ use crate::{
     AbstractDefinition, ArraySpec, Geometry, PinAttributes, PinDefinition, PinDirection, PinUse, PortDirection, Revision, SharedMap, Symmetry,
 };
 
+mod links;
 mod model;
 
 const LIBRARY: LibraryId = LibraryId(1);
@@ -538,6 +539,7 @@ fn deep_designs_take_no_call_stack() -> Result<()> {
         transform: Transform::default(),
         array: None,
         parameters: vec![],
+        placed_for: None,
     };
     for n in 0..2 * HALF {
         library.cells.push(id_of(n));
@@ -580,7 +582,15 @@ fn full_view(first: u64) -> Result<Database> {
     let array = Some(ArraySpec { columns: 2, rows: 1, column_pitch: Point { x: 5, y: 0 }, row_pitch: Point { x: 0, y: 5 } });
     let instances = [(12, "X1"), (13, "X2")].map(|(n, name)| {
         let parameters = vec![("w".into(), "1u".into()), ("l".into(), "2u".into())];
-        let instance = Instance { id: InstanceId(id(n)), name: name.into(), master: CellId(id(1)), transform: at(3), array, parameters };
+        let instance = Instance {
+            id: InstanceId(id(n)),
+            name: name.into(),
+            master: CellId(id(1)),
+            transform: at(3),
+            array,
+            parameters,
+            placed_for: Some(InstanceId(1)),
+        };
         (InstanceId(id(n)), instance)
     });
     let clock = PinAttributes { direction: PinDirection::Input, usage: PinUse::Clock, shape: None };
@@ -621,7 +631,7 @@ fn contents_are_the_same_whatever_the_identifiers_are_and_differ_after_any_chang
     assert!(same(&one, view, &two, other)? && same(&two, other, &one, view)?);
 
     // A net that takes the place of another one stays in the same view, so these views can be loaded.
-    let edits: [EditView; 21] = [
+    let edits: [EditView; 22] = [
         |view| view.kind = ViewKind::Layout,
         |view| first_of(&mut view.nets).name = "c".into(),
         |view| first_of(&mut view.nets).global = true,
@@ -640,6 +650,7 @@ fn contents_are_the_same_whatever_the_identifiers_are_and_differ_after_any_chang
         |view| first_of(&mut view.instances).array = None,
         |view| first_of(&mut view.instances).parameters.reverse(),
         |view| first_of(&mut view.instances).parameters[0].1 = "3u".into(),
+        |view| first_of(&mut view.instances).placed_for = None,
         |view| drop(view.instances.remove(&InstanceId(1013))),
         |view| first_of(&mut view.shapes).layer = LayerId(2),
         |view| first_of(&mut view.shapes).geometry = rect(77),
@@ -1071,8 +1082,15 @@ fn an_identifier_that_is_used_twice_is_reported_with_both_objects() -> Result<()
         parts.cells.push(Cell { id: CellId(id(3)), library: LibraryId(id(1)), name: format!("C{name}"), views: vec![ViewId(id(5))] });
         let mut view = CellView::empty(ViewId(id(5)), CellId(id(3)), ViewKind::ExtractedNetlist);
         view.shapes.insert(ShapeId(id(7)), Shape { id: ShapeId(id(7)), layer: LayerId(1), geometry: rect(1), net: None });
-        let instance =
-            Instance { id: InstanceId(id(9)), name: format!("X{name}"), master: CellId(3), transform: at(0), array: None, parameters: vec![] };
+        let instance = Instance {
+            id: InstanceId(id(9)),
+            name: format!("X{name}"),
+            master: CellId(3),
+            transform: at(0),
+            array: None,
+            parameters: vec![],
+            placed_for: None,
+        };
         view.instances.insert(instance.id, instance);
         view.nets.insert(NetId(id(11)), Net { id: NetId(id(11)), name: format!("n{name}"), global: false });
         let port = Port { id: PortId(id(13)), name: format!("p{name}"), net: NetId(id(11)), direction: PortDirection::Input };

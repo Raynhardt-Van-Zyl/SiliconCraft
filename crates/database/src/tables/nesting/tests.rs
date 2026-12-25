@@ -39,7 +39,15 @@ fn view_of(cell: CellId) -> ViewId {
 }
 
 fn instance(id: u64, master: CellId) -> Instance {
-    Instance { id: InstanceId(id), name: format!("i{id}"), master, transform: Transform::default(), array: None, parameters: Vec::new() }
+    Instance {
+        id: InstanceId(id),
+        name: format!("i{id}"),
+        master,
+        transform: Transform::default(),
+        array: None,
+        parameters: Vec::new(),
+        placed_for: None,
+    }
 }
 
 /// Cells numbered from 0, each with a layout and the instances listed as (cell, master).

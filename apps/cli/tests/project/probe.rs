@@ -11,8 +11,9 @@ use super::*;
 
 const METAL1: u32 = 11;
 const CONTACT: u32 = 10;
-const NEVER_STORED: &str = "The links come from a comparison of the transistors and nets, made for this call. Nothing is stored in the project, so a \
-                            cell that was placed for an instance is not known as such. Boxes are around channels and not around whole devices.";
+const SCOPE: &str = "The links come from a comparison of the transistors and nets, made for this call. The record of place-layout which instance a \
+                     cell was placed for is no part of them. It is shown apart, with what the comparison says about it. Boxes are around channels \
+                     and not around whole devices, but that of a placed cell is around everything in it.";
 
 /// Ask about a cell of `chip` and expect this exit code.
 fn probe(sandbox: &Sandbox, cell: &str, question: &str, code: i32) -> String {
@@ -67,7 +68,7 @@ fn an_instance_leads_to_its_channel_and_the_shapes_that_form_it() {
             "  The links: the layout matches the schematic",
             "  Merged: nothing. --merge combines parallel transistors",
             "  Ignored parameters: none",
-            NEVER_STORED,
+            SCOPE,
         ],
     );
 
@@ -97,7 +98,7 @@ fn an_instance_leads_to_its_channel_and_the_shapes_that_form_it() {
     assert_eq!((&report["findings"], &report["merge"], &report["left_out"]), (&json!(0), &json!("nothing"), &json!({})));
     assert_eq!(report["parameter_rules"], json!([]));
     assert_eq!((&report["revision"], &report["technology"]["name"]), (&json!(revision), &json!("example")));
-    assert_eq!((&report["tool"]["name"], &report["scope"]), (&json!("SiliconCraft native LVS"), &json!(NEVER_STORED)));
+    assert_eq!((&report["tool"]["name"], &report["scope"]), (&json!("SiliconCraft native LVS"), &json!(SCOPE)));
 
     // A question changes nothing, and the same question has the same answer.
     let ask = || probe(&sandbox, "INV", "--instance MP --json", 0);

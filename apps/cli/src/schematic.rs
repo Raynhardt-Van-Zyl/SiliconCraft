@@ -182,7 +182,7 @@ fn parse_anchor(text: &str) -> Result<NamedAnchor> {
     }
 }
 
-fn parse_orientation(text: &str) -> Result<(bool, Rotation)> {
+pub(crate) fn parse_orientation(text: &str) -> Result<(bool, Rotation)> {
     let found = ORIENTATIONS.iter().find(|(name, ..)| name.eq_ignore_ascii_case(text));
     let names = || ORIENTATIONS.map(|(name, ..)| name).join(", ");
     found.map(|&(_, mirror_x, rotation)| (mirror_x, rotation)).ok_or_else(|| invalid(format!("--orient {} must be one of {}", quoted(text), names())))

@@ -179,6 +179,7 @@ compiled Verilog-A model that ngspice has to load, and `simulate` allows neither
 
 **Generators.** The functions in `crates/pcell` draw an NMOS transistor without a tap, and via arrays. They refuse the PMOS
 transistor, taps and guard rings, because the rules for the margins of active in the implant and the well are not in the package.
+So `place-layout` can place an NMOS transistor with `--no-tap`, and refuses the other ones with the rules that are missing.
 Their contacts can have no metal margin at the end of a line, which breaks a rule that nothing checks.
 
 ## What was tried

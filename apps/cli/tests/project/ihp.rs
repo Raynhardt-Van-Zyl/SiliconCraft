@@ -354,6 +354,32 @@ fn on_cells(sandbox: &Sandbox, command: &str, rest: &[&str], code: i32) -> Strin
     printed
 }
 
+/// The package says how to draw an NMOS transistor without a bulk contact, and no more.
+#[test]
+#[ignore = "needs a copy of the IHP Open PDK in SILICONCRAFT_IHP_PDK"]
+fn only_an_nmos_transistor_without_a_bulk_contact_can_be_placed() {
+    let sandbox = Sandbox::new();
+    let output = sandbox.cli().args(["build-pdk", "ihp-sg13g2"]).arg(pdk()).args(["--into", "packages", "--json"]).output().unwrap();
+    let package = summary(&output)["directory"].as_str().unwrap().to_owned();
+    let with_pdk = ["--pdk", &package];
+    stdout(&sandbox.cli().args(["new", "chip"]).args(with_pdk).output().unwrap());
+    stdout(&sandbox.cli().args(["add-library", "chip", LIBRARY]).output().unwrap());
+    on_cells(&sandbox, "schematic create chip INV", &with_pdk, 0);
+    for (name, device, at) in [("MN", "sg13_lv_nmos", "0,0"), ("MP", "sg13_lv_pmos", "2000,0")] {
+        let sizes = ["--at", at, "--set", "w=0.74u", "--set", "l=130n", "--set", "ng=1"];
+        on_cells(&sandbox, &format!("schematic device chip INV {name} {device}"), &[&sizes[..], &with_pdk].concat(), 0);
+    }
+    let place = |options: &[&str], code: i32| on_cells(&sandbox, "place-layout chip INV", &[options, &with_pdk].concat(), code);
+    let refused = place(&["--missing"], 1);
+    println!("{refused}");
+    assert!(refused.contains("\"MN\": ") && refused.contains("(--no-tap) it can be drawn") && refused.contains("\"MP\": "), "{refused}");
+    println!("{}", place(&["--instance", "MN", "--no-tap"], 0));
+    let session = Session::open_with_pdk(&sandbox.0.join("chip"), &sandbox.0.join(&package)).unwrap();
+    let extraction = session.extract_layout_netlist(session.find_layout(LIBRARY, "INV").unwrap()).unwrap();
+    let found: Vec<_> = extraction.devices().iter().map(|device| (device.device.as_str(), device.width, device.length)).collect();
+    assert_eq!(found, [("sg13_lv_nmos", 740, 130)]);
+}
+
 /// The layouts come in with the numbers of their layers, before the project has a package. With one it is checked and drawn in
 /// like a project that had the package from the start.
 #[test]

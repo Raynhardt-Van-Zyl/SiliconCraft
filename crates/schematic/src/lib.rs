@@ -10,9 +10,9 @@
 //! [`device_symbol`] for the devices of a PDK package. [`check_edit`] and the functions beside it decide
 //! what an edit may connect, and the engine's session makes the edits.
 //!
-//! Nothing stored links a schematic instance to layout shapes. [`to_netlist_with_names`] says which instance and net
-//! every name in the flattened netlist stands for. The engine finds the layout from there, through a comparison
-//! (`docs/adr/0007-cross-probing.md`).
+//! [`to_netlist_with_names`] says which instance and net every name in the flattened netlist stands for. The engine finds
+//! the layout from there, through a comparison (`docs/adr/0007-cross-probing.md`). A layout can record which instance a cell
+//! was placed for, and that is only what was meant (`docs/adr/0010-layout-of-an-instance.md`).
 //!
 //! # What connects
 //!

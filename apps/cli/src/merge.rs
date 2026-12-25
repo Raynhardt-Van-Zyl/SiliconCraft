@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 use siliconcraft_engine::{
-    CellName, Change, CheckAgain, FileConflict, IdRun, MergeProblem, MergeRequest, Merged, Place, ProjectMerge, Side, Version, ViewKind, ViewName,
-    merge_projects,
+    CellName, Change, CheckAgain, DroppedLink, FileConflict, IdRun, LinkLoss, MergeProblem, MergeRequest, Merged, Place, ProjectMerge, Side, Version,
+    ViewKind, ViewName, merge_projects,
 };
 
 use crate::nets::{JSON_LISTS, LISTED, Lists, object, quoted, section};
@@ -75,6 +75,9 @@ three versions, nothing is written. With --replace the result takes its place, a
 merge cannot see every such edit, but the copy always has it.
 
 Ours keeps all its identifiers. Objects of theirs can get new ones, which are listed.
+A cell that place-layout placed keeps the record of its instance only if the two versions show that the merged
+schematic has the same instance. Otherwise the cell stays without the record, and is listed. place-layout with
+--instance <name> --replace places the right cell at the same position and records it again.
 The merge makes sure that the design fits together. It checks no electrical and no design rules, so it lists
 the cells that neither branch had like this. Run schematic erc, drc, nets and lvs on them.
 
@@ -204,6 +207,15 @@ fn run_text(run: &IdRun) -> String {
     }
 }
 
+fn dropped_text(DroppedLink { view, placed, from, why }: &DroppedLink) -> String {
+    let why = match why {
+        LinkLoss::WasGone => format!("its instance was gone in {from} already"),
+        LinkLoss::NotThere => "the merged schematic has no such instance".to_owned(),
+        LinkLoss::Differs => "the instance of that name in the merged schematic is not shown to be the same one".to_owned(),
+    };
+    format!("{} in {}, from {from}: {why}", quoted(placed), view_text(view))
+}
+
 fn merged_text(request: &MergeRequest, merged: &Merged, folder: &Folder) -> Result<String> {
     let (project, revision) = (request.project.display(), merged.database.revision()?.0);
     let kept = folder.kept.as_ref().map(|kept| path_in(&request.project, kept));
@@ -241,6 +253,9 @@ fn merged_text(request: &MergeRequest, merged: &Merged, folder: &Folder) -> Resu
     })?;
     let title = "New identifiers of objects of theirs. A script, a testbench or a net name such as _n12_Y from theirs needs the new number";
     section(&mut lines, title, &merged.renumbered, |run| Ok(run_text(run)))?;
+    let title = "Placed cells that no longer record which instance they are for. place-layout --instance <name> --replace places the right cell there \
+                 and records it again";
+    section(&mut lines, title, &merged.dropped_links, |link| Ok(dropped_text(link)))?;
 
     let checks = &merged.check_again;
     if checks.is_empty() {
@@ -357,6 +372,14 @@ fn merged_json(request: &MergeRequest, merged: &Merged, folder: &Folder, limit: 
     let left_out =
         |_: &mut Lists, (side, view): &(Side, ViewName)| Ok(named(&Place::View(view.clone()), json!({ "side": side.to_string() })).to_string());
     let run = |_: &mut Lists, run: &IdRun| Ok(json!({ "theirs": run.theirs, "count": run.count, "merged": run.merged }).to_string());
+    let dropped = |_: &mut Lists, DroppedLink { view, placed, from, why }: &DroppedLink| {
+        let why = match why {
+            LinkLoss::WasGone => "was_gone",
+            LinkLoss::NotThere => "not_there",
+            LinkLoss::Differs => "differs",
+        };
+        Ok(named(&Place::View(view.clone()), json!({ "placed": placed, "from": from.to_string(), "why": why })).to_string())
+    };
     let check = |lists: &mut Lists, check: &CheckAgain| {
         let redrawn = lists.array("redrawn_symbols", &check.redrawn, |_, cell| Ok(cell_json(cell).to_string()))?;
         Ok(object(&cell_json(&check.cell), &[("redrawn_symbols", redrawn)]))
@@ -367,6 +390,7 @@ fn merged_json(request: &MergeRequest, merged: &Merged, folder: &Folder, limit: 
         ("not_taken", lists.array("not_taken", &merged.left_out, left_out)?),
         ("made_twice", lists.array("made_twice", &merged.made_twice, |_, place| Ok(named(place, Value::Null).to_string()))?),
         ("renumbered", lists.array("renumbered", &merged.renumbered, run)?),
+        ("dropped_records", lists.array("dropped_records", &merged.dropped_links, dropped)?),
     ];
     let members = json!({
         "status": if folder.is_new { "merged" } else { "merged_before" },

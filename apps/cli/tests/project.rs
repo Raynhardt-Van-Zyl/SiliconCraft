@@ -28,6 +28,8 @@ mod nets;
 mod oasis;
 #[path = "project/packages.rs"]
 mod packages;
+#[path = "project/place.rs"]
+mod place;
 #[path = "project/probe.rs"]
 mod probe;
 #[path = "project/readme.rs"]

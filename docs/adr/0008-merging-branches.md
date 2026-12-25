@@ -67,6 +67,12 @@ ours, and 10, 20 and 25 in theirs, 10 stays and the other two are new.
 
 The report lists the new identifiers, because scripts of theirs can have the old ones.
 
+Amended on 2026-12-25 by [ADR 0010](0010-layout-of-an-instance.md): a layout can record for which instance of the
+schematic a cell was placed, by its identifier. The layout and the schematic of the result can come from different
+sides. So such a record is kept, with the new identifier, only if the versions show that it is the same instance, and
+it is dropped and listed otherwise. For whether two views have the same contents it only counts whether there is a
+record.
+
 ### Technology
 
 The technology lock follows the rule for a view, and having none is a value too. Two different changes are

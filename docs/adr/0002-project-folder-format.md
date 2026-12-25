@@ -33,9 +33,13 @@ as it was before a merge. It is a project of its own, and nothing else reads it.
   older one is refused until a migration exists. `design.json` carries a format tag as well.
   Amended on 2026-12-23 by [ADR 0005](0005-abstract-views.md): a view file can have the member `abstract`.
   It is left out when a view has none, so the schema stays 1.
+  Amended on 2026-12-25 by [ADR 0010](0010-layout-of-an-instance.md): an instance can have the member `placed_for`,
+  under the same rule. An older version refuses a file that has it.
 - **Strict reading:** unknown fields, a file whose id or folder does not match its contents, an id
   listed twice and anything `Database::from_parts` rejects (dangling references, duplicate names,
   cyclic hierarchy) make the load fail with the file named. Nothing is repaired silently.
+  Amended on 2026-12-25 by [ADR 0010](0010-layout-of-an-instance.md), with one exception: a `placed_for` that names no
+  instance does not stop the load, and one with a number that the counter has not reached is cleared.
 - **Crash safety:** after a crash or a power loss at any moment, a project opens with the whole old or
   the whole new design. A save works in these steps, and `journal.rs` states them in more detail:
   1. *Prepare:* write the new contents of every changed file beside it, as `V3.json.siliconcraft-tmp`,

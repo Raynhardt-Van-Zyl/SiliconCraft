@@ -32,8 +32,11 @@ const NOT_RUN: [(&str, &str); 11] = [
 ];
 
 /// Commands of the page that find something in its example and so end with 2, and what tells the reader so.
-const FINDS: [(&str, &str); 2] =
-    [("nets ", "So the example has one, and the command ends with 2."), ("off-grid ", "is off the grid, so `off-grid` ends with 2.")];
+const FINDS: [(&str, &str); 3] = [
+    ("nets ", "So the example has one, and the command ends with 2."),
+    ("off-grid ", "is off the grid, so `off-grid` ends with 2."),
+    ("probe ./inverter INV ", "Here there are no wires yet, so the comparison can't tell, and `probe` ends with 2."),
+];
 
 /// What the page has for a reader who follows it.
 #[derive(Debug, PartialEq)]
@@ -176,8 +179,12 @@ pub(super) fn shown_values() -> &'static str {
 /// Pass the messages in a file of the repository on to `siliconcraft-mcp`, and expect that it does all of them and
 /// saves.
 fn serve(lab: &Lab, file: &str, args: &str) {
-    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(file);
-    let messages = fs::read_to_string(&file).unwrap();
+    serve_file(lab, &Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(file), args);
+}
+
+/// The same with any file.
+pub(super) fn serve_file(lab: &Lab, file: &Path, args: &str) {
+    let messages = fs::read_to_string(file).unwrap();
     // PowerShell can change other characters on their way to a program. It can also put a byte order mark before the
     // first line, which the server refuses with that line.
     assert!(messages.is_ascii() && messages.lines().next() == Some(""), "the file is ASCII and starts with an empty line");
@@ -186,7 +193,7 @@ fn serve(lab: &Lab, file: &str, args: &str) {
 
     let mut server = Command::new(std::env::current_exe().unwrap());
     server.args(["--exact", "readme::serve_messages", "--ignored", "--nocapture"]).env("SILICONCRAFT_README_SERVER", args);
-    let output = server.current_dir(lab.path("")).stdin(File::open(&file).unwrap()).output().unwrap();
+    let output = server.current_dir(lab.path("")).stdin(File::open(file).unwrap()).output().unwrap();
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(output.status.success(), "{text}{}", String::from_utf8_lossy(&output.stderr));
     // The test program writes lines of its own, and can write the start of one before the first answer.
@@ -261,7 +268,7 @@ fn the_page_works_from_start_to_finish() {
     // The page says what the first and the last answer are, and all of them are certain.
     let (_, import) = one("import-gds ./inverter ");
     assert!(import.contains("Amp"), "{import}");
-    let probes = all("probe ");
+    let probes = all("probe ./inverter Amp ");
     let channel = "from (0, 0) to (130, 1000) nm";
     assert!(PAGE.split_whitespace().collect::<Vec<_>>().join(" ").contains(&format!("the transistor `M_0_0`, with its channel {channel}")));
     let found = format!("  layout: M_0_0 (\"nmos_core\"), channel {}, formed by ", &channel["from ".len()..]);
@@ -275,6 +282,11 @@ fn the_page_works_from_start_to_finish() {
         assert!(asked == "--net Y" || report.lines().any(|line| line.starts_with(&found)), "{report}");
     }
     assert_eq!(probes.len(), 3);
+
+    let (_, placed) = one("place-layout ");
+    assert!(placed.starts_with("Placed the layout of 2 instance(s) of cell \"INV\" in library \"work\", now at revision "), "{placed}");
+    let (_, found) = one("probe ./inverter INV ");
+    assert!(found.contains("\nThe cell that was placed for it is \"MN\", within (0, 0) to (470, 1620) nm\n"), "{found}");
 
     // The stand-in for ngspice gives other values than those of the page, for the same measurements in the same units.
     let simulations = all("simulate ");

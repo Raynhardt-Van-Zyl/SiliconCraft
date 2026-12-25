@@ -2820,6 +2820,7 @@ name = "siliconcraft-pcell"
 version = "0.2.0"
 dependencies = [
  "proptest",
+ "sha2",
  "siliconcraft-database",
  "siliconcraft-drc",
  "siliconcraft-geometry",

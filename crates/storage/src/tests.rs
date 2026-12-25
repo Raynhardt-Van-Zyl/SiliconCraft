@@ -14,6 +14,7 @@ mod abstracts;
 mod denials;
 mod journals;
 mod kept;
+mod links;
 mod merges;
 mod power;
 mod resaves;

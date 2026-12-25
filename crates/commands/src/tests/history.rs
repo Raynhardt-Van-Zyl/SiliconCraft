@@ -312,7 +312,7 @@ fn picked<T: Copy>(ids: impl Iterator<Item = T>, pick: &Index, missing: T) -> T 
 }
 
 impl Op {
-    const KINDS: usize = 19;
+    const KINDS: usize = 20;
 
     fn geometry(&self) -> Geometry {
         let points = vec![Point { x: 0, y: 0 }, Point { x: 10 + i64::from(self.value), y: 0 }, Point { x: 10 + i64::from(self.value), y: 9 }];
@@ -361,6 +361,13 @@ impl Op {
             16 => Command::CreateNet { view, name },
             17 => Command::AssignNet { view, shape, net: (!self.value.is_multiple_of(4)).then_some(net) },
             18 if self.value.is_multiple_of(3) => Command::RemovePort { view, port },
+            19 => {
+                let schematics = design.views().filter(|view| view.kind == ViewKind::Schematic);
+                let drawn = schematics.flat_map(|schematic| schematic.instances.keys().map(|&instance| (schematic.cell, instance)));
+                let (parent, placed_for) = picked(drawn, &self.other, (CellId(MISSING), InstanceId(MISSING)));
+                let view = design.find_view(parent, ViewKind::Layout).ok().flatten().unwrap_or(view);
+                Command::PlaceFor { view, master: cell, placed_for, transform }
+            }
             _ => Command::CreatePort { view, name, net, direction: PortDirection::InOut },
         }
     }
@@ -447,6 +454,10 @@ fn start(shapes: usize) -> Result<Database> {
         database.assign_net(view, shape, Some(net))?;
         database.create_port(view, &format!("port {index}"), net, PortDirection::Input)?;
         database.place_instance(view, master, &format!("placed {index}"), Transform::default())?;
+    }
+    let schematic = database.add_view(database.view(view)?.cell, ViewKind::Schematic)?;
+    for index in 0..8 {
+        database.place_instance(schematic, master, &format!("drawn {index}"), Transform::default())?;
     }
     Ok(database)
 }
