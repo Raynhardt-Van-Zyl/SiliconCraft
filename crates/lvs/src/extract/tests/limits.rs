@@ -50,11 +50,11 @@ fn channels_are_counted_after_merging_and_before_connectivity() -> Result<()> {
     let mut shapes = row(17);
     shapes.push((METAL1, rect(0, 0, 10, 10)));
     let (mut bench, view) = drawn(documented(), &shapes, &[])?;
-    let triangle = Geometry::Polygon(Polygon { points: vec![p(0, 0), p(90, 0), p(0, 90)] });
-    bench.database.insert_shape(view, METAL2, triangle)?;
+    let wire = Geometry::Path(Path { points: vec![p(0, 0), p(90, 90)], width: 20, end: PathEnd::Flush });
+    bench.database.insert_shape(view, METAL2, wire)?;
     let run = |limits| extract_within(&bench.database, view, &bench.technology, limits);
     assert!(refusal(run(MOST)).contains("17 rectangles under gates"));
-    assert!(refusal(run(LIMITS)).contains("Manhattan"));
+    assert!(refusal(run(LIMITS)).contains("a sloped wire"));
 
     let same: Vec<_> = (0..9).flat_map(|_| row(16)).collect();
     let (bench, view) = drawn(documented(), &same, &[])?;

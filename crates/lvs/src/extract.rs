@@ -331,9 +331,11 @@ struct Found<'a> {
 ///
 /// # Refusals
 ///
-/// - What [`extract_separated`] refuses: geometry without an exact Manhattan outline on a conducting or
-///   cut layer or on the pin or label layer of a conductor, and a placed cell without a layout. Such geometry on
-///   an implant, well or marker layer is refused as well. The refusal names the shape.
+/// - What [`extract_separated`] refuses, such as a wire with a sloped segment on a conducting or cut layer or on
+///   the pin or label layer of a conductor, and a placed cell without a layout.
+/// - A shape with a sloped edge on an active, implant, well or marker layer. On a gate layer, only a sloped edge
+///   that runs through active, even where another gate covers it. Beside the active a gate may go in any direction.
+///   The refusal names the shape and its cell.
 /// - A technology in which no device has a layout. An empty netlist would look like a finished extraction.
 /// - A technology in which a layer has two roles over all devices, such as an implant that is a marker
 ///   elsewhere, or in which an active or gate layer does not conduct or an implant, well or marker layer does.
@@ -376,7 +378,7 @@ fn extract_within(database: &Database, view: ViewId, technology: &Technology, li
     findings.append(&mut named);
     let labels_not_read = loose_labels(&connectivity, &mut findings);
     for cut in connectivity.dangling_cuts() {
-        let area = around(connectivity.rectangles_of(&cut.cut)?);
+        let area = connectivity.bounds_of(&cut.cut)?;
         findings.push(Finding { problem: Problem::DanglingCut, places: area.map(|area| Place { layer: cut.cut.layer, area }).into_iter().collect() });
     }
     for shape in connectivity.without_area() {
@@ -812,14 +814,6 @@ fn unread_layers(database: &Database, view: ViewId, technology: &Technology, rol
         placed.extend(layout.instances.values().filter(is_there).map(|instance| instance.master));
     }
     Ok(drawn.into_iter().filter(|&layer| !is_read(layer)).collect())
-}
-
-/// The box around some rectangles.
-fn around(rectangles: &[Rect]) -> Option<Rect> {
-    rectangles.iter().copied().reduce(|a, b| Rect {
-        min: Point { x: a.min.x.min(b.min.x), y: a.min.y.min(b.min.y) },
-        max: Point { x: a.max.x.max(b.max.x), y: a.max.y.max(b.max.y) },
-    })
 }
 
 /// The box around one placed shape in the extracted view's coordinates.

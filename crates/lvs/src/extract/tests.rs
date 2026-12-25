@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use siliconcraft_database::{ArraySpec, CellId, LibraryId, ShapeId};
-use siliconcraft_geometry::{Coord, Polygon, Rotation};
+use siliconcraft_geometry::{Coord, Path, PathEnd, Polygon, Rotation};
 use siliconcraft_netlist::{Dialect, parse, write};
 use siliconcraft_pdk::{LayerDef, MosLayout};
 
@@ -22,6 +22,7 @@ mod links;
 mod matches;
 mod model;
 mod names;
+mod sloped;
 mod technology;
 
 type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;

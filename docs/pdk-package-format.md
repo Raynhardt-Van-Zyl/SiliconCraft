@@ -155,8 +155,8 @@ the same place, gets no name from it.
 drawn on `conductor`. It has to lie wholly on that metal, which may be several shapes, also of other cells. It is
 **never read as metal itself**: it joins nothing and gives no name. Where the metal is missing, `nets` and `lvs`
 report the pin with the lowest, then leftmost place without metal. There can be more such places. If the process
-makes metal from pin shapes too, draw them on the metal's layer as well. Like metal, a pin shape has to be Manhattan,
-or both commands stop with an error that names it.
+makes metal from pin shapes too, draw them on the metal's layer as well. Like metal, a pin shape may be a polygon with
+edges at any angle. A wire with a sloped segment stops both commands with an error that names it.
 
 With metal1 `[0, 0, 10, 10]` and `[20, 0, 30, 10]`:
 

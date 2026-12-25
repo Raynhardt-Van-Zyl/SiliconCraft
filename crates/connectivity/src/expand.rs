@@ -5,16 +5,18 @@ use std::fmt;
 use std::sync::Arc;
 
 use siliconcraft_database::{ArraySpec, CellId, CellView, Database, Geometry, Instance, InstanceId, PathStep, Shape, ShapeId, ViewKind};
-use siliconcraft_geometry::{Point, Rect, Transform, decompose_rectangles};
+use siliconcraft_geometry::{AngleClass, Path, Point, Rect, Slab, Slabs, Transform, decompose_rectangles};
 use siliconcraft_pdk::LayerId;
 
 use crate::layers::Layer;
+use crate::slopes::{Slopes, sorted};
 use crate::{PlacedLabel, PlacedShape, Refusal, Result};
 
 /// The most rectangles and labels one extraction places. Adding up its allocations gives about
 /// 1.2 GB at this limit, which has not been measured. A cut's rectangle counts once for each layer
 /// it can land on, and once more if its own layer conducts. A pin's rectangle takes less memory than
-/// a conductor's, and the index that checks the pins is dropped before the nets are traced.
+/// a conductor's, and the index that checks the pins is dropped before the nets are traced. A slab
+/// with a sloped side takes twice as much as a rectangle, and counts as two.
 pub(crate) const MAX_PLACED: u128 = 1 << 21;
 /// The most path steps they may have together. A deep hierarchy has long paths.
 pub(crate) const MAX_PATH_STEPS: u128 = 1 << 24;
@@ -25,10 +27,11 @@ pub(crate) const MAX_PATH_STEPS: u128 = 1 << 24;
 pub(crate) struct Placed {
     /// Conductors and cuts that have area.
     pub(crate) shapes: Vec<PlacedShape>,
-    /// The rectangles that make up `shapes`, in the same order.
+    /// The rectangles that make up `shapes`, in the same order. Those with a sloped edge have slabs as well.
     pub(crate) pieces: Vec<Rect>,
     /// Where each shape's rectangles start in `pieces`, and the end of the last.
     pub(crate) starts: Vec<usize>,
+    pub(crate) slopes: Slopes,
     pub(crate) labels: Vec<PlacedLabel>,
     /// Shapes with area on the pin and label layers of a conductor. They are not among `shapes`, so
     /// they can neither connect anything nor move a net number.
@@ -46,9 +49,11 @@ pub(crate) struct PlacedPin {
     pub(crate) conductor: LayerId,
     /// The rectangles that it divides into.
     pub(crate) pieces: Vec<Rect>,
+    /// The rest of a pin with a sloped edge.
+    pub(crate) slabs: Vec<Slab>,
 }
 
-/// One cell's shapes, read and cut into rectangles once however often it is placed.
+/// One cell's shapes, read and divided once however often it is placed.
 struct Definition {
     shapes: Vec<Authored>,
     placements: Vec<Placement>,
@@ -60,11 +65,28 @@ struct Authored {
     content: Content,
 }
 
+/// What a shape divides into, in the coordinates of its cell.
+enum Pieces {
+    Rectangles(Vec<Rect>),
+    /// A polygon with a sloped edge.
+    Slabs(Box<Slabs>),
+}
+
+impl Pieces {
+    /// How much one placement counts for each layer that it is indexed on.
+    fn weight(&self) -> usize {
+        match self {
+            Self::Rectangles(pieces) => pieces.len(),
+            Self::Slabs(slabs) => slabs.weight(),
+        }
+    }
+}
+
 enum Content {
     /// A conductor or a cut.
-    Area(Vec<Rect>),
+    Area(Pieces),
     /// A mark on this conductor.
-    Pin(Vec<Rect>, LayerId),
+    Pin(Pieces, LayerId),
     WithoutArea,
     Label {
         at: Point,
@@ -139,12 +161,27 @@ fn read_shape(what: &'static str, shape: &Shape, layers: &BTreeMap<LayerId, Laye
         _ if !layer.conducting && !layer.is_cut() && layer.conductor.is_none() => return Ok(None),
         Geometry::Rect(_) => {
             let rect = shape.geometry.bounding_box()?;
-            if rect.min.x == rect.max.x || rect.min.y == rect.max.y { Content::WithoutArea } else { area(vec![rect]) }
+            if rect.min.x == rect.max.x || rect.min.y == rect.max.y { Content::WithoutArea } else { area(Pieces::Rectangles(vec![rect])) }
         }
-        Geometry::Polygon(polygon) => area(decompose_rectangles(polygon)?),
-        Geometry::Path(path) => area(decompose_rectangles(&path.to_polygon()?)?),
+        Geometry::Polygon(polygon) if polygon.angle_class()? != AngleClass::Manhattan => area(Pieces::Slabs(Box::new(Slabs::new(polygon)?))),
+        Geometry::Polygon(polygon) => area(Pieces::Rectangles(decompose_rectangles(polygon)?)),
+        Geometry::Path(path) => {
+            let outline = path.to_polygon().map_err(|refusal| about_slope(what, path, refusal))?;
+            area(Pieces::Rectangles(decompose_rectangles(&outline)?))
+        }
     };
     Ok(Some(Authored { id: shape.id, layer: shape.layer, content }))
+}
+
+/// Say what to do about a wire that was refused for a sloped segment. Its corners are not at whole nanometres.
+fn about_slope(what: &'static str, path: &Path, refusal: Refusal) -> Refusal {
+    let is_sloped = path.points.windows(2).any(|ends| ends[0].x != ends[1].x && ends[0].y != ends[1].y);
+    match refusal {
+        Refusal::Unsupported { reason, .. } if is_sloped => {
+            Refusal::unsupported(what, format!("{reason}. The edges of a sloped wire are not at whole nanometres; draw it as a polygon"))
+        }
+        other => other,
+    }
 }
 
 /// How much of the limit one placement of the shape uses.
@@ -152,9 +189,9 @@ fn weight(shape: &Authored, layers: &BTreeMap<LayerId, Layer>) -> u128 {
     match &shape.content {
         Content::Area(pieces) => {
             let roles = layers.get(&shape.layer).map_or(0, |layer| usize::from(layer.conducting) + layer.lands_on.len());
-            pieces.len() as u128 * roles as u128
+            pieces.weight() as u128 * roles as u128
         }
-        Content::Pin(pieces, _) => pieces.len() as u128,
+        Content::Pin(pieces, _) => pieces.weight() as u128,
         Content::WithoutArea | Content::Label { .. } => 1,
     }
 }
@@ -296,15 +333,31 @@ impl Placed {
             let moved = |piece: &Rect| Ok(Rect::from_corners(to_top.apply(piece.min)?, to_top.apply(piece.max)?));
             match &shape.content {
                 Content::Area(pieces) => {
-                    for piece in pieces {
-                        self.pieces.push(moved(piece).map_err(outside)?);
+                    match pieces {
+                        Pieces::Rectangles(pieces) => {
+                            for piece in pieces {
+                                self.pieces.push(moved(piece).map_err(outside)?);
+                            }
+                        }
+                        Pieces::Slabs(slabs) => {
+                            let corners = slabs.corners().transformed(to_top).map_err(outside)?;
+                            let sloped = sorted(slabs.placed(to_top).map_err(outside)?, &mut self.pieces);
+                            self.slopes.push(self.shapes.len(), &corners.points, sloped);
+                        }
                     }
                     self.shapes.push(placed);
                     self.starts.push(self.pieces.len());
                 }
                 Content::Pin(pieces, conductor) => {
-                    let pieces = pieces.iter().map(moved).collect::<Result<_>>().map_err(outside)?;
-                    self.pins.push(PlacedPin { placed, conductor: *conductor, pieces });
+                    let (pieces, slabs) = match pieces {
+                        Pieces::Rectangles(pieces) => (pieces.iter().map(moved).collect::<Result<_>>().map_err(outside)?, Vec::new()),
+                        Pieces::Slabs(slabs) => {
+                            let mut pieces = Vec::new();
+                            let sloped = sorted(slabs.placed(to_top).map_err(outside)?, &mut pieces);
+                            (pieces, sloped)
+                        }
+                    };
+                    self.pins.push(PlacedPin { placed, conductor: *conductor, pieces, slabs });
                 }
                 Content::WithoutArea => self.without_area.push(placed),
                 Content::Label { at, text, target } => {

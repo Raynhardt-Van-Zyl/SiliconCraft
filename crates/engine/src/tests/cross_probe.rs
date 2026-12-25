@@ -10,6 +10,7 @@ mod fingers;
 mod ground;
 mod kit;
 mod random;
+mod sloped;
 
 type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 

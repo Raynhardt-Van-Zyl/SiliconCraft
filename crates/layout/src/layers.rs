@@ -64,11 +64,23 @@ fn merge_placed(database: &Database, top: &CellView, layer: LayerId, what: &'sta
 /// merged outlines, which no longer know where they came from. An overflow is about where a shape is
 /// placed, and not about its outline.
 fn name_shape(database: &Database, top: &CellView, layers: &[LayerId], what: &'static str, refusal: Refusal) -> Refusal {
+    name_first(database, top, layers, what, refusal, |polygon| decompose_rectangles(polygon).err())
+}
+
+/// As [`name_shape`], where `problem` says what is wrong with a polygon.
+pub(crate) fn name_first(
+    database: &Database,
+    top: &CellView,
+    layers: &[LayerId],
+    what: &'static str,
+    refusal: Refusal,
+    problem: impl Fn(&Polygon) -> Option<Refusal>,
+) -> Refusal {
     if matches!(refusal, Refusal::Overflow { .. }) {
         return refusal;
     }
     let problem = |shape: &Shape| match &shape.geometry {
-        Geometry::Polygon(polygon) => decompose_rectangles(polygon).err(),
+        Geometry::Polygon(polygon) => problem(polygon),
         Geometry::Path(path) => path.to_polygon().and_then(|outline| decompose_rectangles(&outline)).err(),
         Geometry::Rect(_) | Geometry::Label { .. } => None,
     };
@@ -112,7 +124,7 @@ pub fn boolean_layers(database: &Database, view: ViewId, a: LayerId, b: LayerId,
 }
 
 /// Unique reachable layouts, with masters before the layouts that place them.
-fn hierarchy_views<'a>(database: &'a Database, top: &CellView, what: &'static str) -> Result<Vec<&'a CellView>> {
+pub(crate) fn hierarchy_views<'a>(database: &'a Database, top: &CellView, what: &'static str) -> Result<Vec<&'a CellView>> {
     database
         .hierarchy(top.id)?
         .into_iter()
@@ -145,9 +157,46 @@ fn outline_corners(shape: &Shape) -> u128 {
     }
 }
 
+/// The outline of every placed shape with area on the queried layers.
+fn placed_polygons(database: &Database, top: &CellView, layers: &[LayerId], what: &'static str) -> Result<BTreeMap<LayerId, Vec<Polygon>>> {
+    let mut polygons = BTreeMap::<LayerId, Vec<Polygon>>::new();
+    visit_placed(database, top, layers, what, |shape, _, to_top| {
+        let outline = placed_outline(shape, to_top).map_err(|refusal| match shape.geometry {
+            Geometry::Path(_) => name_shape(database, top, layers, what, refusal),
+            _ => refusal,
+        })?;
+        if let Some(outline) = outline {
+            polygons.entry(shape.layer).or_default().push(outline);
+        }
+        Ok(())
+    })?;
+    Ok(polygons)
+}
+
+/// The outline of a shape under a placement. A label has none.
+pub(crate) fn placed_outline(shape: &Shape, to_top: &Transform) -> Result<Option<Polygon>> {
+    match &shape.geometry {
+        Geometry::Rect(rect) => rect.to_polygon()?.transformed(to_top).map(Some),
+        Geometry::Polygon(polygon) => polygon.transformed(to_top).map(Some),
+        Geometry::Path(path) => {
+            let points = path.points.iter().map(|&point| to_top.apply(point)).collect::<Result<Vec<_>>>()?;
+            Path { points, width: path.width, end: path.end }.to_polygon().map(Some)
+        }
+        Geometry::Label { .. } => Ok(None),
+    }
+}
+
+/// Show every placed shape with area on the queried layers to `visit`, with the view it is drawn in and its placement.
+///
 /// Expand only placements that can contribute to the queried layers. Walk placements in top
 /// coordinates, with one pending array element per active placement instead of a flattened design.
-fn placed_polygons(database: &Database, top: &CellView, layers: &[LayerId], what: &'static str) -> Result<BTreeMap<LayerId, Vec<Polygon>>> {
+pub(crate) fn visit_placed<'a>(
+    database: &'a Database,
+    top: &'a CellView,
+    layers: &[LayerId],
+    what: &'static str,
+    mut visit: impl FnMut(&'a Shape, &'a CellView, &Transform) -> Result<()>,
+) -> Result<()> {
     let mut active = BTreeMap::new();
     // Masters come first, so each view's total can use the totals of the cells it places.
     let mut corners = BTreeMap::new();
@@ -174,9 +223,8 @@ fn placed_polygons(database: &Database, top: &CellView, layers: &[LayerId], what
         }
     }
 
-    let mut polygons = BTreeMap::<LayerId, Vec<Polygon>>::new();
     if !active.contains_key(&top.cell) {
-        return Ok(polygons);
+        return Ok(());
     }
     let total = corners.get(&top.cell).copied().unwrap_or(0);
     if total > MAX_PLACED_CORNERS {
@@ -197,17 +245,7 @@ fn placed_polygons(database: &Database, top: &CellView, layers: &[LayerId], what
         match placement {
             Placement::View(view, to_top) => {
                 for shape in view.shapes.values().filter(|shape| has_area_on(shape, layers)) {
-                    let polygon = match &shape.geometry {
-                        Geometry::Rect(rect) => rect.to_polygon()?.transformed(&to_top)?,
-                        Geometry::Polygon(polygon) => polygon.transformed(&to_top)?,
-                        Geometry::Path(path) => {
-                            let points = path.points.iter().map(|&point| to_top.apply(point)).collect::<Result<Vec<_>>>()?;
-                            let outline = Path { points, width: path.width, end: path.end }.to_polygon();
-                            outline.map_err(|refusal| name_shape(database, top, layers, what, refusal))?
-                        }
-                        Geometry::Label { .. } => continue,
-                    };
-                    polygons.entry(shape.layer).or_default().push(polygon);
+                    visit(shape, view, &to_top)?;
                 }
                 for instance in view.instances.values().rev() {
                     if let Some(&master) = active.get(&instance.master)
@@ -226,7 +264,7 @@ fn placed_polygons(database: &Database, top: &CellView, layers: &[LayerId], what
             }
         }
     }
-    Ok(polygons)
+    Ok(())
 }
 
 enum Placement<'a> {
@@ -234,7 +272,7 @@ enum Placement<'a> {
     Instance { master: &'a CellView, instance: &'a Instance, to_top: Transform, element: u64 },
 }
 
-fn placement_count(instance: &Instance) -> u64 {
+pub(crate) fn placement_count(instance: &Instance) -> u64 {
     instance.array.map_or(1, |array| u64::from(array.rows) * u64::from(array.columns))
 }
 

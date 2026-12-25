@@ -13,9 +13,9 @@ mod tests;
 const WHAT: &str = "geometry::decompose_trapezoids";
 
 /// A polygon edge that is not horizontal, directed upwards.
-struct Rising {
-    bottom: Point,
-    top: Point,
+pub(crate) struct Rising {
+    pub(crate) bottom: Point,
+    pub(crate) top: Point,
     /// Whether the polygon is on its right.
     enters: bool,
 }
@@ -58,11 +58,11 @@ impl Rising {
 }
 
 /// The area between two edges that stay neighbours from one height to another.
-struct Piece {
-    left: usize,
-    right: usize,
-    bottom: Coord,
-    top: Coord,
+pub(crate) struct Piece {
+    pub(crate) left: usize,
+    pub(crate) right: usize,
+    pub(crate) bottom: Coord,
+    pub(crate) top: Coord,
 }
 
 /// Decompose a simple polygon into trapezoids and triangles with disjoint interiors that cover it
@@ -80,11 +80,25 @@ struct Piece {
 /// For n vertices this takes O(n log n) comparisons and gives O(n) parts. Like the boundary check
 /// ([`Polygon::is_simple`]), it also moves up to O(√n) numbers in memory for each vertex.
 pub fn decompose_trapezoids(polygon: &Polygon) -> Result<Vec<Polygon>> {
-    let corners = simple_corners(WHAT, polygon)?;
+    let (edges, pieces) = sweep(WHAT, &simple_corners(WHAT, polygon)?)?;
+    pieces
+        .into_iter()
+        .map(|Piece { left, right, bottom, top }| {
+            let (left, right) = (&edges[left], &edges[right]);
+            let mut points = vec![left.at(bottom)?, right.at(bottom)?, right.at(top)?, left.at(top)?];
+            points.dedup();
+            Ok(Polygon { points })
+        })
+        .collect()
+}
+
+/// The edges of a simple polygon that are not horizontal, and the areas between them that cover it. They are ordered by
+/// increasing bottom, then from left to right. The corners go around counter-clockwise, and none lies on a straight side.
+pub(crate) fn sweep(what: &'static str, corners: &Polygon) -> Result<(Vec<Rising>, Vec<Piece>)> {
     let mut edges = Vec::new();
     // The ends of the edges by height, then from left to right, and whether the edge starts there.
     let mut ends: Vec<(Point, bool, usize)> = Vec::new();
-    for (a, b) in polygon_edges(&corners) {
+    for (a, b) in polygon_edges(corners) {
         // Going around counter-clockwise, the inside is on the left.
         let (bottom, top, enters) = match a.y.cmp(&b.y) {
             Ordering::Less => (a, b, false),
@@ -122,7 +136,7 @@ pub fn decompose_trapezoids(polygon: &Polygon) -> Result<Vec<Polygon>> {
             loop {
                 let right = line.at(place);
                 if let Some(left) = left.filter(|&left| edges[left].enters) {
-                    let right = right.ok_or_else(|| Refusal::invalid(WHAT, format!("an unpaired boundary crossing above y={y}")))?;
+                    let right = right.ok_or_else(|| Refusal::invalid(what, format!("an unpaired boundary crossing above y={y}")))?;
                     if open[left].is_none_or(|piece| pieces[piece].right != right) {
                         if let Some(piece) = open[left].replace(pieces.len()) {
                             pieces[piece].top = y;
@@ -139,14 +153,5 @@ pub fn decompose_trapezoids(polygon: &Polygon) -> Result<Vec<Polygon>> {
             }
         }
     }
-
-    pieces
-        .into_iter()
-        .map(|Piece { left, right, bottom, top }| {
-            let (left, right) = (&edges[left], &edges[right]);
-            let mut points = vec![left.at(bottom)?, right.at(bottom)?, right.at(top)?, left.at(top)?];
-            points.dedup();
-            Ok(Polygon { points })
-        })
-        .collect()
+    Ok((edges, pieces))
 }

@@ -21,8 +21,8 @@ const METAL1_LABEL: u32 = 15;
 const UNLINKED: [(&str, &str); 1] = [("conductor = 11\n", "")];
 
 /// The layer of a rectangle and its lower left and upper right corner.
-type Drawn = (u32, [i64; 4]);
-type Label<'a> = (u32, [i64; 2], &'a str);
+pub(super) type Drawn = (u32, [i64; 4]);
+pub(super) type Label<'a> = (u32, [i64; 2], &'a str);
 
 /// A project with a layout of the cell `TOP`, and the instance `X1` of the cell `PART` in it if that has shapes or labels.
 fn project(changes: &[(&str, &str)], shapes: &[Drawn], labels: &[Label], part: (&[Drawn], &[Label])) -> (Scratch, Database, ViewId) {
@@ -49,12 +49,12 @@ fn project(changes: &[(&str, &str)], shapes: &[Drawn], labels: &[Label], part: (
     (scratch, database, view)
 }
 
-fn alone(changes: &[(&str, &str)], shapes: &[Drawn], labels: &[Label]) -> (Scratch, Database, ViewId) {
+pub(super) fn alone(changes: &[(&str, &str)], shapes: &[Drawn], labels: &[Label]) -> (Scratch, Database, ViewId) {
     project(changes, shapes, labels, (&[], &[]))
 }
 
 /// The layout of the inverter with metal on its gate, and every name on the label layer of the metal.
-fn inverter() -> (Vec<Drawn>, Vec<Label<'static>>) {
+pub(super) fn inverter() -> (Vec<Drawn>, Vec<Label<'static>>) {
     let mut shapes = SHAPES.to_vec();
     shapes.extend([(CONTACT, [155, 1290, 175, 1310]), (METAL1, [140, 1275, 190, 1325])]);
     // The metal of the output has an arm to the gate in that layout, which is not wanted here.
@@ -64,7 +64,7 @@ fn inverter() -> (Vec<Drawn>, Vec<Label<'static>>) {
 }
 
 impl Client {
-    fn nets(&self, view: ViewId) -> Value {
+    pub(super) fn nets(&self, view: ViewId) -> Value {
         self.call("verification.extract_nets", json!({"view_id": view.0}))
     }
 
@@ -78,7 +78,7 @@ impl Client {
     }
 }
 
-fn with_other(view: ViewId) -> Value {
+pub(super) fn with_other(view: ViewId) -> Value {
     json!({"view_id": view.0, "netlist": OTHER.replace("gnd!", "vss"), "top": "inverter"})
 }
 
@@ -503,7 +503,7 @@ fn tool_layers(answer: &Value) -> Value {
 
 /// Everything that `nets` writes is in the answers of verification.extract_nets, with the same numbers. This fails for
 /// a member or a count that the CLI has and this function does not know, so that the tool does not miss it.
-fn assert_same_nets(scratch: &Scratch, view: ViewId) {
+pub(super) fn assert_same_nets(scratch: &Scratch, view: ViewId) {
     let client = scratch.serve(Permission::ReadOnly);
     let (report, clean) = cli(scratch, "nets", &[]);
     let (answer, nets) = (client.nets(view), client.net_list(view));
@@ -612,7 +612,7 @@ fn tool_problem(problem: &Value) -> Value {
 }
 
 /// The same for `lvs` and verification.run_lvs, with a few members that the tool leaves out on purpose.
-fn assert_same_comparison(scratch: &Scratch, view: ViewId) {
+pub(super) fn assert_same_comparison(scratch: &Scratch, view: ViewId) {
     assert_same_comparison_with(scratch, &with_other(view));
 }
 

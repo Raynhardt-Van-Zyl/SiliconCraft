@@ -203,7 +203,7 @@ fn two_gate_layers_over_one_channel_are_reported() -> Result<()> {
 }
 
 /// The documented package with a tap active of its own.
-fn own_tap() -> Technology {
+pub(super) fn own_tap() -> Technology {
     let mut technology = documented();
     declare(&mut technology, TAP, true);
     layout_of(&mut technology, "nmos_core").bulk_tap.as_mut().unwrap().active = TAP;

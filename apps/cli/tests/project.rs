@@ -38,6 +38,8 @@ mod saves;
 mod schematic;
 #[path = "project/simulate.rs"]
 mod simulate;
+#[path = "project/sloped.rs"]
+mod sloped;
 
 struct Sandbox(PathBuf);
 

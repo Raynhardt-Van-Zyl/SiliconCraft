@@ -313,11 +313,8 @@ impl Report<'_> {
 
     /// The box around a conductor or cut, in the coordinates of the listed cell.
     fn bounds(&self, shape: &PlacedShape) -> Result<Option<[[i64; 2]; 2]>> {
-        let Some((first, rest)) = self.found.rectangles_of(shape)?.split_first() else {
-            return Ok(None);
-        };
-        let bounds = rest.iter().try_fold(*first, |bounds, piece| bounds.union(piece))?;
-        Ok(Some([[bounds.min.x, bounds.min.y], [bounds.max.x, bounds.max.y]]))
+        let bounds = self.found.bounds_of(shape)?;
+        Ok(bounds.map(|Rect { min, max }| [[min.x, min.y], [max.x, max.y]]))
     }
 
     /// The lists stop once they hold `limit` bytes together. They are filled in order of interest, so

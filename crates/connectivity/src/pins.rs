@@ -3,10 +3,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-use siliconcraft_geometry::{Coord, Point, Rect};
+use siliconcraft_geometry::{Coord, Point, Rect, Slab};
 use siliconcraft_pdk::LayerId;
 
 use crate::expand::{Placed, PlacedPin};
+use crate::slopes::{Budget, Gaps, Query, SlabTree};
 use crate::tree::{Tree, around, covers_beside};
 use crate::{PlacedShape, Refusal, Result, UncoveredPin};
 
@@ -15,8 +16,8 @@ use crate::{PlacedShape, Refusal, Result, UncoveredPin};
 /// Every shape on a conductor counts, before a separation cuts it: the pin of a gate that runs across diffusion does
 /// not depend on who asks. All pins together may take up to `limit` lookups of a conductor. Each rectangle of a pin
 /// takes at most one for each rectangle of the conductor under it, and one for its gap. [`PASSED`] columns passed over
-/// count as another.
-pub(crate) fn uncovered(what: &'static str, pins: Vec<PlacedPin>, placed: &Placed, limit: u64) -> Result<Vec<UncoveredPin>> {
+/// count as another. Where a sloped edge is on one of the two, [`Gaps::search`] says what counts.
+pub(crate) fn uncovered(what: &'static str, pins: Vec<PlacedPin>, placed: &Placed, limit: u64, budget: &Budget) -> Result<Vec<UncoveredPin>> {
     let mut on: BTreeMap<LayerId, Vec<(Rect, usize)>> = BTreeMap::new();
     let conductors: BTreeSet<LayerId> = pins.iter().map(|pin| pin.conductor).collect();
     if conductors.is_empty() {
@@ -29,6 +30,14 @@ pub(crate) fn uncovered(what: &'static str, pins: Vec<PlacedPin>, placed: &Place
         }
     }
     let sheets: BTreeMap<LayerId, Tree> = on.into_iter().map(|(layer, items)| (layer, Tree::new(items))).collect();
+    let mut on: BTreeMap<LayerId, Vec<(usize, usize)>> = BTreeMap::new();
+    for node in placed.slopes.nodes() {
+        let layer = placed.shapes[node].layer;
+        if conductors.contains(&layer) {
+            on.entry(layer).or_default().extend(placed.slopes.numbered(node));
+        }
+    }
+    let sloped: BTreeMap<LayerId, SlabTree> = on.into_iter().map(|(layer, items)| (layer, SlabTree::new(layer, &placed.slopes, items))).collect();
 
     let mut lookups = 0;
     let find = |layer: LayerId, corner: Point| {
@@ -36,7 +45,7 @@ pub(crate) fn uncovered(what: &'static str, pins: Vec<PlacedPin>, placed: &Place
         piece.map(|piece| placed.pieces[piece])
     };
     let mut found = Vec::new();
-    for PlacedPin { placed: pin, conductor, pieces } in pins {
+    for PlacedPin { placed: pin, conductor, pieces, slabs } in pins {
         let mut spend = |count: u64| {
             lookups += count;
             if lookups > limit {
@@ -49,13 +58,38 @@ pub(crate) fn uncovered(what: &'static str, pins: Vec<PlacedPin>, placed: &Place
             }
             Ok(())
         };
-        let mut gap: Option<Point> = None;
-        for piece in &pieces {
-            if let Some(other) = first_gap(piece, |corner| find(conductor, corner), &mut spend)? {
-                gap = Some(gap.map_or(other, |gap| if (other.y, other.x) < (gap.y, gap.x) { other } else { gap }));
+        let Some(bounds) = around(pieces.iter().copied().chain(slabs.iter().map(Slab::bounds))) else {
+            continue;
+        };
+        let mut gaps = Gaps::new(bounds.min);
+        let rectangles = pieces.iter().filter_map(|rect| Some((Slab::from_rect(rect)?, Some(rect))));
+        for (piece, rect) in rectangles.chain(slabs.iter().map(|&slab| (slab, None))) {
+            let gap = match rect {
+                Some(rect) => first_gap(rect, |corner| find(conductor, corner), &mut spend)?,
+                None => None,
+            };
+            if rect.is_some() && gap.is_none() {
+                continue; // Rectangles cover it.
             }
+            let mut near = Vec::new();
+            if let Some(sloped) = sloped.get(&conductor) {
+                sloped.list(&placed.slopes, budget, &Query::slab(&piece), |other| piece.overlaps(other), usize::MAX, &mut near)?;
+            }
+            if let Some(gap) = gap.filter(|_| near.is_empty()) {
+                gaps.note(gap);
+                continue;
+            }
+            // The piece or something over it has a sloped side. Compare it with everything that shares area with it.
+            let mut covers: Vec<Slab> = near.drain(..).map(|slab| *placed.slopes.slab(slab)).collect();
+            if let Some(sheet) = sheets.get(&conductor) {
+                let overlaps = |rect: &Rect| Slab::from_rect(rect).is_some_and(|other| piece.overlaps(&other));
+                budget.watch(conductor, overlaps, |condition| sheet.list(condition, usize::MAX, &mut near))?;
+                covers.extend(near.into_iter().filter_map(|number| Slab::from_rect(&placed.pieces[number])));
+            }
+            spend(covers.len() as u64)?;
+            gaps.search(what, &pin, &piece, covers, &mut spend)?;
         }
-        if let (Some(gap), Some(bounds)) = (gap, around(pieces.into_iter())) {
+        if let Some(gap) = gaps.first() {
             found.push(UncoveredPin { pin, conductor, bounds, gap });
         }
     }

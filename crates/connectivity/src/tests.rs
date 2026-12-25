@@ -11,6 +11,7 @@ mod moved;
 mod names;
 mod pins;
 mod separate;
+mod slopes;
 
 /// Poly and diffusion share the contact cut to the first metal. The second metal has its own cut.
 const POLY: LayerId = LayerId(1);
@@ -511,12 +512,12 @@ fn rectangles_without_area_are_reported_and_connect_nothing() -> Result<()> {
 
 #[test]
 fn unsupported_geometry_is_refused_by_name_where_it_could_conduct() -> Result<()> {
-    let triangle = Geometry::Polygon(Polygon { points: vec![p(0, 0), p(5, 0), p(0, 5)] });
     let crossed = Geometry::Polygon(Polygon { points: vec![p(0, 0), p(4, 0), p(4, 4), p(2, 4), p(2, -2), p(0, -2)] });
     let path = |points, width| Geometry::Path(Path { points, width, end: PathEnd::Flush });
+    let sloped = path(vec![p(0, 0), p(9, 9)], 2);
     let odd = path(vec![p(0, 0), p(9, 0)], 3);
     let outside = path(vec![p(0, Coord::MAX), p(9, Coord::MAX)], 2);
-    for (geometry, reason) in [(triangle, "non-Manhattan"), (crossed, "simple"), (odd, "odd width"), (outside, "overflow")] {
+    for (geometry, reason) in [(sloped, "draw it as a polygon"), (crossed, "simple"), (odd, "odd width"), (outside, "overflow")] {
         for layer in [METAL1, VIA1, TEXT, METAL1_PIN, METAL1_TEXT] {
             let mut design = Design::new()?;
             let (leaf, leaf_view) = design.cell("leaf")?;

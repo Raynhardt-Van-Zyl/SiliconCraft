@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use siliconcraft_database::{Database, ViewId};
 use siliconcraft_geometry::{Coord, CornerStyle, Point, Rect, Region, difference, intersection, size, union};
-use siliconcraft_layout::merged_layer;
+use siliconcraft_layout::{first_sloped_shape, layer_over, merged_layer};
 use siliconcraft_pdk::LayerId;
 
 use super::islands::{Cover, Covers, Islands, met_by};
@@ -68,6 +68,7 @@ pub(super) struct Channel {
 pub(super) struct Divided {
     /// Each active layer with all of its area, kept only if there are several.
     whole: Vec<Region>,
+    /// Each gate layer, or only its part over the active layers if it has a sloped edge somewhere.
     gates: Vec<(LayerId, Region)>,
     pub(super) diffusions: Vec<Diffusion>,
 }
@@ -76,12 +77,32 @@ pub(super) struct Divided {
 /// before they are indexed.
 pub(super) fn divide(database: &Database, view: ViewId, roles: &Roles<'_>, limits: Limits) -> Result<Divided> {
     let read = |layer: LayerId| on(format_args!("layer {}", layer.0), merged_layer(database, view, layer));
-    let gates = roles.gates().into_iter().map(|gate| Ok((gate, read(gate)?))).collect::<Result<Vec<_>>>()?;
+    let actives = roles.actives();
+    // A gate may have sloped edges beside the active areas. Then only what lies over them is read, and they come first.
+    let is_sloped = |gate: &LayerId| on(format_args!("layer {}", gate.0), first_sloped_shape(database, view, *gate)).map(|shape| shape.is_some());
+    let sloped = roles.gates().iter().map(is_sloped).collect::<Result<Vec<_>>>()?;
+    let (mut merged, mut over) = (Vec::new(), Region::default());
+    if sloped.contains(&true) {
+        for &layer in &actives {
+            merged.push(read(layer)?);
+        }
+        for active in &merged {
+            over = on(format_args!("all active layers together"), union(&over, active))?;
+        }
+    }
+    let read_gate = |(gate, is_sloped): (LayerId, bool)| {
+        if !is_sloped {
+            return Ok((gate, read(gate)?));
+        }
+        let part = layer_over(database, view, gate, &over);
+        Ok((gate, on(format_args!("gate layer {} over the active layers", gate.0), part)?))
+    };
+    let gates = roles.gates().into_iter().zip(sloped).map(read_gate).collect::<Result<Vec<_>>>()?;
+    let mut merged = merged.into_iter();
     let mut all = Region::default();
     for (_, gate) in &gates {
         all = on(format_args!("all gate layers together"), union(&all, gate))?;
     }
-    let actives = roles.actives();
     let (mut whole, mut parts) = (Vec::new(), Vec::new());
     let (mut channels, mut diffusion) = (0, 0);
     let too_many = |count: usize, limit: usize, place: &str| {
@@ -89,7 +110,10 @@ pub(super) fn divide(database: &Database, view: ViewId, roles: &Roles<'_>, limit
         Refusal::unsupported(WHAT, reason)
     };
     for &layer in &actives {
-        let active = read(layer)?;
+        let active = match merged.next() {
+            Some(active) => active,
+            None => read(layer)?,
+        };
         let under = on(format_args!("active layer {} under the gates", layer.0), intersection(&active, &all))?;
         let outside = on(format_args!("active layer {} outside the gates", layer.0), difference(&active, &all))?;
         channels += under.rectangles().len();

@@ -157,7 +157,9 @@ Some notes on the rules that are checked:
   the smaller margin. SiliconCraft does not look at DigiBnd and reports `Cnt.c` everywhere.
 - Between corners SiliconCraft measures the straight distance. The rules document does not say how it measures there.
 - The rules about the manufacturing grid are not part of `drc`. The command `off-grid` checks the corners of shapes.
-- A sloped line on a checked layer makes `drc`, `nets` and `lvs` refuse the cell, although the process allows 45 degree metal.
+- A sloped edge on a checked layer makes `drc` refuse the cell, although the process allows 45 degree metal. `nets` reads polygons
+  with sloped edges, and so does `lvs`, except on active, implants, wells and where a gate crosses active. Both refuse a wire with
+  a sloped segment.
 
 **Layers.** Active, gates, p+ implant, n-well, thick gate oxide, contacts, metals, vias, passivation, their pins and labels, and
 markers that change nothing: 41 of the 378 layers in the PDK's list. `import-gds` refuses a layout with a shape on any other layer

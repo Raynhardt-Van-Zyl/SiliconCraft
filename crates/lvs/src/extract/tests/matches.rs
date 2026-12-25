@@ -84,7 +84,7 @@ pub(super) fn inverter_netlist(pmos: char) -> String {
     )
 }
 
-const NAND2: &str = "a gate
+pub(super) const NAND2: &str = "a gate
 .subckt nand2 A B Y VDD VSS
 XA Y A VDD VDD pmos_low_vt w=300n l=150n
 XB Y B VDD VDD pmos_low_vt w=300n l=150n
@@ -94,7 +94,7 @@ MB mid B VSS VSS nmos_core_model w=240n l=100n
 ";
 
 /// Two NMOS in series and two PMOS side by side, each pair on one piece of active.
-fn nand2() -> Drawing {
+pub(super) fn nand2() -> Drawing {
     let mut shapes = vec![
         (ACTIVE, rect(0, 0, 640, 240)),
         (NPLUS, rect(-30, -30, 670, 270)),

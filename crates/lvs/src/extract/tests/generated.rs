@@ -61,7 +61,8 @@ fn define(bench: &mut Bench, name: &str, cell: &GeneratedCell) -> Result<(CellId
     for (layer, geometry) in &cell.shapes {
         bench.database.insert_shape(view, *layer, geometry.clone())?;
     }
-    if let Some(taps) = around(&cell.pins[3].islands.iter().map(|island| island.area).collect::<Vec<_>>()) {
+    let around = |a: Rect, b: Rect| rect(a.min.x.min(b.min.x), a.min.y.min(b.min.y), a.max.x.max(b.max.x), a.max.y.max(b.max.y));
+    if let Some(taps) = cell.pins[3].islands.iter().map(|island| island.area).reduce(around) {
         bench.draw(view, &[(METAL1, taps)])?;
     }
     Ok((id, view))
@@ -103,7 +104,7 @@ fn schematic(params: &MosParams, marks: &[String]) -> String {
 
 const TURNS: [Rotation; 4] = [Rotation::R0, Rotation::R90, Rotation::R180, Rotation::R270];
 
-fn orientations() -> impl Iterator<Item = Transform> {
+pub(super) fn orientations() -> impl Iterator<Item = Transform> {
     TURNS.into_iter().flat_map(|rotation| [false, true].map(|mirror_x| Transform { mirror_x, rotation, offset: p(12_345, -6_789) }))
 }
 

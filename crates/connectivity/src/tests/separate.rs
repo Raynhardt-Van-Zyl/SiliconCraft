@@ -230,7 +230,7 @@ fn every_limit_is_checked_at_its_exact_count_and_named() -> Result<()> {
     let (design, view) = crossed()?;
     let run = |limits| trace("connectivity::extract_separated", &design.database, view, &design.technology, &[GATES], limits);
     // 4 plates under 4 gates are 16 overlaps, and leave 20 parts.
-    let exact = Limits { pairs: 16, placed: 24, steps: 20, lookups: 0 };
+    let exact = Limits { pairs: 16, placed: 24, steps: 20, lookups: 0, fruitless: 0 };
     assert_eq!(run(exact)?.nets().len(), 9);
     for (limits, expected) in [
         (Limits { pairs: 15, ..exact }, "at least 16 overlaps with the merged shapes that separate them, more than the limit of 15"),

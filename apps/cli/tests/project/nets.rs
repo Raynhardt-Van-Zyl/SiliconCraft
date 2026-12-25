@@ -593,8 +593,9 @@ fn nets_that_cannot_be_extracted_are_an_error_and_not_a_report() {
     let sandbox = Sandbox::new();
     let mut design = Design::new();
     let (slanted, slanted_view) = design.cell("SLANTED");
-    let points = [(0, 0), (90, 0), (90, 90)].map(|(x, y)| Point { x, y }).to_vec();
-    let triangle = design.database.insert_shape(slanted_view, METAL1, Geometry::Polygon(Polygon { points })).unwrap().0;
+    let points = [(0, 0), (90, 0), (180, 90)].map(|(x, y)| Point { x, y }).to_vec();
+    let wire = Geometry::Path(WirePath { points, width: 20, end: PathEnd::Flush });
+    let wire = design.database.insert_shape(slanted_view, METAL1, wire).unwrap().0;
     let (_, top) = design.cell("TOP");
     design.place(top, slanted, "X1", (0, 0));
     design.save(&sandbox);
@@ -603,7 +604,8 @@ fn nets_that_cannot_be_extracted_are_an_error_and_not_a_report() {
         let refused = on_cell(&sandbox, "nets", "TOP", &[&PDK[..], extra].concat());
         assert_eq!(refused.status.code(), Some(1));
         let reason = stderr(&refused);
-        assert!(reason.contains(&format!("shape {triangle} in cell \"SLANTED\"")) && reason.contains("non-Manhattan"), "{reason}");
+        assert!(reason.contains(&format!("shape {wire} in cell \"SLANTED\"")), "{reason}");
+        assert!(reason.contains("The edges of a sloped wire are not at whole nanometres; draw it as a polygon"), "{reason}");
     }
     let failure = |output: Output, reason: &str| {
         assert_eq!(output.status.code(), Some(1));

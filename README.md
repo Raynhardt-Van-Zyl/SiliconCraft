@@ -322,10 +322,13 @@ The exit code is 0 when nothing was found, 2 when there is a short, an open or a
 the command could not run. It is also 2 when labels name a net in fewer than two places, because no
 short or open could have shown. A short needs two different names and an open needs one name in two
 places, so a cell with one label on each net can exit with 0 although no open could have shown. The
-report says which of the two it checked, and for how many names. Geometry that is not Manhattan stops the
-command with an error that names the shape, if it is on a conducting or cut layer or on the pin or label
-layer of a conductor. So does a cell that places more than 2^21 rectangles and labels, with an error that
-gives their number.
+report says which of the two it checked, and for how many names. A cell that places more than 2^21 rectangles
+and labels stops the command with an error that gives their number.
+
+Polygons may have edges at any angle, and nothing is rounded. Contact is judged as drawn, so an overlap or a gap
+that is far narrower than a nanometre counts. A wire with a sloped segment stops the command with an error that
+names it, if it is on a conducting or cut layer or on the pin or label layer of a conductor. Its corners are not
+at whole nanometres. Draw it as a polygon instead.
 
 The text lists up to 20 entries of each kind, and only counts the nets without a name. Of a chain or an
 instance path with more than 11 parts it shows the first and last five. `--json` lists every net with its
@@ -333,7 +336,8 @@ shape count and first shape, whole chains and paths, and every finding. It stops
 `left_out` then counts the missing entries of each kind, and is empty when the report is complete.
 
 The shared Rust session returns the same nets for a design that is not saved yet. It can look up the net
-at a point or of a placed shape, and the rectangles or merged geometry of a net on each layer.
+at a point or of a placed shape, and the outline of each shape. For a net without sloped edges it also gives the
+rectangles or the merged geometry on each layer.
 
 ## Editing shapes
 
@@ -514,6 +518,10 @@ along two opposite sides, under exactly the implants, wells and markers of one d
 comes from the taps in its well or in the substrate. The cell's own labels name the nets, by the same rule as
 for [`nets`](#finding-nets-shorts-and-opens). The ports are those of the layout view, or every labelled net if
 it has none.
+
+Wires and cuts may be polygons with edges at any angle, as for `nets`. So may a gate where it is not over active.
+A sloped edge of a gate that runs through active stops the command with an error that names the shape and the edge,
+and so do a sloped edge on an active, implant, well or marker layer and a wire with a sloped segment.
 
 `gnd` and `0` are two names of one net, the ground, in the netlist and on labels. Pieces of metal with these
 labels that do not connect are reported. A cell of the netlist with a port `gnd` on a supply such as `vss` is

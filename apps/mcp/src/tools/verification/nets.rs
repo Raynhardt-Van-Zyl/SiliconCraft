@@ -10,7 +10,6 @@ use siliconcraft_engine::{
     Connectivity, DanglingCut, ExtractedNet, LayerId, LooseEnds, NameCoverage, NetStatus, Open, PlacedLabel, PlacedShape, Refusal, Result, Session,
     Short, UnattachedLabel, UnattachedReason, UncoveredPin,
 };
-use siliconcraft_geometry::Rect;
 use siliconcraft_pdk::LayerDef;
 
 use super::super::args::Args;
@@ -264,15 +263,13 @@ pub(super) fn labels_in_placed_cells(found: &Connectivity) -> usize {
 /// A shape with the box around it, in the coordinates of the view that was read.
 pub(super) fn placed_shape(session: &Session, found: &Connectivity, shape: &PlacedShape) -> Value {
     let mut entry = placed(session, found, shape);
-    if let Some(bounds) = bounds(found, shape) {
-        entry["bounds"] = rect(&bounds);
+    match found.bounds_of(shape) {
+        Ok(Some(bounds)) => entry["bounds"] = rect(&bounds),
+        Ok(None) => {}
+        // Only a shape that these nets do not have is refused. If that ever happens, the reply says so.
+        Err(refusal) => entry["bounds_refused"] = text(&refusal.to_string()),
     }
     entry
-}
-
-fn bounds(found: &Connectivity, shape: &PlacedShape) -> Option<Rect> {
-    let (first, rest) = found.rectangles_of(shape).ok()?.split_first()?;
-    rest.iter().try_fold(*first, |bounds, piece| bounds.union(piece)).ok()
 }
 
 /// A shape by its ID, and the instances on the way down to it if it is inside a placed cell.

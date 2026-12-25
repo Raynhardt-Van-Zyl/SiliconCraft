@@ -31,6 +31,9 @@
 //! - The size limits of a device are checked and never choose between two declarations.
 //! - A gate that ends exactly at the edge of the active gives a device. It lacks an end cap, which is for design
 //!   rule checking to find: run DRC as well.
+//! - Wires and cuts may have edges at any angle, and so may a gate where it is not over active. A sloped edge of a
+//!   gate may touch active. If it runs through active, or if an active, implant, well or marker layer has a sloped
+//!   edge, the layout is refused, because a width or length would not be exact.
 //!
 //! # Nets and bulk
 //!

@@ -4,10 +4,12 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use siliconcraft_geometry::{Rect, Region};
+use siliconcraft_geometry::{Polygon, Rect, Region};
 use siliconcraft_pdk::LayerId;
 
 use crate::graph::{Dangling, Node};
+use crate::slopes::Corners;
+use crate::tree::around;
 use crate::{Connectivity, PlacedShape, Refusal, Result};
 
 /// The most rectangles that merging one net may be able to give ([`most_merged`]), which keeps the merged
@@ -26,10 +28,12 @@ pub(crate) struct Members {
     nodes: Vec<Node>,
     /// Where each net starts in `nodes`, and the end of the last.
     starts: Vec<usize>,
+    /// The nets at the corners of the conductors with a sloped edge.
+    pub(crate) corners: Corners,
 }
 
 impl Members {
-    pub(crate) fn new(net_of: Vec<Option<usize>>, count: usize, dangling: &[Dangling]) -> Self {
+    pub(crate) fn new(net_of: Vec<Option<usize>>, count: usize, dangling: &[Dangling], corners: Corners) -> Self {
         let mut sizes = vec![0; count];
         let mut position = vec![0; net_of.len()];
         for (index, cut) in dangling.iter().enumerate() {
@@ -51,7 +55,7 @@ impl Members {
                 nodes[starts[net] + position[node]] = node;
             }
         }
-        Self { net_of, position, nodes, starts }
+        Self { net_of, position, nodes, starts, corners }
     }
 }
 
@@ -103,18 +107,77 @@ impl Connectivity {
     /// coordinates. Their interiors are disjoint. Empty for a rectangle without area and for a
     /// conductor in [`Self::covered`]. A shape that a separation cut has those of all its parts.
     ///
-    /// Costs the same as [`Self::net_of`] and refuses a shape that the extraction did not place.
+    /// Costs the same as [`Self::net_of`] and refuses a shape that the extraction did not place, and one with a sloped
+    /// edge, which rectangles cannot make up. [`Self::outlines_of`] and [`Self::bounds_of`] answer for every shape.
     pub fn rectangles_of(&self, shape: &PlacedShape) -> Result<&[Rect]> {
-        let nodes = self.find("connectivity::Connectivity::rectangles_of", shape)?;
+        const WHAT: &str = "connectivity::Connectivity::rectangles_of";
+        let nodes = self.find(WHAT, shape)?;
+        self.refuse_slopes(WHAT, nodes.clone())?;
         // The parts of one shape follow each other.
         Ok(self.graph.pieces_of_all(nodes))
+    }
+
+    /// The outlines of a placed conductor or cut, in the extracted view's coordinates. They are counter-clockwise, have
+    /// whole corners and are apart but for common edges. A shape with a sloped edge has one, which is its own, and every
+    /// other shape has one for each of its [`Self::rectangles_of`]. Empty where those are.
+    ///
+    /// Costs the same as [`Self::net_of`] and refuses a shape that the extraction did not place.
+    pub fn outlines_of(&self, shape: &PlacedShape) -> Result<Vec<Polygon>> {
+        let nodes = self.find("connectivity::Connectivity::outlines_of", shape)?;
+        // No separation cuts a shape with a sloped edge, so it is one node.
+        match self.graph.slopes.corners_of(nodes.start).filter(|_| !nodes.is_empty()) {
+            Some(corners) => Ok(vec![Polygon { points: corners.to_vec() }]),
+            None => self.graph.pieces_of_all(nodes).iter().map(Rect::to_polygon).collect(),
+        }
+    }
+
+    /// The box around a placed conductor or cut, in the extracted view's coordinates. It is exact for a shape with a
+    /// sloped edge as well. `None` for a rectangle without area and for a conductor in [`Self::covered`]. A shape that a
+    /// separation cut has the box around all its parts.
+    ///
+    /// Costs the same as [`Self::net_of`] and refuses a shape that the extraction did not place.
+    pub fn bounds_of(&self, shape: &PlacedShape) -> Result<Option<Rect>> {
+        Ok(self.bounds(self.find("connectivity::Connectivity::bounds_of", shape)?))
+    }
+
+    /// The box around all shapes of a net on all layers, cuts included, in the extracted view's coordinates.
+    pub fn net_bounds(&self, net: usize) -> Result<Rect> {
+        const WHAT: &str = "connectivity::Connectivity::net_bounds";
+        let nodes = self.nodes_of(WHAT, net)?;
+        let bounds = around(nodes.iter().filter_map(|&node| self.bounds(node..node + 1)));
+        bounds.ok_or_else(|| Refusal::invalid(WHAT, format!("net {net} has no shape with area")))
+    }
+
+    fn bounds(&self, nodes: Range<Node>) -> Option<Rect> {
+        let corners = nodes.clone().filter_map(|node| self.graph.slopes.corners_of(node)).flatten();
+        // A shape with a sloped edge can have rectangles as well, which lie within its corners.
+        around(self.graph.pieces_of_all(nodes).iter().copied().chain(corners.map(|&corner| Rect { min: corner, max: corner })))
+    }
+
+    /// Refuse to give the rectangles of a shape that has other pieces as well.
+    fn refuse_slopes(&self, what: &'static str, nodes: impl IntoIterator<Item = Node>) -> Result<()> {
+        if self.graph.slopes.is_empty() {
+            return Ok(());
+        }
+        match nodes.into_iter().find(|&node| self.graph.slopes.corners_of(node).is_some()) {
+            None => Ok(()),
+            Some(node) => {
+                let PlacedShape { shape, layer, .. } = self.placed(node);
+                let reason = format!(
+                    "shape {} on layer {} has a sloped edge, so no rectangles make it up. Connectivity::outlines_of gives its outline",
+                    shape.0, layer.0
+                );
+                Err(Refusal::unsupported(what, reason))
+            }
+        }
     }
 
     /// The rectangles of a net on each layer it uses, cuts included, in the extracted view's
     /// coordinates.
     ///
     /// They are the [`Self::rectangles_of`] each shape in turn, so rectangles of different shapes
-    /// can overlap or coincide. The call copies the rectangles of this net and reads no other.
+    /// can overlap or coincide. The call copies the rectangles of this net and reads no other. A net
+    /// with a sloped edge is refused.
     pub fn net_rectangles(&self, net: usize) -> Result<BTreeMap<LayerId, Vec<Rect>>> {
         self.rectangles_on("connectivity::Connectivity::net_rectangles", net)
     }
@@ -125,7 +188,7 @@ impl Connectivity {
     /// Merged wires that cross can take far more rectangles than the wires did. They never take more than
     /// there are when each of [`Self::net_rectangles`] is cut at every height at which a rectangle of the
     /// net on the same layer starts or ends. If that is more than 2^24, the net is refused before any of
-    /// it is merged, although the merged geometry is often far smaller.
+    /// it is merged, although the merged geometry is often far smaller. A net with a sloped edge is refused.
     pub fn net_regions(&self, net: usize) -> Result<BTreeMap<LayerId, Region>> {
         const WHAT: &str = "connectivity::Connectivity::net_regions";
         let layers = self.rectangles_on(WHAT, net)?;
@@ -141,16 +204,22 @@ impl Connectivity {
     }
 
     fn rectangles_on(&self, what: &'static str, net: usize) -> Result<BTreeMap<LayerId, Vec<Rect>>> {
-        let Some(extracted) = self.nets.get(net) else {
-            return Err(Refusal::invalid(what, format!("there is no net {net}: the view has {}, numbered from 0", self.nets.len())));
-        };
-        let Members { nodes, starts, .. } = &self.members;
-        let nodes = &nodes[starts[net]..starts[net + 1]];
+        let nodes = self.nodes_of(what, net)?;
+        self.refuse_slopes(what, nodes.iter().copied())?;
         let mut layers: BTreeMap<_, Vec<_>> = BTreeMap::new();
-        for (&node, shape) in nodes.iter().zip(&extracted.shapes) {
+        for (&node, shape) in nodes.iter().zip(&self.nets[net].shapes) {
             layers.entry(shape.layer).or_default().extend_from_slice(self.graph.pieces_of(node));
         }
         Ok(layers)
+    }
+
+    /// The nodes of a net, in the order of its shapes.
+    fn nodes_of(&self, what: &'static str, net: usize) -> Result<&[Node]> {
+        if net >= self.nets.len() {
+            return Err(Refusal::invalid(what, format!("there is no net {net}: the view has {}, numbered from 0", self.nets.len())));
+        }
+        let Members { nodes, starts, .. } = &self.members;
+        Ok(&nodes[starts[net]..starts[net + 1]])
     }
 
     /// The nodes of the graph with this path, ID and layer: one for each part. There is none for a

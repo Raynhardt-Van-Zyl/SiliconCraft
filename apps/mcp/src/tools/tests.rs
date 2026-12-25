@@ -21,6 +21,7 @@ mod labels;
 mod reading;
 mod schemas;
 mod schematics;
+mod sloped;
 mod verifying;
 
 /// A name that tries to give the agent instructions.

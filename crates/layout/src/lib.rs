@@ -3,9 +3,10 @@
 //! - Design: DESIGN_SPEC.md §4.2
 //! - Milestone: M1
 //!
-//! **Status:** layer queries, layer booleans, spatial snapshots, groups of placed shapes for drawing,
-//! alignment, grid snapping, off-grid checks and point measurement are implemented. Via stacks,
-//! common-centroid placement and symmetric copies are planned.
+//! **Status:** layer queries, layer booleans, the part of a layer over other geometry where the layer
+//! may have sloped edges elsewhere ([`layer_over`]), spatial snapshots, groups of placed shapes for
+//! drawing, alignment, grid snapping, off-grid checks and point measurement are implemented. Via
+//! stacks, common-centroid placement and symmetric copies are planned.
 #![allow(unused_variables)] // Stub parameters. Remove once the planned helpers are implemented.
 
 use siliconcraft_database::{CellView, Database, Geometry, ShapeId, ViewId, ViewKind};
@@ -15,11 +16,13 @@ pub use siliconcraft_refusal::{Refusal, Result};
 
 mod edit;
 mod layers;
+mod over;
 mod spatial;
 mod viewport;
 
 pub use edit::{align, measure_squared, off_grid, snap};
 pub use layers::{boolean_layers, layer_region, merged_layer, shapes_on_layer};
+pub use over::{SlopedShape, first_sloped_shape, layer_over};
 pub use spatial::ViewSpatialIndex;
 pub use viewport::{
     Cover, Detail, Group, GroupedShape, HierarchySpatialIndex, LayerSet, LayoutGroups, LeftOut, Place, PlacedShapeBounds, Placement, Repeat, Step,

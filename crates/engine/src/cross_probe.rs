@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use siliconcraft_database::{Instance, Provenance, Shape};
-use siliconcraft_geometry::{Rect, decompose_rectangles};
+use siliconcraft_geometry::{AngleClass, Rect, Slab, Slabs, decompose_rectangles};
 use siliconcraft_lvs::{self as lvs, Correspondence, ExtractedDevice, Linked, Side, Unlinked};
 use siliconcraft_schematic::{self as schematic, MAX_PATH_STEPS, NetlistNames};
 use siliconcraft_spatial::{Entry, RTree};
@@ -413,13 +413,10 @@ impl CrossProbe {
 
     fn placed_net(&self, name: &str) -> Result<PlacedNet> {
         let place = self.extraction.net(name);
-        let mut bounds = None;
-        if let Some(NetPlace::Conductors(net)) = place {
-            let layers = self.extraction.connectivity().net_rectangles(net)?;
-            for rect in layers.into_values().flatten() {
-                bounds = around(bounds, rect)?;
-            }
-        }
+        let bounds = match place {
+            Some(NetPlace::Conductors(net)) => Some(self.extraction.connectivity().net_bounds(net)?),
+            _ => None,
+        };
         Ok(PlacedNet { name: name.to_owned(), place, bounds })
     }
 
@@ -624,7 +621,7 @@ impl Session {
     /// - A shape that is not in the layout at this path and on this layer.
     /// - A shape on a layer that takes no part in connectivity, such as an implant or a well, and a label. Ask for the
     ///   point instead.
-    /// - More than [`MAX_PROBE_HITS`] channels around its rectangles, or more than [`MAX_LISTED`] objects.
+    /// - More than [`MAX_PROBE_HITS`] channels around its pieces, or more than [`MAX_LISTED`] objects.
     pub fn probe_shape(&self, probe: &CrossProbe, shape: &PlacedShape) -> Result<PlaceAnswer> {
         const WHAT: &str = "engine::Session::probe_shape";
         self.check_current(WHAT, probe)?;
@@ -642,13 +639,14 @@ impl Session {
         }
         let nets = probe.extraction.connectivity().nets_of(shape)?;
         let (mut hits, mut devices) = (0, BTreeSet::new());
-        for rect in outline(&drawn.geometry, &to_top)? {
-            let near = probe.channels.query(&rect)?;
+        let pieces = pieces(&drawn.geometry, &to_top)?;
+        for (piece, bounds) in pieces.boxes().enumerate() {
+            let near = probe.channels.query(&bounds)?;
             hits += near.len();
             probe.check_hits(WHAT, hits)?;
             devices.extend(near.into_iter().filter(|&at| {
                 let device = probe.extraction.devices().get(at);
-                device.is_some_and(|device| [device.active, device.gate].contains(&shape.layer) && overlap(&rect, &device.channel))
+                device.is_some_and(|device| [device.active, device.gate].contains(&shape.layer) && pieces.overlap(piece, &device.channel))
             }));
         }
         probe.place_answer(self, WHAT, devices.into_iter(), nets.into_iter().map(|net| (net, vec![shape.layer])).collect())
@@ -762,17 +760,48 @@ fn element(what: &'static str, instance: &Instance, step: &PathStep) -> Result<T
     Ok(Transform { offset, ..instance.transform })
 }
 
-/// The rectangles that a drawn shape divides into, where it is placed.
-fn outline(geometry: &Geometry, to_top: &Transform) -> Result<Vec<Rect>> {
+/// What a drawn shape divides into.
+#[derive(Debug)]
+enum Pieces {
+    Rectangles(Vec<Rect>),
+    /// Of a polygon with a sloped edge.
+    Slabs(Vec<Slab>),
+}
+
+impl Pieces {
+    /// The boxes around the pieces, in their order.
+    fn boxes(&self) -> impl Iterator<Item = Rect> {
+        let (rectangles, slabs) = match self {
+            Self::Rectangles(rectangles) => (&rectangles[..], &[][..]),
+            Self::Slabs(slabs) => (&[][..], &slabs[..]),
+        };
+        rectangles.iter().copied().chain(slabs.iter().map(Slab::bounds))
+    }
+
+    /// Whether the piece at a position shares area with a rectangle, and not only an edge.
+    fn overlap(&self, piece: usize, area: &Rect) -> bool {
+        match self {
+            Self::Rectangles(rectangles) => rectangles.get(piece).is_some_and(|rect| overlap(rect, area)),
+            Self::Slabs(slabs) => slabs.get(piece).zip(Slab::from_rect(area)).is_some_and(|(slab, area)| slab.overlaps(&area)),
+        }
+    }
+}
+
+/// The pieces of a drawn shape, where it is placed.
+fn pieces(geometry: &Geometry, to_top: &Transform) -> Result<Pieces> {
     #[cfg(test)]
     OUTLINES.set(OUTLINES.get() + 1);
     let rectangles = match geometry {
         Geometry::Rect(rect) => vec![*rect],
+        Geometry::Polygon(polygon) if polygon.angle_class()? != AngleClass::Manhattan => {
+            return Ok(Pieces::Slabs(Slabs::new(polygon)?.placed(to_top)?));
+        }
         Geometry::Polygon(polygon) => decompose_rectangles(polygon)?,
         Geometry::Path(path) => decompose_rectangles(&path.to_polygon()?)?,
         Geometry::Label { .. } => Vec::new(),
     };
-    rectangles.into_iter().map(|rect| Ok(Rect::from_corners(to_top.apply(rect.min)?, to_top.apply(rect.max)?))).collect()
+    let place = |rect: Rect| Ok(Rect::from_corners(to_top.apply(rect.min)?, to_top.apply(rect.max)?));
+    Ok(Pieces::Rectangles(rectangles.into_iter().map(place).collect::<Result<_>>()?))
 }
 
 /// Whether two rectangles share area, and not only an edge.
@@ -794,6 +823,6 @@ fn no_object(what: &'static str, kind: &str, name: &str) -> Refusal {
 std::thread_local! {
     /// How many comparisons this thread has made for a probe.
     pub(crate) static COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// How many shapes this thread has divided into rectangles for a probe.
+    /// How many shapes this thread has divided into pieces for a probe.
     pub(crate) static OUTLINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

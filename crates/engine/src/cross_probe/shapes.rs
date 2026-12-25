@@ -8,34 +8,34 @@ use std::collections::{BTreeSet, HashMap};
 use siliconcraft_database::{Database, ViewKind};
 use siliconcraft_layout::{Cover, Detail, Group, GroupedShape, LayerSet, LayoutGroups, Placement, Step, Walker, WideBox};
 
-use super::{Entry, Geometry, LayerId, PlacedShape, RTree, Rect, Refusal, Result, Transform, ViewId, outline, overlap};
+use super::{Entry, Geometry, LayerId, Pieces, PlacedShape, RTree, Rect, Refusal, Result, Transform, ViewId, pieces};
 
 /// The placed shapes of a layout, by place.
 #[derive(Debug)]
 pub(super) struct ShapeIndex {
     groups: LayoutGroups,
     /// What each polygon and wire on the wanted layers divides into.
-    pieces: HashMap<(ViewId, crate::ShapeId), Pieces>,
+    divided: HashMap<(ViewId, crate::ShapeId), Divided>,
 }
 
-/// Rectangles in the coordinates of the cell that the shape is drawn in.
+/// Pieces in the coordinates of the cell that the shape is drawn in.
 #[derive(Debug)]
-struct Pieces {
-    rectangles: Vec<Rect>,
+struct Divided {
+    pieces: Pieces,
     index: RTree<usize>,
 }
 
 impl ShapeIndex {
     /// Index a layout to look for shapes on these layers.
     pub(super) fn build(database: &Database, layout: ViewId, layers: &BTreeSet<LayerId>) -> Result<Self> {
-        let mut pieces = HashMap::new();
+        let mut divided = HashMap::new();
         for (cell, _) in database.hierarchy(layout)? {
             let Some(view) = database.find_view(cell, ViewKind::Layout)? else { continue };
             let is_divided = |geometry: &Geometry| matches!(geometry, Geometry::Polygon(_) | Geometry::Path(_));
             for shape in database.view(view)?.shapes.values().filter(|shape| layers.contains(&shape.layer) && is_divided(&shape.geometry)) {
-                let rectangles = outline(&shape.geometry, &Transform::default())?;
-                let entries = rectangles.iter().enumerate().map(|(key, &bbox)| Entry { bbox, key }).collect();
-                pieces.insert((view, shape.id), Pieces { index: RTree::bulk_load(entries)?, rectangles });
+                let pieces = pieces(&shape.geometry, &Transform::default())?;
+                let entries = pieces.boxes().enumerate().map(|(key, bbox)| Entry { bbox, key }).collect();
+                divided.insert((view, shape.id), Divided { index: RTree::bulk_load(entries)?, pieces });
             }
         }
         // A shape without a box is on another layer, because extraction and the lines above refuse it on these.
@@ -47,7 +47,7 @@ impl ShapeIndex {
             };
             Ok(Cover { bounds: geometry.bounding_box()?, detail })
         };
-        Ok(Self { groups: LayoutGroups::build(database, layout, cover)?, pieces })
+        Ok(Self { groups: LayoutGroups::build(database, layout, cover)?, divided })
     }
 
     /// The placed shapes on these layers that share area with a rectangle, by path and then by shape. `None` if that takes
@@ -106,13 +106,13 @@ impl Walker for Finder<'_> {
         if !self.is_on(&shape.bounds) || !LayerSet::from_words(&self.layers).contains(shape.layer) {
             return Ok(Step::Past);
         }
-        if let Some(pieces) = self.index.pieces.get(&(shape.view, shape.shape)) {
+        if let Some(Divided { pieces, index }) = self.index.divided.get(&(shape.view, shape.shape)) {
             let area = local(&self.area, &shape.placement)?;
-            let near = pieces.index.query(&area)?;
+            let near = index.query(&area)?;
             if !self.spend(near.len()) {
                 return Ok(Step::Stop);
             }
-            if !near.iter().filter_map(|&piece| pieces.rectangles.get(piece)).any(|piece| overlap(piece, &area)) {
+            if !near.iter().any(|&piece| pieces.overlap(piece, &area)) {
                 return Ok(Step::Past);
             }
         }

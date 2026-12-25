@@ -96,20 +96,35 @@ fn views_and_shapes_that_cannot_be_read_are_refused_by_name() -> Result<()> {
     let schematic = bench.database.add_view(cell, ViewKind::Schematic)?;
     assert!(refusal(bench.extract(schematic)).contains("is a Schematic view, expected a layout"));
 
-    // A triangle matters on every layer that plays a part, and on no other.
+    // A triangle is refused where only rectangles are measured. Wires and cuts may have any outline, and so may a gate away
+    // from the active. A sloped wire has no exact outline, so it matters on every layer that plays a part.
     declare(&mut bench.technology, TEXT, false);
-    for (layer, matters) in
-        [(ACTIVE, true), (GATE, true), (NPLUS, true), (NWELL, true), (LOW_VT, true), (CONTACT, true), (METAL2, true), (TEXT, false)]
-    {
-        let triangle = bench.database.insert_shape(view, layer, Geometry::Polygon(Polygon { points: vec![p(0, 0), p(90, 0), p(0, 90)] }))?;
-        let result = bench.extract(view);
-        if matters {
-            let text = refusal(result);
-            assert!(text.contains(&triangle.0.to_string()) && text.contains("\"top\"") && text.contains("Manhattan"), "{text}");
-        } else {
-            assert_eq!(result?.scope().unread_layers, [TEXT]);
+    let triangle = Geometry::Polygon(Polygon { points: vec![p(0, 0), p(90, 0), p(0, 90)] });
+    let wire = Geometry::Path(Path { points: vec![p(0, 0), p(90, 90)], width: 20, end: PathEnd::Flush });
+    for (layer, [accepts_triangle, accepts_wire]) in [
+        (ACTIVE, [false, false]),
+        (GATE, [true, false]),
+        (NPLUS, [false, false]),
+        (NWELL, [false, false]),
+        (LOW_VT, [false, false]),
+        (CONTACT, [true, false]),
+        (METAL2, [true, false]),
+        (TEXT, [true, true]),
+    ] {
+        for (geometry, accepted) in [(&triangle, accepts_triangle), (&wire, accepts_wire)] {
+            let shape = bench.database.insert_shape(view, layer, geometry.clone())?;
+            let result = bench.extract(view);
+            if accepted {
+                let extraction = result?;
+                assert_eq!(extraction.scope().unread_layers, if layer == TEXT { &[TEXT][..] } else { &[] });
+                let dangling = [Finding { problem: Problem::DanglingCut, places: vec![Place { layer, area: rect(0, 0, 90, 90) }] }];
+                assert_eq!(extraction.findings(), if layer == CONTACT { &dangling[..] } else { &[] });
+            } else {
+                let text = refusal(result);
+                assert!(text.contains(&shape.0.to_string()) && text.contains("\"top\"") && text.contains("Manhattan"), "{text}");
+            }
+            bench.database.remove_shape(view, shape)?;
         }
-        bench.database.remove_shape(view, triangle)?;
     }
     Ok(())
 }

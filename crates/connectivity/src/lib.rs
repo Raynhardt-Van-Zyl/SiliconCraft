@@ -3,9 +3,10 @@
 //! - Design: DESIGN_SPEC.md §6.2
 //! - Milestone: M2
 //!
-//! **Status:** extraction through the placed hierarchy, net lookup by point or shape, the geometry
-//! of a net, shorts, opens, and pin and label layers that belong to a conductor are implemented.
-//! Incremental updates are planned.
+//! **Status:** extraction through the placed hierarchy for polygons with edges at any angle, net
+//! lookup by point or shape, the geometry of a net, shorts, opens, and pin and label layers that
+//! belong to a conductor are implemented. Wires with a sloped segment are refused. Incremental
+//! updates are planned.
 //!
 //! This is connectivity of declared conductors, not device extraction. In [`extract`], a diffusion
 //! shape that runs under a gate stays one conductor and joins the source and drain of its
@@ -16,7 +17,10 @@
 //!
 //! - A conductor is a shape with area on a layer the technology declares conducting. Two of them
 //!   on one layer connect when they overlap or share an edge of positive length. Contact at a
-//!   point does not connect.
+//!   point does not connect, and neither do shapes with two common corners and a gap between them.
+//! - Contact is judged as drawn, at any angle and without rounding or a tolerance. An overlap or a
+//!   gap that is far narrower than 1 nm counts, although no process makes or keeps it. A sloped edge
+//!   that should lie on another one has to have both of its ends on it.
 //! - A cut is a shape with area on the cut layer of a via definition. It completes a via where it
 //!   covers positive area of a conductor on the bottom layer and of one on the top layer. It then
 //!   joins every conductor it covers on those two layers, wherever each of them meets the cut. A
@@ -32,6 +36,14 @@
 //!   conductor is not read or reported, so a via missing from the technology shows up as opens.
 //! - The intended net recorded on an authored shape is not used (DESIGN_SPEC.md §6.2).
 //!
+//! # Points and squares
+//!
+//! - A point is on every conductor that has it inside or on its boundary. Without sloped edges at
+//!   most two nets meet at a point. The corners of sloped shapes can be so narrow that any number of
+//!   nets meet at one.
+//! - A unit square can hold area of two sloped nets that do not touch, and is refused then.
+//!   Everything else covers a square whole or not at all.
+//!
 //! # Labels and pins on their own layers
 //!
 //! Many processes draw names on a text layer and pins on a pin layer. The `conductor` of such a
@@ -42,7 +54,8 @@
 //!   [`PlacedLabel::placed`], and [`ExtractedNet::linked_names`] says which names need it.
 //! - A shape with area there is a mark, never a conductor. It connects nothing, is on no net and
 //!   gives no name. It has to lie on what is drawn on the conductor. If it does not, it is an
-//!   [`UncoveredPin`]: the technology may mean it as metal, and then a net is missing a piece.
+//!   [`UncoveredPin`]: the technology may mean it as metal, and then a net is missing a piece. A gap
+//!   beside a sloped edge counts, however small it is.
 //! - No link is guessed. A label on another layer that does not conduct names nothing, and is
 //!   reported with that reason.
 //!
@@ -72,6 +85,7 @@ pub use siliconcraft_refusal::{Refusal, Result};
 use expand::{Placed, expand};
 use graph::{ChainSearch, Graph};
 use members::Members;
+use slopes::Budget;
 
 mod expand;
 mod graph;
@@ -79,6 +93,7 @@ mod layers;
 mod members;
 mod pins;
 mod separate;
+mod slopes;
 #[cfg(test)]
 mod tests;
 mod tree;
@@ -132,8 +147,9 @@ pub struct UncoveredPin {
     pub conductor: LayerId,
     /// The box around the whole shape, in the extracted view's coordinates.
     pub bounds: Rect,
-    /// The lower left corner of a unit square of the shape without conductor: the lowest, then the
-    /// leftmost. There can be more of them.
+    /// The lower left corner of a unit square in which the shape has area without conductor: the
+    /// lowest, then the leftmost. There can be more of them. Beside a sloped edge a part of the square
+    /// can be covered, or lie outside the shape.
     pub gap: Point,
 }
 
@@ -358,12 +374,12 @@ impl Connectivity {
 
     /// The net whose conductors on `layer` cover the point, boundary included.
     ///
-    /// Two nets can meet at a point without connecting. Neither is a better answer there, so that
-    /// point is refused with both net numbers. A layer that does not conduct is refused as well:
+    /// Several nets can meet at a point without connecting. None is a better answer there, so that
+    /// point is refused with the two lowest net numbers. A layer that does not conduct is refused as well:
     /// a cut's net is found through the conductors it joins.
     pub fn net_at(&self, layer: LayerId, at: Point) -> Result<Option<usize>> {
         const WHAT: &str = "connectivity::Connectivity::net_at";
-        match self.nets_on_point(WHAT, layer, at)?[..] {
+        match self.nets_on_point(WHAT, layer, at, 2)?[..] {
             [] => Ok(None),
             [net] => Ok(Some(net)),
             [first, second, ..] => {
@@ -372,31 +388,44 @@ impl Connectivity {
         }
     }
 
-    /// Every net with a conductor on `layer` that covers the point, boundary included, in ascending order: at most two.
-    /// Unlike [`Self::net_at`], this answers where two nets meet at the point. A layer that does not conduct is refused.
+    /// Every net with a conductor on `layer` that covers the point, boundary included, in ascending order. At most two
+    /// nets meet at a point if no conductor on it has a sloped edge, and otherwise there can be any number of them.
+    ///
+    /// Unlike [`Self::net_at`], this answers where several nets meet at the point. A layer that does not conduct is
+    /// refused, and so is a point at which more than 2^26 comparisons with sloped shapes would find nothing.
     pub fn nets_at(&self, layer: LayerId, at: Point) -> Result<Vec<usize>> {
-        self.nets_on_point("connectivity::Connectivity::nets_at", layer, at)
+        self.nets_on_point("connectivity::Connectivity::nets_at", layer, at, usize::MAX)
     }
 
-    fn nets_on_point(&self, what: &'static str, layer: LayerId, at: Point) -> Result<Vec<usize>> {
+    /// All nets on the point, or the lowest two at least.
+    fn nets_on_point(&self, what: &'static str, layer: LayerId, at: Point, most: usize) -> Result<Vec<usize>> {
         if !self.graph.conducts(layer) {
             return Err(Refusal::invalid(what, format!("the technology declares no conducting layer {}", layer.0)));
         }
-        Ok(self.graph.nets_at(&self.members.net_of, (layer, at)))
+        self.graph.nets_at(&self.members, (layer, at), most, &Budget::new(what, separate::LIMITS.fruitless))
     }
 
-    /// The net whose conductor on `layer` covers the unit square with its lower left corner at
-    /// `corner`.
+    /// The net whose conductor on `layer` has area in the unit square with its lower left corner at
+    /// `corner`. Without a sloped edge there, it covers the square whole.
     ///
-    /// Unlike a point, a square is never on two nets. Conductors on the four squares around a point
-    /// can be asked for one by one where [`Self::net_at`] refuses it. A layer that does not conduct
-    /// is refused.
+    /// Conductors on the four squares around a point can be asked for one by one where [`Self::net_at`]
+    /// refuses it. Unlike a point, a square is on two nets only if sloped edges run through it, less than
+    /// 1 nm apart in places. Such a square is refused with two of the nets. A layer that does not conduct
+    /// is refused, and so is a square with the comparisons that [`Self::nets_at`] refuses.
     pub fn net_on_square(&self, layer: LayerId, corner: Point) -> Result<Option<usize>> {
         const WHAT: &str = "connectivity::Connectivity::net_on_square";
         if !self.graph.conducts(layer) {
             return Err(Refusal::invalid(WHAT, format!("the technology declares no conducting layer {}", layer.0)));
         }
-        Ok(self.graph.net_on_square(&self.members.net_of, (layer, corner)))
+        match self.graph.nets_on_square(&self.members, (layer, corner), &Budget::new(WHAT, separate::LIMITS.fruitless))?[..] {
+            [] => Ok(None),
+            [net] => Ok(Some(net)),
+            [a, b, ..] => {
+                let (first, second) = (a.min(b), a.max(b));
+                let reason = format!("nets {first} and {second} both have area in the unit square at {corner:?} on layer {}", layer.0);
+                Err(Refusal::unsupported(WHAT, reason))
+            }
+        }
     }
 
     /// Nets with several names, in net order. [`net_key`] says which labels give one name.
@@ -418,8 +447,8 @@ impl Connectivity {
             labels.sort_by(|a, b| a.text.cmp(&b.text));
             let (starts, ends): (Vec<_>, Vec<_>) = labels.into_iter().partition(|label| first.contains(&*label.text));
             let anchors = |labels: &[&PlacedLabel]| labels.iter().map(|label| (label.target, label.at)).collect::<Vec<_>>();
-            let search = search.get_or_insert_with(|| ChainSearch::new(&self.graph));
-            let Some((chain, [start, end])) = search.shortest(&anchors(&starts), &anchors(&ends)) else {
+            let search = search.get_or_insert_with(|| ChainSearch::new(&self.graph, Budget::new(WHAT, separate::LIMITS.fruitless)));
+            let Some((chain, [start, end])) = search.shortest(&anchors(&starts), &anchors(&ends))? else {
                 return Err(Refusal::invalid(WHAT, format!("no chain of shapes joins the names on net {number}")));
             };
             shorts.push(Short {
@@ -524,12 +553,13 @@ impl ExtractedNet {
 
 /// Extract the nets of a layout view and everything placed under it.
 ///
-/// The result is exact for Manhattan geometry over the full coordinate range. These inputs refuse
-/// the whole call, because leaving them out could hide a short or invent an open:
+/// The result is exact for polygons with edges at any angle over the full coordinate range. These
+/// inputs refuse the whole call, because leaving them out could hide a short or invent an open:
 ///
-/// - a polygon or path without a supported exact Manhattan outline on a conducting or cut layer, or
-///   on the pin or label layer of a conductor. The refusal names the shape. Such geometry on other
-///   layers is not read;
+/// - a polygon that is not simple, or a path without a supported exact Manhattan outline, on a
+///   conducting or cut layer, or on the pin or label layer of a conductor. The refusal names the
+///   shape. The corners of a path with a sloped segment are not at whole nanometres, so such a wire
+///   has to be drawn as a polygon. Such geometry on other layers is not read;
 /// - a shape on a layer the technology does not declare;
 /// - a technology without a conducting layer, or with several and no via;
 /// - a technology in which the `conductor` of a layer is not what a package may declare
@@ -539,10 +569,17 @@ impl ExtractedNet {
 /// - a hierarchy that places more than 2^21 rectangles and labels, or whose placement paths have
 ///   more than 2^24 steps in all. A polygon counts as the rectangles it divides into, and a cut's
 ///   rectangle once for each layer its vias could join, and once more if its own layer conducts.
-///   Pins count like conductors. The count runs before anything is placed;
+///   Pins count like conductors. A polygon with a sloped edge divides at the height of each of its
+///   corners, and a piece with a sloped side counts as two. The count runs before anything is placed;
 /// - more than 2^24 lookups of what covers the pins, for all of them together. Each rectangle of a pin
 ///   takes at most one for each rectangle of the conductor under it, and one for a gap. Passing over 16
-///   parts of it that are covered up to different heights counts as one more.
+///   parts of it that are covered up to different heights counts as one more. Where the pin or the
+///   conductor has a sloped edge, each comparison of a part of the pin with a piece of the conductor
+///   counts as one;
+/// - more than 2^26 comparisons with sloped shapes that find no contact. Wires at 45 degrees take few,
+///   and so do short ones at any angle. The limit is reached by more than about 10000 wires side by side
+///   in another direction, each as long as all of them are wide, and by as many sloped shapes with a
+///   corner at one point. The refusal names the layer.
 ///
 /// Checking the outline of a path takes time quadratic in its number of points.
 pub fn extract(database: &Database, view: ViewId, technology: &Technology) -> Result<Connectivity> {
@@ -562,8 +599,12 @@ pub fn extract(database: &Database, view: ViewId, technology: &Technology) -> Re
 ///
 /// - a separation of a layer that does not conduct, or that also holds the cuts of a via, one by
 ///   itself, and one by a layer that neither conducts nor holds cuts;
+/// - a separating shape with a sloped edge that runs through a separated conductor, even where another
+///   shape covers that edge. A gate may bend beside the active area. The refusal names both shapes and
+///   the edge;
+/// - a separated conductor with a sloped edge, if a separating shape shares area with it;
 /// - more than 2^22 overlaps between a rectangle of a separated conductor and one of the merged
-///   shapes that separate it. They are counted before anything is cut;
+///   shapes that separate it, or a sloped piece of one of them. They are counted before anything is cut;
 /// - parts that exceed the limits of [`extract`] on rectangles and path steps.
 pub fn extract_separated(database: &Database, view: ViewId, technology: &Technology, separations: &[Separation]) -> Result<Connectivity> {
     trace("connectivity::extract_separated", database, view, technology, separations, separate::LIMITS)
@@ -584,11 +625,13 @@ fn trace(
     let layers = layers::read_layers(what, technology)?;
     let separations: Vec<_> = BTreeSet::from_iter(separations.iter().copied()).into_iter().collect();
     let mut placed = expand(what, database, top, &layers)?;
-    let uncovered_pins = pins::uncovered(what, std::mem::take(&mut placed.pins), &placed, limits.lookups)?;
-    let (mut placed, covered) = separate::cut(what, placed, &layers, &separations, limits)?;
-    let (graph, dangling) = Graph::new(&mut placed, &layers);
-    let (net_of, count) = graph.trace();
-    let members = Members::new(net_of, count, &dangling);
+    let budget = Budget::new(what, limits.fruitless);
+    let uncovered_pins = pins::uncovered(what, std::mem::take(&mut placed.pins), &placed, limits.lookups, &budget)?;
+    let (mut placed, covered) = separate::cut(what, database, placed, &layers, &separations, limits, &budget)?;
+    let (graph, dangling) = Graph::new(&mut placed, &layers, &budget)?;
+    let (net_of, count) = graph.trace(&budget)?;
+    let corners = graph.corners(&net_of);
+    let members = Members::new(net_of, count, &dangling, corners);
     let Placed { shapes, labels, without_area, .. } = placed;
     let dangling_cuts =
         dangling.into_iter().map(|cut| DanglingCut { cut: shapes[cut.node].clone(), lands_on: cut.lands_on, joins: cut.joins }).collect();
@@ -599,8 +642,22 @@ fn trace(
         }
     }
     let mut unattached_labels = Vec::new();
+    // Many narrow corners can be at one point, and all of them are looked at for each quadrant. So labels at one point on
+    // a layer with sloped conductors take one search.
+    let mut searched: BTreeMap<_, Vec<usize>> = BTreeMap::new();
     for label in labels {
-        let reason = match graph.nets_at(&members.net_of, (label.target, label.at))[..] {
+        let place = (label.target, label.at);
+        let found = match searched.get(&place) {
+            Some(found) => found.clone(),
+            None => {
+                let found = graph.nets_at(&members, place, 2, &budget)?;
+                if graph.has_slopes(label.target) {
+                    searched.insert(place, found.clone());
+                }
+                found
+            }
+        };
+        let reason = match found[..] {
             _ if !graph.conducts(label.target) => UnattachedReason::LayerNotConducting,
             [] => UnattachedReason::NoConductor,
             [net] => {
