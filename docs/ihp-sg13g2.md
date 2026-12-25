@@ -7,11 +7,12 @@ number, limit or rule text of it, only the names of its layers and rules and wha
 The package is experimental. **Its results have not been compared with IHP's own rule deck or with any other tool, and most
 rules of the process are not checked. A clean result is no sign-off.**
 
-The commands on this page start with `siliconcraft-cli`. `cargo build --release` puts that program in `target/release`.
+The commands on this page start with `siliconcraft-cli`. [Build SiliconCraft](../README.md#building) first, and put its
+folder `target/release` in your `PATH`.
 
 ## Get the PDK
 
-This page was written for the revision of 10 November 2026:
+This page was written for the revision of 10 November 2026. The download is about 500 MB:
 
 ```sh
 git clone https://github.com/IHP-GmbH/IHP-Open-PDK
@@ -109,7 +110,7 @@ Passed the checked rules only
 80 rule(s) checked, 512 not checked
 ...
 Technology ihp-sg13g2 e73adb404573-1 (SHA-256 69482b9b3669298b00a809078561bafcdad7fc684c5387225ad3b27b7169c0c7)
-Tool SiliconCraft native DRC 0.1.0
+Tool SiliconCraft native DRC 0.2.0
 ```
 
 The PDK has the circuit of each cell as well. The netlist gives the width of all gate fingers of a transistor together, and
