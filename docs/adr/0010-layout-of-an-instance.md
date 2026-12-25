@@ -131,12 +131,15 @@ placed for it. Each answer names what the comparison rests on (ADR 0007), becaus
 a contradiction too.
 
 A placed cell with the name of the instance that was not placed for it is not taken for its layout. The call is
-refused. With `--replace` the named instances get the right cell where the old one was, with its orientation. The
+refused. With `--replace` the named instances get the right cell where the old one was, with its orientation. A
+`Current` cell stays, unless the call asks for the bulk contact that it lacks, or with `--no-tap` for none. The
 wires stay as they are.
 
 `--missing` places every instance that no record leads to. A layout can have some of them already, drawn by hand or
 imported. So this is refused if the layout has a transistor that is not wholly in a cell with a record, or a channel
-that is not understood, or if it cannot be extracted. Then the person names the instances.
+that is not understood, or if it cannot be extracted. It is refused as well if a cell that is recorded for one
+instance is that of another one which has none, by its wires or because it is that block. Placing that one too would
+follow a record that the drawing contradicts. Then the person names the instances.
 
 ### One step
 
@@ -147,16 +150,22 @@ One undo takes all of it back, and one redo gives the same identifiers and recor
 
 A merge takes a layout and its schematic whole, maybe from different branches, and gives out identifiers again
 ([ADR 0008](0008-merging-branches.md)). A number is no evidence there, not even one that both branches have from their
-common version, because an earlier merge can have put another instance in its place. With X for the branch of the
-layout and Y for that of the schematic, a record is kept, with the new number, if there is an instance of its name in
-Y and one of these holds:
+common version, because an earlier merge can have put another instance in its place. A record of the result leads to the
+instance of its name in the schematic of the result, with the new number, if one of the two branches shows that this
+is the one:
 
-- The layout of Y has the same placed cell, and its record leads to that instance.
-- The record in X leads to an instance that is the same as the one in Y in its name, cell, place and parameters.
+- The branch of the schematic has the same placed cell in its layout, and its record leads to that instance.
+- The other branch has the same placed cell in its layout, and its record leads to an instance that is the same as the
+  one of the result in its name, cell, place and parameters.
 
-Every other record is dropped and listed with the reason. `place-layout --instance <name> --replace` records it again,
-at the same place. Two layouts that differ only in where their records lead count as the same. That one of them has a
-record and the other has none is a difference.
+Every other record is dropped and listed with the reason. If the layout and the schematic are both from ours, all
+numbers stay, so nothing is dropped, and a record that led nowhere goes on doing so. `place-layout --instance <name>
+--replace` records it again, at the same place.
+
+Two layouts that differ only in where their records lead count as the same. So if one branch has recorded an instance
+again that had been drawn anew, with the cell where it was, the layout can be taken from the other branch. The rules
+above still find the new record, whichever branch is ours. That one of two layouts has a record and the other has none
+is a difference.
 
 ### Probing
 
@@ -173,6 +182,7 @@ them. If the record is contradicted, the exit code is 2. `lvs` does not read rec
 | M1 and M2 placed, wired as each other | `probe --instance M1` | The transistor in the cell of M2, which is certain, and the record contradicted: connected as M2 |
 | M1 and M2 alike and in parallel | `probe --instance M1` | Both transistors, not certain, and the cell of M1, which agrees |
 | Ours has added MB = 12 and its layout, theirs MX = 12 | Files joined by hand: layout of ours, schematic of theirs | The names differ, so `Gone(12)` |
+| M1 is wired as M2, and M2 has no cell | `place-layout --missing` | Refused: the cell of M1 can be the one that is missing |
 | Ours has the layout of M1 = 12 | Theirs has moved M1 in the schematic, and has no layout | The merge drops the record: M1 differs, and nothing of theirs has the placed cell |
 
 ## Alternatives

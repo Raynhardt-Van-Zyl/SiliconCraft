@@ -1,19 +1,18 @@
 //! What becomes of the records which instance a cell in a layout was placed for ([`LayoutLink`]).
 //!
 //! Such a record is a number, and the merge gives out numbers again. A number is no evidence, also not one that both sides
-//! have from base: a merge that was made in one of the branches can have put another instance there. So a record leads on to
-//! the instance with the same name in the schematic of the result only if one of two things shows that it is the one that was
-//! meant. With X for the side that the layout is from, and Y for the side of the schematic:
+//! have from base: a merge that was made in one of the branches can have put another instance there. So a record of the result
+//! leads to the instance with the name of the placed cell only if ours or theirs shows that it is the one that was meant:
 //!
-//! - Y has the same placed cell in its layout, and it leads to the instance there.
-//! - In X the record leads to an instance that is the same as the one in Y: its name, its master, its place and its
-//!   parameters.
+//! - It has the same placed cell in its layout. Of the version that the layout is from, that is the cell itself.
+//! - The record there leads to the instance of the result. If the schematic is from the other version, that is one with the
+//!   same name, master, place and parameters.
 //!
-//! Every other record is dropped and listed.
+//! Every other record is dropped and listed. If both views are from ours, nothing is dropped, because all numbers stay.
 
 use std::collections::BTreeMap;
 
-use super::{Chosen, Kept, Side, Sides, ViewAt, ViewName, missing};
+use super::{Chosen, Kept, Named, SIDES, Side, Sides, ViewAt, ViewName, missing};
 use crate::{CellView, Database, Instance, InstanceId, LayoutLink, Result, ViewKind};
 
 /// A placed cell in a layout of the result that no longer says for which instance it was placed.
@@ -51,7 +50,16 @@ impl Sides<'_> {
                 Some(schematic) => schematic.from == Side::Ours,
                 None => self.ours.view(schematic_at).is_none(),
             };
-            if (layout.from == Side::Ours && stays) || layout.view.instances.values().all(|placed| placed.placed_for.is_none()) {
+            let stays = stays && layout.from == Side::Ours;
+            // A record that ours has as well can lead on by itself. One that leads nowhere there can have been made again by theirs.
+            let of_layout = self.side(layout.from).design;
+            let is_open = |placed: &&Instance| match of_layout.link_of(layout.view, placed) {
+                LayoutLink::None => false,
+                LayoutLink::To(_) => !stays,
+                LayoutLink::Gone(_) => true,
+            };
+            let open: Vec<&Instance> = layout.view.instances.values().filter(is_open).collect();
+            if open.is_empty() {
                 continue;
             }
             let of_result = places.get(&schematic_at).and_then(|&place| views.get(place));
@@ -59,17 +67,22 @@ impl Sides<'_> {
                 of_result.iter().flat_map(|view| view.instances.values()).map(|instance| (instance.name.as_str(), instance.id)).collect();
             let mut links = BTreeMap::new();
             let mut lost = BTreeMap::new();
-            for placed in layout.view.instances.values().filter(|placed| placed.placed_for.is_some()) {
+            for placed in open {
                 let name = placed.name.as_str();
                 let link = match schematic {
                     Some(schematic) => self.evidence(at, layout, schematic, placed)?,
                     None => Err(LinkLoss::NotThere),
                 };
-                let link = link.and_then(|()| numbers.get(name).copied().ok_or(LinkLoss::NotThere));
-                links.insert(name, link.ok());
-                if let Err(why) = link {
-                    let was_gone = matches!(self.side(layout.from).design.link_of(layout.view, placed), LayoutLink::Gone(_));
-                    lost.insert(name, if was_gone { LinkLoss::WasGone } else { why });
+                match link.and_then(|()| numbers.get(name).copied().ok_or(LinkLoss::NotThere)) {
+                    Ok(link) => {
+                        links.insert(name, Some(link));
+                    }
+                    Err(_) if stays => {}
+                    Err(why) => {
+                        links.insert(name, None);
+                        let was_gone = matches!(of_layout.link_of(layout.view, placed), LayoutLink::Gone(_));
+                        lost.insert(name, if was_gone { LinkLoss::WasGone } else { why });
+                    }
                 }
             }
             let of_result = places.get(&at).and_then(|&place| views.get_mut(place)).ok_or_else(missing)?;
@@ -89,27 +102,26 @@ impl Sides<'_> {
         Ok(dropped)
     }
 
-    /// Whether the instance with the name of this placed cell in the schematic of the result is the one that it was placed for.
+    /// Whether ours or theirs shows that this placed cell is for the instance with its name in the schematic of the result.
     fn evidence(&self, at: ViewAt, layout: &Chosen<'_>, schematic: &Chosen<'_>, placed: &Instance) -> Result<std::result::Result<(), LinkLoss>> {
         let (x, y) = (self.side(layout.from), self.side(schematic.from));
         let Some(meant) = instance_named(y.design, schematic.view, &placed.name) else { return Ok(Err(LinkLoss::NotThere)) };
-        let is_same = |a: &Instance, b: &Instance| -> Result<bool> {
+        let is_same = |(of_a, a): (&Named<'_>, &Instance), (of_b, b): (&Named<'_>, &Instance)| -> Result<bool> {
             let Instance { id: _, name, master, transform, array, parameters, placed_for: _ } = a;
-            let same_master = x.place(*master)? == y.place(b.master)?;
+            let same_master = of_a.place(*master)? == of_b.place(b.master)?;
             Ok(same_master && (name, transform, array, parameters) == (&b.name, &b.transform, &b.array, &b.parameters))
         };
-        if let Some(there) = y.view(at)
-            && let Some(other) = instance_named(y.design, there, &placed.name)
-            && y.design.link_of(there, other) == LayoutLink::To(meant.id)
-            && is_same(placed, other)?
-        {
-            return Ok(Ok(()));
-        }
-        if let LayoutLink::To(target) = x.design.link_of(layout.view, placed)
-            && let Some(target) = x.view((at.0, ViewKind::Schematic)).and_then(|view| view.instances.get(&target))
-            && is_same(target, meant)?
-        {
-            return Ok(Ok(()));
+        for side in SIDES {
+            let z = self.side(side);
+            if let Some(there) = z.view(at)
+                && let Some(other) = instance_named(z.design, there, &placed.name)
+                && let LayoutLink::To(target) = z.design.link_of(there, other)
+                && let Some(target) = z.view((at.0, ViewKind::Schematic)).and_then(|view| view.instances.get(&target))
+                && is_same((x, placed), (z, other))?
+                && (side == schematic.from || is_same((z, target), (y, meant))?)
+            {
+                return Ok(Ok(()));
+            }
         }
         Ok(Err(LinkLoss::Differs))
     }

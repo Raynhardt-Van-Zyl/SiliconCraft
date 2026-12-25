@@ -373,6 +373,7 @@ struct Seen {
     kept_with_its_schematic: usize,
     kept_by_the_placement: usize,
     kept_by_the_instance: usize,
+    made_again: usize,
     dropped: [usize; 3],
     cleared: usize,
     undone: usize,
@@ -602,25 +603,32 @@ impl World<'_> {
             let mut tokens_of = of_layout.meant[&old.id].clone();
             let to = by_name(&db, SCHEMATIC, &old.name).map(|instance| instance.id);
             let old_target = target(&of_layout.db, &old);
-            if (x, y) == (Side::Ours, Side::Ours) {
+            let shows = |side: Side, version: &State| {
+                let other = by_name(&version.db, LAYOUT, &old.name).filter(|other| plain(&version.db, other) == plain(&of_layout.db, &old));
+                let (Some(there), Some(meant)) =
+                    (other.and_then(|other| target(&version.db, other)), by_name(&of_schematic.db, SCHEMATIC, &old.name))
+                else {
+                    return false;
+                };
+                side == y || plain(&version.db, there) == plain(&of_schematic.db, meant)
+            };
+            let same_placement = shows(y, of_schematic);
+            let is_shown = shows(Side::Ours, ours) || shows(Side::Theirs, theirs);
+            if (x, y) == (Side::Ours, Side::Ours) && (old_target.is_some() || !is_shown) {
                 assert_eq!(now.placed_for, old.placed_for);
                 self.seen.kept_with_its_schematic += usize::from(old_target.is_some());
                 meant.insert(now.id, tokens_of);
                 continue;
             }
-            let same_placement = by_name(&of_schematic.db, LAYOUT, &old.name)
-                .is_some_and(|other| target(&of_schematic.db, other).is_some() && plain(&of_schematic.db, other) == plain(&of_layout.db, &old));
-            let same_instance = || {
-                let there = by_name(&of_schematic.db, SCHEMATIC, &old.name)?;
-                Some(plain(&of_layout.db, old_target?) == plain(&of_schematic.db, there))
-            };
-            if same_placement || same_instance() == Some(true) {
+            if is_shown {
                 assert_eq!(now.placed_for, to, "{} has to stay", old.name);
                 let to = to.unwrap();
                 self.seen.numbers_moved += usize::from(old.placed_for != Some(to));
-                if x == y {
+                if x == y && old_target.is_some() {
                     assert!(tokens_of.contains(&tokens[&to]));
                     self.seen.kept_with_its_schematic += 1;
+                } else if x == y {
+                    self.seen.made_again += 1;
                 } else if same_placement {
                     self.seen.kept_by_the_placement += 1;
                 } else {
@@ -674,7 +682,41 @@ fn a_followed_link_leads_to_the_instance_that_was_meant() {
     if let Err(error) = result {
         panic!("{error}\n{runner}");
     }
-    let Seen { kept_with_its_schematic, kept_by_the_placement, kept_by_the_instance, dropped, cleared, undone, numbers_moved } = seen;
-    let counts = [&[kept_with_its_schematic, kept_by_the_placement, kept_by_the_instance, cleared, undone, numbers_moved], &dropped[..]].concat();
-    assert!(counts.iter().all(|&count| count >= 5), "a case has hardly been tried: {counts:?}");
+    // These two are too rare here for a condition, and each has a test of its own.
+    let rare = (seen.cleared, seen.made_again);
+    let Seen { kept_with_its_schematic, kept_by_the_placement, kept_by_the_instance, dropped, undone, numbers_moved, .. } = seen;
+    let counts = [&[kept_with_its_schematic, kept_by_the_placement, kept_by_the_instance, undone, numbers_moved], &dropped[..]].concat();
+    assert!(counts.iter().all(|&count| count >= 5), "a case has hardly been tried: {counts:?} and {rare:?}");
+}
+
+/// The instance was drawn anew, and one side has recorded it again with the cell where it was. A layout does not differ by
+/// what a record leads to, so the other side says nothing against it, whichever of the two is ours.
+#[test]
+fn a_record_that_one_side_has_made_again_is_kept() -> Result<()> {
+    let base = edited(&placed_both()?, |db| {
+        remove(db, SCHEMATIC, "M2")?;
+        draw(db, "M2", 70).map(drop)
+    })?;
+    assert_eq!(followed(&base), ["M1"]);
+    let record = |db: &mut Database| {
+        remove(db, LAYOUT, "M2")?;
+        place(db, "M2", 9)
+    };
+    let again = edited(&base, record)?;
+    assert_eq!(followed(&again), ["M1", "M2"]);
+    let elsewhere = edited(&base, |db| add_cell(db, "BUF", 1).map(drop))?;
+    let wired = edited(&base, draw_wire)?;
+    let changed = edited(&base, |db| set_width(db, "M1", "2u"))?;
+    for other in [&elsewhere, &wired, &changed] {
+        assert_links(&base, &again, other, &["M1", "M2"], &[]);
+    }
+    // The other side has drawn M2 once more, so the new record is for another instance.
+    let redrawn = edited(&base, |db| {
+        remove(db, SCHEMATIC, "M2")?;
+        draw(db, "M2", 90).map(drop)
+    })?;
+    assert_eq!(links(&base, &again, &redrawn)?, (vec!["M1".to_owned()], vec![("M2".to_owned(), Side::Ours, LinkLoss::Differs)]));
+    // With both views from ours, its own record goes on leading nowhere.
+    assert_eq!(links(&base, &redrawn, &again)?, (vec!["M1".to_owned()], vec![]));
+    Ok(())
 }

@@ -35,7 +35,7 @@ type Question = (CellId, CellId, Vec<(String, String)>);
 /// Compares placed cells, each kind of question once.
 pub(super) struct States<'a> {
     session: &'a Session,
-    known: BTreeMap<Question, PresentState>,
+    known: BTreeMap<Question, (PresentState, Option<bool>)>,
 }
 
 impl<'a> States<'a> {
@@ -43,52 +43,53 @@ impl<'a> States<'a> {
         Self { session, known: BTreeMap::new() }
     }
 
-    /// The state of `placed` in a layout for `asked` in the schematic.
-    pub fn of(&mut self, asked: &Instance, placed: &Instance) -> PresentState {
+    /// The state of `placed` in a layout for `asked` in the schematic, and whether a generated cell that is
+    /// [`PresentState::Current`] has a bulk contact.
+    pub fn of(&mut self, asked: &Instance, placed: &Instance) -> (PresentState, Option<bool>) {
         let key = (placed.master, asked.master, asked.parameters.clone());
         if let Some(state) = self.known.get(&key) {
             return state.clone();
         }
-        let state = self.compare(asked, placed.master).unwrap_or_else(|refusal| PresentState::Unknown { reason: reason(refusal) });
+        let state = self.compare(asked, placed.master).unwrap_or_else(|refusal| (PresentState::Unknown { reason: reason(refusal) }, None));
         self.known.insert(key, state.clone());
         state
     }
 
-    fn compare(&self, asked: &Instance, drawn: CellId) -> Result<PresentState> {
+    fn compare(&self, asked: &Instance, drawn: CellId) -> Result<(PresentState, Option<bool>)> {
         let design = &self.session.database;
         let Some(device) = asked_cell(self.session, asked)? else {
             let name = |cell: CellId| -> Result<String> { Ok(format!("cell {:?}", design.cell(cell)?.name)) };
-            return Ok(if asked.master == drawn {
-                PresentState::Current
-            } else {
-                PresentState::Changed { asked: name(asked.master)?, drawn: name(drawn)? }
-            });
+            let state =
+                if asked.master == drawn { PresentState::Current } else { PresentState::Changed { asked: name(asked.master)?, drawn: name(drawn)? } };
+            return Ok((state, None));
         };
         // Whatever else the instance sets is no matter of the layout.
         let values = sizes(device, &asked.parameters);
         let params = mos_params(device, &values, &[], true)?;
-        if self.is_generated(device, &params, drawn)? {
-            return Ok(PresentState::Current);
+        if let Some(bulk_contact) = self.generated(device, &params, drawn)? {
+            return Ok((PresentState::Current, Some(bulk_contact)));
         }
         let asked = asked_transistors(&params);
         let drawn = match self.transistors(drawn)? {
             Ok(drawn) => drawn,
-            Err(reason) => return Ok(PresentState::Unknown { reason }),
+            Err(reason) => return Ok((PresentState::Unknown { reason }, None)),
         };
-        Ok(if asked == drawn { PresentState::SameTransistors } else { PresentState::Changed { asked: text(&asked), drawn: text(&drawn) } })
+        let state = if asked == drawn { PresentState::SameTransistors } else { PresentState::Changed { asked: text(&asked), drawn: text(&drawn) } };
+        Ok((state, None))
     }
 
-    /// Whether the cell holds what the generator makes now. One that the generator refuses is not generated.
-    fn is_generated(&self, device: &DeviceDef, params: &MosParams, drawn: CellId) -> Result<bool> {
+    /// If the cell holds what the generator makes now, whether that is with a bulk contact. One that the generator refuses is not
+    /// generated.
+    fn generated(&self, device: &DeviceDef, params: &MosParams, drawn: CellId) -> Result<Option<bool>> {
         let technology = self.session.technology()?;
         for bulk_contact in [true, false] {
             if let Ok(cell) = generate(technology, device, &MosParams { bulk_contact, ..params.clone() })
                 && holds(&self.session.database, drawn, &cell.shapes)?
             {
-                return Ok(true);
+                return Ok(Some(bulk_contact));
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
     /// The transistors in a cell by itself, or why they are not known.

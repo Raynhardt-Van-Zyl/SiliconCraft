@@ -21,8 +21,12 @@ fn request(schematic: ViewId, which: Which) -> PlaceRequest {
 }
 
 fn place(chip: &mut Chip, schematic: ViewId, which: Which) -> Result<PlaceReport> {
+    place_with(chip, schematic, which, true)
+}
+
+fn place_with(chip: &mut Chip, schematic: ViewId, which: Which, bulk_contact: bool) -> Result<PlaceReport> {
     let base = chip.base();
-    chip.session.place_layouts(&request(schematic, which), base, Origin::Person)
+    chip.session.place_layouts(&PlaceRequest { bulk_contact, ..request(schematic, which) }, base, Origin::Person)
 }
 
 /// Some instances by name, in a row.
@@ -647,19 +651,79 @@ fn limits_are_checked_before_anything_is_placed() -> TestResult {
     let parts = [("M1", "nmos_core", "w=300n l=100n", NETS), ("M2", "nmos_core", "w=300n l=105n", NETS), ("M3", "nmos_core", "w=300n l=105n", NETS)];
     let schematic = chip.schematic("CELL", "Y A VSS", &parts)?;
     let plan = |which, limits| chip.session.plan_layouts(&request(schematic, which), chip.base(), limits).map(|(report, _)| report.placed.len());
-    let few = PlacingLimits { placed: 2, shapes: 100 };
+    let few = PlacingLimits { placed: 2, shapes: 100, islands: 100 };
     let refusal = plan(MISSING, few).unwrap_err().to_string();
     assert!(refusal.contains("3 instances are above the limit of 2 in one call"), "{refusal}");
     assert!(plan(named(&chip, schematic, "M1 M2 M3"), few).is_err());
     assert_eq!(plan(named(&chip, schematic, "M1 M2"), few), Ok(2));
     // Each different transistor has 18 shapes, and the third is like the second.
-    let refusal = plan(MISSING, PlacingLimits { placed: 3, shapes: 35 }).unwrap_err().to_string();
+    let enough = PlacingLimits { placed: 3, shapes: 100, islands: 100 };
+    let refusal = plan(MISSING, PlacingLimits { shapes: 35, ..enough }).unwrap_err().to_string();
     assert!(refusal.contains("the different transistors have 36 shapes or more, above the limit of 35 in one call"), "{refusal}");
-    assert_eq!(plan(MISSING, PlacingLimits { placed: 3, shapes: 36 }), Ok(3));
+    assert_eq!(plan(MISSING, PlacingLimits { shapes: 36, ..enough }), Ok(3));
+    // Each placed cell has four pins of one piece in the report, and two of them share a cell.
+    let refusal = plan(MISSING, PlacingLimits { islands: 11, ..enough }).unwrap_err().to_string();
+    assert!(refusal.contains("the pins of the placed cells have 12 pieces of metal, above the limit of 11 in one call"), "{refusal}");
+    assert_eq!(plan(MISSING, PlacingLimits { islands: 12, ..enough }), Ok(3));
     // A single transistor of more shapes than a generator makes is refused by the generator.
     set(&mut chip, schematic, "M1", &[("m", "4294967295")])?;
     let which = named(&chip, schematic, "M1");
     assert_refused(&mut chip, &request(schematic, which), &["\"M1\": "]);
+    Ok(())
+}
+
+/// A cell that was placed without a bulk contact is what the instance asks for, and somebody can still want the contact.
+#[test]
+fn replacing_adds_or_leaves_out_the_bulk_contact() -> TestResult {
+    let (mut chip, schematic) = pair()?;
+    let to = at(4000, 2000);
+    let which = placed_at(&chip, schematic, "M1", to);
+    place_with(&mut chip, schematic, which, false)?;
+    for bulk_contact in [true, false] {
+        // Without being asked to replace it, the call leaves it alone.
+        let which = named(&chip, schematic, "M1");
+        let report = place_with(&mut chip, schematic, which, bulk_contact)?;
+        assert_eq!((states(&report), report.placed.len()), (vec![("M1", &PresentState::Current)], 0));
+        let which = replaced(&chip, schematic, "M1");
+        let report = place_with(&mut chip, schematic, which.clone(), bulk_contact)?;
+        let placed = &report.placed[0];
+        assert_eq!((placed.transform, placed.params.as_ref().map(|params| params.bulk_contact)), (to, Some(bulk_contact)));
+        assert_eq!(links(&chip, report.layout.ok_or("no layout")?, schematic), [("M1".to_owned(), Some("M1".to_owned()))]);
+        // Now it is the right one.
+        let report = place_with(&mut chip, schematic, which, bulk_contact)?;
+        assert_eq!((states(&report), report.placed.len()), (vec![("M1", &PresentState::Current)], 0));
+    }
+    Ok(())
+}
+
+/// A design can have a cell for one device in two libraries, and both ask for the same transistor.
+#[test]
+fn two_libraries_with_a_cell_for_the_device_share_the_transistor() -> TestResult {
+    let (mut chip, schematic) = pair()?;
+    let mut parts = chip.session.database.to_parts();
+    parts.libraries.iter_mut().filter(|library| library.name == PACKAGE).for_each(|library| library.name = "earlier".into());
+    chip.session.database = Database::from_parts(parts)?;
+    let placement = Placement { name: "M3".into(), transform: at(40_000, 0), touch: PinTouch::Refuse };
+    let values = [("w", "300n"), ("l", "100n")].map(|(name, value)| (name.to_owned(), value.to_owned()));
+    chip.session.add_device(schematic, "nmos_core", &values, placement, chip.base(), Origin::Person)?;
+    let report = place(&mut chip, schematic, MISSING)?;
+    let masters: Vec<_> = report.placed.iter().map(|placed| (placed.name.as_str(), &placed.master)).collect();
+    assert_eq!((masters.len(), masters[0].1, masters[2].0), (3, masters[2].1, "M3"));
+    Ok(())
+}
+
+/// Nothing says how large a cell without a layout is, so nothing says what is beside it.
+#[test]
+fn a_row_does_not_begin_beside_a_cell_of_unknown_size() -> TestResult {
+    let (mut chip, schematic) = pair()?;
+    chip.schematic("MACRO", "A", &[])?;
+    let layout = chip.layout("INV", vec![], &[])?;
+    let master = chip.cell("MACRO")?;
+    chip.run(vec![Command::PlaceInstance { view: layout, master, name: "X1".into(), transform: at(0, 0) }])?;
+    let which = named(&chip, schematic, "M1");
+    assert_refused(&mut chip, &request(schematic, which), &["cell \"MACRO\" is placed but has no Layout view"]);
+    let which = placed_at(&chip, schematic, "M1", at(4000, 0));
+    assert_eq!(place(&mut chip, schematic, which)?.placed.len(), 1);
     Ok(())
 }
 

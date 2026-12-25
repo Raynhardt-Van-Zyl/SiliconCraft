@@ -98,7 +98,8 @@ pub use merging::{
 };
 pub use package::{OffGridLayout, PackageFit, UncheckedLayout, UsedLayer};
 pub use placing::{
-    CellFrom, MAX_GENERATED_SHAPES, MAX_PLACED, PinMetal, PlaceReport, PlaceRequest, PlacedLayout, PresentLayout, PresentState, Which,
+    CellFrom, MAX_GENERATED_SHAPES, MAX_PIN_ISLANDS, MAX_PLACED, PinMetal, PlaceReport, PlaceRequest, PlacedLayout, PresentLayout, PresentState,
+    Which,
 };
 pub use schematics::{PinTouch, Placement, SchematicDraft, SchematicErc, SchematicNetlist, SchematicObject};
 #[cfg(not(target_family = "wasm"))]

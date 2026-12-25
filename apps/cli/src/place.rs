@@ -44,7 +44,8 @@ A transistor has a contact to its well or to the substrate, without which lvs ca
 
 --missing places every instance that has no placed cell yet. If one of them cannot be placed, none is.
 It refuses a layout with transistors that are in no cell placed for an instance, because one of them can be
-what is missing. Name the instances then.
+what is missing. The same goes for a cell that was placed for one instance and is connected as another one that
+has none. Name the instances then.
 --instance places the named ones. --at gives the position of one, in nm: the lower left corner of its first
 channel, or the origin of a cell of the design. Quote it in PowerShell. --orient turns it, with the names that
 schematic uses. Nothing checks what is around that position. Run drc.
@@ -55,6 +56,7 @@ nothing checks.
 An instance that has its cell already is not placed again. The report says whether the cell still has the
 transistors that the instance asks for, and whether the drawing connects it as this instance.
 --replace takes away the placed cell with the name of a named instance, and places the right one where it was.
+That is also the way to add the contact of the bulk later, or with --no-tap to take it away.
 Wires stay where they are, so look at the new pins. Moving a cell or editing its shapes keeps the record.
 lvs does not use the record, and probe shows it apart from what the comparison finds.
 

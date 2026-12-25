@@ -77,6 +77,70 @@ fn a_cell_that_is_wired_as_another_instance_is_reported_and_not_followed() -> Te
     Ok(())
 }
 
+/// The drawing says that the only cell is another instance than the one that is recorded. So that one is not missing.
+#[test]
+fn an_instance_that_another_cell_is_wired_as_gets_no_second_one() -> TestResult {
+    let mut chip = Chip::new()?;
+    let device = |name, nets| (name, "nmos_core", "w=300n l=100n", nets);
+    let parts = [device("M1", "Y A VSS VSS"), device("M2", "Z B VSS VSS"), device("M3", "X C VSS VSS")];
+    let schematic = chip.schematic("CELL", "Y A Z B X C VSS", &parts)?;
+    let which = named(&chip, schematic, "M1");
+    let report = place(&mut chip, schematic, which)?;
+    let layout = report.layout.ok_or("no layout")?;
+    wire(&mut chip, layout, &[(&report.placed[0], "Z B VSS VSS")], "Z B VSS")?;
+    let probe = chip.probe(layout, schematic)?;
+    assert!(matches!(meant(&chip, &probe, "M1")?.check, LinkCheck::Contradicted { why: Contradiction::OtherInstance, .. }));
+    let expected = ["the cell that was placed for \"M1\" is connected as \"M2\", for which none was placed", "Name the instances to place"];
+    assert_refused(&mut chip, &request(schematic, MISSING), &expected);
+    // Somebody who names the instances has looked.
+    let which = named(&chip, schematic, "M2 M3");
+    assert_eq!(place(&mut chip, schematic, which)?.placed.len(), 2);
+    Ok(())
+}
+
+/// The cell that is recorded for X1 is the block of X2, and X2 has none. X3 is another block.
+#[test]
+fn a_block_that_is_placed_for_another_one_gets_no_second_one() -> TestResult {
+    let mut chip = Chip::new()?;
+    for name in ["FIRST", "SECOND", "THIRD"] {
+        chip.schematic(name, "A", &[])?;
+        chip.layout(name, vec![(METAL1, boxed(0, 0, 200, 200))], &[])?;
+    }
+    let schematic = chip.schematic("TOP", "A", &[("X1", "FIRST", "", "A"), ("X2", "SECOND", "", "A"), ("X3", "THIRD", "", "A")])?;
+    let layout = chip.layout("TOP", vec![], &[])?;
+    let (master, placed_for) = (chip.cell("SECOND")?, chip.instance(schematic, "X1"));
+    chip.run(vec![Command::PlaceFor { view: layout, master, placed_for, transform: at(0, 0) }])?;
+    let expected = ["the cell that was placed for \"X1\" is the one of \"X2\", for which none was placed", "Name the instances to place"];
+    assert_refused(&mut chip, &request(schematic, MISSING), &expected);
+    let which = named(&chip, schematic, "X2");
+    place(&mut chip, schematic, which)?;
+    let report = place(&mut chip, schematic, MISSING)?;
+    assert_eq!((report.placed.len(), report.placed[0].name.as_str(), report.needs_attention()), (1, "X3", true));
+    // Two of one block, each with its own cell, are no reason to stop.
+    let schematic = chip.schematic("PAIR", "A", &[("X1", "FIRST", "", "A"), ("X2", "FIRST", "", "A")])?;
+    let which = named(&chip, schematic, "X1");
+    place(&mut chip, schematic, which)?;
+    assert_eq!(place(&mut chip, schematic, MISSING)?.placed.len(), 1);
+    Ok(())
+}
+
+/// The cells of M1 and M2 are wired as each other. That says nothing about M3, which has none.
+#[test]
+fn a_contradiction_between_placed_cells_does_not_stop_the_others() -> TestResult {
+    let mut chip = Chip::new()?;
+    let device = |name, nets| (name, "nmos_core", "w=300n l=100n", nets);
+    let parts = [device("M1", "Y A VSS VSS"), device("M2", "Z B VSS VSS"), device("M3", "X C VSS VSS")];
+    let schematic = chip.schematic("CELL", "Y A Z B X C VSS", &parts)?;
+    let which = named(&chip, schematic, "M1 M2");
+    let report = place(&mut chip, schematic, which)?;
+    let layout = report.layout.ok_or("no layout")?;
+    wire(&mut chip, layout, &[(&report.placed[0], "Z B VSS VSS"), (&report.placed[1], "Y A VSS VSS")], "Y A Z B VSS")?;
+    let report = place(&mut chip, schematic, MISSING)?;
+    assert_eq!((report.placed.len(), report.placed[0].name.as_str(), report.needs_attention()), (1, "M3", true));
+    assert!(report.present.iter().all(|present| matches!(present.check, LinkCheck::Contradicted { .. })), "{:?}", report.present);
+    Ok(())
+}
+
 /// The size is no matter of the wires, so it does not make the cell that of another instance.
 #[test]
 fn a_changed_size_is_no_contradiction() -> TestResult {

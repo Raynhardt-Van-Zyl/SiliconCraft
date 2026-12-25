@@ -44,6 +44,8 @@ pub const MAX_PLACED: usize = 1 << 16;
 /// The most shapes that all different transistors of one call have together. They are counted after each is generated, so one
 /// cell more than this can be in memory.
 pub const MAX_GENERATED_SHAPES: usize = 1 << 20;
+/// The most pieces of pin metal that one report has. Each placed cell lists its own, also where many share one cell.
+pub const MAX_PIN_ISLANDS: usize = 1 << 21;
 /// The most instances that a refusal lists with their reasons.
 const LISTED: usize = 20;
 /// The highest number behind the name of a cell that is there already and was edited.
@@ -76,7 +78,8 @@ pub enum Which {
         /// instance, without `replace` and `distance`. Without it, cells go in a row right of the layout.
         at: Option<Transform>,
         distance: Option<Coord>,
-        /// Take away the placed cell with the name of the instance, and place the right one where it was.
+        /// Take away the placed cell with the name of the instance, and place the right one where it was. One that is the
+        /// right one already stays. Its bulk contact has to be as [`PlaceRequest::bulk_contact`] says for that.
         replace: bool,
     },
 }
@@ -175,9 +178,10 @@ pub struct PresentLayout {
 pub(crate) struct Limits {
     pub placed: usize,
     pub shapes: usize,
+    pub islands: usize,
 }
 
-const LIMITS: Limits = Limits { placed: MAX_PLACED, shapes: MAX_GENERATED_SHAPES };
+const LIMITS: Limits = Limits { placed: MAX_PLACED, shapes: MAX_GENERATED_SHAPES, islands: MAX_PIN_ISLANDS };
 
 impl Session {
     /// What [`Self::place_layouts`] would do. It refuses the same and changes nothing.
@@ -205,9 +209,11 @@ impl Session {
     ///   that is not exact in nanometres or that the generator refuses, and a cell of the design without a layout.
     /// - A parameter that the layout would not show, unless the request ignores it.
     /// - An instance whose name a placed cell has that was not placed for it, unless it is to be replaced.
-    /// - [`Which::Missing`], if the layout has a transistor outside of the cells that were placed for an instance. It could be one
-    ///   that is missing here.
-    /// - More than [`MAX_PLACED`] instances, and transistors of more than [`MAX_GENERATED_SHAPES`] shapes.
+    /// - [`Which::Missing`], if the layout has a transistor outside of the cells that were placed for an instance, or if one of
+    ///   those cells is that of another instance which has none, by its wires or by what it is. Either could be one that is
+    ///   missing here.
+    /// - More than [`MAX_PLACED`] instances, transistors of more than [`MAX_GENERATED_SHAPES`] shapes, and placed cells with more
+    ///   than [`MAX_PIN_ISLANDS`] pieces of pin metal.
     pub fn place_layouts(&mut self, request: &PlaceRequest, base: Revision, origin: Origin) -> Result<PlaceReport> {
         self.place_layouts_within(request, base, origin, LIMITS)
     }
@@ -241,12 +247,14 @@ impl Session {
         let (mut present, mut jobs, mut problems) = (Vec::new(), Vec::new(), Problems::default());
         for &instance in asked.values() {
             let linked = there.linked.get(&instance.id).copied();
-            let state = linked.map(|placed| states.of(instance, placed));
-            if let (Some(placed), Some(state)) = (linked, &state)
-                && !(replace && *state != PresentState::Current)
-            {
-                present.push((instance, placed, state.clone()));
-                continue;
+            if let Some(placed) = linked {
+                let (state, bulk_contact) = states.of(instance, placed);
+                // To add or to leave out the bulk contact is a reason to replace a cell as well.
+                let is_wanted = state == PresentState::Current && bulk_contact.is_none_or(|drawn| drawn == request.bulk_contact);
+                if !replace || is_wanted {
+                    present.push((instance, placed, state));
+                    continue;
+                }
             }
             match there.named.get(instance.name.as_str()).copied() {
                 _ if instance.array.is_some() => problems.add(instance, "it is an array, and only single instances have a layout"),
@@ -272,7 +280,8 @@ impl Session {
             ..CompareOptions::default()
         };
         let probe = layout.filter(|_| !present.is_empty()).map(|layout| self.cross_probe(layout, request.schematic, &options));
-        if let (Which::Missing { .. }, Some(layout), false) = (&request.which, layout, jobs.is_empty()) {
+        let is_search = matches!(request.which, Which::Missing { .. }) && !jobs.is_empty();
+        if let (true, Some(layout)) = (is_search, layout) {
             self.check_nothing_else_drawn(layout, &there, probe.as_ref().and_then(|probe| probe.as_ref().ok()))?;
         }
         let present = present.into_iter().map(|(instance, placed, state)| {
@@ -284,13 +293,17 @@ impl Session {
             let check = check.unwrap_or_else(|| LinkCheck::Undecided("no comparison was made".to_owned()));
             Ok(PresentLayout { instance: instance.id, name: instance.name.clone(), placed: placed.id, state, check })
         });
+        let present = present.collect::<Result<Vec<_>>>()?;
+        if is_search {
+            check_none_is_another(&present, &there, &jobs)?;
+        }
         let replaced: BTreeSet<InstanceId> = jobs.iter().filter_map(|job| job.replaced).map(|placed| placed.id).collect();
         let gone = there.gone.iter().filter(|placed| !replaced.contains(&placed.id)).map(|placed| placed.name.clone()).collect();
         let mut report = PlaceReport {
             changes: None,
             layout,
             placed: Vec::new(),
-            present: present.collect::<Result<_>>()?,
+            present,
             gone,
             distance: None,
             without_spacing: Vec::new(),
@@ -303,6 +316,12 @@ impl Session {
         let drawn: BTreeSet<LayerId> = jobs.iter().flat_map(|job| &cells.found[job.cell].layers).copied().collect();
         (report.without_spacing, report.unchecked) = row::unchecked(technology, &drawn);
         let transforms = self.positions(request, &jobs, &cells, layout, &drawn, &mut report.distance)?;
+        let islands = |job: &Job<'_>| cells.found[job.cell].pins.iter().map(|pin| pin.islands.len()).sum::<usize>();
+        let islands = jobs.iter().map(islands).fold(0, usize::saturating_add);
+        if islands > limits.islands {
+            let reason = format!("the pins of the placed cells have {islands} pieces of metal, above the limit of {} in one call", limits.islands);
+            return Err(Refusal::unsupported(WHAT, reason));
+        }
         let mut placed = Vec::with_capacity(jobs.len());
         for (job, transform) in jobs.iter().zip(&transforms) {
             placed.push(cells.found[job.cell].report(job, *transform, &request.ignore)?);
@@ -318,26 +337,25 @@ impl Session {
         if view.shapes.is_empty() && view.instances.is_empty() {
             return Ok(());
         }
-        let refuse = |reason: String| Refusal::unsupported(WHAT, format!("{reason}. Name the instances to place, so that none gets a second layout"));
         let own;
         let extraction = match probe {
             Some(probe) => probe.extraction(),
             None => {
                 let unread =
-                    |refusal| refuse(format!("the layout could not be searched for transistors that are drawn already: {}", reason(refusal)));
+                    |refusal| not_known(format!("the layout could not be searched for transistors that are drawn already: {}", reason(refusal)));
                 own = self.extract_layout_netlist(layout).map_err(unread)?;
                 &own
             }
         };
         if let Some(finding) = extraction.findings().iter().find(|finding| finding.problem.may_hide_transistor()) {
             let at = finding.places.first().map(|place| format!(" at {}", place_text(&place.area))).unwrap_or_default();
-            return Err(refuse(format!("the layout may have a transistor{at} that is not understood: {}", finding.problem)));
+            return Err(not_known(format!("the layout may have a transistor{at} that is not understood: {}", finding.problem)));
         }
         let cells = there.linked.values().map(|placed| placed.id).collect();
         if let Some(device) = self.channel_outside(extraction, &cells)? {
             let at = place_text(&device.channel);
             let reason = format!("the layout has a transistor {:?} at {at} that is in no cell placed for an instance, or not wholly", device.device);
-            return Err(refuse(reason));
+            return Err(not_known(reason));
         }
         Ok(())
     }
@@ -397,11 +415,12 @@ impl Session {
             .collect()
     }
 
+    /// Whether something is drawn. That is not known of a placed cell without a layout, so it counts as drawn, and what asks for
+    /// its size is refused.
     fn has_shapes(&self, layout: ViewId) -> Result<bool> {
         for (cell, _) in self.database.hierarchy(layout)? {
-            if let Some(view) = self.database.find_view(cell, ViewKind::Layout)?
-                && !self.database.view(view)?.shapes.is_empty()
-            {
+            let view = self.database.find_view(cell, ViewKind::Layout)?;
+            if view.map_or(Ok(true), |view| Ok(!self.database.view(view)?.shapes.is_empty()))? {
                 return Ok(true);
             }
         }
@@ -446,6 +465,35 @@ impl Session {
         }
         Ok(draft)
     }
+}
+
+/// It is not known which instances have no layout yet.
+fn not_known(reason: String) -> Refusal {
+    Refusal::unsupported(WHAT, format!("{reason}. Name the instances to place, so that none gets a second layout"))
+}
+
+/// Refuse to place what is missing if a cell that was placed for one instance is one of these, by its wires or by what it is.
+fn check_none_is_another(present: &[PresentLayout], there: &Placed<'_>, jobs: &[Job<'_>]) -> Result<()> {
+    let missing: BTreeMap<InstanceId, &Instance> = jobs.iter().map(|job| (job.instance.id, job.instance)).collect();
+    let blocks: BTreeMap<CellId, &Instance> = missing.values().map(|other| (other.master, *other)).collect();
+    for PresentLayout { instance, name, state, check, .. } in present {
+        let name = quoted(name);
+        // Another block than the one that is asked for. This needs no comparison.
+        let drawn = there.linked.get(instance).filter(|_| *state != PresentState::Current);
+        if let Some(other) = drawn.and_then(|placed| blocks.get(&placed.master)) {
+            let other = quoted(&other.name);
+            return Err(not_known(format!("the cell that was placed for {name} is the one of {other}, for which none was placed")));
+        }
+        let LinkCheck::Contradicted { instead, count, .. } = check else { continue };
+        if let Some(other) = instead.iter().find_map(|path| missing.get(path.first()?)) {
+            let other = quoted(&other.name);
+            return Err(not_known(format!("the cell that was placed for {name} is connected as {other}, for which none was placed")));
+        }
+        if *count > instead.len() {
+            return Err(not_known(format!("the cell that was placed for {name} is connected as other instances, and not all of them are known")));
+        }
+    }
+    Ok(())
 }
 
 /// The instances that a request is about, by identifier, after every check that needs no layout.
@@ -619,9 +667,16 @@ type Named = (Option<CellId>, String, CellFrom);
 
 /// What tells two cells apart: the cell of the design, or the numbers that a transistor is drawn with.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
-enum Kind {
+enum Kind<'a> {
     Design(CellId),
-    Transistor { device: CellId, finger_width: Coord, length: Coord, fingers: u32, multiplier: u32 },
+    /// The device is that of the package. More than one library can have a cell for it.
+    Transistor {
+        device: &'a str,
+        finger_width: Coord,
+        length: Coord,
+        fingers: u32,
+        multiplier: u32,
+    },
 }
 
 /// The different cells of one call, each found or generated once.
@@ -631,7 +686,7 @@ struct Cells<'a> {
     limits: Limits,
     /// The library for generated cells, which has the name of the package.
     home: Option<LibraryId>,
-    known: BTreeMap<Kind, std::result::Result<usize, String>>,
+    known: BTreeMap<Kind<'a>, std::result::Result<usize, String>>,
     found: Vec<Found>,
     new: Vec<LayoutDefinition>,
     /// How many shapes were generated.
@@ -658,7 +713,7 @@ impl<'a> Cells<'a> {
                 Err(refusal) => return Ok(Err(reason(refusal))),
                 Ok(params) => {
                     let MosParams { finger_width, length, fingers, multiplier, .. } = params;
-                    (Kind::Transistor { device: instance.master, finger_width, length, fingers, multiplier }, Some((device, params)))
+                    (Kind::Transistor { device: &device.name, finger_width, length, fingers, multiplier }, Some((device, params)))
                 }
             },
         };
