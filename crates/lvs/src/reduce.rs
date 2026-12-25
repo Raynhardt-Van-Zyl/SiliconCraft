@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use siliconcraft_netlist::{DeviceInstance, Subcircuit};
 
 use crate::circuit::{Globals, POLAR, Rules, Value, check_device, end_parameter, folded, positional};
+use crate::fingers::{FingerRules, set, several_channels, split};
 use crate::flat::flat;
 use crate::number::{Number, Sum};
 use crate::{Result, Source};
@@ -87,20 +88,34 @@ pub struct Merge {
 /// - An independent source in the circuit, and a model that is defined inside a subcircuit.
 pub fn reduce(source: Source<'_>, rules: &Reduction) -> Result<Reduced> {
     const WHAT: &str = "lvs::reduce";
-    reduce_side(source, rules, &Rules::default(), &Globals::new([source.netlist]), WHAT, "")
+    let checks = Rules::default();
+    reduce_side(source, rules, &FingerRules::default(), &checks, &Globals::new([source.netlist]), WHAT, "").map(|side| side.reduced)
 }
 
-/// Flatten and reduce a circuit, without the parameters that `checks` ignores. `place` starts the reason of a refusal.
+/// One side of a comparison, flat and reduced.
+pub(crate) struct ReducedSide {
+    pub(crate) reduced: Reduced,
+    /// The devices with several fingers, and how many.
+    pub(crate) fingers: Vec<(String, u64)>,
+    /// What [`several_channels`] says of the devices before any was merged.
+    pub(crate) channels: HashMap<String, Option<u64>>,
+}
+
+/// Flatten and reduce a circuit, without the parameters that `checks` ignores and with a device for the fingers of each
+/// transistor that `fingers` counts. `place` starts the reason of a refusal.
 pub(crate) fn reduce_side(
     source: Source<'_>,
     rules: &Reduction,
+    fingers: &FingerRules,
     checks: &Rules,
     globals: &Globals,
     what: &'static str,
     place: &str,
-) -> Result<Reduced> {
-    let circuit = flat(source, checks, what, place)?;
+) -> Result<ReducedSide> {
+    let mut circuit = flat(source, checks, what, place)?;
     circuit.devices.iter().try_for_each(|device| check_device(device, what, place))?;
+    let several = split(&mut circuit, fingers, checks, what, place)?;
+    let channels = several_channels(&circuit, fingers, checks);
     let mut merger = Merger { from: (0..circuit.devices.len()).map(|device| vec![device]).collect(), changed: Vec::new(), circuit, checks, globals };
     match rules.parallel_transistors {
         ParallelTransistors::Keep => {}
@@ -113,7 +128,7 @@ pub(crate) fn reduce_side(
     if rules.series_resistors {
         merger.add_resistors();
     }
-    Ok(merger.finish())
+    Ok(ReducedSide { reduced: merger.finish(), fingers: several, channels })
 }
 
 struct Merger<'r> {
@@ -157,13 +172,6 @@ fn total(terms: impl IntoIterator<Item = (Number, Number)>) -> Option<String> {
     let mut sum = Sum::default();
     terms.into_iter().for_each(|(value, multiplier)| sum.add(value, multiplier));
     sum.decimal()
-}
-
-fn set(device: &mut DeviceInstance, name: &str, text: String) {
-    match device.parameters.iter_mut().find(|(other, _)| other.eq_ignore_ascii_case(name)) {
-        Some((_, value)) => *value = text,
-        None => device.parameters.push((name.to_owned(), text)),
-    }
 }
 
 fn unset(device: &mut DeviceInstance, name: &str) {

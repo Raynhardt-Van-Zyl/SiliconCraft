@@ -43,7 +43,7 @@ fn rectangles_and_squares_use_the_sizes_before_them() -> Result<()> {
     refused(&cell(&[20, 0b0100_0011, 5, 0, 1]), "RECTANGLE: it leaves out the height")?;
     refused(&cell(&[20, 0b0110_0001, 5, 1, 1]), "RECTANGLE: it leaves out the datatype")?;
     refused(&cell(&[20, 0b0110_0011, 5, 0, 1, 0]), "RECTANGLE: a rectangle without area")?;
-    refused(&cell(&[20, 0b0110_0011, 5, 1, 1, 1]), "RECTANGLE: unmapped OASIS pair GdsLayer { layer: 5, datatype: 1 } on RECTANGLE")?;
+    refused(&cell(&[20, 0b0110_0011, 5, 1, 1, 1]), "RECTANGLE: unmapped OASIS pair 5/1 on RECTANGLE")?;
     refused(&cell(&[20, 0b0110_0011, 0x80, 0x80, 4, 0, 1, 1]), "RECTANGLE: layer 65536 and datatype 0: a layer map has numbers up to 65535")?;
     Ok(())
 }

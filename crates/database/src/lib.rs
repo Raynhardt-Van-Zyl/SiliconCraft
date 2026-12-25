@@ -10,9 +10,10 @@
 //! stored design, however deep it is nested. Edits take about logarithmic time. Copies share what they
 //! have in common: an edit copies a few small nodes of the view that it changes, however large that is
 //! ([`shared_map`]). An abstract view is added whole, to a cell that exists or a new one, and read back as a
-//! definition without identifiers (`docs/adr/0005-abstract-views.md`). The representation is recorded in
-//! `docs/adr/0001-design-database-representation.md`. Serialisation lives in `siliconcraft-storage`;
-//! transactions, undo and redo in `siliconcraft-commands`.
+//! definition without identifiers (`docs/adr/0005-abstract-views.md`). Two designs that went on from a common
+//! one can be merged, view by view ([`merge`], `docs/adr/0008-merging-branches.md`). The representation is
+//! recorded in `docs/adr/0001-design-database-representation.md`. Serialisation lives in
+//! `siliconcraft-storage`; transactions, undo and redo in `siliconcraft-commands`.
 
 use std::fmt;
 
@@ -23,6 +24,7 @@ pub use siliconcraft_refusal::{Refusal, Result};
 
 mod abstracts;
 mod hierarchy;
+pub mod merge;
 mod parts;
 pub mod shared_map;
 mod store;
@@ -79,7 +81,7 @@ pub const SCHEMA_VERSION: u32 = 1;
 pub struct Revision(pub u64);
 
 /// The kinds of view a cell can have (DESIGN_SPEC.md §6.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ViewKind {
     Schematic,
@@ -88,6 +90,20 @@ pub enum ViewKind {
     Abstract,
     Behavioural,
     ExtractedNetlist,
+}
+
+/// The kind as a word in a message.
+impl fmt::Display for ViewKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Schematic => "schematic",
+            Self::Symbol => "symbol",
+            Self::Layout => "layout",
+            Self::Abstract => "abstract",
+            Self::Behavioural => "behavioural",
+            Self::ExtractedNetlist => "extracted netlist",
+        })
+    }
 }
 
 /// The geometry of one shape.

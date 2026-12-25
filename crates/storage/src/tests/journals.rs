@@ -712,7 +712,7 @@ proptest! {
             prop_assert_eq!(touched, changed(&before, &after));
 
             let mut on_disk: BTreeMap<_, _> = snapshot(dir.path()).into_iter().collect();
-            prop_assert!(on_disk.remove(PROJECT_FILE).is_some());
+            prop_assert!(on_disk.remove(PROJECT_FILE).is_some() && on_disk.remove(GIT_ATTRIBUTES_FILE).is_some());
             prop_assert_eq!(on_disk, after);
             prop_assert_eq!(&load(dir.path())?.1, &next);
             base = next;

@@ -76,7 +76,7 @@ mod tests {
         check.add(b"56789");
         // The published check value of CRC-32 in ISO 3309, Ethernet and zlib.
         assert_eq!(check.crc32(), 0xcbf4_3926);
-        assert_eq!(check.checksum32(), (b'1'..=b'9').map(u32::from).sum());
+        assert_eq!(check.checksum32(), (b'1'..=b'9').map(u32::from).sum::<u32>());
         assert!(check.is_crc32(0xcbf4_3926) && !check.is_crc32(0xcbf4_3927));
     }
 

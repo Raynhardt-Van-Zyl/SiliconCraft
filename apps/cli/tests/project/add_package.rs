@@ -96,6 +96,65 @@ The design uses these layers. Only their numbers could be compared, so check tha
     assert!(run(&sandbox, &checks[2]("later"), 0).contains("\nMatched: 2 device(s) and 4 net(s) correspond\n"));
 }
 
+/// Two fingers whose shared source goes on as a tap of the substrate, as in the cells of a real process. The package says how
+/// such a tap is recognised and how fingers are counted, and it comes after the layout.
+#[test]
+fn a_folded_transistor_with_an_abutted_tap_is_linked_once_the_package_is_there() {
+    let shapes = [
+        (1, [0, 0, 1400, 600]),
+        (2, [200, -180, 300, 780]),
+        (2, [600, -180, 700, 780]),
+        (2, [200, 700, 700, 780]),
+        (3, [-30, -30, 1000, 630]),
+        (4, [1000, -30, 1430, 630]),
+        (11, [60, 100, 140, 1000]),
+        (11, [60, 940, 900, 1000]),
+        (11, [820, 100, 900, 1000]),
+        (11, [400, 100, 500, 200]),
+        (10, [80, 120, 120, 160]),
+        (10, [840, 120, 880, 160]),
+        (10, [430, 130, 470, 170]),
+    ];
+    let labels = [(11, [100, 500], "S"), (11, [450, 150], "D"), (2, [450, 740], "G")];
+    let sandbox = bare(|design, library| {
+        let cell = design.create_cell(library, "FET").unwrap();
+        let view = design.add_view(cell, ViewKind::Layout).unwrap();
+        super::lvs::draw(design, view, &shapes);
+        for (layer, [x, y], text) in labels {
+            design.insert_shape(view, LayerId(layer), Geometry::Label { at: Point { x, y }, text: text.into() }).unwrap();
+        }
+    });
+    let file = sandbox.0.join(FOLDER).join("devices.toml");
+    let text = fs::read_to_string(&file).unwrap();
+    let counting = "parameters = [\"w\", \"l\", \"m\", \"ng\"]\noptional_parameters = [\"m\", \"ng\"]\nfinger_count = \"ng\"";
+    let tied =
+        text.replacen("parameters = [\"w\", \"l\", \"m\"]", counting, 1).replacen("implant = 4\nvia", "implant = 4\nabutted_min_nm = 300\nvia", 1);
+    assert_eq!(tied.len(), text.len() + counting.len() - "parameters = [\"w\", \"l\", \"m\"]".len() + "abutted_min_nm = 300\n".len());
+    fs::write(file, tied).unwrap();
+
+    let with_pdk = format!("--library work --pdk {FOLDER}");
+    assert!(run(&sandbox, &format!("add-package chip --pdk {FOLDER}"), 0).contains("\n  4 is \"pplus\", drawing, GDSII 4/0: 1 shape(s)\n"));
+    act(&sandbox, "create", "FET", &with_pdk, 0);
+    act(&sandbox, "device", "FET", &format!("M1 nmos_core --at 0,0 --set w=1.2u --set l=100n --set ng=2 {with_pdk}"), 0);
+    for port in ["D in_out M1.d", "G input M1.g", "S ground M1.s"] {
+        act(&sandbox, "port", "FET", &format!("{port} --library work"), 0);
+    }
+    act(&sandbox, "label", "FET", "S M1.b --library work", 0);
+    let ask = |question: &str, code: i32| -> Value {
+        serde_json::from_str(&run(&sandbox, &format!("probe chip FET {with_pdk} {question} --json"), code)).unwrap()
+    };
+    let report = ask("--instance M1 --merge multipliers", 0);
+    assert_eq!(
+        (&report["links"][0]["channels"], &report["asked"]["bounds_nm"]),
+        (&json!({ "layout": 2, "schematic": 2 }), &json!([[200, 0], [700, 600]]))
+    );
+    assert_eq!(ask("--instance M1", 2)["links"][0]["channels"], json!({ "layout": 2, "schematic": 2 }));
+    // A point on the tap, right of the edge of the implants. It is on the net of the source and in no channel.
+    let report = ask("--at 1200,300 --merge multipliers", 0);
+    assert_eq!((&report["channels_here"], &report["nets_here"][0]["schematic"]), (&json!([]), &json!([{ "net": "S", "path": [] }])), "{report}");
+    assert_eq!(report["nets_here"][0]["layout"][0]["bounds_nm"], json!([[0, 0], [1400, 1000]]));
+}
+
 fn without_ids(value: Value) -> Value {
     match value {
         Value::Object(members) => {

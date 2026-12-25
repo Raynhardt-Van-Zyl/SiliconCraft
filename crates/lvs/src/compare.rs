@@ -1,6 +1,6 @@
 //! The comparison of two netlists.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use siliconcraft_database::Provenance;
 use siliconcraft_netlist::net_key;
@@ -8,13 +8,16 @@ use siliconcraft_netlist::net_key;
 use crate::align::{Pairing, align};
 use crate::circuit::{Circuit, Globals, Kinds, Rules, Value, name_at_end, parameter_differences};
 use crate::explain::{differences, size};
-use crate::flat::{ground_ports, with_transistors};
+use crate::fingers::FingerRules;
+use crate::flat::{ground_ports, model_lines, with_transistors};
 use crate::partition::{Partition, Refined};
 use crate::problem::{Level, Problem};
 use crate::reduce::reduce_side;
 use crate::search::{Guide, Loose, Outcome, search};
 use crate::verify::is_isomorphism;
-use crate::{CompareOptions, LvsReport, Mapping, Merge, Mismatch, Pair, Refusal, Result, Side, Source, TextParameter, Verdict};
+use crate::{
+    CompareOptions, Fingers, LvsReport, Mapping, Merge, Mismatch, Pair, ParallelTransistors, Refusal, Result, Side, Source, TextParameter, Verdict,
+};
 
 pub(crate) const WHAT: &str = "lvs::compare";
 
@@ -61,8 +64,11 @@ const MAX_MISMATCHES: usize = 100;
 ///   subcircuit that is not defined. So a device that a PDK describes in a file of its own, called by an `X`
 ///   line, needs that subcircuit in the netlist, or a transistor its name in
 ///   [`CompareOptions::device_subcircuits`].
-/// - A netlist that defines a subcircuit listed there, uses its name as the model of an `M`, or gives it another
-///   number of connections than 4.
+/// - A netlist that defines a subcircuit listed there, gives it another number of connections than 4, or has a
+///   `.model` card with its name and an `M` with that model.
+/// - A transistor of a model in [`CompareOptions::finger_counts`] whose number of fingers is not a whole number from 1, whose
+///   width per finger is no exact decimal, such as `w=1u ng=3`, or that has several fingers and a parameter of its drain or
+///   source, such as `ad`, that is not ignored.
 /// - A netlist with `.include` files, because they are not read and could change the circuit.
 /// - An instance of a subcircuit with nothing in it, which flattening would drop.
 /// - A word that has a value only in a circuit further out, and the model of an `M`, `Q` or `D` with the name of a
@@ -85,6 +91,9 @@ pub(crate) struct Compared<'c, 'a> {
     pub(crate) decision: &'c Decision,
     /// What was merged on each side.
     pub(crate) merges: [&'c [Merge]; 2],
+    /// [`several_channels`](crate::fingers::several_channels) of the schematic. Nothing if widths are added up: one
+    /// width can be drawn as any number of channels then.
+    pub(crate) channels: Option<&'c HashMap<String, Option<u64>>>,
     pub(crate) effort: Effort,
 }
 
@@ -102,16 +111,22 @@ pub(crate) fn compare_and<T>(
     read: impl FnOnce(&Compared<'_, '_>) -> T,
 ) -> Result<(LvsReport, T)> {
     let rules = Rules::new(&options.parameters, WHAT)?;
+    let finger_rules = FingerRules::new(&options.finger_counts, WHAT)?;
     let (layout_defaults, schematic_defaults) = (defaults(layout), defaults(schematic));
     let globals = Globals::new([layout.netlist, schematic.netlist]);
     let prepared = |source: Source<'_>, side: Side| {
         let place = format!("{side}: ");
         let netlist = with_transistors(source.netlist, &options.device_subcircuits, WHAT, &place)?;
-        reduce_side(Source { netlist: &netlist, ..source }, &options.reduction, &rules, &globals, WHAT, &place)
+        reduce_side(Source { netlist: &netlist, ..source }, &options.reduction, &finger_rules, &rules, &globals, WHAT, &place)
     };
     let sources = [(layout, Side::Layout), (schematic, Side::Schematic)];
     let (layout, schematic) = (prepared(layout, Side::Layout)?, prepared(schematic, Side::Schematic)?);
-    let ground_ports = sources.into_iter().flat_map(|(source, side)| ground_ports(source, side)).collect();
+    let fingers = [(Side::Layout, layout.fingers), (Side::Schematic, schematic.fingers)];
+    let fingers = fingers.into_iter().flat_map(|(side, devices)| devices.into_iter().map(move |(device, count)| Fingers { side, device, count }));
+    let channels = (options.reduction.parallel_transistors != ParallelTransistors::AddWidths).then_some(&schematic.channels);
+    let (layout, schematic) = (layout.reduced, schematic.reduced);
+    let ground_ports = sources.iter().flat_map(|&(source, side)| ground_ports(source, side)).collect();
+    let model_lines = sources.iter().map(|&(source, _)| model_lines(source, &options.device_subcircuits)).sum();
     if layout.circuit.devices.is_empty() && schematic.circuit.devices.is_empty() {
         return Err(Refusal::invalid(WHAT, "neither circuit has a device, so there is nothing to compare"));
     }
@@ -132,7 +147,7 @@ pub(crate) fn compare_and<T>(
     }
     let problem = Problem::new(circuits, kinds, rules);
     let decision = decide(&problem, effort);
-    let more = read(&Compared { problem: &problem, decision: &decision, merges: [&layout.merges, &schematic.merges], effort });
+    let more = read(&Compared { problem: &problem, decision: &decision, merges: [&layout.merges, &schematic.merges], channels, effort });
     let text_parameters = text_parameters(&problem);
     let provenance = options.design.as_ref().map(|design| Provenance {
         revision: design.revision,
@@ -148,6 +163,8 @@ pub(crate) fn compare_and<T>(
         options: options.clone(),
         text_parameters,
         ground_ports,
+        model_lines,
+        fingers: fingers.collect(),
         layout_merges: layout.merges,
         schematic_merges: schematic.merges,
         provenance,

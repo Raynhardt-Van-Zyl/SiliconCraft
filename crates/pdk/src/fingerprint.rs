@@ -169,7 +169,7 @@ fn read(
 }
 
 /// Two lowercase hexadecimal digits for each byte.
-fn lower_hex(bytes: impl IntoIterator<Item = u8>) -> String {
+pub(super) fn lower_hex(bytes: impl IntoIterator<Item = u8>) -> String {
     bytes.into_iter().map(|byte| format!("{byte:02x}")).collect()
 }
 

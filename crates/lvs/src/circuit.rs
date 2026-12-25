@@ -190,6 +190,12 @@ pub(crate) fn end_parameter(element: char, name: &str) -> (String, Option<usize>
     }
 }
 
+/// The same parameter at the other end of a transistor, given its name in any case.
+pub(crate) fn other_end(element: char, name: &str) -> Option<&'static str> {
+    let (is, element) = (|known: &str| known.eq_ignore_ascii_case(name), element.eq_ignore_ascii_case(&'M'));
+    END_PAIRS.iter().filter(|_| element).find_map(|&(drain, source)| if is(drain) { Some(source) } else { is(source).then_some(drain) })
+}
+
 /// What a parameter is called at one end of a transistor.
 pub(crate) fn name_at_end(name: &str, end: usize) -> &str {
     END_PAIRS.iter().find(|(drain, _)| end == 1 && name == *drain).map_or(name, |(_, source)| source)

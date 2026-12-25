@@ -124,3 +124,42 @@ fn refused_oasis_commands_change_nothing() {
     }
     assert_eq!(fs::read(sandbox.0.join("array.oas")).unwrap(), bytes);
 }
+
+#[test]
+fn a_package_maps_the_layers_of_an_oasis_file() {
+    let sandbox = Sandbox::new();
+    project_with_rules(&sandbox, "rules = []");
+    let run = |args: &[&str]| sandbox.cli().args(args).output().unwrap();
+    let read = |file: &str| fs::read(sandbox.0.join(file)).unwrap();
+    // The two layers of the package have the pairs 5/0 and 6/0.
+    let export = |file: &str, maps: &[&str]| run(&[&["export-oasis", "amplifier", "CROSS", file, "--library", "analog"][..], maps].concat());
+    stdout(&export("pdk.oas", &PDK));
+    stdout(&export("maps.oas", &["--layer-map", "11=5/0", "--layer-map", "12=6/0"]));
+    assert_eq!(read("pdk.oas"), read("maps.oas"));
+    stdout(&export("other.oas", &["--layer-map", "11=5/0", "--layer-map", "12=6/1"]));
+
+    stdout(&run(&["add-library", "amplifier", "incoming"]));
+    let import = |file: &str, maps: &[&str]| run(&[&["import-oasis", "amplifier", file, "--library", "incoming"][..], maps].concat());
+    let design = read("amplifier/design.json");
+    let both = ["--pdk", "process", "--layer-map", "11=5/0"];
+    let refusals = [
+        (import("other.oas", &PDK), "unmapped OASIS pair 6/1 on "),
+        (import("pdk.oas", &both), "--pdk already maps the layers that its package declares"),
+        (export("both.oas", &both), "--pdk already maps the layers that its package declares"),
+        (import("pdk.oas", &["--pdk", "process", "--pdk", "process"]), "unexpected option \"--pdk\""),
+        (import("pdk.oas", &["--pdk"]), "--pdk"),
+    ];
+    for (output, reason) in refusals {
+        assert!(stderr(&output).contains(reason), "{}", stderr(&output));
+    }
+    // A project without a package cannot take the layers from one.
+    stdout(&run(&["new", "unbound"]));
+    stdout(&run(&["add-library", "unbound", "incoming"]));
+    assert!(!stderr(&run(&["import-oasis", "unbound", "pdk.oas", "--library", "incoming", "--pdk", "process"])).is_empty());
+    assert_eq!(read("amplifier/design.json"), design);
+    assert!(!sandbox.0.join("both.oas").exists());
+
+    stdout(&import("pdk.oas", &PDK));
+    stdout(&run(&[&["export-oasis", "amplifier", "CROSS", "again.oas", "--library", "incoming"][..], &PDK].concat()));
+    assert_eq!(read("again.oas"), read("pdk.oas"));
+}

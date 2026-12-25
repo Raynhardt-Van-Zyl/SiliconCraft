@@ -12,9 +12,11 @@ use crate::Result;
 /// The four ways to step to a neighbouring unit square.
 pub(super) const STEPS: [Point; 4] = [Point { x: 1, y: 0 }, Point { x: -1, y: 0 }, Point { x: 0, y: 1 }, Point { x: 0, y: -1 }];
 
-/// A region divided into its islands, which are numbered in the order of their first rectangles.
+/// A region divided into its islands, which are numbered in the order of their first rectangles. It can be several
+/// regions that share no area. Then the islands of each come after those of the one before, and islands of different
+/// regions stay apart where they touch.
 pub(super) struct Islands {
-    region: Region,
+    regions: Vec<Region>,
     /// The rectangles of each island in turn.
     rectangles: Vec<Rect>,
     /// Where each island starts in `rectangles`, and the end of the last.
@@ -23,23 +25,23 @@ pub(super) struct Islands {
 }
 
 impl Islands {
-    pub(super) fn new(region: Region) -> Result<Self> {
-        let mut rectangles = Vec::with_capacity(region.rectangles().len());
+    pub(super) fn new(regions: Vec<Region>) -> Result<Self> {
+        let mut rectangles = Vec::with_capacity(regions.iter().map(|region| region.rectangles().len()).sum());
         let mut starts = vec![0];
-        for island in region.islands() {
+        for island in regions.iter().flat_map(Region::islands) {
             rectangles.extend_from_slice(island.rectangles());
             starts.push(rectangles.len());
         }
         let index = RTree::bulk_load(rectangles.iter().zip(0..).map(|(&bbox, key)| Entry { bbox, key }).collect())?;
-        Ok(Self { region, rectangles, starts, index })
+        Ok(Self { regions, rectangles, starts, index })
     }
 
     pub(super) fn len(&self) -> usize {
         self.starts.len() - 1
     }
 
-    pub(super) fn region(&self) -> &Region {
-        &self.region
+    pub(super) fn regions(&self) -> &[Region] {
+        &self.regions
     }
 
     pub(super) fn rectangles_of(&self, island: usize) -> &[Rect] {
@@ -107,18 +109,24 @@ impl Covers {
     /// A few layers of stripes can give every island a combination of its own, and then each further layer is in
     /// the list of every island. So this layer takes its room before the lists are made.
     pub(super) fn add(&mut self, layer: LayerId, geometry: &Region, islands: &Islands, room: &mut Room) -> Result<()> {
-        let inside = intersection(islands.region(), geometry)?;
-        if inside.is_empty() {
-            return Ok(());
-        }
-        let outside = difference(islands.region(), geometry)?;
         let [mut is_inside, mut is_outside] = [vec![false; islands.len()], vec![false; islands.len()]];
-        for (region, found) in [(&inside, &mut is_inside), (&outside, &mut is_outside)] {
-            for rect in region.rectangles() {
-                if let Some(island) = islands.at(rect.min)? {
-                    found[island] = true;
+        for region in islands.regions() {
+            let inside = intersection(region, geometry)?;
+            // What is wholly outside has no use for the layer.
+            if inside.is_empty() {
+                continue;
+            }
+            let outside = difference(region, geometry)?;
+            for (region, found) in [(&inside, &mut is_inside), (&outside, &mut is_outside)] {
+                for rect in region.rectangles() {
+                    if let Some(island) = islands.at(rect.min)? {
+                        found[island] = true;
+                    }
                 }
             }
+        }
+        if !is_inside.contains(&true) {
+            return Ok(());
         }
         // The new combinations by the old one and how this layer adds to it, numbered as they come.
         let mut numbers = BTreeMap::new();
@@ -164,9 +172,12 @@ pub(super) fn met_by(region: &Region, islands: &Islands) -> Result<Vec<bool>> {
         return Ok(met);
     }
     for step in [Point::default()].into_iter().chain(STEPS) {
-        for rect in intersection(islands.region(), &moved(region, step)?)?.rectangles() {
-            if let Some(island) = islands.at(rect.min)? {
-                met[island] = true;
+        let moved = moved(region, step)?;
+        for own in islands.regions() {
+            for rect in intersection(own, &moved)?.rectangles() {
+                if let Some(island) = islands.at(rect.min)? {
+                    met[island] = true;
+                }
             }
         }
     }
@@ -182,7 +193,7 @@ mod tests {
     fn only_combinations_that_an_island_has_are_kept() -> Result<()> {
         let square = |at: i64| Rect { min: Point { x: 100 * at, y: 0 }, max: Point { x: 100 * at + 50, y: 50 } };
         let on = |test: &dyn Fn(i64) -> bool| Region::from_rectangles((0..8).filter(|&at| test(at)).map(square).collect());
-        let islands = Islands::new(on(&|_| true)?)?;
+        let islands = Islands::new(vec![on(&|_| true)?])?;
         let mut covers = Covers::new(&islands);
         let mut room = Room::new(1 << 20);
         let mut kept = Vec::new();

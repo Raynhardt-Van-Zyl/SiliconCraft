@@ -23,7 +23,9 @@ use siliconcraft_pdk::{self as pdk, DeviceDef, LayerDef, PdkLock, Technology};
 use siliconcraft_schematic::{self as schematic, layers};
 use siliconcraft_storage as storage;
 
-use crate::{Database, Event, Geometry, LayerId, Origin, Refusal, Result, Session, ViewKind, absolute_dir, package_name, quoted, schematics::reason};
+use crate::{
+    CellName, Database, Event, Geometry, LayerId, Origin, Refusal, Result, Session, ViewKind, absolute_dir, package_name, quoted, schematics::reason,
+};
 
 const ADD_PACKAGE: &str = "engine::Session::add_package";
 /// The most layers, cells of one layer, and cells with a device's name that a refusal lists.
@@ -60,13 +62,6 @@ pub struct UsedLayer {
     pub layer: LayerDef,
     /// How many shapes and labels are on it, in all the views of all cells.
     pub shapes: usize,
-}
-
-/// A cell by its name.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CellName {
-    pub library: String,
-    pub cell: String,
 }
 
 /// A layout with shapes off the grid.
@@ -346,15 +341,8 @@ fn off_grid_shapes(view: &CellView, design: &Database, technology: &Technology, 
     layout::off_grid(design, view.id, technology).map(|shapes| shapes.len())
 }
 
-/// In words, with long names cut.
-impl std::fmt::Display for CellName {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "cell {} of library {}", quoted(&self.cell), quoted(&self.library))
-    }
-}
-
 fn cell_name(design: &Database, cell: &Cell) -> Result<CellName> {
-    Ok(CellName { library: design.library(cell.library)?.name.clone(), cell: cell.name.clone() })
+    Ok(CellName { library: design.library(cell.library)?.name.as_str().into(), cell: cell.name.as_str().into() })
 }
 
 /// The first few of so many things, and how many more there are.

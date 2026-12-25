@@ -6,9 +6,10 @@
 > netlist and simulate it with ngspice. You can import and export layouts, check their design rules, find
 > their nets, compare them with a netlist and look at them in a window. An AI agent can draw schematics and
 > layouts and compare them over MCP. You can't draw in a window yet, and there is no routing, placement,
-> synthesis or parasitic extraction. No real PDK has been tried, and the checks have not been compared with
-> other tools, so don't rely on them for a tapeout. [CAPABILITIES.md](CAPABILITIES.md) lists what works and
-> its limits, and [ARCHITECTURE.md](ARCHITECTURE.md) what is planned.
+> synthesis or parasitic extraction. The checks have been tried on the standard cells of
+> [one real process](docs/ihp-sg13g2.md), but not compared with other tools, so don't rely on them for a
+> tapeout. [CAPABILITIES.md](CAPABILITIES.md) lists what works and its limits, and
+> [ARCHITECTURE.md](ARCHITECTURE.md) what is planned.
 
 SiliconCraft aims to be a free, cross-platform EDA platform for designing, simulating, verifying and
 laying out integrated circuits: schematic capture, physical layout, circuit simulation, DRC/LVS/PEX
@@ -54,7 +55,10 @@ has to. A check that finds something ends with exit code 2, and `cargo run` then
 ## Creating and editing a project
 
 Most commands need a PDK package, with the layers, rules, devices and models of a process. None comes with
-SiliconCraft, but the page about the [package format](docs/pdk-package-format.md) has a small made-up one. Save
+SiliconCraft. The command `build-pdk` makes one for a real process from a copy of the public IHP Open PDK that you
+download, as the page about [IHP SG13G2](docs/ihp-sg13g2.md) shows.
+
+This page uses a small made-up package, from the page about the [package format](docs/pdk-package-format.md). Save
 each block of that page in the folder `pdks/example/1.0.0`, as the file that its first line names. Then make a
 project with it:
 
@@ -82,9 +86,15 @@ names, because it can't tell if a layer with the same number means something els
 away or replaced. `--dry-run` only shows the list.
 
 A project is a folder of text files, and a finished command can't be undone. So keep the folder in Git to go
-back. Don't merge two branches that both changed the project: Git can report a clean merge although both gave
-the same ID to different objects, and then the project doesn't open
-([#132](https://github.com/Raynhardt-Van-Zyl/SiliconCraft/issues/132)).
+back. If two people change the project on two branches, run `merge` after every Git merge of the two, also when
+Git reports no conflict. Git joins files and knows nothing of a design, so the project may not open before that.
+`merge` knows cells by their names and takes each view whole from one branch. If both branches changed one view,
+it stops and lets you choose, so two people should work on different views. It first copies the project as it was
+to `before-merge-1` in the same folder, or to the next number. Its help has the commands to paste:
+
+```sh
+cargo run -p siliconcraft-cli -- merge --help
+```
 
 ## Looking at a layout
 
@@ -151,7 +161,8 @@ cargo run -p siliconcraft-cli -- export-gds ./amplifier Amp ./amplifier.gds --li
 ```
 
 `11=11/0` maps native layer 11 to GDSII layer 11 and datatype 0. Repeat `--layer-map` for every
-native layer used in the hierarchy. A label's text type is the mapped datatype. `--gds-library` sets
+native layer used in the hierarchy. In a project with a package, `--pdk <package folder>` can take the place of all of
+them. It maps every layer that the package declares. A label's text type is the mapped datatype. `--gds-library` sets
 the name written to the stream when the native library name has spaces or other characters that GDSII
 names cannot have. Use `--library=<name>` for native names that start with `--`. The destination
 directory must support hard links so the CLI can publish the completed file atomically.
@@ -169,7 +180,7 @@ written.
 
 ## Importing a layout hierarchy
 
-Import a GDSII file into a library in an existing project, with the same layer mapping syntax as export. These
+Import a GDSII file into a library in an existing project, with the same `--layer-map` or `--pdk` as for export. These
 commands read the file from above into a new library:
 
 ```sh
@@ -202,8 +213,9 @@ The file may end with null bytes, which some tools use to fill the last block. T
 
 ### OASIS
 
-`export-oasis` and `import-oasis` do the same with OASIS files, which are smaller. `--gds-library` and `--gds-limits`
-have no counterpart, because the format has no library name and no such limits:
+`export-oasis` and `import-oasis` do the same with OASIS files, which are smaller, and take the same `--layer-map` or
+`--pdk`. `--gds-library` and `--gds-limits` have no counterpart, because the format has no library name and no such
+limits:
 
 ```sh
 cargo run -p siliconcraft-cli -- export-oasis ./amplifier Amp ./amplifier.oas --library analog --layer-map 1=1/0 --layer-map 2=2/0 --layer-map 3=3/0 --layer-map 4=4/0 --layer-map 5=5/0 --layer-map 10=10/0 --layer-map 11=11/0
@@ -467,6 +479,10 @@ steps of 0.1 mV, and ngspice stops at an error of some microvolts unless `.optio
 - **Measurements.** `simulate --help` lists what `--measure` takes: values, extremes, averages, crossings, delays,
   rise times and bandwidths. Each is printed with its unit and every digit. `--waveforms` writes all signals to a
   new CSV file, with the numbers as ngspice wrote them.
+- **Derived signals.** `--derive "gain = v(out)/v(in)"` calculates a signal from others for each point of the sweep.
+  `--measure "bandwidth gain"` can then use it, and `--waveforms` writes it too. The report shows its unit where the
+  expression settles one. An expression that can be read in two ways, such as `-2^2` or `v(net-1)`, is refused, and
+  `simulate --help` lists the functions and what to write.
 - **ngspice.** It is the program in `--ngspice`, in the environment variable `SILICONCRAFT_NGSPICE`, or in `PATH`.
   SiliconCraft has been tried with ngspice 42 on Linux only. On Windows, give the console program,
   `ngspice_con.exe`, which has not been tried yet. If you have ngspice inside WSL, build SiliconCraft there and
@@ -475,8 +491,8 @@ steps of 0.1 mV, and ngspice stops at an error of some microvolts unless `.optio
   after a failed one. `--run-folder` names a new folder that is always kept.
 
 The report names the revision, the corner, the version of ngspice and the SHA-256 of the PDK, the testbench and
-the circuit that ran. `erc` runs too. The exit code is 0 when it passed and every measurement was taken, 2 when
-the result is there but one of the two is not so, and 1 when there is no result.
+the circuit that ran. `erc` runs too. The exit code is 0 when it passed, every signal was derived and every
+measurement was taken, 2 when the result is there but one of these is not so, and 1 when there is no result.
 
 ## Comparing a layout with a netlist
 
@@ -505,7 +521,10 @@ rest compares, which proves nothing.
 
 Each finger is one transistor. If the schematic has one transistor for all fingers, `--merge multipliers`
 combines equal ones for `m=2`, and `--merge widths` adds up their widths. Only `w` and `l` are compared, and a
-schematic that sets another parameter, such as `nf`, mismatches.
+schematic that sets another parameter mismatches. The exception is a number of fingers such as `ng`, if the package
+says that `w` is the width of all of them. `w=2u ng=2` is then compared as two fingers of 1 um, or with `--merge widths`
+as 2 um in any number of fingers. `--ignore ad` leaves the areas `ad` and `as` out of the comparison, and the report
+says that they were.
 
 The report lists what the verdict depends on, such as merges, default parameters, the ports, names from labels
 on another layer than their conductor, and the net of the substrate. It also lists what it does not cover:
@@ -516,6 +535,9 @@ of them. The first line of the netlist is its title and is shown, because a devi
 
 The netlist may be a testbench: models, sources and analyses beside the compared subcircuit play no part, and
 models are compared by name alone. A source inside it is refused, because no layout has one.
+
+A transistor that the package declares as a subcircuit can be on an `X` line or on an `M` line, as schematic
+tools write it for LVS. The report counts the `M` lines, because ngspice needs an `X` line there.
 
 The exit code is 0 only for a match. It is 2 when the two differ, when the comparison is undecided or when the
 layout is not understood, and 1 when the command could not run, as for a netlist of more than 16 MiB.
@@ -560,8 +582,11 @@ does, and each answer says what it rests on:
 - **There is no counterpart.** The answer says whether the transistor is not drawn or extra, whether others of its
   model are drawn with other connections, or that this is not known.
 
-`--merge` combines parallel fingers first, as in `lvs`. The exit code is 0 when the answer is certain, 2 for every
-other answer, and 1 when the command could not run or there is no such instance or net. `--json` gives full lists.
+`--merge` combines parallel fingers first, and `--ignore` leaves a parameter out, both as in `lvs`. An instance with
+the width of several fingers, such as `w=2u ng=2`, can only match with `--merge`. It then leads to all of its fingers,
+and each finger leads back to it. Without a match the answer says how many channels are drawn and how many the instance
+asks for. The exit code is 0 when the answer is certain, 2 for every other answer, and 1 when the command could not
+run or there is no such instance or net. `--json` gives full lists.
 
 Resistors, capacitors and other devices that LVS does not recognise have no counterpart, and neither has a placed
 layout cell as a whole. No net of the schematic can be called `gnd` or `0`, because its netlist is refused then. A

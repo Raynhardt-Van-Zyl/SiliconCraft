@@ -18,7 +18,7 @@ impl<'a> Layers<'a> {
 
     /// The layer of a shape that the file has as a `record`, or the reason why there is none.
     pub(crate) fn native(&mut self, pair: GdsLayer, record: &str) -> Result<LayerId, String> {
-        let &layer = self.map.get(&pair).ok_or_else(|| format!("unmapped {} pair {pair:?} on {record}", self.format))?;
+        let &layer = self.map.get(&pair).ok_or_else(|| format!("unmapped {} pair {}/{} on {record}", self.format, pair.layer, pair.datatype))?;
         match self.used.insert(layer, pair) {
             Some(previous) if previous != pair => Err(format!("{} pairs {previous:?} and {pair:?} both map to {layer:?}", self.format)),
             _ => Ok(layer),

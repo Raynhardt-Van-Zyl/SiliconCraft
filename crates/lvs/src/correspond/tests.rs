@@ -6,7 +6,7 @@ use siliconcraft_netlist::{Dialect, Netlist, parse};
 
 use super::*;
 use crate::compare::compare_and;
-use crate::{Check, Mapping, ParallelTransistors, ParameterRule, Reduction};
+use crate::{Check, FingerCount, Mapping, ParallelTransistors, ParameterRule, Reduction};
 
 /// A netlist of one subcircuit `top` with these ports and cards.
 fn top(ports: &str, cards: &str) -> Netlist {
@@ -186,10 +186,17 @@ fn unequal_groups_and_exchanged_ends() {
     assert_eq!((links.basis(), group(&links, Side::Schematic, "M1")), (Basis::NamedNets, ["M1", "M1"].map(str::to_owned)));
 }
 
+fn merge(parallel_transistors: ParallelTransistors) -> CompareOptions {
+    CompareOptions { reduction: Reduction { parallel_transistors, ..Reduction::default() }, ..CompareOptions::default() }
+}
+
+/// `nch` counts its fingers with `ng`.
+fn counting(parallel_transistors: ParallelTransistors) -> CompareOptions {
+    CompareOptions { finger_counts: vec![FingerCount { model: "nch".into(), parameter: "ng".into() }], ..merge(parallel_transistors) }
+}
+
 #[test]
 fn merged_devices_are_listed_with_all_their_parts() {
-    let merge =
-        |parallel_transistors| CompareOptions { reduction: Reduction { parallel_transistors, ..Reduction::default() }, ..CompareOptions::default() };
     let fingers =
         top("a b y vss", "M1 y a vss vss n w=1u\nM2 y a vss vss n w=1u\nM3 y b vss vss n w=1u\nM4 vss a y vss n w=1u\nM5 y a vss vss n w=1u");
     let single = top("a b y vss", "MX y a vss vss n w=4u\nMY y b vss vss n w=1u");
@@ -206,6 +213,94 @@ fn merged_devices_are_listed_with_all_their_parts() {
     let halves = top("a b y vss", "MX y a vss vss n w=2u\nMZ y a vss vss n w=2u\nMY y b vss vss n w=1u");
     let (_, links) = linked_with(&fingers, &halves, &merge(ParallelTransistors::AddWidths), EFFORT);
     assert_eq!(group(&links, Side::Schematic, "MZ"), ["M1+M2+M4+M5", "MX+MZ"]);
+}
+
+#[test]
+fn an_instance_says_for_how_many_channels_it_stands() {
+    let layout = top("d g s b", "M1 d g s b nch w=1u l=1u");
+    let ignoring = |name: &str| {
+        let parameters = vec![ParameterRule { element: 'M', parameter: name.into(), check: Check::Ignored }];
+        CompareOptions { parameters, ..counting(ParallelTransistors::Keep) }
+    };
+    let channels = |sizes: &str, options: &CompareOptions| {
+        let schematic = top("d g s b", &format!("M1 d g s b {sizes}\nR1 d s 1k"));
+        let links = linked_with(&layout, &schematic, options, EFFORT).1;
+        assert_eq!((links.channels("R1"), links.channels("M2")), (None, None));
+        assert_eq!(links.channels("M1"), links.channels("m1"));
+        links.channels("M1")
+    };
+    for how in [ParallelTransistors::Keep, ParallelTransistors::AddMultipliers] {
+        for (sizes, expected) in [
+            ("nch w=1u l=1u", Some(1)),
+            ("nch w=1u l=1u m=3", Some(3)),
+            ("NCH w=1u l=1u NG=2", Some(2)),
+            ("nch w=1u l=1u ng=2 M=3", Some(6)),
+            ("nch w=1u l=1u ng=1 m=1", Some(1)),
+            ("nch w=1u l=1u m=0", Some(0)),
+            ("nch w=1u l=1u m=1.5", None),
+            ("nch w=1u l=1u m=-1", None),
+            ("nch w=1u l=1u m=1e18", None),
+            // Nothing says what `ng` is for this model.
+            ("pch w=1u l=1u ng=2 m=2", Some(2)),
+        ] {
+            assert_eq!(channels(sizes, &counting(how)), expected, "{sizes}");
+        }
+    }
+    assert_eq!(channels("nch w=1u l=1u ng=2", &counting(ParallelTransistors::AddWidths)), None, "one width can be any number of fingers");
+    // What is ignored is not read, but it is known whether it is there.
+    for (sizes, ignored, expected) in [("m=2", "m", None), ("ng=1", "m", Some(1)), ("ng=2 m=2", "ng", None), ("m=2", "ng", Some(2))] {
+        assert_eq!(channels(&format!("nch w=1u l=1u {sizes}"), &ignoring(ignored)), expected, "{sizes} without {ignored}");
+    }
+    // The `m` of a block counts for each transistor in it.
+    let cell = ".subckt cell d g s b n=1\nM1 d g s b nch w={n*1u} l=1u ng={n}\n.ends";
+    let schematic = parse(&format!("title\n{cell}\n.subckt top d g s b\nX1 d g s b cell m=3 n=4\nX2 d g s b cell\n.ends"), Dialect::Ngspice).unwrap();
+    let links = linked_with(&layout, &schematic, &counting(ParallelTransistors::AddMultipliers), EFFORT).1;
+    assert_eq!(["M.X1.M1", "m.x2.m1"].map(|name| links.channels(name)), [Some(12), Some(1)]);
+}
+
+/// With one finger of two, a comparison that puts fingers together has one device on each side. The channels differ.
+#[test]
+fn a_finger_that_is_missing_or_different_shows_in_the_channels_and_not_in_the_counts() {
+    let schematic = top("d g s b", "MX d g s b nch w=2u l=1u ng=2");
+    let drawn = |widths: &[&str]| {
+        let cards: Vec<_> = widths.iter().zip(1..).map(|(width, finger)| format!("M{finger} d g s b nch w={width} l=1u")).collect();
+        top("d g s b", &cards.join("\n"))
+    };
+    for (how, widths, basis, layout) in [
+        (ParallelTransistors::Keep, &["1u", "1u"][..], Basis::NamedNets, "M1 M2"),
+        (ParallelTransistors::AddMultipliers, &["1u", "1u"], Basis::Match, "M1+M2"),
+        (ParallelTransistors::AddWidths, &["1u", "1u"], Basis::Match, "M1+M2"),
+        (ParallelTransistors::Keep, &["1u"], Basis::Connections, "M1"),
+        (ParallelTransistors::AddMultipliers, &["1u"], Basis::Connections, "M1"),
+        (ParallelTransistors::AddWidths, &["1u"], Basis::Connections, "M1"),
+        (ParallelTransistors::Keep, &["1u", "1.5u"], Basis::NamedNets, "M1 M2"),
+        (ParallelTransistors::AddMultipliers, &["1u", "1.5u"], Basis::NamedNets, "M1 M2"),
+        (ParallelTransistors::AddWidths, &["1u", "1.5u"], Basis::Connections, "M1+M2"),
+        // The total is right, and nothing was said about one finger.
+        (ParallelTransistors::AddWidths, &["0.5u", "1.5u"], Basis::Match, "M1+M2"),
+        (ParallelTransistors::AddWidths, &["2u"], Basis::Match, "M1"),
+    ] {
+        let links = linked_with(&drawn(widths), &schematic, &counting(how), EFFORT).1;
+        assert_eq!((links.basis(), group(&links, Side::Schematic, "MX")), (basis, [layout.to_owned(), "MX".to_owned()]), "{how:?} {widths:?}");
+        assert_eq!(links.channels("MX"), (how != ParallelTransistors::AddWidths).then_some(2));
+        assert_eq!(links.device(Side::Layout, "M1"), links.device(Side::Schematic, "MX"));
+    }
+}
+
+/// How many of a model are drawn does not depend on how many of them were merged.
+#[test]
+fn others_of_the_model_are_counted_before_they_are_merged() {
+    let fingers: String = (1..=3).map(|finger| format!("M{finger} y a vss vss nch w=1u\n")).collect();
+    // One more transistor, so that the circuits differ in more than values however much is merged.
+    let layout = top("a b y vss", &(fingers + "M4 a a a a pch w=1u"));
+    let schematic = top("a b y vss", "MX y b vss vss nch w=3u ng=3\nMY y b vss vss nch w=1u");
+    for how in [ParallelTransistors::Keep, ParallelTransistors::AddMultipliers, ParallelTransistors::AddWidths] {
+        let links = linked_with(&layout, &schematic, &counting(how), EFFORT).1;
+        assert_eq!(links.basis(), Basis::NamedNets);
+        for (side, name, same_model) in [(Side::Schematic, "MX", 3), (Side::Schematic, "MY", 3), (Side::Layout, "M2", 2)] {
+            assert_eq!(links.device(side, name), Linked::None(Unlinked::NoneConnectedAlike { same_model }), "{name} {how:?}");
+        }
+    }
 }
 
 #[test]
@@ -303,8 +398,53 @@ fn numbers(members: &[Vec<String>]) -> Vec<usize> {
     members.iter().flatten().map(|name| name[2..].parse().unwrap()).collect()
 }
 
+/// Instances with a pair of nets, the width of a finger, the number of fingers and `m`.
+type Fingered = (usize, u64, u64, u64);
+
+/// The instance that a finger was drawn for, by the name of the finger.
+fn instance_of(finger: &str) -> usize {
+    finger[2..].split('_').next().unwrap().parse().unwrap()
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(1000))]
+
+    /// A layout with every finger of a schematic, or with one of them missing. Each finger is in the group of its own
+    /// instance, and the channels of a group say whether all of them are drawn.
+    #[test]
+    fn channels_say_whether_every_finger_is_drawn(
+        instances in prop::collection::vec((0..3_usize, 1..3_u64, 1..4_u64, 1..3_u64), 1..5),
+        missing in prop::option::of(any::<prop::sample::Index>()),
+        how in select(vec![ParallelTransistors::Keep, ParallelTransistors::AddMultipliers, ParallelTransistors::AddWidths]),
+    ) {
+        let instances: Vec<Fingered> = instances;
+        let nets = ["y a vss vss", "vss b y vss", "x a vss vss"];
+        let mut fingers = Vec::new();
+        for (index, &(place, width, count, m)) in instances.iter().enumerate() {
+            fingers.extend((0..count * m).map(|finger| format!("ML{index}_{finger} {} nch w={width}u l=1u", nets[place])));
+        }
+        let touched = missing.map(|missing| instance_of(&fingers.remove(missing.index(fingers.len()))));
+        let lines = instances.iter().enumerate().map(|(index, (place, width, count, m))| {
+            format!("MS{index} {} nch w={}u l=1u ng={count} m={m}", nets[*place], width * count)
+        });
+        let schematic = top("a b x y vss", &lines.collect::<Vec<_>>().join("\n"));
+        let (verdict, links) = linked_with(&top("a b x y vss", &fingers.join("\n")), &schematic, &counting(how), EFFORT);
+
+        let has_folded = how == ParallelTransistors::Keep && instances.iter().any(|(.., count, m)| count * m > 1);
+        prop_assert_eq!(matches!(verdict, Verdict::Matched(_)), touched.is_none() && !has_folded);
+        for finger in fingers.iter().map(|card| card.split(' ').next().unwrap()) {
+            let own = links.device(Side::Schematic, &format!("MS{}", instance_of(finger)));
+            prop_assert!(matches!(own, Linked::Group(_)) && links.device(Side::Layout, finger) == own, "{} {:?}", finger, own);
+        }
+        for DeviceGroup { layout, schematic, .. } in links.device_groups() {
+            let drawn: Vec<usize> = layout.iter().flatten().map(|name| instance_of(name)).collect();
+            let asked: Vec<usize> = schematic.iter().flatten().map(|name| instance_of(name)).collect();
+            prop_assert!(drawn.iter().all(|instance| asked.contains(instance)));
+            let channels: Option<u64> = schematic.iter().flatten().map(|name| links.channels(name)).sum();
+            let truth = drawn.len() as u64 + u64::from(touched.is_some_and(|touched| asked.contains(&touched)));
+            prop_assert_eq!(channels, (how != ParallelTransistors::AddWidths).then_some(truth), "{:?} {:?}", layout, schematic);
+        }
+    }
 
     /// Whatever pairing is possible stays within the groups, so a pair on its own is in every possible pairing.
     #[test]

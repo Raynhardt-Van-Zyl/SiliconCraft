@@ -89,6 +89,47 @@ fn refuses_whatever_could_run_or_read_something() {
     assert!(refusal(".save v(out) > /tmp/x", Role::Circuit).contains("only names of signals"));
 }
 
+/// ngspice 42 skips a line behind `$` or `//` as it does one behind `*`. A `;` ends the card above it, and ngspice 42 says nothing
+/// of the `+` lines that follow.
+#[test]
+fn a_line_that_is_a_comment_is_skipped_or_refused() -> Result<()> {
+    let text = "$ note\n.param a=1\n$ it's\n  // a (note\n\t$x\n+ b=2\n//\n$";
+    let mut cards = Vec::new();
+    each_card(text.as_bytes(), "the text", |card| {
+        cards.push(card.to_owned());
+        Ok(())
+    })?;
+    assert_eq!(cards, [".param a=1  b=2"]);
+    assert_eq!(check(text.as_bytes(), Role::Models, "the text"), Ok(vec![]));
+    for text in [".param a=1\n; note\n+ b=2", ".param a=1\n;", "r1 1 0 1k\n  ;note\n"] {
+        assert!(refusal(text, Role::Models).contains("line 2 of the text: it starts with ; and ngspice 42 would lose the lines with +"), "{text:?}");
+    }
+    // What is refused in a card is refused here as well, and so is a card that would continue nothing.
+    for (text, expected) in [("$ a \\", "backslash"), ("// `calc`", "backquote"), ("$ \u{b5}", "ASCII"), ("$ x\n+ y", "none before it")] {
+        assert!(refusal(text, Role::Models).contains(expected), "{text:?}");
+    }
+    Ok(())
+}
+
+/// Another reader could take the comment for the file, and `tt` for its section.
+#[test]
+fn a_comment_on_a_section_is_refused_for_what_it_is() {
+    for card in [".lib tt ; typical", ".lib tt $ typical", ".LIB tt // typical", ".lib tt;x"] {
+        assert!(refusal(card, Role::Models).contains("line 1 of the text: another reader could take the comment for a file"), "{card}");
+    }
+}
+
+/// ngspice 42 reads `tnom=27-2` as 27 and says nothing.
+#[test]
+fn a_sum_is_no_value_of_an_option() -> Result<()> {
+    for value in ["27-2", "25-", "1e-3+1", "2.5e1-3"] {
+        let refused = refusal(format!(".options tnom={value} reltol=1m"), Role::Circuit);
+        assert!(refused.contains(&format!("the value {value:?} of the option \"tnom\" is neither a number")), "{refused}");
+    }
+    let values = ["27", "-2.5e1", "1E-3", "+.5", "1.", "1.0u", "1meg", "1e-12s", "{27-2}", "'27-2'"].map(|value| format!(".options tnom={value}\n"));
+    check(values.concat().as_bytes(), Role::Circuit, "the text").map(drop)
+}
+
 /// ngspice reads `0` there, so `{2*(gnd)}` is 0 and a resistor with this model has a thousandth of an ohm.
 #[test]
 fn refuses_to_define_gnd_as_anything_but_a_net() -> Result<()> {

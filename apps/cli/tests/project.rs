@@ -12,12 +12,16 @@ use siliconcraft_geometry::{Path as WirePath, PathEnd, Point, Polygon, Rect, Rot
 
 #[path = "project/add_package.rs"]
 mod add_package;
+#[path = "project/ihp.rs"]
+mod ihp;
 #[path = "project/labels.rs"]
 mod labels;
 #[path = "project/lef.rs"]
 mod lef;
 #[path = "project/lvs.rs"]
 mod lvs;
+#[path = "project/merge.rs"]
+mod merge;
 #[path = "project/nets.rs"]
 mod nets;
 #[path = "project/oasis.rs"]
@@ -913,7 +917,13 @@ fn drc_reports_each_violation_with_markers_coverage_and_provenance() {
     assert_eq!(text.status.code(), Some(2));
     let text = String::from_utf8(text.stdout).unwrap();
     let reason = format!("  M1.density: {DENSITY_REASON}");
-    for expected in ["Failed: 2 violation(s)", "Unsupported rules M1.density", &reason, "marker (100, 0) (150, 0) (150, 40) (100, 40) nm"] {
+    for expected in [
+        "Failed: 2 violation(s)",
+        "\n2 rule(s) checked, 1 not checked\n",
+        "Unsupported rules M1.density",
+        &reason,
+        "marker (100, 0) (150, 0) (150, 40) (100, 40) nm",
+    ] {
         assert!(text.contains(expected), "{text}");
     }
     assert_eq!(siliconcraft_storage::load(&sandbox.0.join("amplifier")).unwrap().1, before);
@@ -934,6 +944,20 @@ fn drc_passes_only_the_rules_it_checked() {
     let output = drc(&unchecked, "AMP", &["--json"]);
     assert_eq!(output.status.code(), Some(2), "a run that checked nothing is not a pass");
     assert_eq!(serde_json::from_slice::<Value>(&output.stdout).unwrap()["status"], "not_verified");
+}
+
+/// A build with the files of a PDK is in the tests of `siliconcraft-pdk`, with made-up ones.
+#[test]
+fn build_pdk_refuses_a_folder_that_is_not_the_pdk() {
+    let sandbox = Sandbox::new();
+    fs::create_dir(sandbox.0.join("other")).unwrap();
+    let build = |extra: &[&str]| sandbox.cli().args(["build-pdk", "ihp-sg13g2", "other", "--into", "packages"]).args(extra).output().unwrap();
+    for extra in [&[][..], &["--revision", &"0".repeat(40)]] {
+        let output = build(extra);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(stderr(&output).contains("LICENSE") && !stderr(&output).contains("State the commit"), "{output:?}");
+    }
+    assert!(!sandbox.0.join("packages").exists());
 }
 
 /// The same layout with and without the permissions of the package.
@@ -1277,6 +1301,52 @@ fn an_imported_layout_can_be_edited_and_exported_again() {
 }
 
 #[test]
+fn a_package_maps_the_layers_of_a_gdsii_file() {
+    let sandbox = Sandbox::new();
+    project_with_rules(&sandbox, "rules = []");
+    let run = |args: &[&str]| sandbox.cli().args(args).output().unwrap();
+    let read = |file: &str| fs::read(sandbox.0.join(file)).unwrap();
+    // The two layers of the package have the pairs 5/0 and 6/0.
+    let export = |file: &str, maps: &[&str]| run(&[&["export-gds", "amplifier", "CROSS", file, "--library", "analog"][..], maps].concat());
+    stdout(&export("pdk.gds", &PDK));
+    stdout(&export("maps.gds", &["--layer-map", "11=5/0", "--layer-map", "12=6/0"]));
+    assert_eq!(read("pdk.gds"), read("maps.gds"));
+    stdout(&export("other.gds", &["--layer-map", "11=5/0", "--layer-map", "12=6/1"]));
+
+    stdout(&run(&["add-library", "amplifier", "incoming"]));
+    let import = |file: &str, maps: &[&str]| run(&[&["import-gds", "amplifier", file, "--library", "incoming"][..], maps].concat());
+    let design = read("amplifier/design.json");
+    let both = ["--pdk", "process", "--layer-map", "11=5/0"];
+    let refusals = [
+        (import("other.gds", &PDK), "unmapped GDSII pair 6/1 on "),
+        (import("pdk.gds", &both), "--pdk already maps the layers that its package declares"),
+        (export("both.gds", &both), "--pdk already maps the layers that its package declares"),
+    ];
+    for (output, reason) in refusals {
+        assert!(stderr(&output).contains(reason), "{}", stderr(&output));
+    }
+    // Another package than the one of the project, and a project without one.
+    fs::create_dir(sandbox.0.join("second")).unwrap();
+    for file in ["pdk.toml", "layers.toml", "rules.toml"] {
+        fs::write(sandbox.0.join("second").join(file), String::from_utf8(read(&format!("process/{file}"))).unwrap().replace("'1.0'", "'2.0'"))
+            .unwrap();
+    }
+    stdout(&run(&["new", "unbound"]));
+    stdout(&run(&["add-library", "unbound", "incoming"]));
+    for args in [
+        &["import-gds", "amplifier", "pdk.gds", "--library", "incoming", "--pdk", "second"],
+        &["import-gds", "unbound", "pdk.gds", "--library", "incoming", "--pdk", "process"],
+    ] {
+        assert!(!stderr(&run(args)).is_empty());
+    }
+    assert_eq!(read("amplifier/design.json"), design);
+
+    stdout(&import("pdk.gds", &PDK));
+    stdout(&run(&[&["export-gds", "amplifier", "CROSS", "again.gds", "--library", "incoming", "--gds-library", "analog"][..], &PDK].concat()));
+    assert_eq!(read("again.gds"), read("pdk.gds"));
+}
+
+#[test]
 fn shows_help_and_refuses_invalid_usage() {
     let sandbox = Sandbox::new();
     let help = sandbox.cli().args(["--help"]).output().unwrap();
@@ -1324,6 +1394,7 @@ fn every_command_says_the_version_and_does_nothing_else() {
         "schematic create chip INV --library work --version",
         "simulate --version",
         "simulate chip INV --version --help",
+        "merge chip --version",
     ] {
         let output = run(line);
         assert_eq!((output.status.code(), stdout(&output)), (Some(0), concat!("siliconcraft-cli ", env!("CARGO_PKG_VERSION"), "\n")), "{line}");

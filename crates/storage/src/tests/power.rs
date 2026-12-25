@@ -432,6 +432,85 @@ fn a_power_loss_while_a_package_is_added_leaves_the_project_with_or_without_it()
     Ok(())
 }
 
+/// What a merge replaces is in the copy or still in its place, also after another program has opened the project, saved
+/// something else and cleaned up. A folder with the name of a copy is always a whole one.
+#[test]
+fn a_power_loss_takes_nothing_away_that_a_merge_replaces() -> Result<()> {
+    let (old, new) = versions()?;
+    let mut other = new.clone();
+    other.create_library("other")?;
+    for rules in [Rules::Unordered, Rules::Ordered] {
+        let dir = project(&old)?;
+        let (before, files) = (tree(dir.path()), snapshot(dir.path()));
+        let copy: Tree = kept::copy_of(&files).into_iter().map(|(path, bytes)| (path, Some(bytes))).collect();
+        let done = operations(|| drop(kept::replace(dir.path(), &new, &mut one_thread(), &|_| Ok(())).unwrap()));
+        let mut disk = Disk::new(dir.path(), &before, rules);
+        let (mut seen, mut replaced, mut undone) = (BTreeSet::new(), 0, 0);
+        for moment in 0..=done.len() {
+            for left in disk.after_any_power_loss().into_iter().map(with_plain_names) {
+                let context = || format!("{rules:?}, power lost after {:?}, which leaves {:?}", &done[..moment], left.keys());
+                let in_copy =
+                    |(path, bytes): (&String, &Option<Vec<u8>>)| Some((path.strip_prefix("before-merge-1/")?.to_owned(), Some(bytes.clone()?)));
+                let has_copy = left.contains_key("before-merge-1");
+                assert!(!has_copy || left.iter().filter_map(in_copy).eq(copy.clone()), "a part of a copy\n{}", context());
+                // Nothing can be lost yet while the old files are there and nothing asks for others.
+                let is_untouched = !left.contains_key(JOURNAL_DIR) && before.iter().all(|(path, bytes)| left.get(path) == Some(bytes));
+                if is_untouched || !seen.insert(left.clone()) {
+                    continue;
+                }
+                let scratch = Scratch::new();
+                write_tree(scratch.path(), &left);
+                let opened = load(scratch.path()).unwrap_or_else(|refusal| panic!("{refusal}\n{}", context())).1;
+                save(scratch.path(), &other)?;
+                if opened == old {
+                    undone += 1;
+                } else {
+                    replaced += 1;
+                    assert_eq!(opened, new, "{}", context());
+                    assert_eq!(snapshot(&scratch.path().join("before-merge-1")), kept::copy_of(&files), "{}", context());
+                }
+            }
+            if let Some(operation) = done.get(moment) {
+                disk.apply(operation);
+            }
+        }
+        assert!(replaced > 5, "{rules:?}: {replaced} and {undone}");
+    }
+    Ok(())
+}
+
+/// A save that fails before its commit takes its copy away. A part of that copy may never have the name of a whole one.
+#[test]
+fn a_power_loss_after_a_failed_merge_leaves_no_part_of_a_copy() -> Result<()> {
+    let (old, new) = versions()?;
+    for rules in [Rules::Unordered, Rules::Ordered] {
+        let dir = project(&old)?;
+        let before = tree(dir.path());
+        let copy: Tree = kept::copy_of(&snapshot(dir.path())).into_iter().map(|(path, bytes)| (path, Some(bytes))).collect();
+        let done = operations(|| assert!(kept::replace(dir.path(), &new, &mut one_thread(), &crash_at("checked")).is_err()));
+        assert_eq!(tree(dir.path()), before);
+        let mut disk = Disk::new(dir.path(), &before, rules);
+        let mut copies = 0;
+        for moment in 0..=done.len() {
+            for left in disk.after_any_power_loss() {
+                let context = || format!("{rules:?}, power lost after {:?}, which leaves {:?}", &done[..moment], left.keys());
+                assert!(before.iter().all(|(path, bytes)| left.get(path) == Some(bytes)), "the project has changed\n{}", context());
+                if left.contains_key("before-merge-1") {
+                    let in_copy =
+                        |(path, bytes): (&String, &Option<Vec<u8>>)| Some((path.strip_prefix("before-merge-1/")?.to_owned(), Some(bytes.clone()?)));
+                    assert!(left.iter().filter_map(in_copy).eq(copy.clone()), "a part of a copy\n{}", context());
+                    copies += 1;
+                }
+            }
+            if let Some(operation) = done.get(moment) {
+                disk.apply(operation);
+            }
+        }
+        assert!(copies > 0, "{rules:?}");
+    }
+    Ok(())
+}
+
 /// The program that added the package stopped before it flushed the folder. The next one that adds it does that.
 #[test]
 fn a_package_that_is_there_already_is_there_to_stay() -> Result<()> {

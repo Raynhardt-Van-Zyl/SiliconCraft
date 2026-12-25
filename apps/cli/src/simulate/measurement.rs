@@ -2,7 +2,7 @@
 
 use siliconcraft_engine::{Crossing, Edge, Measurement, Result, WaveformSet, is_ground, measure, parse_spice_number};
 
-use super::invalid;
+use super::{Derived, invalid};
 use crate::nets::{listing, quoted};
 
 /// What a measurement can say, for the help and for refusals.
@@ -28,7 +28,7 @@ pub struct AskedMeasurement {
 }
 
 /// A value, and the unit if the measured signals settle it, or the reason why there is none.
-pub(super) type Measured = std::result::Result<(f64, Option<&'static str>), String>;
+pub(super) type Measured = std::result::Result<(f64, Option<String>), String>;
 
 impl AskedMeasurement {
     pub(super) fn parse(text: &str) -> Result<Self> {
@@ -38,8 +38,12 @@ impl AskedMeasurement {
         Ok(Self { text: words.join(" "), measurement })
     }
 
-    pub(super) fn take(&self, waveforms: &WaveformSet) -> Measured {
+    /// `derived` are the signals that were asked for. Those that there are have been put into the result.
+    pub(super) fn take(&self, waveforms: &WaveformSet, derived: &[Derived]) -> Measured {
         for name in signals(&self.measurement) {
+            if derived.iter().any(|(derivation, answer)| derivation.name() == name && answer.is_err()) {
+                return Err(format!("{} could not be derived", quoted(name)));
+            }
             if !waveforms.signals.iter().any(|signal| signal.name == *name) {
                 if name.strip_prefix("v(").and_then(|name| name.strip_suffix(')')).is_some_and(is_ground) {
                     return Err(format!("{} is the ground, which is 0 V and has no signal", quoted(name)));

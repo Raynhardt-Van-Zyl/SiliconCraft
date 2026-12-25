@@ -6,13 +6,15 @@
 //!
 //! Local packages supply process metadata, a manufacturing grid, layers, rules, vias, devices and
 //! process corners. A content hash identifies the installed revision. `siliconcraft-drc` checks the rules
-//! and says which of them it covers. Remote installation is planned.
+//! and says which of them it covers.
+//!
+//! [`build_ihp_sg13g2`] makes such a package from a downloaded copy of the IHP Open PDK. Nothing downloads a PDK.
 
 use serde::{Deserialize, Serialize};
 use siliconcraft_geometry::Coord;
 pub use siliconcraft_refusal::{Refusal, Result};
-use std::path::Path as FsPath;
 
+mod build;
 mod conductors;
 mod corners;
 mod declarations;
@@ -20,6 +22,7 @@ mod devices;
 mod fingerprint;
 mod package;
 
+pub use build::{BuildReport, BuildRequest, LeftOutLayer, NotChecked, RevisionSource, build_ihp_sg13g2};
 pub use conductors::check_conductors;
 pub use package::{LockedFile, list_installed, load, locked_file, read_layer_map, verify};
 
@@ -197,6 +200,9 @@ pub struct DeviceDef {
     /// Parameters an instance may leave out, so that the default of the model applies. Each is spelled as in
     /// `parameters`. Use [`DeviceDef::requires`], which also knows `m`.
     pub optional_parameters: Vec<String>,
+    /// The one of `parameters`, of a MOS device, that counts gate fingers. `w` is then the width of all fingers together, so
+    /// `w=2u ng=2` is two fingers of 1 um. Without it, `w` is the width of one finger for this program.
+    pub finger_count: Option<String>,
     /// How the device is drawn. Without it the device can be netlisted, but not generated or
     /// recognised in a layout. Use [`DeviceDef::mos_layout`] to get a refusal that says so.
     pub layout: Option<MosLayout>,
@@ -257,6 +263,10 @@ pub struct BulkTap {
     pub implant: Option<LayerId>,
     /// Name of the via that contacts the tap. Its bottom layer is the tap's `active`.
     pub via: String,
+    /// The side of the smallest square that a tap has to hold where it abuts other diffusion, in nanometres and on the
+    /// manufacturing grid. The surface of such diffusion has to connect the two, as silicide does. `None` means that a tap
+    /// never abuts anything.
+    pub abutted_min: Option<Coord>,
 }
 
 /// Allowed values of a drawn dimension, in nanometres and on the manufacturing grid.
@@ -368,12 +378,6 @@ impl Technology {
     fn require_layer(&self, what: &'static str, id: LayerId) -> Result<()> {
         if self.layers.iter().any(|layer| layer.id == id) { Ok(()) } else { Err(Refusal::invalid(what, format!("unknown native layer id {}", id.0))) }
     }
-}
-
-/// TODO(M2): Install a PDK version from its upstream release into `dest`, returning its lock.
-#[allow(unused_variables)] // Parameters of a stub.
-pub fn install(name: &str, version: &str, dest: &FsPath) -> Result<PdkLock> {
-    Err(Refusal::not_implemented("pdk::install", "§8"))
 }
 
 /// Read native design rule declarations. Package loading also validates their layer references.

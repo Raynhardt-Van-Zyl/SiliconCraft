@@ -14,7 +14,9 @@ instances, nets and ports, also as `BTreeMap`s keyed by id.
 
 - **Identifiers** come from one `u64` counter per database, shared by every kind of object, starting
   at 1 and never reused. Removing an object retires its id. The counter is saved with the design, so
-  ids survive save and load (DB-002).
+  ids survive save and load (DB-002). Amended on 2026-12-24 by [ADR 0008](0008-merging-branches.md): a merge of
+  two branches can give new ids to objects of the branch that is merged in, so an id that was written down
+  elsewhere keeps its meaning only along the other one.
 - **Determinism:** every collection is ordered by id, and ids follow creation order, so iterating, and
   therefore serialising, the same edits gives the same result (DB-009).
 - **Revisions:** every successful change advances the revision by one; a refused change does not

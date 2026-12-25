@@ -55,6 +55,32 @@ impl Number {
         (parse_spice_number(&text).as_ref() == Ok(&text)).then_some(text)
     }
 
+    /// A whole number below 10^18, or nothing for any other number.
+    pub(crate) fn whole(self) -> Option<u64> {
+        match self {
+            Self { negative: false, magnitude: [0, 0, ones, 0] } => Some(ones),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn from_whole(value: u64) -> Self {
+        let (ones, more) = split(u128::from(value));
+        Self { negative: false, magnitude: [0, 0, ones, more as u64] }
+    }
+
+    /// The exact quotient, or nothing if it needs more places than a number has or the divisor is 0.
+    pub(crate) fn divided_by(self, divisor: u64) -> Option<Self> {
+        let divisor = u128::from(divisor);
+        let (mut quotient, mut rest) = ([0; LIMBS], 0);
+        for (quotient, limb) in quotient.iter_mut().zip(self.magnitude).rev() {
+            // The rest is less than the divisor, so this is below 2^64 * 10^18, and the quotient is less than one limb.
+            let part = rest * LIMB + u128::from(limb);
+            *quotient = part.checked_div(divisor)? as u64;
+            rest = part % divisor;
+        }
+        (rest == 0).then_some(Self { negative: self.negative, magnitude: quotient })
+    }
+
     pub(crate) fn is_positive(self) -> bool {
         self > Self::ZERO
     }

@@ -364,6 +364,45 @@ fn the_ground_of_a_library_is_that_of_the_circuit() -> Result<()> {
     Ok(())
 }
 
+/// The port that ngspice 42 does not see can be in any text, and the refusal says where.
+#[test]
+fn a_card_that_ngspice_reads_differently_is_refused_in_every_text() {
+    let folder = std::env::temp_dir().join(format!("siliconcraft cards {}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("cells.lib");
+    let run = |library: &str, circuit: &str, testbench: &str| {
+        std::fs::write(&path, library).unwrap();
+        let netlist = parse(&format!("title\n{circuit}\n"), Dialect::Ngspice)?;
+        let models = [ModelFile { path: path.clone(), sha256: None, section: None }];
+        check_ngspice(&NgspiceJob { netlist: &netlist, testbench, models: &models, analysis: &Analysis::OperatingPoint })
+    };
+    let cell = |ports: &str| format!("* cells\n.subckt load {ports}\nR1 p gnd 1k\n.ends load");
+    let results = [
+        run(&cell("p,gnd"), "X1 y vss load", ""),
+        run(&cell("p w=1 gnd"), "X1 y vss load", ""),
+        run(&cell("p, gnd w=1"), "X1 y vss load", ""),
+        run("", "R1 y 0 1", &format!("X1 y vss load\n{}", cell("p\tw=1\n+ gnd"))),
+        run(&cell("p"), "X1 y vss load", ""),
+        run(&cell("p gnd"), "X1 y 0 load", ".model 1m r"),
+        run(&cell("p, gnd\n+ params: w=1 ; note"), "X1 y 0 load w=2", ".global vdd\nX2 (y,gnd) load"),
+    ];
+    std::fs::remove_dir_all(&folder).unwrap();
+    let library = path.display().to_string();
+    let expected = [
+        format!("line 2 of {library}: \".subckt load p,gnd\": \"p,gnd\": ngspice 42 does not split this card at a comma"),
+        format!("line 2 of {library}: \".subckt load p w=1 gnd\": \"gnd\" behind the parameter \"w\""),
+        "line 1 of the netlist: \"X1 y vss load\" connects \"vss\" to the port \"gnd\" of \"load\"".to_owned(),
+        "line 3 of the testbench: \".subckt load p w=1  gnd\": \"gnd\" behind the parameter \"w\"".to_owned(),
+        "line 1 of the netlist: \"X1 y vss load\": the number of nets is 2, but the number of ports of \"load\" is 1".to_owned(),
+        "line 1 of the testbench: ngspice 42 takes the model name \"1m\" on an element for a number".to_owned(),
+    ];
+    for (result, expected) in results.iter().zip(expected) {
+        let refused = result.as_ref().expect_err(&expected).to_string();
+        assert!(refused.contains(&expected), "{refused}");
+    }
+    assert_eq!(results[6], Ok(()));
+}
+
 #[test]
 fn reads_only_the_documented_version_line() {
     let banner =
