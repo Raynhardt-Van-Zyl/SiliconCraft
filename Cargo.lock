@@ -2849,6 +2849,8 @@ dependencies = [
  "proptest",
  "siliconcraft-connectivity",
  "siliconcraft-database",
+ "siliconcraft-geometry",
+ "siliconcraft-layout",
  "siliconcraft-netlist",
  "siliconcraft-pdk",
  "siliconcraft-refusal",

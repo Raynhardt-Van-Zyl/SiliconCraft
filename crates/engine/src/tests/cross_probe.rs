@@ -2,17 +2,14 @@
 
 use siliconcraft_lvs::{ParallelTransistors, ParameterRule, Reduction, Verdict};
 
+use super::kit::*;
 use super::*;
 use crate::cross_probe::{COMPARISONS, Limits, OUTLINES};
-use kit::*;
 
 mod fingers;
 mod ground;
-mod kit;
 mod placing;
 mod random;
-
-type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const N: Fet = Fet { in_well: false, w: 240, l: 100 };
 const WIDE: Fet = Fet { w: 480, ..N };

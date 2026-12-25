@@ -76,20 +76,21 @@ impl Region {
         rest.iter().try_fold(first, |bounds, rect| bounds.union(rect))
     }
 
-    /// Split the region into its connected islands, ordered by each island's first rectangle.
-    /// Pieces belong to one island when they share an edge of positive length. Contact at a single
-    /// point leaves them separate. Holes remain uncovered.
-    pub fn islands(&self) -> Vec<Region> {
-        // Spans are maximal within a slab, so pieces can only meet along horizontal edges. Pieces
-        // that start, or end, at the same height have disjoint spans.
+    /// Call `each` for every two rectangles that share an edge of positive length, with the index of the lower one in
+    /// [`Region::rectangles`], that of the upper one, and the length in nanometres.
+    ///
+    /// Spans are maximal within a slab, so two rectangles only ever share a horizontal edge. The outline of the region,
+    /// holes included, is therefore the sum of the outlines of its rectangles less twice the sum of these lengths.
+    ///
+    /// This takes O(n log n) for n rectangles. The calls are in the order of the height of the edges, then from left to right.
+    pub fn contacts(&self, mut each: impl FnMut(usize, usize, u64)) {
+        // Pieces that start, or end, at the same height have disjoint spans.
         let mut starting: BTreeMap<Coord, Vec<usize>> = BTreeMap::new();
         let mut ending: BTreeMap<Coord, Vec<usize>> = BTreeMap::new();
         for (index, rect) in self.rectangles.iter().enumerate() {
             starting.entry(rect.min.y).or_default().push(index);
             ending.entry(rect.max.y).or_default().push(index);
         }
-
-        let mut parents: Vec<usize> = (0..self.rectangles.len()).collect();
         for (y, mut below) in ending {
             let Some(above) = starting.get(&y) else {
                 continue;
@@ -98,10 +99,9 @@ impl Region {
             let (mut lower, mut upper) = (0, 0);
             while let (Some(&a), Some(&b)) = (below.get(lower), above.get(upper)) {
                 let (left, right) = (&self.rectangles[a], &self.rectangles[b]);
-                if left.min.x.max(right.min.x) < left.max.x.min(right.max.x) {
-                    let (a, b) = (root(&mut parents, a), root(&mut parents, b));
-                    // The earliest rectangle stays the root.
-                    parents[a.max(b)] = a.min(b);
+                let (from, to) = (left.min.x.max(right.min.x), left.max.x.min(right.max.x));
+                if from < to {
+                    each(a, b, from.abs_diff(to));
                 }
                 if left.max.x <= right.max.x {
                     lower += 1;
@@ -110,6 +110,18 @@ impl Region {
                 }
             }
         }
+    }
+
+    /// Split the region into its connected islands, ordered by each island's first rectangle.
+    /// Pieces belong to one island when they share an edge of positive length. Contact at a single
+    /// point leaves them separate. Holes remain uncovered.
+    pub fn islands(&self) -> Vec<Region> {
+        let mut parents: Vec<usize> = (0..self.rectangles.len()).collect();
+        self.contacts(|a, b, _| {
+            let (a, b) = (root(&mut parents, a), root(&mut parents, b));
+            // The earliest rectangle stays the root.
+            parents[a.max(b)] = a.min(b);
+        });
 
         let mut islands: BTreeMap<usize, Vec<Rect>> = BTreeMap::new();
         for (index, &rect) in self.rectangles.iter().enumerate() {

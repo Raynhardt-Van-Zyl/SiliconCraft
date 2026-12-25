@@ -37,7 +37,7 @@ impl Lab {
     }
 
     fn job<'a>(&self, testbench: &'a Path, corner: Option<&'a str>) -> Result<SimulationJob<'a>> {
-        Ok(SimulationJob { view: self.session.find_schematic("work", "INV")?, testbench, corner })
+        Ok(SimulationJob { view: self.session.find_schematic("work", "INV")?, testbench, corner, parasitics: None })
     }
 
     fn file(&self, text: impl AsRef<[u8]>) -> PathBuf {
@@ -89,7 +89,7 @@ fn a_corner_is_chosen_by_name_unless_there_is_one() -> TestResult {
     let mut lab = Lab::new()?;
     let path = lab.file(TESTBENCH);
     let prepare = |session: &Session, corner| {
-        let job = SimulationJob { view: session.find_schematic("work", "INV")?, testbench: &path, corner };
+        let job = SimulationJob { view: session.find_schematic("work", "INV")?, testbench: &path, corner, parasitics: None };
         session.prepare_simulation(&job).map(|prepared| prepared.corner().section.clone())
     };
     assert_eq!(prepare(&lab.session, Some("Slow"))?, "ss");
@@ -130,7 +130,7 @@ fn the_models_come_from_the_locked_package_only() -> TestResult {
     lab.session.save()?;
     let closed = Session::open(&lab.session.dir)?;
     let path = lab.file(TESTBENCH);
-    let job = SimulationJob { view: closed.find_schematic("work", "INV")?, testbench: &path, corner: None };
+    let job = SimulationJob { view: closed.find_schematic("work", "INV")?, testbench: &path, corner: None, parasitics: None };
     assert!(reason_of(closed.prepare_simulation(&job)).contains("open the project with its installed PDK"));
     Ok(())
 }

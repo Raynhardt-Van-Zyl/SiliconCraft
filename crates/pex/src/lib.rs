@@ -3,9 +3,36 @@
 //! - Design: DESIGN_SPEC.md §4.4, §12.1
 //! - Milestone: M3-M5
 //!
-//! **Status: partly implemented.** Working, with tests: [`read_spef`], [`write_spef`] and
-//! [`back_annotate`]. [`extract`] returns [`Refusal::NotImplemented`]: it needs layer resistances and
-//! capacitances, which PDK packages do not declare yet.
+//! **Status:** [`read_spef`], [`write_spef`] and [`back_annotate`] work, and so does [`extract`] for the capacitance of
+//! wires to the substrate. The resistance of wires and the capacitance between them are not extracted. [`lumped`] turns
+//! the values into SPEF.
+//!
+//! # What is extracted
+//!
+//! The package declares two values for a layer: the capacitance to the substrate for each um2 of area and for each um of
+//! outline ([`siliconcraft_pdk::WireCapacitance`]). For each net, the value of its wire on that layer is
+//!
+//! ```text
+//! C = area × area value + edge × edge value
+//! ```
+//!
+//! The area and the edge are those of the merged layer, so shapes that overlap, abut or are drawn twice count once, and the
+//! seam between two shapes is no edge. A hole is no area, and its outline counts. Pieces that only meet at a point keep all
+//! their edges. The value of a net is the sum over its layers. Everything is calculated in whole numbers, and nothing is
+//! rounded: with 40 aF/um2 and 40 aF/um, a line of 1000 by 100 nm has 4 aF + 88 aF = 0.092 fF.
+//!
+//! **Transistors.** The part of a gate over active belongs to the transistor, whose model has its capacitance. What counts of
+//! a gate is its area outside active and the outline whose inner side is outside active. So the line where it enters active
+//! is no edge. Source, drain and taps count nothing, because their junctions belong to the model too, and neither do
+//! contacts, vias and wells. A gate of 130 by 1400 nm over 1000 nm of active leaves two ends with 52,000 nm2 and 1,060 nm.
+//!
+//! **What the number is.** It is the capacitance of each wire as if it were alone above the substrate. It shows which nets
+//! have the most wire and roughly what the wires cost. **It is neither an upper nor a lower bound.** The real capacitance can
+//! be higher, because wires beside, over and under a wire add coupling that is not counted. It can be lower too, because such
+//! wires shield each other from the substrate, and because two layers of one net above each other are both counted in full.
+//! [`LayerWire::overlapped_nm2`] says how much of a wire has another conductor over or under it.
+//!
+//! The same values serve every process corner and temperature.
 //!
 //! # What SPEF is read
 //!
@@ -34,6 +61,8 @@
 mod annotate;
 mod check;
 mod decimal;
+mod extract;
+mod lumped;
 mod names;
 mod read;
 mod write;
@@ -41,9 +70,9 @@ mod write;
 use std::sync::Arc;
 
 pub use annotate::{Annotated, TotalDifference, back_annotate};
+pub use extract::{LayerWire, NetWires, Wires, declared_capacitances, extract};
+pub use lumped::lumped;
 pub use read::read_spef;
-use siliconcraft_database::{Database, ViewId};
-use siliconcraft_pdk::Technology;
 pub use siliconcraft_refusal::{Refusal, Result};
 pub use write::write_spef;
 
@@ -256,11 +285,10 @@ impl NetParasitics {
     }
 }
 
-/// TODO(M3-M5): Extract parasitics from layout. The PDK package has to declare sheet resistances,
-/// contact resistances and layer capacitances first.
-#[allow(unused_variables)] // Stub parameters.
-pub fn extract(database: &Database, view: ViewId, technology: &Technology, mode: Mode) -> Result<Parasitics> {
-    Err(Refusal::not_implemented("pex::extract", "§4.4"))
+/// The exact sum of capacitances, each a canonical decimal in femtofarads. A sum of 1.7e20 fF or more is refused as an
+/// overflow.
+pub fn sum_capacitances<'a>(values: impl IntoIterator<Item = &'a str>) -> Result<String> {
+    decimal::sum(values.into_iter(), "pex::sum_capacitances")
 }
 
 /// Report a refusal under the public function that was called, with the place it applies to.

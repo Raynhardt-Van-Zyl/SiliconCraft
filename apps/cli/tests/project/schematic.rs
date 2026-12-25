@@ -43,8 +43,14 @@ pub(super) const WORK_PDK: &str = "--library work --pdk pdks/example/1.0.0";
 
 /// The project `chip` with the empty library `work`.
 pub(super) fn project() -> Sandbox {
+    project_with_package(|_| {})
+}
+
+/// The same with a package that is changed before the project takes it.
+pub(super) fn project_with_package(change: impl FnOnce(&Path)) -> Sandbox {
     let sandbox = Sandbox::new();
     write_documented_package(&sandbox);
+    change(&sandbox.0.join(PDK));
     run(&sandbox, &format!("new chip --pdk {PDK}"), 0);
     run(&sandbox, "add-library chip work", 0);
     sandbox

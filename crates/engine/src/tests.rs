@@ -10,12 +10,14 @@ use siliconcraft_pcell::{GeneratedCell, MosParams};
 use super::*;
 
 mod cross_probe;
+mod kit;
 mod lef;
 mod lvs;
 mod merging;
 mod nets;
 mod oasis;
 mod package;
+mod parasitics;
 mod saves;
 mod schematics;
 mod shapes;

@@ -546,7 +546,7 @@ pub(crate) fn cut(text: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use siliconcraft_database::{Database, Geometry, ViewKind};
     use siliconcraft_geometry::Point;
 
@@ -567,10 +567,9 @@ mod tests {
         Ok(())
     }
 
-    /// No small layout is known that the search gives up on, so the verdict is exchanged for that one.
-    #[test]
-    fn an_undecided_comparison_is_no_match_and_says_why() -> Result<()> {
-        let package = std::env::temp_dir().join(format!("siliconcraft-cli-package-{}", std::process::id()));
+    /// The package of docs/pdk-package-format.md in a new temporary folder with this name.
+    pub(crate) fn documented_package(name: &str) -> Result<PathBuf> {
+        let package = std::env::temp_dir().join(format!("siliconcraft-cli-{name}-{}", std::process::id()));
         let failed = |error: std::io::Error| Refusal::io("test", error.to_string());
         std::fs::create_dir_all(package.join("models")).map_err(failed)?;
         for (fence, comment) in [("```toml\n", "# "), ("```spice\n", "* ")] {
@@ -580,8 +579,15 @@ mod tests {
                 std::fs::write(package.join(name), text).map_err(failed)?;
             }
         }
+        Ok(package)
+    }
+
+    /// No small layout is known that the search gives up on, so the verdict is exchanged for that one.
+    #[test]
+    fn an_undecided_comparison_is_no_match_and_says_why() -> Result<()> {
+        let package = documented_package("lvs-package")?;
         let technology = siliconcraft_pdk::load(&package);
-        std::fs::remove_dir_all(&package).map_err(failed)?;
+        std::fs::remove_dir_all(&package).map_err(|error| Refusal::io("test", error.to_string()))?;
         let technology = technology?;
         let mut database = Database::new()?;
         let library = database.create_library("analog")?;

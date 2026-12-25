@@ -22,10 +22,11 @@ const MANIFEST: &str = "pdk.toml";
 const LAYERS: &str = "layers.toml";
 pub(super) const CORNERS: &str = "corners.toml";
 pub(super) const DEVICES: &str = "devices.toml";
+pub(super) const PARASITICS: &str = "parasitics.toml";
 pub(super) const RULES: &str = "rules.toml";
 pub(super) const VIAS: &str = "vias.toml";
 
-/// Longest device or corner file that is parsed, in bytes. Parsed TOML can take several hundred
+/// Longest device, corner or parasitics file that is parsed, in bytes. Parsed TOML can take several hundred
 /// times the memory of its text. The older declaration files have no limit, because packages that
 /// load today must keep loading.
 const MAX_PARSED_BYTES: u64 = 1024 * 1024;
@@ -131,7 +132,7 @@ fn read(
     let selecting = read_file(manifest_file)?;
     let selected = select(&selecting)?;
     for file in &files {
-        let limited = [DEVICES, CORNERS].iter().any(|name| file.relative == **name && selected.contains(name));
+        let limited = [DEVICES, CORNERS, PARASITICS].iter().any(|name| file.relative == **name && selected.contains(name));
         if limited && file.stamp.size > MAX_PARSED_BYTES {
             let reason = format!("{} has {} bytes, and at most {MAX_PARSED_BYTES} are supported", file.path.display(), file.stamp.size);
             return Err(Refusal::unsupported(WHAT, reason));
@@ -439,9 +440,9 @@ mod tests {
     }
 
     #[test]
-    fn long_device_and_corner_files_are_refused_unless_they_are_only_hashed() -> TestResult {
+    fn long_files_that_are_new_in_the_format_are_refused_unless_they_are_only_hashed() -> TestResult {
         const LIMIT: u64 = 1024 * 1024;
-        for name in [DEVICES, CORNERS, RULES] {
+        for name in [DEVICES, CORNERS, PARASITICS, RULES] {
             let root = Scratch::new()?;
             fs::write(root.0.join(MANIFEST), b"manifest")?;
             let file = File::create(root.0.join(name))?;

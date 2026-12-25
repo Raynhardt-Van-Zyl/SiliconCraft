@@ -366,7 +366,7 @@ fn the_documented_package_loads_with_its_devices_and_corners() -> std::result::R
     let scratch = Scratch::new()?;
     write_documented(&scratch.0)?;
     let names: Vec<_> = documented_files().iter().map(|(name, _)| *name).collect();
-    assert_eq!(names, ["pdk.toml", "layers.toml", "rules.toml", "vias.toml", "devices.toml", "corners.toml", "models/core.lib"]);
+    assert_eq!(names, ["pdk.toml", "layers.toml", "rules.toml", "vias.toml", "devices.toml", "corners.toml", "parasitics.toml", "models/core.lib"]);
     let technology = load(&scratch.0)?;
     assert!(verify(&technology.lock, &scratch.0)?);
 
@@ -397,6 +397,12 @@ fn the_documented_package_loads_with_its_devices_and_corners() -> std::result::R
 
     let corner = |name: &str, section: &str| Corner { name: name.into(), model_library: "models/core.lib".into(), section: section.into() };
     assert_eq!(technology.corners, [corner("typical", "tt"), corner("slow", "ss")]);
+
+    let parasitics = technology.parasitics.as_ref().ok_or("no parasitics")?;
+    assert_eq!(parasitics.source, "Made-up round values for a made-up process");
+    let values: Vec<_> = parasitics.capacitances.iter().map(|wire| (wire.layer.0, wire.area.to_string(), wire.edge.to_string())).collect();
+    let expected = [(2, "100", "50"), (11, "40", "40"), (13, "20", "30")];
+    assert_eq!(values, expected.map(|(layer, area, edge)| (layer, area.to_owned(), edge.to_owned())));
     Ok(())
 }
 
@@ -413,6 +419,7 @@ fn load_reports_the_declaration_file_that_breaks_a_reference() -> std::result::R
         ("pdk.toml", "vias_file = \"vias.toml\"\n", "", "source_drain_via refers to unknown via \"active_contact\""),
         ("pdk.toml", "grid_nm = 5", "grid_nm = 7", "min_width_nm must be a multiple of the 7 nm manufacturing grid"),
         ("corners.toml", "models/core.lib", "models/none.lib", "corners.toml: corner \"typical\" has model_library \"models/none.lib\""),
+        ("parasitics.toml", "layer = 13", "layer = 1", "parasitics.toml: layer \"active\" (ID 1) is the active of device \"nmos_core\""),
     ] {
         let path = root.join(file);
         let original = fs::read_to_string(&path)?;
@@ -424,7 +431,7 @@ fn load_reports_the_declaration_file_that_breaks_a_reference() -> std::result::R
     }
     assert_eq!(load(root)?.lock, lock);
 
-    for file in ["devices.toml", "corners.toml"] {
+    for file in ["devices.toml", "corners.toml", "parasitics.toml"] {
         let original = fs::read(root.join(file))?;
         fs::write(root.join(file), b"\xff")?;
         assert!(matches!(load(root), Err(Refusal::Invalid { reason, .. }) if reason.starts_with(file)));
@@ -473,7 +480,7 @@ fn a_package_that_does_not_use_the_field_names_no_conductor() -> std::result::Re
 }
 
 #[test]
-fn packages_without_device_and_corner_settings_keep_their_fingerprint() -> std::result::Result<(), Box<dyn std::error::Error>> {
+fn packages_without_the_newer_settings_keep_their_fingerprint() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let scratch = Scratch::new()?;
     let root = &scratch.0;
     write_release(root, "example", "1")?;
@@ -481,10 +488,10 @@ fn packages_without_device_and_corner_settings_keep_their_fingerprint() -> std::
         fs::write(root.join(file), b"opaque companion \xff")?;
     }
     let technology = load(root)?;
-    assert!(technology.devices.is_empty() && technology.corners.is_empty());
+    assert!(technology.devices.is_empty() && technology.corners.is_empty() && technology.parasitics.is_none());
     // Computed outside this crate from the framing in the package format page.
     assert_eq!(technology.lock.sha256, "1e056d99f2f3b6bfba7106d8cf28b8bf384d38cfaf4353d62631a511e9174ba4");
-    for (setting, file) in [("devices_file", "../devices.toml"), ("corners_file", "corner.toml")] {
+    for (setting, file) in [("devices_file", "../devices.toml"), ("corners_file", "corner.toml"), ("parasitics_file", "Parasitics.toml")] {
         fs::write(root.join("pdk.toml"), format!("{}{setting} = {file:?}\n", manifest("example", "1")))?;
         assert!(matches!(load(root), Err(Refusal::Unsupported { reason, .. }) if reason.contains(setting)));
     }

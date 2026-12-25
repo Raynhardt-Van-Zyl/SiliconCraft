@@ -220,6 +220,34 @@ fn islands_span_the_full_coordinate_range() -> Result<()> {
     Ok(())
 }
 
+/// The contacts of a region, as `contacts` gives them.
+fn contacts_of(region: &Region) -> Vec<(usize, usize, u64)> {
+    let mut found = Vec::new();
+    region.contacts(|lower, upper, length| found.push((lower, upper, length)));
+    found
+}
+
+#[test]
+fn contacts_are_the_shared_edges_with_their_length() -> Result<()> {
+    // The ring has the pieces [0, 0, 8, 2], [0, 2, 2, 6], [6, 2, 8, 6] and [0, 6, 8, 8].
+    let ring = difference(&one(0, 0, 8, 8)?, &one(2, 2, 6, 6)?)?;
+    assert_eq!(contacts_of(&ring), [(0, 1, 2), (0, 2, 2), (1, 3, 2), (2, 3, 2)]);
+    // A slab that is staggered by 3 shares 1 of its 4.
+    let shifted = union(&one(0, 0, 4, 2)?, &one(3, 2, 7, 4)?)?;
+    assert_eq!(contacts_of(&shifted), [(0, 1, 1)]);
+    // One below two, and two below one.
+    let comb = Region::from_rectangles(vec![rect(0, 0, 9, 2), rect(0, 2, 3, 4), rect(5, 2, 9, 5)])?;
+    assert_eq!(contacts_of(&comb), [(0, 1, 3), (0, 2, 4)]);
+    // A corner is no edge, and neither is a gap.
+    for apart in [rect(4, 2, 7, 4), rect(0, 3, 4, 5), rect(5, 0, 7, 2)] {
+        assert_eq!(contacts_of(&Region::from_rectangles(vec![rect(0, 0, 4, 2), apart])?), []);
+    }
+    let (lo, hi) = (Coord::MIN, Coord::MAX);
+    let steps = Region::from_rectangles(vec![rect(lo, lo, hi, 0), rect(lo, 0, hi - 1, hi)])?;
+    assert_eq!(contacts_of(&steps), [(0, 1, u64::MAX - 1)]);
+    Ok(())
+}
+
 type Cell = (Coord, Coord);
 
 #[derive(Debug)]
@@ -314,6 +342,29 @@ proptest! {
             expected.remove(&component);
         }
         prop_assert!(expected.is_empty());
+    }
+
+    /// The outline is counted in unit edges between a covered and an uncovered cell, which knows nothing of rectangles.
+    #[test]
+    fn contacts_leave_the_outline_of_the_covered_cells(added in generated_shapes(), removed in generated_shapes()) {
+        let region = |shapes: &[ModelShape]| Region::from_polygons(shapes.iter().map(|shape| shape.polygon.clone()).collect());
+        let cells = |shapes: Vec<ModelShape>| shapes.into_iter().flat_map(|shape| shape.cells).collect::<BTreeSet<_>>();
+        let region = difference(&region(&added)?, &region(&removed)?)?;
+        let covered: BTreeSet<Cell> = cells(added).difference(&cells(removed)).copied().collect();
+        let beside = |&(x, y): &Cell| [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)];
+        let outline = covered.iter().flat_map(beside).filter(|cell| !covered.contains(cell)).count();
+
+        let pieces = region.rectangles();
+        let mut total: u64 = pieces.iter().map(|piece| 2 * (piece.min.x.abs_diff(piece.max.x) + piece.min.y.abs_diff(piece.max.y))).sum();
+        let mut pairs = BTreeSet::new();
+        for (lower, upper, length) in contacts_of(&region) {
+            let (a, b) = (&pieces[lower], &pieces[upper]);
+            prop_assert_eq!(a.max.y, b.min.y);
+            prop_assert_eq!(length, (a.min.x.max(b.min.x)..a.max.x.min(b.max.x)).count() as u64);
+            prop_assert!(length > 0 && pairs.insert((lower, upper)));
+            total -= 2 * length;
+        }
+        prop_assert_eq!(total, outline as u64);
     }
 
     #[test]

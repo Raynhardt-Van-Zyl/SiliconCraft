@@ -30,6 +30,7 @@ fn technology(layers: &[(u32, &str)]) -> Technology {
         rules: Vec::new(),
         devices: Vec::new(),
         corners: Vec::new(),
+        parasitics: None,
     }
 }
 

@@ -20,7 +20,8 @@ use siliconcraft_pdk::{self as pdk, Corner};
 use siliconcraft_storage as storage;
 use siliconcraft_waveform::{Derivation, Quantity, WaveformSet, check_derivations, check_for_analysis, write_csv};
 
-use crate::{Refusal, Result, SchematicErc, Session, ViewId, quoted};
+use crate::parasitics::{SimulatedWires, WiredCell};
+use crate::{CompareOptions, Refusal, Result, SchematicErc, Session, ViewId, quoted};
 
 const WHAT: &str = "engine::Session::simulate";
 /// The longest testbench that is read, in bytes. Its cards take many times that in memory.
@@ -37,6 +38,9 @@ pub struct SimulationJob<'a> {
     pub testbench: &'a Path,
     /// A process corner of the verified package, by its name in any case. It can be left out if there is one.
     pub corner: Option<&'a str>,
+    /// Add the capacitance that the wires of the cell's layout have to the substrate, as [`Session::extract_wires`] calculates
+    /// it. These are the options of its comparison with the schematic. With `None` all wires are ideal.
+    pub parasitics: Option<&'a CompareOptions>,
 }
 
 /// The result of a simulation, with what it came from.
@@ -53,6 +57,8 @@ pub struct Simulation {
     pub testbench: FileRecord,
     /// The electrical rule check of the schematic. A violation does not stop a simulation, so look at the status.
     pub erc: SchematicErc,
+    /// What the wires of the layout added to the circuit. `None` if no wire has a capacitance here.
+    pub parasitics: Option<SimulatedWires>,
     /// The revision of the design, the PDK lock, and ngspice with its version.
     pub provenance: Provenance,
 }
@@ -67,6 +73,7 @@ pub struct PreparedSimulation {
     model: ModelFile,
     testbench: FileRecord,
     erc: SchematicErc,
+    parasitics: Option<SimulatedWires>,
 }
 
 fn invalid(reason: impl Into<String>) -> Refusal {
@@ -154,6 +161,17 @@ impl Session {
     /// - The first line looks like a card. SPICE takes the first line for the title, so the element would be lost.
     /// - An AC analysis has no source with an AC magnitude, so that every signal would be zero.
     ///
+    /// # The wires of the layout
+    ///
+    /// With [`SimulationJob::parasitics`], the cell is replaced by its flat circuit with one capacitor for each net, from the
+    /// layout of the same cell at the same revision. The capacitors go to the net that the substrate is on. Waveforms cannot
+    /// carry a warning, so this is refused if the layout does not match the schematic, or if a net of the schematic has wire on a
+    /// layer without a declared value. [`crate::LayoutWires`] says why there is a value for a net or none.
+    ///
+    /// All nets, and the devices directly in the cell, keep their names. A device below it has a longer one in ngspice:
+    /// `@m.x1.x1.mn[id]` becomes `@m.x1.m.x1.mn[id]`. A `.save` card with the old one is refused, because ngspice would write
+    /// zeros for it.
+    ///
     /// # The corner
     ///
     /// Its model library must be the file that the PDK lock of the project covers. The package is hashed again for
@@ -162,12 +180,17 @@ impl Session {
         let technology = self.technology()?;
         let corner = pick_corner(&technology.corners, job.corner)?.clone();
         let (bytes, testbench) = adapters::read_input(job.testbench, MOST_TESTBENCH_BYTES)?;
-        let drawn = self.schematic_netlist(job.view)?;
-        let (circuit, analysis) = join(&bytes, drawn.netlist).map_err(|refusal| about_testbench(&testbench.path, refusal))?;
+        let mut drawn = self.schematic_netlist(job.view)?;
+        let mut wired = job.parasitics.map(|options| self.wired_cell(WHAT, job.view, options)).transpose()?;
+        if let (Some(wired), Some(cell)) = (&mut wired, drawn.netlist.subcircuits.last_mut()) {
+            *cell = std::mem::take(&mut wired.circuit);
+        }
+        let joined = join(&bytes, drawn.netlist, wired.as_mut()).map_err(|refusal| about_testbench(&testbench.path, refusal));
+        let (circuit, analysis) = joined?;
         let package = self.package.as_deref().ok_or_else(|| unsupported("the project is not open with its installed PDK"))?;
         let library = pdk::locked_file(&technology.lock, package, &corner.model_library)?;
         let model = ModelFile { path: library.path, sha256: Some(library.sha256), section: Some(corner.section.clone()) };
-        let prepared = PreparedSimulation { circuit, analysis, corner, model, testbench, erc: drawn.erc };
+        let prepared = PreparedSimulation { circuit, analysis, corner, model, testbench, erc: drawn.erc, parasitics: wired.map(|cell| cell.wires) };
         adapters::check_ngspice(&prepared.job())?;
         Ok(prepared)
     }
@@ -195,6 +218,11 @@ impl PreparedSimulation {
         &self.circuit
     }
 
+    /// What the wires of the layout added to the circuit, if the job asked for it.
+    pub fn parasitics(&self) -> Option<&SimulatedWires> {
+        self.parasitics.as_ref()
+    }
+
     /// Refuse a signal that this analysis cannot give, such as the phase of a signal of a transient or a voltage added to a
     /// current. [`check_for_analysis`] says what is checked. A signal that does not exist is only found after the run.
     pub fn check_derivations(&self, derivations: &[Derivation]) -> Result<()> {
@@ -215,14 +243,14 @@ impl PreparedSimulation {
     /// Run ngspice, as [`Session::simulate`] does. The result is that of the design as it was when it was checked.
     pub fn run(self, tool: &ToolVersion, workdir: &Path, options: &RunOptions) -> Result<Simulation> {
         let (waveforms, run) = adapters::run_ngspice(tool, &self.job(), workdir, options)?;
-        let Self { analysis, corner, testbench, erc, .. } = self;
+        let Self { analysis, corner, testbench, erc, parasitics, .. } = self;
         let provenance = Provenance {
             revision: erc.provenance.revision,
             pdk: erc.provenance.pdk.clone(),
             tool: run.tool.tool.name().to_owned(),
             tool_version: run.tool.version.clone(),
         };
-        Ok(Simulation { waveforms, run, corner, analysis, testbench, erc, provenance })
+        Ok(Simulation { waveforms, run, corner, analysis, testbench, erc, parasitics, provenance })
     }
 }
 
@@ -252,8 +280,9 @@ fn about_testbench(path: &Path, refusal: Refusal) -> Refusal {
 }
 
 /// Read a testbench and put the drawn subcircuits, of which the last is the cell, into it. Returns the whole circuit
-/// without the analysis, and the analysis.
-fn join(testbench: &[u8], drawn: Netlist) -> Result<(Netlist, Analysis)> {
+/// without the analysis, and the analysis. If the cell has the capacitance of its wires, `wired` learns which other drawn cells
+/// have none.
+fn join(testbench: &[u8], drawn: Netlist, wired: Option<&mut WiredCell>) -> Result<(Netlist, Analysis)> {
     let text = std::str::from_utf8(testbench).map_err(|error| {
         let line = testbench[..error.valid_up_to()].iter().filter(|&&byte| byte == b'\n').count() + 1;
         invalid(format!("line {line} is not valid UTF-8"))
@@ -262,7 +291,11 @@ fn join(testbench: &[u8], drawn: Netlist) -> Result<(Netlist, Analysis)> {
     let mut circuit = netlist::parse(text, Dialect::Ngspice)?;
     check_title(&circuit, &drawn)?;
     check_names(&circuit, &drawn)?;
-    check_instances(&circuit, &drawn)?;
+    let others = check_instances(&circuit, &drawn)?;
+    if let (Some(wired), Some(cell)) = (wired, drawn.subcircuits.last()) {
+        refuse_moved_devices(&circuit, &cell.name, &wired.moved)?;
+        wired.wires.ideal_cells = others;
+    }
     let analysis = take_analysis(&mut circuit)?;
     circuit.subcircuits.splice(0..0, drawn.subcircuits);
     Ok((circuit, analysis))
@@ -389,8 +422,49 @@ fn nets(circuit: &Subcircuit) -> impl Iterator<Item = &String> {
     circuit.ports.iter().chain(devices).chain(circuit.instances.iter().flat_map(|instance| &instance.connections))
 }
 
-/// Check how the testbench places the drawn cells, and that its main circuit leads to the last of them.
-fn check_instances(circuit: &Netlist, drawn: &Netlist) -> Result<()> {
+/// Refuse to save a value of a device below the cell by the name that it has without the capacitance of wires. ngspice 42 warns
+/// about a device that is not there, and writes zeros for it.
+fn refuse_moved_devices(circuit: &Netlist, cell: &str, moved: &BTreeMap<String, String>) -> Result<()> {
+    let main = std::iter::once((String::new(), &circuit.instances));
+    let own = circuit.subcircuits.iter().map(|own| (folded(&own.name), &own.instances));
+    let masters: BTreeMap<(String, String), String> = main
+        .chain(own)
+        .flat_map(|(own, instances)| instances.iter().map(move |instance| ((own.clone(), folded(&instance.name)), folded(&instance.subcircuit))))
+        .collect();
+    let cell = folded(cell);
+    let saved = circuit.directives.iter().filter_map(|card| if let Directive::Save(names) = card { Some(names) } else { None }).flatten();
+    for signal in saved.filter(|signal| signal.starts_with('@')) {
+        // Such as @m.x1.x1.mn[id]: the kind of the device, the instances from the main circuit down, and the device.
+        let device = signal[1..].split('[').next().unwrap_or_default();
+        let Some((kind, mut path)) = device.split_once('.') else { continue };
+        let mut own = String::new();
+        while own != cell {
+            let Some((instance, rest)) = path.split_once('.') else { break };
+            let Some(master) = masters.get(&(own.clone(), folded(instance))) else { break };
+            (own, path) = (master.clone(), rest);
+        }
+        if own != cell {
+            continue;
+        }
+        let path = folded(path);
+        let ends = path.match_indices('.').map(|(at, _)| at).chain([path.len()]);
+        if let Some((end, name)) = ends.filter_map(|end| Some((end, moved.get(&path[..end])?))).next() {
+            let (above, below) = signal.split_at(1 + device.len() - path.len());
+            let rest = &below[end..];
+            let reason = format!(
+                "it saves {}, but with the capacitance of wires the cell is one flat circuit, in which this {kind} device is {}",
+                quoted(signal),
+                quoted(&format!("{above}{}{rest}", folded(name)))
+            );
+            return Err(invalid(reason));
+        }
+    }
+    Ok(())
+}
+
+/// Check how the testbench places the drawn cells, and that its main circuit leads to the last of them. Returns the others that
+/// the main circuit leads to without going through a drawn cell.
+fn check_instances(circuit: &Netlist, drawn: &Netlist) -> Result<Vec<String>> {
     let cells: BTreeMap<String, &Subcircuit> = drawn.subcircuits.iter().map(|cell| (folded(&cell.name), cell)).collect();
     let top = drawn.subcircuits.last().ok_or_else(|| invalid("the schematic gives no circuit"))?;
     let circuits = || std::iter::once((None, &circuit.instances)).chain(circuit.subcircuits.iter().map(|own| (Some(&own.name), &own.instances)));
@@ -473,7 +547,8 @@ fn check_instances(circuit: &Netlist, drawn: &Netlist) -> Result<()> {
         );
         return Err(invalid(reason));
     }
-    Ok(())
+    let others = drawn.subcircuits.iter().filter(|cell| !cell.name.eq_ignore_ascii_case(&top.name) && seen.contains(&folded(&cell.name)));
+    Ok(others.map(|cell| cell.name.clone()).collect())
 }
 
 fn card_name(directive: &Directive) -> Option<&'static str> {

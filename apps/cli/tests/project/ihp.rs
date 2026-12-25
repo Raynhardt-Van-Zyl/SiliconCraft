@@ -457,6 +457,7 @@ fn drawn_circuits_lead_to_the_fingers_of_cells_that_were_imported_before_the_pac
         draw("netlist", &[&[&file[..]], &with_pdk[..]].concat());
         let drawn = [&[name][..], &with_pdk, &["--netlist", &file, "--top", name, "--merge", "multipliers"]].concat();
         assert!(on_cells(&sandbox, "lvs bare", &drawn, 0).contains("\nMatched: "));
+        assert!(on_cells(&sandbox, "pex bare", &[&[name][..], &with_pdk].concat(), 1).contains(" declares no capacitance of wires: "));
 
         let probe = |question: &[&str], code: i32| -> Value {
             serde_json::from_str(&on_cells(&sandbox, &format!("probe bare {name}"), &[question, &with_pdk, &["--json"]].concat(), code)).unwrap()

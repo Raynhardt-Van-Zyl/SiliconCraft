@@ -1,8 +1,10 @@
-//! Schematics and layouts drawn from an empty project, for probing between them.
+//! Schematics and layouts drawn from an empty project, for comparing them and probing between them.
 
 use siliconcraft_schematic as schematic;
 
 use super::*;
+
+pub(super) type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub(super) const ACTIVE: LayerId = LayerId(1);
 pub(super) const GATE: LayerId = LayerId(2);

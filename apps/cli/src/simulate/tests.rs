@@ -36,6 +36,10 @@ fn reads_every_option() {
     assert_eq!((least.pdk.as_path(), least.testbench.as_path()), (Path::new("pdk"), Path::new("tb.cir")));
     assert_eq!((least.timeout, least.json, least.measurements.len(), least.derivations.len()), (Duration::from_secs(600), false, 0, 0));
     assert_eq!((&least.corner, &least.waveforms, &least.ngspice, &least.run_folder), (&None, &None, &None, &None));
+    assert_eq!(least.parasitics, None);
+    assert_eq!(request(NEEDED, &["--parasitics"]).parasitics, Some(Wires::default()));
+    let wires = request(NEEDED, &["--ignore", "ad", "--parasitics", "--merge", "widths", "--ignore", "PD"]).parasitics;
+    assert_eq!(wires, Some(Wires { merge: ParallelTransistors::AddWidths, ignore: vec!["ad".into(), "PD".into()] }));
 
     let options = "--corner tt --waveforms out.csv --ngspice bin/ngspice --timeout 5 --run-folder run --json --measure";
     let more = ["max  v(Y)", "--derive", "Gain = V(Y)/v(a)", "--measure", "min v(y)", "--derive", "level=db20(gain)", "--", "chip", "-INV"];
@@ -66,6 +70,9 @@ fn refuses_arguments_that_are_missing_repeated_or_unknown() {
     for (more, expected) in [
         (&["--corner", "a", "--corner", "b"][..], "--corner is given more than once"),
         (&["--include", "x"], "unexpected option \"--include\" of simulate"),
+        (&["--merge", "widths"], "--merge says how the layout is compared with the schematic, so it needs --parasitics"),
+        (&["--ignore", "ad"], "--ignore says how the layout is compared with the schematic, so it needs --parasitics"),
+        (&["--parasitics", "--merge", "widths", "--merge", "widths"], "--merge is given more than once"),
         (&["--timeout", "0"], "--timeout \"0\" must be a whole number of seconds"),
         (&["--timeout", "1.5"], "must be a whole number"),
         (&["--timeout", "99999999999999999999"], "must be a whole number"),
@@ -91,9 +98,9 @@ fn help_lists_every_option_and_form() {
     }
     let (help, passed) = run(&SimulateCommand::Help).unwrap();
     assert!(passed && help.contains(measurement::FORMS));
-    for option in
-        ["--library", "--pdk", "--testbench", "--corner", "--derive", "--measure", "--waveforms", "--ngspice", "--timeout", "--run-folder", "--json"]
-    {
+    let options =
+        "--library --pdk --testbench --corner --derive --measure --parasitics --merge --ignore --waveforms --ngspice --timeout --run-folder";
+    for option in options.split(' ').chain(["--json"]) {
         assert!(help.contains(option), "{option}");
     }
     assert!(help.lines().all(|line| line.len() <= 112), "a line is too long for a console");

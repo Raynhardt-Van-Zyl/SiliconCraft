@@ -21,14 +21,15 @@ rules_file = "rules.toml"
 vias_file = "vias.toml"
 devices_file = "devices.toml"
 corners_file = "corners.toml"
+parasitics_file = "parasitics.toml"
 ```
 
 Name and version are directory names. The manufacturing grid is a positive integer in nanometres.
 The loader marks this schema experimental.
 
-The four `_file` settings are optional and accept only the names shown. A package file that `pdk.toml`
-doesn't name is hashed but not interpreted. `devices.toml` and `corners.toml` may each have up to 1 MiB
-(1,048,576 bytes), because parsing takes far more memory than the text.
+The five `_file` settings are optional and accept only the names shown. A package file that `pdk.toml`
+doesn't name is hashed but not interpreted. `devices.toml`, `corners.toml` and `parasitics.toml` may each have up to
+1 MiB (1,048,576 bytes), because parsing takes far more memory than the text.
 
 ## Physical layers
 
@@ -907,6 +908,71 @@ underscores.
 The loader doesn't read the model library. It doesn't check that the section or a device's model
 exists, or follow the library's own includes. `simulate` reads the library when it runs a corner. It then refuses a
 library that includes further files, holds a control block or loads code, and ngspice reports a missing model.
+
+## Capacitance of wires
+
+```toml
+# parasitics.toml
+source = "Made-up round values for a made-up process"
+
+[[wire_capacitances]]
+layer = 2
+area_af_per_um2 = 100
+edge_af_per_um = 50
+
+[[wire_capacitances]]
+layer = 11
+area_af_per_um2 = 40
+edge_af_per_um = 40
+
+[[wire_capacitances]]
+layer = 13
+area_af_per_um2 = 20
+edge_af_per_um = 30
+```
+
+`pex` and `simulate --parasitics` calculate the capacitance of the wires of a layout from this file. A package without it
+loads as before and keeps its digest, and both commands then refuse it. A SiliconCraft from before the file refuses a
+package that names it.
+
+The two values of a layer describe a wire with nothing else near it: how much capacitance it has to the substrate for each
+square micrometre of its area, and for each micrometre of its outline. One aF is a thousandth of a fF.
+
+| Field | Meaning |
+| --- | --- |
+| `source` | One line of up to 500 bytes: the document, the process condition, such as typical or maximum, and the temperature that the values hold for. Every report and every SPEF file shows it. |
+| `layer` | Native ID of a conducting layer with the purpose `drawing`, such as a metal or the gate |
+| `area_af_per_um2` | Capacitance to the substrate for each um2 of area, in aF |
+| `edge_af_per_um` | Capacitance to the substrate for each um of outline, in aF, along all sides, ends and holes |
+
+> A metal1 line `[0, 0, 1000, 100]` has 0.1 um2 and 2.2 um of outline: 0.1 × 40 aF + 2.2 × 40 aF = 92 aF, or 0.092 fF.
+
+A value is a TOML integer, or a string for decimal places, such as `"62.3"`. It is above 0, at most 1,000,000 and has at
+most 6 decimal places. **Both values are required, and neither can be 0.** Without its outline, the line above would have
+4 of its 92 aF, and nothing about that number would look wrong.
+
+**Where to find them.** Process documents list them as area and fringe or perimeter capacitance to the substrate, often as a
+typical and a maximum. Take both from the same condition. In a LEF file they are `CAPACITANCE CPERSQDIST`, in pF per um2, and
+`EDGECAPACITANCE`, in pF per um. Multiply each by 1,000,000: `6.23E-05` becomes `"62.3"`. LEF adds them up for a wire in the
+same way. Some files have 0 for the edge, or leave out a layer. Then leave the layer out here too.
+
+**One set of values serves every corner and temperature.** The simulation of a slow corner uses them too. `source` is what
+tells a reader which condition they are from.
+
+A layer without an entry is no error. `pex` lists the wires that a layout has on it and gives no value to their nets. A
+package is refused if
+
+- an entry names an unknown layer, a layer that another entry has, or one that doesn't conduct.
+- an entry names the cut layer of a via, or a layer with another purpose than `drawing`. A pin shape over metal would
+  count twice.
+- an entry names the `active` of a device or of a bulk tap. Models describe the capacitance of junctions, from `ad`, `as`,
+  `pd` and `ps`.
+- one of the two values is missing, or is a TOML float, `"1e3"`, `"-1"` or `0`.
+- `source` is missing, is empty, or has a double quote or a control character, which a SPEF file can't hold.
+
+The wires are taken as if each were alone above the substrate. Capacitance between wires, the resistance of wires, and
+contacts and vias have no place in this format yet.
+[ADR 0009](adr/0009-parasitic-extraction.md) says what is calculated and why.
 
 ## Package identity
 

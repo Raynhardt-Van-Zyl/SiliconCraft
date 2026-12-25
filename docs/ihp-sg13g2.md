@@ -177,6 +177,9 @@ transistors. The process also makes a buried layer below wide n-wells. No comman
 **Simulation.** The package has no process corners, so `simulate` refuses. The models of the PDK include other files and need a
 compiled Verilog-A model that ngspice has to load, and `simulate` allows neither.
 
+**Wires.** The package declares no capacitance of wires, so `pex` and `simulate --parasitics` refuse it. The LEF file of the PDK has
+values for the seven metals, but it does not say which condition they are for and has none for the gate. `build-pdk` does not read it.
+
 **Generators.** The functions in `crates/pcell` draw an NMOS transistor without a tap, and via arrays. They refuse the PMOS
 transistor, taps and guard rings, because the rules for the margins of active in the implant and the well are not in the package.
 So `place-layout` can place an NMOS transistor with `--no-tap`, and refuses the other ones with the rules that are missing.

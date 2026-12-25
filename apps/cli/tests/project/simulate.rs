@@ -8,7 +8,8 @@ use super::readme::{follow, shown_values};
 use super::schematic::{PDK, act, draw_inverter, project};
 use super::*;
 
-const TESTBENCH: &str = "a testbench\nVDD vdd 0 1.8\nVIN in 0 0\nX1 in out vdd 0 INV\n.dc VIN 0 1.8 0.1m\n.save v(in) v(out) i(VDD)\n.end\n";
+pub(super) const TESTBENCH: &str =
+    "a testbench\nVDD vdd 0 1.8\nVIN in 0 0\nX1 in out vdd 0 INV\n.dc VIN 0 1.8 0.1m\n.save v(in) v(out) i(VDD)\n.end\n";
 const BANNER: &str = "say ******\nsay ** ngspice-42 : Circuit level simulation program\nsay ******\n";
 /// The input, the output and the current out of the supply: a drawn inverter in outline.
 const CURVE: [[f64; 3]; 6] =
@@ -53,6 +54,13 @@ fn curve() -> String {
     raw("DC transfer characteristic", &names, &CURVE.map(|[input, output, supply]| vec![input, input, output, supply]))
 }
 
+/// What ngspice could answer for `amp_step.cir` of the README.
+pub(super) fn step() -> String {
+    let names = [("time", "time"), ("v(in)", "voltage"), ("v(out)", "voltage"), ("i(vdd)", "current")];
+    let points = [[0.0, 0.0, 1.8, 0.0], [1e-12, 0.0, 1.8, 0.0], [1.001e-12, 1.8, 1.8, 0.0], [2.4e-12, 1.8, 0.9, 0.0], [5e-12, 1.8, 0.0, 0.0]];
+    raw("Transient Analysis", &names, &points.map(Vec::from))
+}
+
 /// A project with an inverter, a testbench, and a stand-in for ngspice that does what a script says.
 pub(super) struct Lab(pub(super) Sandbox);
 
@@ -81,7 +89,7 @@ impl Lab {
         self.0.0.join(name)
     }
 
-    fn write(&self, name: &str, text: &str) {
+    pub(super) fn write(&self, name: &str, text: &str) {
         fs::write(self.path(name), text).unwrap();
     }
 
@@ -113,13 +121,13 @@ impl Lab {
     }
 
     /// Simulate the inverter with the stand-in.
-    fn simulate(&self, more: &str, code: i32) -> String {
+    pub(super) fn simulate(&self, more: &str, code: i32) -> String {
         let line = format!("simulate chip INV --library work --pdk {PDK} --testbench tb.cir --corner typical --ngspice {{}} {more}");
         let line = line.replace("{}", &format!("\"{}\"", self.ngspice().display()));
         self.run(&mut self.cli(), line.trim_end(), code)
     }
 
-    fn json(&self, more: &str, code: i32) -> Value {
+    pub(super) fn json(&self, more: &str, code: i32) -> Value {
         serde_json::from_str(&self.simulate(&format!("{more} --json"), code)).unwrap()
     }
 
@@ -299,7 +307,7 @@ fn a_session_simulates_unsaved_edits_and_does_not_change() {
 
     let tool = detect(Tool::Ngspice, Some(&lab.ngspice()), &RunOptions::default()).unwrap();
     let testbench = lab.path("tb.cir");
-    let job = SimulationJob { view, testbench: &testbench, corner: Some("slow") };
+    let job = SimulationJob { view, testbench: &testbench, corner: Some("slow"), parasitics: None };
     let result = session.simulate(&job, &tool, &lab.path("run"), &RunOptions::default()).unwrap();
     assert_eq!(session.database().unwrap(), &before);
     assert!(result.provenance.revision > revision && result.provenance.revision == before.revision().unwrap());
@@ -587,12 +595,13 @@ fn values(text: &str) -> Vec<(String, f64)> {
 #[ignore = "needs an installed ngspice"]
 fn the_installed_ngspice_gives_the_values_of_the_readme_and_of_a_calculation_by_hand() {
     let lab = Lab(Sandbox::new());
-    let commands = follow(&lab, || lab.0.cli()).into_iter();
+    let commands = follow(&lab, |_| lab.0.cli()).into_iter();
     let reports: Vec<_> = commands.filter(|(command, _)| command.starts_with("simulate ")).map(|(_, report)| report).collect();
     println!("{}", reports.join("\n\n"));
-    assert_eq!(reports.len(), 2);
+    assert_eq!(reports.len(), 4);
 
-    let mut shown = values(shown_values()).into_iter();
+    let [shown, shown_with_wires] = shown_values().map(values);
+    let mut shown = shown.into_iter();
     // The parameters of the level 1 models of each corner: the threshold, and the gain of both transistors.
     for (report, (threshold, kp_n, kp_p)) in reports.iter().zip([(0.5, 100e-6, 40e-6), (0.6, 80e-6, 30e-6)]) {
         let (supply, wide_n, wide_p, long) = (1.8, 1e-6, 2e-6, 130e-9);
@@ -614,4 +623,46 @@ fn the_installed_ngspice_gives_the_values_of_the_readme_and_of_a_calculation_by_
         }
     }
     assert_eq!(shown.next(), None);
+
+    // The input steps far above the threshold, so the output falls through the NMOS alone: with a constant current until it is as
+    // low as the input less the threshold, and below that as the integral of 1 / (2 a v - v^2) says.
+    let (gain, above, supply, middle) = (100e-6 * 1e-6 / 130e-9, 1.8 - 0.5, 1.8, 0.9);
+    let falls = 2.0 * (supply - above) / (gain * above * above) + f64::ln((2.0 * above - middle) / middle) / (gain * above);
+    let delay = |report: &str| values(report).iter().find(|(name, _)| name.starts_with("delay ")).unwrap().1;
+    assert_eq!(shown_with_wires.len(), 2);
+    for ((report, load), (_, shown)) in reports[2..].iter().zip([1e-15, 1.1712e-15]).zip(&shown_with_wires) {
+        let delay = delay(report);
+        assert!((delay / (load * falls) - 1.0).abs() < 1e-2, "{} by hand: {report}", load * falls);
+        assert!((delay / shown - 1.0).abs() < 1e-3, "the README shows {shown}: {report}");
+    }
+    let ratio = delay(&reports[3]) / delay(&reports[2]);
+    assert!((ratio / 1.1712 - 1.0).abs() < 5e-3, "{ratio}");
+}
+
+/// The layout `Amp` of the README, with 0.1048024 fF at its input.
+#[test]
+#[ignore = "needs an installed ngspice"]
+fn the_installed_ngspice_charges_the_wires_against_the_net_of_the_substrate() {
+    let lab = Lab(Sandbox::new());
+    follow(&lab, |_| lab.0.cli());
+    let simulate = |testbench: &str, more: &str, measure: &str| {
+        lab.write("wires.cir", testbench);
+        let line = format!("simulate inverter Amp --library work --pdk {PDK} --testbench wires.cir --corner typical");
+        let report = lab.run(&mut lab.0.cli(), &format!("{line} --measure \"{measure}\" {more}"), 0);
+        println!("{report}\n");
+        values(&report).iter().find(|(name, _)| name == measure).unwrap().1
+    };
+    // The voltage behind 1 megohm reaches half of a step after ln(2) R C.
+    let slow_input = "Slow input\nVDD vdd 0 1.8\nVA a 0 PULSE(0 1 1p 1f 1f 1n 2n)\nRA a in 1meg\nX1 in out vdd 0 Amp\n.tran 0.1p 400p\n.end\n";
+    let measure = "delay v(a) rising 0.5 to v(in) rising 0.5";
+    let delay = simulate(slow_input, "--parasitics", measure);
+    assert!((delay / (f64::ln(2.0) * 1e6 * 0.1048024e-15) - 1.0).abs() < 1e-2, "{delay}");
+    assert!(simulate(slow_input, "", measure).abs() < 1e-14);
+
+    // The input hangs on 1 gigaohm, so it moves with whatever its wire is against. A second cell has its input on that net.
+    let bounce = "Bounce of the substrate\nVDD vdd 0 1.8\nVSS vss 0 PULSE(0 0.1 1p 1f 1f 1n 2n)\nRA in 0 1g\nX1 in out vdd vss Amp\n\
+                  X2 vss out2 vdd vss Amp\n.tran 1f 5p\n.end\n";
+    let moved = simulate(bounce, "--parasitics", "value v(in) at 4p");
+    assert!((moved / 0.1 - 1.0).abs() < 1e-2, "{moved}");
+    assert!(simulate(bounce, "", "value v(in) at 4p").abs() < 1e-6);
 }
