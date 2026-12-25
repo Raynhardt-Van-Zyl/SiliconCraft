@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use proptest::prelude::*;
 use siliconcraft_database::PortDirection;
+use siliconcraft_netlist::net_key;
 
 use super::schematics::{OTHER, SHAPES};
 use super::*;
@@ -556,7 +557,13 @@ fn assert_same_nets(scratch: &Scratch, view: ViewId) {
     assert_eq!(shown.collect::<Vec<_>>(), known.collect::<Vec<_>>());
 
     let named = |net: &Value| list(&report["named_nets"]).iter().find(|named| named["net"] == *net).unwrap();
-    let from_other_layers = |name: &Value, net: &Value| list(&cli_names(named(net))).iter().find(|from| from[0] == *name).map(|from| from[1].clone());
+    // The names of an open can be written differently on each of its nets, and even on one net.
+    let from_other_layers = |name: &Value, net: &Value| {
+        let names = cli_names(named(net));
+        let same = list(&names).iter().filter(|from| net_key(from[0].as_str().unwrap()) == net_key(name.as_str().unwrap()));
+        let layers: BTreeSet<u64> = same.flat_map(|from| list(&from[1])).map(|layer| layer.as_u64().unwrap()).collect();
+        (!layers.is_empty()).then_some(layers)
+    };
     let kinds: [(&str, Value); 6] = [
         (
             "short",
@@ -751,6 +758,18 @@ fn the_tools_say_what_the_cli_says() {
         let answer = scratch.serve(Permission::ReadOnly).nets(view);
         assert_eq!(answer.get("pin_off_conductor_count"), changes.is_empty().then(|| json!(3)).as_ref(), "the layout is what this test needs");
     }
+}
+
+/// Two nets with one name, which the second has only from other layers and in two spellings.
+#[test]
+fn the_layers_of_a_name_are_shown_however_each_label_writes_it() {
+    let metal = [(METAL1, [0, 0, 100, 100]), (METAL1, [0, 200, 100, 300])];
+    let labels = [(METAL1, [10, 10], "B"), (METAL1_LABEL, [10, 210], "b"), (METAL1_PIN, [20, 210], "B")];
+    let (scratch, _, view) = alone(&[], &metal, &labels);
+    assert_same_nets(&scratch, view);
+    let answer = scratch.serve(Permission::ReadOnly).nets(view);
+    let open = list(&answer["problems"]).iter().find(|problem| problem["problem"] == "open").unwrap();
+    assert_eq!(open["pieces"][1]["name_from_other_layer_ids"], json!([METAL1_PIN, METAL1_LABEL]));
 }
 
 /// The layout is what the netlist draws. ngspice would simulate another circuit, and the answer has to say so.
