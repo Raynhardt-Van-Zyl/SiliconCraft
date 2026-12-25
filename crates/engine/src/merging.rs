@@ -12,7 +12,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-pub use siliconcraft_database::merge::{CellName, Change, CheckAgain, IdRun, MergeProblem, Merged, Place, Side, Version, ViewName};
+pub use siliconcraft_database::merge::{
+    CellName, Change, CheckAgain, DroppedLink, IdRun, LinkLoss, MergeProblem, Merged, Place, Side, Version, ViewName,
+};
 use siliconcraft_database::merge::{DocumentId, MergeOutcome, Other, Versions, merge};
 use siliconcraft_database::{Database, DatabaseParts, Refusal, Result};
 use siliconcraft_pdk::PdkLock;

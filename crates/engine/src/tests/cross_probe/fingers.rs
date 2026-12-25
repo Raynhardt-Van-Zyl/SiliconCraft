@@ -13,7 +13,7 @@ fn counting() -> TestResult<Chip> {
     Ok(chip)
 }
 
-fn count_fingers(chip: &mut Chip) -> TestResult {
+pub(super) fn count_fingers(chip: &mut Chip) -> TestResult {
     for device in chip.session.technology.as_mut().ok_or("no technology")?.devices.iter_mut().filter(|device| device.name != "gate_resistor") {
         device.parameters.push("ng".into());
         device.optional_parameters.push("ng".into());

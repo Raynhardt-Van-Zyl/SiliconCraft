@@ -79,7 +79,7 @@ pub struct SchematicNetlist {
 }
 
 /// The one object of a kind that a command created.
-fn created<T>(objects: Vec<Created>, pick: impl Fn(Created) -> Option<T>) -> Result<T> {
+pub(crate) fn created<T>(objects: Vec<Created>, pick: impl Fn(Created) -> Option<T>) -> Result<T> {
     objects.into_iter().find_map(pick).ok_or_else(|| Refusal::invalid("engine::schematics::created", "a command did not create what it is for"))
 }
 

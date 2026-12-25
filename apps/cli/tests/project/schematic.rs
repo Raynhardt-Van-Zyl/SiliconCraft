@@ -54,7 +54,7 @@ pub(super) fn load(sandbox: &Sandbox) -> Database {
     siliconcraft_storage::load(&sandbox.0.join("chip")).unwrap().1
 }
 
-fn view_of(database: &Database, cell: &str) -> ViewId {
+pub(super) fn view_of(database: &Database, cell: &str) -> ViewId {
     let library = database.libraries().find(|library| library.name == "work").unwrap().id;
     database.find_view(database.find_cell(library, cell).unwrap(), ViewKind::Schematic).unwrap().unwrap()
 }

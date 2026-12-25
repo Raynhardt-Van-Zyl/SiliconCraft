@@ -1,8 +1,10 @@
 //! From a schematic instance or net to its place in the layout, and back (DESIGN_SPEC.md §4.1 and §4.2).
 //!
-//! Nothing in a project links the two. [`Session::cross_probe`] compares them once, and every lookup after that reads
-//! the result. A link is a group that the comparison cannot tell apart, never one of several possible pairs.
-//! `docs/adr/0007-cross-probing.md` has the reasons.
+//! [`Session::cross_probe`] compares the two once, and every lookup after that reads the result. A link is a group that the
+//! comparison cannot tell apart, never one of several possible pairs. `docs/adr/0007-cross-probing.md` has the reasons.
+//!
+//! A cell that [`Session::place_layouts`] placed has a record of its instance. It takes no part in the links. An answer about
+//! an instance shows it apart from them, as [`InstanceAnswer::meant`], with what the comparison says about it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -23,8 +25,10 @@ pub const MAX_LISTED: usize = 1 << 18;
 /// The most channels, shapes and groups of shapes whose bounding boxes one lookup looks at.
 pub const MAX_PROBE_HITS: usize = 1 << 22;
 
+mod meant;
 mod shapes;
 
+pub use meant::{Contradiction, LinkCheck, MeantPlace};
 use shapes::ShapeIndex;
 
 /// What one lookup may take.
@@ -230,6 +234,9 @@ pub struct InstanceAnswer {
     /// Whether `bounds` is known to be around all transistors of the asked instance and no others: each of its devices has
     /// a counterpart, and each group belongs to it alone and [is whole](DeviceLink::is_whole).
     pub complete: bool,
+    /// The cell that was placed for the asked instance, if there is a record of one. Everything else here is the same with it
+    /// and without it.
+    pub meant: Option<MeantPlace>,
 }
 
 impl InstanceAnswer {
@@ -554,7 +561,7 @@ impl Session {
         const WHAT: &str = "engine::Session::probe_instance";
         self.check_current(WHAT, probe)?;
         let mut budget = Budget::new(WHAT, probe);
-        let mut answer = InstanceAnswer { links: Vec::new(), unlinked: Vec::new(), bounds: None, complete: true };
+        let mut answer = InstanceAnswer { links: Vec::new(), unlinked: Vec::new(), bounds: None, complete: true, meant: None };
         let (mut seen, mut groups) = (HashSet::new(), Vec::new());
         for device in probe.names.devices_under(path, probe.limits.listed)? {
             let name = probe.names.device_name(&device)?;
@@ -584,6 +591,7 @@ impl Session {
             }
             answer.links.push(link);
         }
+        answer.meant = self.meant_place(probe, path)?;
         Ok(answer)
     }
 

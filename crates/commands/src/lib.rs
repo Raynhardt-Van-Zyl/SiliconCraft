@@ -55,6 +55,10 @@ pub const UNDO_BYTES: usize = 1 << 30;
 ///
 /// [`Command::AppendAbstracts`] adds an abstract view to the cell of each name, and creates the cells that
 /// the library does not have. It refuses a cell that has an abstract already.
+///
+/// [`Command::PlaceFor`] places a cell in a layout for an instance in the schematic of the same cell and records which one it
+/// is. The placed cell has the name of that instance. No other command records one, and moving the placed cell keeps the
+/// record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Command {
@@ -69,6 +73,7 @@ pub enum Command {
     RemoveShape { view: ViewId, shape: ShapeId },
     PlaceInstance { view: ViewId, master: CellId, name: String, transform: Transform },
     PlaceArray { view: ViewId, master: CellId, name: String, transform: Transform, array: ArraySpec },
+    PlaceFor { view: ViewId, master: CellId, placed_for: InstanceId, transform: Transform },
     MoveInstance { view: ViewId, instance: InstanceId, transform: Transform },
     RemoveInstance { view: ViewId, instance: InstanceId },
     SetParameter { view: ViewId, instance: InstanceId, name: String, value: String },
@@ -321,6 +326,7 @@ impl Command {
             Command::RemoveShape { .. } => "layout.remove_shape",
             Command::PlaceInstance { .. } => "cell.place_instance",
             Command::PlaceArray { .. } => "cell.place_array",
+            Command::PlaceFor { .. } => "cell.place_for",
             Command::MoveInstance { .. } => "cell.move_instance",
             Command::RemoveInstance { .. } => "cell.remove_instance",
             Command::SetParameter { .. } => "cell.set_parameter",
@@ -381,6 +387,10 @@ impl Command {
             }
             Command::PlaceArray { view, master, name, transform, array } => {
                 touched.created.push(Created::Instance(database.place_array_instance(*view, *master, name, *transform, *array)?));
+                touched.view(database, *view)?;
+            }
+            Command::PlaceFor { view, master, placed_for, transform } => {
+                touched.created.push(Created::Instance(database.place_for(*view, *master, *placed_for, *transform)?));
                 touched.view(database, *view)?;
             }
             Command::MoveInstance { view, instance, transform } => {

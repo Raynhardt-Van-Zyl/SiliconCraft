@@ -73,7 +73,11 @@ impl ViewRecord {
     }
 
     pub(crate) fn has_instance_named(&self, name: &str) -> bool {
-        self.derived.ids(name).any(|id| self.instances.get(&InstanceId(id)).is_some_and(|instance| instance.name == name))
+        self.instance_named(name).is_some()
+    }
+
+    pub(crate) fn instance_named(&self, name: &str) -> Option<&Instance> {
+        self.derived.ids(name).filter_map(|id| self.instances.get(&InstanceId(id))).find(|instance| instance.name == name)
     }
 
     pub(crate) fn has_net_named(&self, name: &str) -> bool {

@@ -92,7 +92,7 @@ pub enum Problem {
 
 impl Problem {
     /// Whether it can stand for a transistor that is not in the netlist: one of the first seven.
-    pub(crate) fn may_hide_transistor(&self) -> bool {
+    pub fn may_hide_transistor(&self) -> bool {
         match self {
             Self::ChannelNotRectangle
             | Self::SeveralGates { .. }

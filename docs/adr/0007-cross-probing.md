@@ -17,6 +17,10 @@ but tests calls the generators in `crates/pcell`. A stored link would have no on
 the wish to record a link when a layout is generated or placed is still open. See
 [below](#when-a-link-is-stored-later) for what it needs.
 
+Amended on 2026-12-25 by [ADR 0010](0010-layout-of-an-instance.md): `place-layout` places the layout of an instance
+and records which one it is for. The links of this record are still worked out from the comparison alone. An answer
+about an instance also has the placed cell that the record leads to, with what the comparison says about it.
+
 ### What a link is
 
 A link is a group of transistors, or of nets, on both sides. It is read from the comparison before the
@@ -102,6 +106,7 @@ forgotten input would give a wrong answer.
 
 - **A field in the layout with the schematic instance.** Nothing writes it today, and a layout that is drawn by
   hand or imported from GDSII would have none. It would still have to be checked against the drawing.
+  (Since ADR 0010 there is such a field. It is checked, and it is no source of links.)
 - **Pairs from the mapping of the LVS report.** Simple, but a guess wherever two transistors are alike, and it
   looks like a proof.
 - **Names of layout cells that match the names of instances.** The hierarchies of the two sides may differ, and
@@ -112,7 +117,8 @@ forgotten input would give a wrong answer.
 
 ## When a link is stored later
 
-A command that places a layout for an instance could record it. The conditions that follow from the above:
+ADR 0010 has done this on 2026-12-25, under these conditions. A command that places a layout for an instance could
+record it. The conditions that follow from the above:
 
 - The field is optional and absent when it is not used, so that projects without it keep their files.
 - It holds an instance id and never a name, because ids are never used again.
@@ -124,7 +130,8 @@ A command that places a layout for an instance could record it. The conditions t
 ## Consequences and open points
 
 - Links lead to transistors and nets. A placed layout cell cannot be asked for as a whole, and is never given as
-  the counterpart of a schematic block. The path of each shape shows the placed cells.
+  the counterpart of a schematic block. The path of each shape shows the placed cells. Since ADR 0010 the cell that was
+  placed for an instance is shown beside its links.
 - Resistors, capacitors and other devices that LVS does not recognise have no counterpart. A schematic with one
   of them never matches, so all its links have the basis `NamedNets`.
 - A schematic that cannot be netlisted, or a layout that cannot be extracted, has no answers at all.

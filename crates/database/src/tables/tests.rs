@@ -383,7 +383,9 @@ fn edit(db: &mut Database, model: &mut Model, op: &Op) -> Option<(Outcome, Outco
             };
             if expected.is_ok() {
                 let id = InstanceId(model.new_id());
-                model.0.views[view].instances.insert(id, Instance { id, name: name.into(), master, transform, array, parameters: Vec::new() });
+                model.0.views[view]
+                    .instances
+                    .insert(id, Instance { id, name: name.into(), master, transform, array, parameters: Vec::new(), placed_for: None });
             }
             (result, expected)
         }

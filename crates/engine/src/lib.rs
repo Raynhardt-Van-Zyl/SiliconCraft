@@ -18,6 +18,8 @@
 //! [`Session::cross_probe`] leads from an instance or net of a schematic to its place in a layout, and from a point or
 //! a shape of the layout back. The links come from one comparison and are stored nowhere. [`CrossProbe`] says when
 //! they are out of date.
+//! [`Session::place_layouts`] generates and places the layout of schematic instances, and stores in each placed cell which
+//! instance it is for. Whatever uses that record compares it with the drawing first.
 //! [`merge_projects`] combines the designs of two Git branches in the project folder that Git has merged.
 //!
 //! `Session::simulate` runs a drawn cell in a testbench with an installed ngspice and a corner of the verified PDK.
@@ -39,7 +41,7 @@ pub use siliconcraft_connectivity::{
     UnattachedReason, UncoveredPin,
 };
 pub use siliconcraft_database::{
-    CellId, Database, Geometry, Instance, InstanceId, PathStep, Port, PortDirection, PortId, Shape, ShapeId, ViewId, ViewKind,
+    CellId, Database, Geometry, Instance, InstanceId, LayoutLink, PathStep, Port, PortDirection, PortId, Shape, ShapeId, ViewId, ViewKind,
 };
 use siliconcraft_database::{Library, LibraryId, Revision, SCHEMA_VERSION};
 use siliconcraft_drc as drc;
@@ -77,6 +79,7 @@ mod lvs;
 mod merging;
 mod nets;
 mod package;
+mod placing;
 mod schematics;
 mod shapes;
 #[cfg(not(target_family = "wasm"))]
@@ -85,15 +88,18 @@ mod simulation;
 mod tests;
 
 pub use cross_probe::{
-    CrossProbe, DeviceLink, DrawnDevice, InstanceAnswer, MAX_LISTED, MAX_PROBE_HITS, NetCounterpart, NetLink, NoLink, PlaceAnswer, PlacedDevice,
-    PlacedNet,
+    Contradiction, CrossProbe, DeviceLink, DrawnDevice, InstanceAnswer, LinkCheck, MAX_LISTED, MAX_PROBE_HITS, MeantPlace, NetCounterpart, NetLink,
+    NoLink, PlaceAnswer, PlacedDevice, PlacedNet,
 };
 pub use lef::{LefExport, LefImport};
 pub use merging::{
-    CellName, Change, CheckAgain, FileConflict, IdRun, MergeProblem, MergeRequest, Merged, Place, ProjectMerge, Side, Version, ViewName,
-    merge_projects,
+    CellName, Change, CheckAgain, DroppedLink, FileConflict, IdRun, LinkLoss, MergeProblem, MergeRequest, Merged, Place, ProjectMerge, Side, Version,
+    ViewName, merge_projects,
 };
 pub use package::{OffGridLayout, PackageFit, UncheckedLayout, UsedLayer};
+pub use placing::{
+    CellFrom, MAX_GENERATED_SHAPES, MAX_PLACED, PinMetal, PlaceReport, PlaceRequest, PlacedLayout, PresentLayout, PresentState, Which,
+};
 pub use schematics::{PinTouch, Placement, SchematicDraft, SchematicErc, SchematicNetlist, SchematicObject};
 #[cfg(not(target_family = "wasm"))]
 pub use simulation::{PreparedSimulation, Simulation, SimulationJob, read_derivations};

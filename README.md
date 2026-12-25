@@ -98,8 +98,9 @@ cargo run -p siliconcraft-cli -- merge --help
 
 ## Looking at a layout
 
-SiliconCraft has no command or window for drawing a layout yet. [Import one](#importing-a-layout-hierarchy),
-or let an [AI agent](#connecting-an-ai-agent) draw it. For this page, a
+SiliconCraft has no window for drawing a layout yet. [Import one](#importing-a-layout-hierarchy), let the program
+[draw the transistors of a schematic](#placing-the-layout-of-a-schematic), or let an
+[AI agent](#connecting-an-ai-agent) draw it. For this page, a
 [text file](docs/example-layout.jsonl) has the messages that an agent would send to draw a CMOS inverter. This
 command passes them on, and so draws the cell `Amp` in the new project:
 
@@ -556,8 +557,8 @@ a point in that channel back to `X1/MN`, and to the net `A` of the gate over it.
 The points and boxes are in nanometres in the cell's own layout. An answer has the transistors and nets of both
 sides, the box of each channel, and the placed shapes that form it.
 
-Nothing in a project links the two sides. The command compares them as [`lvs`](#comparing-a-layout-with-a-netlist)
-does, and each answer says what it rests on:
+The command compares the two sides as [`lvs`](#comparing-a-layout-with-a-netlist) does, and each answer says what it
+rests on:
 
 - **They match.** One transistor on each side is certain. Where the comparison cannot tell several apart, such as
   equal ones in parallel, all of them are listed and none is picked.
@@ -579,6 +580,42 @@ layout net with that label is still found if the connections agree.
 The shared Rust session answers the same questions for a design that is not saved yet and for a placed shape. It
 compares once for many questions, and refuses to use the result after an edit
 ([ADR 0007](docs/adr/0007-cross-probing.md)).
+
+## Placing the layout of a schematic
+
+`place-layout` draws the transistors of a cell's schematic from the rules of the package and places them in the
+layout of the cell. A cell without a layout gets one, as `INV` does here:
+
+```sh
+cargo run -p siliconcraft-cli -- place-layout ./inverter INV --library work --pdk ./pdks/example/1.0.0 --missing
+cargo run -p siliconcraft-cli -- probe ./inverter INV --library work --pdk ./pdks/example/1.0.0 --instance MN
+```
+
+`--missing` places every instance that has no placed cell yet, and `--instance MN` places that one. The report lists
+the metal of each pin. Nothing is connected: the wires are yours to draw. The transistors stand in a row with the
+distance that the spacing rules of the package ask for, and the report says what nothing checked.
+
+- **Size.** It comes from `w`, `l`, `m` and the number of fingers, exactly. A size that isn't a whole number of
+  nanometres is refused, and so is a parameter that the drawing would not show, such as `ad`, unless `--ignore` names it.
+- **What is placed.** An instance of a cell of your own gets the layout of that cell. Resistors, capacitors and other
+  devices are refused, and you draw them by hand.
+- **Generated cells.** They are in the library with the name of the PDK, and equal transistors share one. So an edit of
+  one changes every transistor that uses it. It is never overwritten, and the next transistor of that size gets a new
+  cell.
+- **After a change.** Run the command again: it places what is missing, and says which cells are no longer what the
+  schematic asks for. `--instance MN --replace` puts the right one in the same place.
+
+The project records which instance each cell was placed for. In a session, one undo takes back the cells and their
+records together. A record says what was meant and not what is drawn. So `probe` shows the placed cell apart from its
+answer, with what the comparison says about it.
+Here there are no wires yet, so the comparison can't tell, and `probe` ends with 2.
+If the drawing contradicts the record, for example because the wires of two transistors are exchanged, `probe` says as
+which instance the cell is connected and doesn't follow the record. `lvs` never uses it
+([ADR 0010](docs/adr/0010-layout-of-an-instance.md)).
+
+`place-layout --help` has the other options, such as `--at` for a position and `--dry-run`. It exits with 0 when every
+asked instance has its layout, 2 when something that was there before needs a look, and 1 when it refused and
+nothing changed.
 
 ## Reading a SPICE testbench
 

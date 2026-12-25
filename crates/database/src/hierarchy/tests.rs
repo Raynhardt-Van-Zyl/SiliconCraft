@@ -235,8 +235,15 @@ fn a_design_nested_100_000_deep_is_loaded_measured_and_flattened() -> Result<()>
     assert_eq!(flat.iter().map(|shape| (shape.path.len(), &shape.shape.geometry)).collect::<Vec<_>>(), [(DEPTH - 1, &rect(moved, 0, moved + 5, 5))]);
 
     // With the last cell placing the first, every cell contains itself.
-    let looping =
-        Instance { id: InstanceId(parts.next_id), name: "loop".into(), master: first, transform: at(0, 0), array: None, parameters: Vec::new() };
+    let looping = Instance {
+        id: InstanceId(parts.next_id),
+        name: "loop".into(),
+        master: first,
+        transform: at(0, 0),
+        array: None,
+        parameters: Vec::new(),
+        placed_for: None,
+    };
     parts.next_id += 1;
     parts.views.iter_mut().filter(|view| view.id == bottom).for_each(|view| view.instances.extend([(looping.id, looping.clone())]));
     let refused = Database::from_parts(parts);

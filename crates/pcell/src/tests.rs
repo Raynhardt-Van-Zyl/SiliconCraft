@@ -5,6 +5,7 @@ mod checker;
 mod connect;
 mod deck;
 mod measuring;
+mod names;
 mod parameters;
 mod properties;
 mod refusals;

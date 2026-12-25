@@ -77,7 +77,7 @@ fn shape(shape: &Shape) -> usize {
 }
 
 fn instance(instance: &Instance) -> usize {
-    let Instance { id: _, name, master: _, transform: _, array: _, parameters } = instance;
+    let Instance { id: _, name, master: _, transform: _, array: _, parameters, placed_for: _ } = instance;
     let texts = parameters.iter().flat_map(|(name, value)| [text(name), text(value)]);
     sum([text(name), list_block(parameters)].into_iter().chain(texts))
 }

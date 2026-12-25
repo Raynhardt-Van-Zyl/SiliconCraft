@@ -122,6 +122,13 @@ impl Op {
             11 => Command::CreateNet { view, name },
             12 => Command::CreatePort { view, name, net: pick(&nets, self.b, NetId(MISSING)), direction: PortDirection::Input },
             13 => Command::RemovePort { view, port: pick(&ports, self.b, siliconcraft_database::PortId(MISSING)) },
+            14 => {
+                let schematics = parts.views.iter().filter(|view| view.kind == ViewKind::Schematic);
+                let drawn: Vec<_> = schematics.flat_map(|view| view.instances.keys().map(|&instance| (view.cell, instance))).collect();
+                let (parent, placed_for) = pick(&drawn, self.b, (CellId(MISSING), InstanceId(MISSING)));
+                let layout = design.find_view(parent, ViewKind::Layout).ok().flatten();
+                Command::PlaceFor { view: layout.unwrap_or(view), master: cell, placed_for, transform: moved }
+            }
             _ => {
                 let placements = vec![LayoutPlacement { name: "i".into(), master: self.b % 3, transform: moved, array: None }];
                 let layout = |name: String, placements| LayoutDefinition { name, shapes: vec![(LayerId(1), rect(2))], placements };
@@ -132,7 +139,7 @@ impl Op {
 }
 
 fn op() -> impl Strategy<Value = Op> {
-    (0u8..15, 0usize..8, 0usize..8, 0u8..6).prop_map(|(kind, a, b, c)| Op { kind, a, b, c })
+    (0u8..16, 0usize..8, 0usize..8, 0u8..6).prop_map(|(kind, a, b, c)| Op { kind, a, b, c })
 }
 
 proptest! {

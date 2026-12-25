@@ -77,6 +77,7 @@ fn a_report_says_what_came_from_where_and_what_to_check() -> Result<()> {
         left_out: vec![],
         made_twice: vec![],
         renumbered: vec![],
+        dropped_links: vec![],
         check_again: vec![],
     };
     let folder = |is_new, kept: Option<&str>, later_work: Option<&str>| Folder {
@@ -116,6 +117,7 @@ fn a_report_says_what_came_from_where_and_what_to_check() -> Result<()> {
         left_out: vec![(Side::Theirs, layout("ONE"))],
         made_twice: vec![Place::Cell(cell("INV"))],
         renumbered: vec![run(12, 1, 13), run(15, 4, 20), run(u64::MAX - 1, 2, 30)],
+        dropped_links: vec![DroppedLink { view: layout("TOP"), placed: "M1".into(), from: Side::Theirs, why: LinkLoss::Differs }],
         check_again: vec![
             CheckAgain { cell: cell("TOP"), redrawn: vec![cell("INV"), cell("BUF")] },
             CheckAgain { cell: cell("TWO"), redrawn: vec![] },
@@ -134,10 +136,14 @@ fn a_report_says_what_came_from_where_and_what_to_check() -> Result<()> {
     assert_eq!(lines[26], "  cell \"INV\" in library \"analog\"");
     let last = format!("  {} to {} are now 30 to 31", u64::MAX - 1, u64::MAX);
     assert_eq!(lines[28..31], ["  12 is now 13", "  15 to 18 are now 20 to 23", &last]);
-    assert!(lines[31].ends_with("Run schematic erc, drc, nets and lvs on them"));
-    assert_eq!(lines[32..34], ["  cell \"TOP\" in library \"analog\"", "  cell \"TWO\" in library \"analog\""]);
-    assert_eq!(lines[35], "  every instance of \"INV\" in the schematic of cell \"TOP\" in library \"analog\"");
-    assert_eq!(lines.len(), 37);
+    assert!(lines[31].starts_with("Placed cells that no longer record which instance they are for."));
+    let dropped = "  \"M1\" in the layout of cell \"TOP\" in library \"analog\", from theirs: the instance of that name in the merged schematic is not \
+                   shown to be the same one";
+    assert_eq!(lines[32], dropped);
+    assert!(lines[33].ends_with("Run schematic erc, drc, nets and lvs on them"));
+    assert_eq!(lines[34..36], ["  cell \"TOP\" in library \"analog\"", "  cell \"TWO\" in library \"analog\""]);
+    assert_eq!(lines[37], "  every instance of \"INV\" in the schematic of cell \"TOP\" in library \"analog\"");
+    assert_eq!(lines.len(), 39);
     assert!(!text.contains("erified"));
 
     let json: Value = serde_json::from_str(&merged_json(&request, &merged, &new, JSON_LISTS)?).unwrap();
@@ -147,12 +153,17 @@ fn a_report_says_what_came_from_where_and_what_to_check() -> Result<()> {
     assert_eq!(json["not_taken"], json!([{ "side": "theirs", "library": "analog", "cell": "ONE", "view": "layout" }]));
     assert_eq!(json["made_twice"], json!([{ "library": "analog", "cell": "INV" }]));
     assert_eq!(json["renumbered"][1], json!({ "theirs": 15, "count": 4, "merged": 20 }));
+    let dropped = json!({ "library": "analog", "cell": "TOP", "view": "layout", "placed": "M1", "from": "theirs", "why": "differs" });
+    assert_eq!(json["dropped_records"], json!([dropped]));
     let symbols = json!([{ "library": "analog", "cell": "INV" }, { "library": "analog", "cell": "BUF" }]);
     assert_eq!(json["check_again"][0], json!({ "library": "analog", "cell": "TOP", "redrawn_symbols": symbols }));
 
     // What there is no room for is counted.
     let short: Value = serde_json::from_str(&merged_json(&request, &merged, &new, 1)?).unwrap();
-    assert_eq!(short["left_out"], json!({ "changes": 25, "check_again": 1, "made_twice": 1, "not_taken": 1, "redrawn_symbols": 1, "renumbered": 3 }));
+    let left_out = json!({
+        "changes": 25, "check_again": 1, "dropped_records": 1, "made_twice": 1, "not_taken": 1, "redrawn_symbols": 1, "renumbered": 3
+    });
+    assert_eq!(short["left_out"], left_out);
     Ok(())
 }
 

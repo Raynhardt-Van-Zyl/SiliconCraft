@@ -70,7 +70,7 @@ impl Chip {
         Ok(self.session.execute(transaction(self.base(), commands))?.created)
     }
 
-    fn cell(&self, name: &str) -> Result<CellId> {
+    pub(super) fn cell(&self, name: &str) -> Result<CellId> {
         self.session.database.find_cell(self.library, name)
     }
 

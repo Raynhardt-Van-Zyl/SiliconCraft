@@ -29,7 +29,7 @@ fn place(at: Point) -> String {
     format!("({}, {})", at.x, at.y)
 }
 
-fn orientation(transform: &Transform) -> &'static str {
+pub(crate) fn orientation(transform: &Transform) -> &'static str {
     let found = ORIENTATIONS.iter().find(|&&(_, mirror_x, rotation)| (mirror_x, rotation) == (transform.mirror_x, transform.rotation));
     found.map_or("", |&(name, ..)| name)
 }

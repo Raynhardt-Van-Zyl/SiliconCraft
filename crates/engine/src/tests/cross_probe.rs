@@ -9,6 +9,7 @@ use kit::*;
 mod fingers;
 mod ground;
 mod kit;
+mod placing;
 mod random;
 
 type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -65,7 +66,7 @@ fn an_inverter_from_an_empty_project_leads_both_ways() -> TestResult {
             layout: vec![vec![placed.clone()]],
             schematic: vec![vec![drawn]],
         };
-        assert_eq!(answer, InstanceAnswer { links: vec![link.clone()], unlinked: vec![], bounds: Some(channel), complete: true });
+        assert_eq!(answer, InstanceAnswer { links: vec![link.clone()], unlinked: vec![], bounds: Some(channel), complete: true, meant: None });
         assert!(answer.is_certain() && link.is_certain());
         // The way back, from a point of the channel.
         let back = session.probe_point(&probe, inside)?;
@@ -73,7 +74,7 @@ fn an_inverter_from_an_empty_project_leads_both_ways() -> TestResult {
         links.push(link);
     }
     let all = session.probe_instance(&probe, &[])?;
-    assert_eq!(all, InstanceAnswer { links, unlinked: vec![], bounds: Some(rect(100, 0, 250, 900)), complete: true });
+    assert_eq!(all, InstanceAnswer { links, unlinked: vec![], bounds: Some(rect(100, 0, 250, 900)), complete: true, meant: None });
 
     for (name, bounds) in
         [("IN", rect(100, -20, 250, 920)), ("OUT", rect(200, 0, 350, 900)), ("VDD", rect(0, 600, 900, 1060)), ("VSS", rect(0, -200, 900, 240))]
@@ -320,7 +321,10 @@ fn what_is_missing_extra_or_not_recognised_is_told_apart() -> TestResult {
     let probe = chip.probe(layout, schematic)?;
     let answer = chip.session.probe_instance(&probe, &chip.path(schematic, "R1"))?;
     let resistor = DrawnDevice { path: chip.path(schematic, "R1"), device: "gate_resistor".into(), channels: None };
-    assert_eq!(answer, InstanceAnswer { links: vec![], unlinked: vec![(resistor, NoLink::NotExtracted)], bounds: None, complete: false });
+    assert_eq!(
+        answer,
+        InstanceAnswer { links: vec![], unlinked: vec![(resistor, NoLink::NotExtracted)], bounds: None, complete: false, meant: None }
+    );
     let answer = chip.session.probe_instance(&probe, &chip.path(schematic, "M1"))?;
     assert_eq!((answer.links[0].basis, answer.complete, answer.is_certain()), (Basis::NamedNets, true, false));
     let extra = chip.session.probe_point(&probe, p(5150, 100))?;

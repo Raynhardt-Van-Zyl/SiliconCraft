@@ -11,9 +11,11 @@
 //! have in common: an edit copies a few small nodes of the view that it changes, however large that is
 //! ([`shared_map`]). An abstract view is added whole, to a cell that exists or a new one, and read back as a
 //! definition without identifiers (`docs/adr/0005-abstract-views.md`). Two designs that went on from a common
-//! one can be merged, view by view ([`merge`], `docs/adr/0008-merging-branches.md`). The representation is
-//! recorded in `docs/adr/0001-design-database-representation.md`. Serialisation lives in
-//! `siliconcraft-storage`; transactions, undo and redo in `siliconcraft-commands`.
+//! one can be merged, view by view ([`merge`], `docs/adr/0008-merging-branches.md`). A cell can be placed in a layout
+//! for an instance of the schematic, and the layout then records which one it is ([`LayoutLink`],
+//! `docs/adr/0010-layout-of-an-instance.md`). The representation is recorded in
+//! `docs/adr/0001-design-database-representation.md`. Serialisation lives in `siliconcraft-storage`; transactions, undo
+//! and redo in `siliconcraft-commands`.
 
 use std::fmt;
 
@@ -26,6 +28,7 @@ mod abstracts;
 mod hierarchy;
 pub mod merge;
 mod parts;
+mod placed_for;
 pub mod shared_map;
 mod store;
 mod tables;
@@ -37,6 +40,7 @@ pub use abstracts::{
 };
 pub use hierarchy::{FlatShape, PathStep};
 pub use parts::DatabaseParts;
+pub use placed_for::LayoutLink;
 pub use shared_map::SharedMap;
 use tables::Tables;
 
@@ -162,6 +166,10 @@ pub struct Instance {
     pub transform: Transform,
     pub array: Option<ArraySpec>,
     pub parameters: Vec<(String, String)>,
+    /// In a layout: the instance in the schematic of the same cell that this one was placed for. It says what was meant
+    /// and proves nothing. Read it through [`Database::layout_link`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placed_for: Option<InstanceId>,
 }
 
 /// Port directions.
