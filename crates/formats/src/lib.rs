@@ -8,22 +8,32 @@
 //! and arrays. Import divides boundaries that touch themselves, such as a ring with a cut line to its hole,
 //! and accepts files padded with null bytes. LEF import and export are implemented for the abstracts of cells:
 //! outline, class, sites, pins with their ports, and obstructions. The technology part of a LEF file is counted
-//! and not read. Reading and writing OASIS and DEF are planned.
+//! and not read. OASIS import and export are implemented for the same layouts as GDSII, from the public draft of the
+//! standard (SEMI Draft Document 3626 of 2003-04-23). The import reads every record of the draft, and refuses or reports
+//! what a design cannot hold. Reading and writing DEF is planned.
 #![allow(unused_variables)] // Stub parameters. Remove once this crate's functions are implemented.
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
 
 use siliconcraft_database::{CellId, Database, LibraryId};
 use siliconcraft_pdk::{GdsLayer, LayerId};
 pub use siliconcraft_refusal::{Refusal, Result};
 
+mod export;
+mod findings;
 mod gds;
+mod layers;
 mod lef;
+mod oasis;
 mod outline;
+#[cfg(test)]
+mod random_layouts;
+mod references;
+mod scale;
 
 pub use gds::{encode_gds, read_gds, write_gds};
 pub use lef::{LefLayer, LefLibrary, LefOptions, encode_lef, read_lef, write_lef};
+pub use oasis::{OasisOptions, encode_oasis, read_oasis, write_oasis};
 
 /// A kind of record an importer could not represent. Nothing is dropped silently (DESIGN_SPEC.md §12.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,16 +90,6 @@ pub struct GdsOptions {
     pub layer_map: BTreeMap<LayerId, GdsLayer>,
     /// Sizes, numbers and names allowed in the stream.
     pub limits: GdsLimits,
-}
-
-/// TODO(M1): Read an OASIS file.
-pub fn read_oasis<R: Read>(input: R, database: &mut Database, library: LibraryId) -> Result<ImportReport> {
-    Err(Refusal::not_implemented("formats::read_oasis", "§12.1"))
-}
-
-/// TODO(M1): Write an OASIS file.
-pub fn write_oasis<W: Write>(database: &Database, top_cells: &[CellId], output: W) -> Result<()> {
-    Err(Refusal::not_implemented("formats::write_oasis", "§12.1"))
 }
 
 /// TODO(M1): Read a DEF placement and routing.

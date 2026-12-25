@@ -61,11 +61,3 @@ fn accepts_rounding_and_refuses_a_different_unit() -> Result<()> {
     }
     Ok(())
 }
-
-#[test]
-fn conversion_never_rounds_or_overflows() {
-    let metre = Scale { multiply: 1_000_000_000, divide: 1 };
-    assert_eq!(metre.nanometres(i32::MIN), Some(-2_147_483_648_000_000_000));
-    let tenth = Scale { multiply: 1, divide: 10 };
-    assert_eq!([-20, -15, 0, 9, 10].map(|value| tenth.nanometres(value)), [Some(-2), None, Some(0), None, Some(1)]);
-}

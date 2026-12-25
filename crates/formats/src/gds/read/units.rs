@@ -3,12 +3,9 @@
 
 use super::Record;
 use crate::Result;
+use crate::scale::{Scale, is_near};
 
 const NANOMETRES_PER_METRE: u128 = 1_000_000_000;
-/// The coarsest database unit read is one metre. Every 32-bit coordinate times this fits in `i64`.
-const MAX_NANOMETRES: u128 = 1_000_000_000;
-/// The finest database unit read is one femtometre.
-const MAX_UNITS_PER_NANOMETRE: u128 = 1_000_000;
 
 /// How far a stated unit may be from the decimal it stands for, as a power of two of its value.
 ///
@@ -18,31 +15,6 @@ const MAX_UNITS_PER_NANOMETRE: u128 = 1_000_000;
 /// a point by at most 2^31 / 2^40, or 1/512 of a database unit. A unit rounded to single precision is
 /// off by about 2^-25, which can move a point by whole database units, and is refused.
 const TOLERANCE_BITS: u32 = 40;
-
-/// Nanometres per database unit, as a fraction with one side equal to 1.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Scale {
-    multiply: i64,
-    divide: i64,
-}
-
-impl Scale {
-    /// The length in whole nanometres, or `None` when it falls between two of them.
-    pub(super) fn nanometres(self, database_units: i32) -> Option<i64> {
-        let scaled = i64::from(database_units).checked_mul(self.multiply)?;
-        (scaled % self.divide == 0).then(|| scaled / self.divide)
-    }
-
-    pub(super) fn is_one(self) -> bool {
-        self.multiply == 1 && self.divide == 1
-    }
-}
-
-impl std::fmt::Display for Scale {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.divide == 1 { write!(f, "{} nm", self.multiply) } else { write!(f, "1/{} nm", self.divide) }
-    }
-}
 
 /// What a `UNITS` record says about the coordinates that follow it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +40,8 @@ pub(super) fn read_units(record: &Record) -> Result<Units> {
         ))
     })?;
     // One micrometre is 1000 nm, so a database unit of N nm is N/1000 user units.
-    let user_unit_is_micrometre = in_user_units.is_near(scale.multiply.unsigned_abs().into(), 1000 * u128::from(scale.divide.unsigned_abs()));
+    let wanted = (scale.multiply.unsigned_abs().into(), 1000 * u128::from(scale.divide.unsigned_abs()));
+    let user_unit_is_micrometre = in_user_units.times(1).is_some_and(|value| is_near::<TOLERANCE_BITS>(value, wanted));
     Ok(Units { scale, user_unit_is_micrometre })
 }
 
@@ -98,28 +71,9 @@ impl Real {
         Some((u128::from(self.mantissa).checked_mul(factor)?, below))
     }
 
-    /// Whether the number equals `above / below` within the tolerance.
-    fn is_near(self, above: u128, below: u128) -> bool {
-        let near = || {
-            let (left, scale) = self.times(below)?;
-            let right = above.checked_mul(scale)?;
-            Some(left.abs_diff(right) <= right >> TOLERANCE_BITS)
-        };
-        near().unwrap_or(false)
-    }
-
     fn nanometres_per_unit(self) -> Option<Scale> {
         let (above, below) = self.times(NANOMETRES_PER_METRE)?;
-        let round = |above: u128, below: u128| above.checked_add(below / 2).map(|sum| sum / below);
-        let whole = round(above, below)?;
-        if (1..=MAX_NANOMETRES).contains(&whole) && self.is_near(whole, NANOMETRES_PER_METRE) {
-            return Some(Scale { multiply: i64::try_from(whole).ok()?, divide: 1 });
-        }
-        let parts = round(below, above)?;
-        if (2..=MAX_UNITS_PER_NANOMETRE).contains(&parts) && self.is_near(1, NANOMETRES_PER_METRE * parts) {
-            return Some(Scale { multiply: 1, divide: i64::try_from(parts).ok()? });
-        }
-        None
+        Scale::of(above, below, is_near::<TOLERANCE_BITS>)
     }
 }
 

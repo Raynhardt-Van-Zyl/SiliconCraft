@@ -16,6 +16,8 @@ siliconcraft-refusal = { workspace = true }
 siliconcraft-database = { workspace = true }
 siliconcraft-geometry = { workspace = true }
 siliconcraft-pdk = { workspace = true }
+# The compression of the CBLOCK records of OASIS. The pictures of the desktop app already use the same crate.
+miniz_oxide = "0.9"
 
 [dev-dependencies]
 proptest = { version = "1.12", default-features = false, features = ["std"] }

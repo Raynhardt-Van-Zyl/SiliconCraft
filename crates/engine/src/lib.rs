@@ -9,7 +9,7 @@
 //! layers, align shapes and snap them to the manufacturing grid, each as one undoable transaction.
 //! It runs the native design rule checks, extracts the nets and the transistors of a layout, and compares them
 //! with a netlist, all with the verified PDK.
-//! It imports and exports layouts as GDSII and the abstracts of cells as LEF.
+//! It imports and exports layouts as GDSII and OASIS, and the abstracts of cells as LEF.
 //!
 //! It draws schematics too: devices of the PDK, wires, labels, ports and symbols, each edit as one undoable
 //! transaction that connects only what was asked for. A `SchematicDraft` makes several edits one step. It checks
@@ -76,6 +76,7 @@ mod lef;
 mod lvs;
 mod merging;
 mod nets;
+mod oasis;
 mod package;
 mod schematics;
 mod shapes;
@@ -128,9 +129,9 @@ pub struct ProjectSummary {
     pub libraries: Vec<String>,
 }
 
-/// What a GDSII import added to the design, and what the file said that the design does not.
+/// What the import of a layout file added to the design, and what the file said that the design does not.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GdsImport {
+pub struct LayoutImport {
     pub changes: ChangeSet,
     /// What the design represents in another way than the file did, with the same geometry.
     pub warnings: Vec<String>,
@@ -401,17 +402,31 @@ impl Session {
         layer_map: &BTreeMap<GdsLayer, LayerId>,
         base: Revision,
         origin: Origin,
-    ) -> Result<GdsImport> {
-        const WHAT: &str = "engine::Session::import_gds";
-        let library_id = self.import_target(WHAT, library, base)?;
-        let (layouts, report) = decode_layouts(input, layer_map)?;
+    ) -> Result<LayoutImport> {
+        self.import_layouts("engine::Session::import_gds", "GDSII", library, base, origin, |incoming, library| {
+            read_gds(input, incoming, library, layer_map)
+        })
+    }
+
+    /// Append the layouts that `read` adds to a library of an empty database.
+    fn import_layouts(
+        &mut self,
+        what: &'static str,
+        format: &str,
+        library: &str,
+        base: Revision,
+        origin: Origin,
+        read: impl FnOnce(&mut Database, LibraryId) -> Result<ImportReport>,
+    ) -> Result<LayoutImport> {
+        let library_id = self.import_target(what, library, base)?;
+        let (layouts, report) = decode_layouts(what, read)?;
         let changes = self.execute(Transaction {
-            label: format!("Import GDSII into {library:?}"),
+            label: format!("Import {format} into {library:?}"),
             origin,
             base,
             commands: vec![Command::AppendLayouts { library: library_id, layouts }],
         })?;
-        Ok(GdsImport { changes, warnings: report.warnings, not_kept: report.unsupported })
+        Ok(LayoutImport { changes, warnings: report.warnings, not_kept: report.unsupported })
     }
 
     /// Encode one layout cell and its reachable masters on the native 1 nm GDSII grid.
@@ -512,20 +527,22 @@ impl Session {
     }
 }
 
-/// The layouts of a stream, ready to append, and what the import reported about them.
-fn decode_layouts<R: Read>(input: R, layer_map: &BTreeMap<GdsLayer, LayerId>) -> Result<(Vec<LayoutDefinition>, ImportReport)> {
-    const WHAT: &str = "engine::Session::import_gds";
+/// The layouts of a file, ready to append, and what the import reported about them.
+fn decode_layouts(
+    what: &'static str,
+    read: impl FnOnce(&mut Database, LibraryId) -> Result<ImportReport>,
+) -> Result<(Vec<LayoutDefinition>, ImportReport)> {
     // Decode without copying the caller's project. History stages only the final append.
     let mut incoming = Database::new()?;
     let library = incoming.create_library("import")?;
-    let report = read_gds(input, &mut incoming, library, layer_map)?;
+    let report = read(&mut incoming, library)?;
     let indices: BTreeMap<_, _> = report.cells.iter().enumerate().map(|(index, &cell)| (cell, index)).collect();
     let layouts = report
         .cells
         .iter()
         .map(|&cell_id| {
             let cell = incoming.cell(cell_id)?;
-            let view_id = incoming.find_view(cell_id, ViewKind::Layout)?.ok_or_else(|| Refusal::invalid(WHAT, "the imported cell has no layout"))?;
+            let view_id = incoming.find_view(cell_id, ViewKind::Layout)?.ok_or_else(|| Refusal::invalid(what, "the imported cell has no layout"))?;
             let view = incoming.view(view_id)?;
             let shapes = view.shapes.values().map(|shape| (shape.layer, shape.geometry.clone())).collect();
             let placements = view
@@ -533,7 +550,7 @@ fn decode_layouts<R: Read>(input: R, layer_map: &BTreeMap<GdsLayer, LayerId>) ->
                 .values()
                 .map(|instance| {
                     let master =
-                        *indices.get(&instance.master).ok_or_else(|| Refusal::invalid(WHAT, "the imported placement references an unknown cell"))?;
+                        *indices.get(&instance.master).ok_or_else(|| Refusal::invalid(what, "the imported placement references an unknown cell"))?;
                     Ok(LayoutPlacement { name: instance.name.clone(), master, transform: instance.transform, array: instance.array })
                 })
                 .collect::<Result<Vec<_>>>()?;

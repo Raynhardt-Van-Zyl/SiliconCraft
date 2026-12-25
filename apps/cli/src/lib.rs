@@ -6,11 +6,11 @@
 //! Create, inspect, edit or check a native project folder using the shared engine, and add a PDK package to one that
 //! was made without. Combine the designs of two Git branches. Draw a schematic, check it and write its netlist, one
 //! edit for each command, and simulate it with ngspice. Ask where an instance or a net of the schematic is in the
-//! layout, and what a point of the layout belongs to. Import and export layouts as GDSII and cell abstracts as LEF.
-//! Build a PDK package from a downloaded copy of a public PDK.
+//! layout, and what a point of the layout belongs to. Import and export layouts as GDSII or OASIS, and cell abstracts
+//! as LEF. Build a PDK package from a downloaded copy of a public PDK.
 
 use siliconcraft_engine::{
-    Command, DrcReport, DrcStatus, GdsImport, GdsLayer, GdsLimits, LayerId, Origin, ProjectSummary, Session, Transaction, UnsupportedRecord,
+    Command, DrcReport, DrcStatus, GdsLayer, GdsLimits, LayerId, LayoutImport, Origin, ProjectSummary, Session, Transaction, UnsupportedRecord,
 };
 pub use siliconcraft_refusal::{Refusal, Result};
 use std::collections::BTreeMap;
@@ -25,6 +25,7 @@ mod lef;
 mod lvs;
 mod merge;
 mod nets;
+mod oasis;
 mod package;
 mod probe;
 mod schematic;
@@ -35,6 +36,7 @@ pub use build_pdk::BuildPdkArgs;
 pub use lef::LefCommand;
 pub use lvs::LvsArgs;
 pub use merge::MergeCommand;
+pub use oasis::OasisCommand;
 pub use probe::{ProbeArgs, ProbeTarget};
 pub use schematic::{NamedAnchor, SchematicAction, SchematicCommand, SchematicRequest};
 pub use simulate::{AskedMeasurement, SimulateCommand, SimulateRequest};
@@ -52,6 +54,10 @@ Usage
       [--pdk <dir> | --layer-map <native-id>=<layer>/<datatype>...] [--json]
   siliconcraft-cli export-gds <dir> <cell> <file> --library <name>
       [--gds-library <name>] [--gds-limits <release-6|current|long-records>]
+      [--pdk <dir> | --layer-map <native-id>=<layer>/<datatype>...] [--json]
+  siliconcraft-cli import-oasis <dir> <file> --library <name>
+      [--pdk <dir> | --layer-map <native-id>=<layer>/<datatype>...] [--json]
+  siliconcraft-cli export-oasis <dir> <cell> <file> --library <name>
       [--pdk <dir> | --layer-map <native-id>=<layer>/<datatype>...] [--json]
   siliconcraft-cli import-lef <dir> <file> --library <name>
       [--layer-map <native-id>=<lef-layer>]... [--skip-layer <lef-layer>]... [--json]
@@ -92,6 +98,8 @@ library name and the dates, which every file has.
 The GDSII library name defaults to the selected native library name.
 --gds-limits release-6 keeps to the manual's names, layers up to 63 and 200 points. The default
 allows current names and layers up to 65535. long-records also allows 8191 points per shape.
+import-oasis and export-oasis do the same with OASIS files. That format has no library name and no such
+limits. Shapes that a file repeats become copies, and only evenly spaced placements stay an array.
 import-lef adds the outline, pins and blocked areas of each MACRO to the cell of that name, or creates
 the cell. Import layouts first. Every LEF layer that the cells use needs --layer-map or --skip-layer.
 The technology part of a LEF file is counted and not used. It lists every kind of statement that the
@@ -239,6 +247,7 @@ pub enum CliCommand {
     },
     BuildPdk(BuildPdkArgs),
     Lef(LefCommand),
+    Oasis(OasisCommand),
     Schematic(SchematicCommand),
     Lvs(LvsArgs),
     Probe(ProbeArgs),
@@ -291,6 +300,7 @@ fn parse<'a>(mut args: impl Iterator<Item = &'a OsStr>) -> Result<CliCommand> {
         Some("snap") => Subcommand::Snap,
         Some("build-pdk") => return build_pdk::parse(args),
         Some(name @ ("import-lef" | "export-lef")) => return lef::parse(name, args),
+        Some(name @ ("import-oasis" | "export-oasis")) => return oasis::parse(name, args),
         Some("schematic") => return schematic::parse(args).map(CliCommand::Schematic),
         Some("help" | "--help" | "-h") => return Ok(CliCommand::Help),
         Some("--version") => return Ok(CliCommand::Version),
@@ -629,7 +639,7 @@ fn drc_text(library: &str, cell: &str, report: &DrcReport) -> String {
 }
 
 /// The import result, with a member for what was not kept and one for warnings when there are any.
-fn import_json(library: &str, file: &Path, cells: &[(u64, String)], revision: u64, import: &GdsImport) -> String {
+fn import_json(library: &str, file: &Path, cells: &[(u64, String)], revision: u64, import: &LayoutImport) -> String {
     let cells: Vec<_> = cells.iter().map(|(id, name)| serde_json::json!({ "id": id, "name": name })).collect();
     let mut output = serde_json::json!({ "library": library, "cells": cells, "file": file.to_str(), "revision": revision });
     add_remarks(&mut output, &import.not_kept, &import.warnings);
@@ -658,7 +668,7 @@ fn remark_lines(records: &str, not_kept: &[UnsupportedRecord], warnings: &[Strin
     lines
 }
 
-fn import_text(library: &str, file: &Path, cells: &[(u64, String)], revision: u64, import: &GdsImport) -> String {
+fn import_text(library: &str, file: &Path, cells: &[(u64, String)], revision: u64, import: &LayoutImport) -> String {
     let cells = cells.iter().map(|(id, name)| format!("{name:?} (ID {id})")).collect::<Vec<_>>().join(", ");
     let mut lines = vec![format!("Imported {cells} into library {library:?} at revision {revision} from {}", file.display())];
     lines.extend(remark_lines("records", &import.not_kept, &import.warnings));
@@ -671,6 +681,34 @@ fn open_with_layers(dir: &Path, pdk: Option<&Path>) -> Result<(Session, Option<B
     let session = Session::open_with_pdk(dir, pdk)?;
     let layers = session.technology()?.layers.iter().map(|layer| (layer.id, layer.gds)).collect();
     Ok((session, Some(layers)))
+}
+
+/// A layout file to import, and the layers of its shapes: those of the package if there is one, or those of the map.
+struct LayoutFile<'a> {
+    dir: &'a Path,
+    library: &'a str,
+    file: &'a Path,
+    pdk: Option<&'a Path>,
+    layer_map: &'a BTreeMap<GdsLayer, LayerId>,
+}
+
+/// Add the layouts of a file to a project with `read`, save it and describe the result.
+fn import_layouts(
+    what: &'static str,
+    LayoutFile { dir, library, file, pdk, layer_map }: LayoutFile,
+    json: bool,
+    read: impl FnOnce(&mut Session, BufReader<File>, &BTreeMap<GdsLayer, LayerId>, Origin) -> Result<LayoutImport>,
+) -> Result<String> {
+    let (mut session, declared) = open_with_layers(dir, pdk)?;
+    let layer_map = &declared.map_or_else(|| layer_map.clone(), |layers| layers.into_iter().map(|(native, gds)| (gds, native)).collect());
+    let source = File::open(file).map_err(|error| Refusal::io(what, format!("{}: {error}", file.display())))?;
+    let origin = Origin::Script { name: "siliconcraft-cli".to_owned() };
+    let import = read(&mut session, BufReader::new(source), layer_map, origin)?;
+    let database = session.database()?;
+    let cells = import.changes.cells.iter().map(|&id| database.cell(id).map(|cell| (cell.id.0, cell.name.clone()))).collect::<Result<Vec<_>>>()?;
+    let revision = session.save()?;
+    let render = if json { import_json } else { import_text };
+    Ok(render(library, file, &cells, revision.0, &import))
 }
 
 /// Run a command and write its result to standard output. The exit code is a failure when a check
@@ -708,18 +746,11 @@ pub fn execute(command: &CliCommand) -> Result<ExitCode> {
             if *json { summary_json(&session.summary()?) } else { format!("Added library {name:?} at revision {}", revision.0) }
         }
         CliCommand::ImportGds { dir, file, library, pdk, layer_map, json } => {
-            let (mut session, declared) = open_with_layers(dir, pdk.as_deref())?;
-            let layer_map = &declared.map_or_else(|| layer_map.clone(), |layers| layers.into_iter().map(|(native, gds)| (gds, native)).collect());
-            let base = session.database()?.revision()?;
-            let source = File::open(file).map_err(|error| Refusal::io("cli::import_gds", format!("{}: {error}", file.display())))?;
-            let origin = Origin::Script { name: "siliconcraft-cli".to_owned() };
-            let import = session.import_gds(library, BufReader::new(source), layer_map, base, origin)?;
-            let database = session.database()?;
-            let cells =
-                import.changes.cells.iter().map(|&id| database.cell(id).map(|cell| (cell.id.0, cell.name.clone()))).collect::<Result<Vec<_>>>()?;
-            let revision = session.save()?;
-            let render = if *json { import_json } else { import_text };
-            render(library, file, &cells, revision.0, &import)
+            let file = LayoutFile { dir, library, file, pdk: pdk.as_deref(), layer_map };
+            import_layouts("cli::import_gds", file, *json, |session, source, layer_map, origin| {
+                let base = session.database()?.revision()?;
+                session.import_gds(library, source, layer_map, base, origin)
+            })?
         }
         CliCommand::ExportGds { dir, cell, file, library, gds_library, pdk, layer_map, limits, json } => {
             let (session, declared) = open_with_layers(dir, pdk.as_deref())?;
@@ -781,6 +812,7 @@ pub fn execute(command: &CliCommand) -> Result<ExitCode> {
         CliCommand::Snap { dir, cell, library, pdk, selected, json } => shapes::snap(dir, library, cell, pdk, selected, *json)?,
         CliCommand::BuildPdk(args) => build_pdk::run(args)?,
         CliCommand::Lef(command) => lef::run(command)?,
+        CliCommand::Oasis(command) => oasis::run(command)?,
         CliCommand::Schematic(command) => {
             let (report, passed) = schematic::run(command)?;
             if !passed {

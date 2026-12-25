@@ -1,6 +1,6 @@
 # Security
 
-SiliconCraft 0.1.0 is the first release. It is an early version.
+SiliconCraft is an early version.
 
 To report a vulnerability, use GitHub's private vulnerability reporting on this repository
 (Security > Report a vulnerability). Please don't open a public issue for it.

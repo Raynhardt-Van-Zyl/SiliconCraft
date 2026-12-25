@@ -94,6 +94,7 @@ of the crates that they bring.
 | [`toml`](https://crates.io/crates/toml) | MIT OR Apache-2.0 | The project manifest and PDK packages |
 | [`sha2`](https://crates.io/crates/sha2) | MIT OR Apache-2.0 | SHA-256 of PDK packages, saved files and the files of simulator runs |
 | [`winapi-util`](https://crates.io/crates/winapi-util) | Unlicense OR MIT | The file identity of an open project manifest, on Windows only |
+| [`miniz_oxide`](https://crates.io/crates/miniz_oxide) | MIT OR Zlib OR Apache-2.0 | The compressed blocks of OASIS files |
 | [`eframe`](https://crates.io/crates/eframe), with `egui` | MIT OR Apache-2.0 | The desktop window. The fonts that egui can bring are switched off, so none is distributed: the app reads one of the system. |
 | [`egui_kittest`](https://crates.io/crates/egui_kittest) | MIT OR Apache-2.0 | Tests of the desktop window |
 | [`proptest`](https://crates.io/crates/proptest) | MIT OR Apache-2.0 | Tests with generated inputs, in most crates |
@@ -106,6 +107,12 @@ reader test has placement records from it. Wires, labels and sloped boundaries h
 another tool.
 [Stream format reference](https://github.com/nescirem/GDSII_Stream_Format/blob/9b181ad6b57037acca16f6f69e23407fa06d74e4/README.md)
 · [GDSTK release](https://github.com/heitzmann/gdstk/releases/tag/v1.0.0)
+
+## OASIS format
+
+The OASIS reader and writer follow the public draft of the standard, SEMI Draft Document 3626 of 2003-04-23. No file
+has been exchanged with another tool.
+[Draft of the standard](https://web.archive.org/web/2016/http://www.wrcad.com/oasis/oasis-3626-042303-draft.pdf)
 
 ## Workspace conventions
 

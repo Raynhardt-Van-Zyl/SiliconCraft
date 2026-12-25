@@ -1,6 +1,7 @@
+use std::collections::BTreeMap;
 use std::io;
 
-use siliconcraft_database::{ArraySpec, ViewId};
+use siliconcraft_database::{ArraySpec, CellId, CellView, ViewId, ViewKind};
 use siliconcraft_geometry::{Rect, Transform};
 use siliconcraft_pdk::{GdsLayer, LayerId};
 
@@ -10,6 +11,10 @@ mod round_trip;
 
 const METAL: LayerId = LayerId(11);
 const PIN: LayerId = LayerId(27);
+
+fn layout_of(database: &Database, cell: CellId) -> Result<&CellView> {
+    export::layout(WHAT, database, cell)
+}
 
 fn layout(name: &str) -> Result<(Database, GdsOptions, ViewId)> {
     let mut database = Database::new()?;
@@ -274,7 +279,7 @@ fn long_records_need_the_callers_choice() -> Result<()> {
         let destination = database.create_library("round_trip")?;
         let map = BTreeMap::from([(GdsLayer { layer: 5, datatype: 0 }, METAL)]);
         let report = read_gds(bytes.as_slice(), &mut database, destination, &map)?;
-        let imported = super::layout(&database, report.cells[0])?.shapes.values().next().map(|shape| shape.geometry.clone());
+        let imported = layout_of(&database, report.cells[0])?.shapes.values().next().map(|shape| shape.geometry.clone());
         assert_eq!(imported, Some(shape), "shape {index}");
     }
     for limits in [GdsLimits::Release6, GdsLimits::Current] {
@@ -418,14 +423,14 @@ fn exports_only_reachable_structures_and_round_trips_hierarchy_and_placements() 
     let imported_top = imported.find_cell(destination, "TOP")?;
     let imported_mid = imported.find_cell(destination, "MID")?;
     let imported_leaf = imported.find_cell(destination, "LEAF")?;
-    let view = super::layout(&imported, imported_top)?;
+    let view = layout_of(&imported, imported_top)?;
     let placements: Vec<_> = view.instances.values().collect();
     assert_eq!((placements[0].master, placements[0].transform), (imported_mid, nested));
     assert_eq!(
         placements[1..].iter().map(|p| (p.master, p.transform)).collect::<Vec<_>>(),
         transforms.into_iter().map(|t| (imported_leaf, t)).collect::<Vec<_>>()
     );
-    let mid = super::layout(&imported, imported_mid)?;
+    let mid = layout_of(&imported, imported_mid)?;
     let placement = mid.instances.values().next().ok_or_else(|| Refusal::invalid("test", "missing imported array"))?;
     assert_eq!((placement.master, placement.array, placement.transform), (imported_leaf, Some(array), array_transform));
     let flattened = |db: &Database, view| -> Result<Vec<_>> {
@@ -503,7 +508,7 @@ fn preserves_signed_endpoint_and_count_limits_of_aref() -> Result<()> {
     let destination = database.create_library("round_trip")?;
     read_gds(bytes.as_slice(), &mut database, destination, &BTreeMap::new())?;
     let top = database.find_cell(destination, "TOP")?;
-    let placement = super::layout(&database, top)?.instances.values().next().ok_or_else(|| Refusal::invalid("test", "missing imported array"))?;
+    let placement = layout_of(&database, top)?.instances.values().next().ok_or_else(|| Refusal::invalid("test", "missing imported array"))?;
     assert_eq!((placement.array, placement.transform), (Some(array), transform));
     Ok(())
 }

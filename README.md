@@ -90,7 +90,8 @@ back. If two people change the project on two branches, run `merge` after every 
 Git reports no conflict. Git joins files and knows nothing of a design, so the project may not open before that.
 `merge` knows cells by their names and takes each view whole from one branch. If both branches changed one view,
 it stops and lets you choose, so two people should work on different views. It first copies the project as it was
-to `before-merge-1` in the same folder, or to the next number. Its help has the commands to paste:
+to `before-merge-1` in the same folder, or to the next number. Its help has the commands to paste. They start the
+program as `siliconcraft-cli`, so put its folder `target/release` in your `PATH` first:
 
 ```sh
 cargo run -p siliconcraft-cli -- merge --help
@@ -210,6 +211,25 @@ with sloped edges that cross.
 
 The file may end with null bytes, which some tools use to fill the last block. The import accepts up to
 64 MiB of them and refuses anything else after the end of the library.
+
+### OASIS
+
+`export-oasis` and `import-oasis` do the same with OASIS files, which are smaller, and take the same `--layer-map` or
+`--pdk`. `--gds-library` and `--gds-limits` have no counterpart, because the format has no library name and no such
+limits:
+
+```sh
+cargo run -p siliconcraft-cli -- export-oasis ./amplifier Amp ./amplifier.oas --library analog --layer-map 1=1/0 --layer-map 2=2/0 --layer-map 3=3/0 --layer-map 4=4/0 --layer-map 5=5/0 --layer-map 10=10/0 --layer-map 11=11/0
+cargo run -p siliconcraft-cli -- add-library ./amplifier oasis
+cargo run -p siliconcraft-cli -- import-oasis ./amplifier ./amplifier.oas --library oasis --layer-map 1=1/0 --layer-map 2=2/0 --layer-map 3=3/0 --layer-map 4=4/0 --layer-map 5=5/0 --layer-map 10=10/0 --layer-map 11=11/0 --json
+```
+
+Shapes that a file repeats become copies. Placements that a file repeats at even distances stay an array. The
+format has no round wire ends, so the export writes a circle at each end, and the import reads those back. It
+refuses any other circle, and instances with a magnification or an angle other than a quarter turn.
+
+No other program has read these files yet, and no file of another program has been imported. So check a layout in
+another tool before you pass it on.
 
 ## Importing and exporting cell abstracts
 
@@ -339,7 +359,7 @@ error names it, and the other shapes can still be snapped with `--shape`. `--jso
 
 The shared Rust session makes the same edits with undo and redo. It can also align shapes on an edge or
 centre line, change a shape's geometry or layer, place arrays, remove instances, and create or remove
-ports. GDSII export refuses a layout with nets or ports.
+ports. GDSII and OASIS export refuse a layout with nets or ports.
 
 ## Drawing a schematic and writing its netlist
 
@@ -464,8 +484,9 @@ steps of 0.1 mV, and ngspice stops at an error of some microvolts unless `.optio
   rise times and bandwidths. Each is printed with its unit and every digit. `--waveforms` writes all signals to a
   new CSV file, with the numbers as ngspice wrote them.
 - **Derived signals.** `--derive "gain = v(out)/v(in)"` calculates a signal from others for each point of the sweep.
-  `--measure "bandwidth gain"` can then use it, and `--waveforms` writes it too. The report shows its unit where the
-  expression settles one. An expression that can be read in two ways, such as `-2^2` or `v(net-1)`, is refused, and
+  With an `.ac` testbench, `--measure "bandwidth gain"` can then use it, and `--waveforms` writes it too. The sweep
+  above can't give this gain, because `v(in)` starts at 0 there. The report shows the unit where the expression settles
+  one. An expression that can be read in two ways, such as `-2^2` or `v(net-1)`, is refused, and
   `simulate --help` lists the functions and what to write.
 - **ngspice.** It is the program in `--ngspice`, in the environment variable `SILICONCRAFT_NGSPICE`, or in `PATH`.
   SiliconCraft has been tried with ngspice 42 on Linux only. On Windows, give the console program,
@@ -647,8 +668,8 @@ says where the pins of a placed part are and what the edit connected. `schematic
 A comparison only reads as a match if it is one. When a part of the layout was not understood, or no answer
 was found, the result says that this is no match, as the `lvs` command does. The results of all checks are
 stale after any edit. No tool reads a file that the agent names: a netlist to compare with has at most
-262,144 characters, and one that includes another file is refused. The agent cannot run simulations or import
-GDSII yet.
+262,144 characters, and one that includes another file is refused. The agent cannot run simulations, import
+files, write OASIS or use `probe` and `merge` yet.
 
 `--pdk` loads the project's installed package. Every check, PDK devices, netlists, grid snapping and the
 layer list need it. The server does one call at a time, so a check of a large layout keeps the agent waiting.

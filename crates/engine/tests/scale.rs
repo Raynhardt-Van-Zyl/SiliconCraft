@@ -272,6 +272,35 @@ fn many_rings_and_few_large_ones() -> Outcome {
     Ok(())
 }
 
+/// Export the first cell of a stream as GDSII and as OASIS, and read both files.
+fn compare_formats(name: &str, stream: &[u8]) -> Outcome {
+    println!("{}", name.replace('_', " "));
+    let incoming = BTreeMap::from([(GDS_METAL, METAL)]);
+    let layer_map = BTreeMap::from([(METAL, GDS_METAL)]);
+    let scratch = Scratch::new(name)?;
+    let mut session = Session::create(&scratch.0, "scale", None)?;
+    let commands = ["lib", "gds", "oasis"].map(|name| Command::CreateLibrary { name: name.into() });
+    let base = edit(&mut session, commands.into())?;
+    let base = session.import_gds("lib", stream, &incoming, base, Origin::Person)?.changes.revision;
+    let gds = timed("export as GDSII", || session.export_gds("lib", "cell_0", "LIB", layer_map.clone(), GdsLimits::LongRecords))?;
+    let oasis = timed("export as OASIS", || session.export_oasis("lib", "cell_0", layer_map.clone()))?;
+    println!("{:>9} KB  as GDSII, {} KB as OASIS", gds.len() / 1000, oasis.len() / 1000);
+    let base = timed("import the GDSII file", || session.import_gds("gds", gds.as_slice(), &incoming, base, Origin::Person))?.changes.revision;
+    timed("import the OASIS file", || session.import_oasis("oasis", oasis.as_slice(), &incoming, base, Origin::Person))?;
+    let again = timed("export that as OASIS", || session.export_oasis("oasis", "cell_0", layer_map))?;
+    assert!(again == oasis);
+    Ok(())
+}
+
+#[test]
+#[ignore = "prints times"]
+fn squares_placements_and_a_tree_as_gdsii_and_as_oasis() -> Outcome {
+    let count = scale();
+    compare_formats("squares_in_both_formats", &stream([(0, count, vec![])].into_iter()))?;
+    compare_formats("placements_in_both_formats", &stream([(0, 0, vec![1; count]), (1, 1, vec![])].into_iter()))?;
+    compare_formats("a_tree_in_both_formats", &stream((0..count).map(|index| tree(count, index))))
+}
+
 /// Each cell of a small tree in its own file, so a hundredth of the other scale.
 #[test]
 #[ignore = "prints times"]
