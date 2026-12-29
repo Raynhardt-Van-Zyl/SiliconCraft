@@ -65,7 +65,7 @@ Stubs: functions that still return `Refusal::NotImplemented`. The first command 
 | `pex` | §4.4, §12.1 | M3-M5 | done | database, geometry, layout, netlist, pdk, connectivity, units | Capacitance of the wires of a layout to the substrate, by net. SPEF reading and writing, back-annotation of a netlist with parasitics. Resistance and coupling are planned. |
 | `spice` | §10 | M3-M5 | 7 | netlist, waveform | Analyses and the native simulator |
 | `optimisation` | §4.3, §11.2 | M5 | done | | Full-factorial sweeps, seeded search against objectives and constraints, Monte Carlo seeds and Pareto fronts over a caller's evaluation |
-| `synthesis` | §4.5 | M6 | 7 | | Verilog, synthesis, Liberty, mapping |
+| `synthesis` | §4.5 | M6 | 6 | | Verilog, synthesis, Liberty, mapping |
 | `floorplan` | §11.1 | M6 | 3 | geometry, pdk, synthesis, database | Die, rows, IO, power grid |
 | `placement` | §11.1 | M6 | 5 | geometry, floorplan, synthesis | Global, legal and detailed placement, clock trees |
 | `routing` | §11.1 | M2-M6 | 4 | geometry, pdk, database, synthesis, placement, floorplan | Analog routes, global and detailed routing |
@@ -76,7 +76,7 @@ Stubs: functions that still return `Refusal::NotImplemented`. The first command 
 | `apps/desktop` | §13 | M1 | done | engine, geometry, rendering | `siliconcraft`: a window that shows layouts, and pictures of them without a window ([ADR 0004](docs/adr/0004-desktop-interface.md)). The other workspaces are planned. |
 | `apps/web` | §13.3 | M1 | 1 | engine, rendering | Browser build |
 
-54 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
+53 stubs in all. The `Cargo.toml` lint `unused_dependencies = "allow"` exists because the
 dependency graph above is declared before code uses it; set it back to `warn` once the crates are
 implemented.
 
