@@ -4,10 +4,10 @@
 //! - Milestone: M6
 //! - Reuse: Yosys (ISC) is the reference, run through `siliconcraft-adapters`.
 //!
-//! **Status: architectural skeleton.** The types below are the proposed design. Every function
-//! returns [`Refusal::NotImplemented`] until someone implements it: pick one, read its spec
-//! section, and send a PR with tests (CONTRIBUTING.md, "Finding work").
+//! [`write_verilog`] writes a flat gate netlist. The other operations are still stubs.
 #![allow(unused_variables)] // Stub parameters. Remove once this crate's functions are implemented.
+
+use std::collections::BTreeSet;
 
 pub use siliconcraft_refusal::{Refusal, Result};
 
@@ -30,6 +30,7 @@ pub struct GateNetlist {
 pub struct GateInstance {
     pub name: String,
     pub cell: String,
+    /// Pairs of (cell pin name, net name).
     pub pins: Vec<(String, String)>,
 }
 
@@ -64,9 +65,71 @@ pub fn read_liberty(text: &str) -> Result<Liberty> {
     Err(Refusal::not_implemented("synthesis::read_liberty", "§4.5"))
 }
 
-/// TODO(M6): Write a gate netlist as structural Verilog.
+const WRITE: &str = "synthesis::write_verilog";
+
+// Verilog-2005 §3.7. Use the escaped form even for keywords. The space terminates the
+// identifier and is required even before punctuation such as ')' or ','.
+fn identifier(out: &mut String, kind: &str, name: &str) -> Result<()> {
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(Refusal::unsupported(WRITE, format!("{kind} name {name:?} must be nonempty printable ASCII without spaces")));
+    }
+    out.push('\\');
+    out.push_str(name);
+    out.push(' ');
+    Ok(())
+}
+
+/// Write one structural Verilog module, preserving net, instance and pin order.
+///
+/// [`GateNetlist`] carries no port directions, so the module has no ports. Its nets are scalar
+/// wires. Names are literal, including brackets in a name like `data[3]`. Every connection
+/// must name a declared net. Cell definitions and their pin directions come from the library.
 pub fn write_verilog(netlist: &GateNetlist) -> Result<String> {
-    Err(Refusal::not_implemented("synthesis::write_verilog", "§4.5"))
+    let mut out = String::from("module ");
+    identifier(&mut out, "module", &netlist.top)?;
+    out.push_str("();\n");
+    let mut nets = BTreeSet::new();
+    for net in &netlist.nets {
+        if !nets.insert(net) {
+            return Err(Refusal::invalid(WRITE, format!("duplicate net {net:?}")));
+        }
+        out.push_str("  wire ");
+        identifier(&mut out, "net", net)?;
+        out.push_str(";\n");
+    }
+    let mut instances = BTreeSet::new();
+    for gate in &netlist.cells {
+        if gate.cell == netlist.top {
+            return Err(Refusal::invalid(WRITE, format!("instance {:?} instantiates its own module", gate.name)));
+        }
+        if nets.contains(&gate.name) || !instances.insert(&gate.name) {
+            return Err(Refusal::invalid(WRITE, format!("instance name {:?} is already in use", gate.name)));
+        }
+        out.push_str("  ");
+        identifier(&mut out, "cell", &gate.cell)?;
+        identifier(&mut out, "instance", &gate.name)?;
+        out.push('(');
+        let mut pins = BTreeSet::new();
+        for (index, (pin, net)) in gate.pins.iter().enumerate() {
+            if !pins.insert(pin) {
+                return Err(Refusal::invalid(WRITE, format!("instance {:?} connects pin {pin:?} twice", gate.name)));
+            }
+            if !nets.contains(net) {
+                return Err(Refusal::invalid(WRITE, format!("instance {:?} pin {pin:?} refers to undeclared net {net:?}", gate.name)));
+            }
+            if index != 0 {
+                out.push_str(", ");
+            }
+            out.push('.');
+            identifier(&mut out, "pin", pin)?;
+            out.push('(');
+            identifier(&mut out, "net", net)?;
+            out.push(')');
+        }
+        out.push_str(");\n");
+    }
+    out.push_str("endmodule\n");
+    Ok(out)
 }
 
 /// TODO(M6): Formal equivalence of two netlists.
